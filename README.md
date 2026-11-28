@@ -185,6 +185,7 @@ private helpers without expanding the production API. They run with `cargo test
 
 | Guide | Covers |
 |---|---|
+| [Architecture](docs/ARCHITECTURE.md) | Components, message lifecycle, session boundaries |
 | [Setup guide](docs/SETUP.md) | Every platform, service commands, troubleshooting |
 | [Multi-agent gateway](docs/SETUP.md#run-multiple-agents-in-one-gateway) | Bind different chat accounts to different agents in one process |
 | [Manual user service](docs/MANUAL-SERVICE.md) | Matrix/Mattermost installation, optional Agent Home boundary, upgrades and recovery |
