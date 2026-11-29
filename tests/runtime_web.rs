@@ -478,6 +478,9 @@ async fn web_http_origin_widget_websocket_acp_and_reconnect() {
         .unwrap();
     assert!(page.contains("window.OpenCodeWidget ="));
     assert!(!page.contains("OpenCodeChat.init"));
+    assert!(page.contains("lang=\"en\""));
+    assert!(page.contains("<main class=\"ss-chat-page\""));
+    assert!(page.contains("aria-label=\"Soulsteads Messaging chat\""));
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let mut denied = format!("ws://{address}/ws").into_client_request().unwrap();
     denied

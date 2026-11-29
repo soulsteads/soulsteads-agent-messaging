@@ -61,7 +61,7 @@ async function stop() {
 }
 try {
   await start()
-  browser=await chromium.launch({headless:true,args:['--no-sandbox']})
+  browser=await chromium.launch({headless:true,args:['--no-sandbox'],executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE||undefined})
   const context=await browser.newContext()
   const page=await context.newPage()
   await page.addInitScript(()=>{
@@ -70,8 +70,46 @@ try {
     window.fixtureWireEvents=[]
     window.WebSocket=class extends Native {constructor(...args){super(...args);window.fixtureSockets.push(this);this.addEventListener('message',event=>window.fixtureWireEvents.push(JSON.parse(event.data)))}}
   })
+  await page.setViewportSize({width:320,height:640})
   await page.goto(`${origin}/chat`)
   await page.waitForFunction(()=>document.querySelector('#oc-status')?.textContent==='Online')
+  await page.locator('.oc-inp').focus()
+  const presentation=await page.evaluate(()=>{
+    const input=document.querySelector('.oc-inp')
+    const messages=document.querySelector('.oc-msgs')
+    const root=document.documentElement
+    const styles=getComputedStyle(input)
+    return {
+      inputName:input?.getAttribute('aria-label'),
+      messageRole:messages?.getAttribute('role'),
+      messageLive:messages?.getAttribute('aria-live'),
+      focusWidth:styles.outlineWidth,
+      focusOffset:styles.outlineOffset,
+      overflowing:root.scrollWidth>root.clientWidth,
+    }
+  })
+  assert.equal(presentation.inputName,'Message')
+  assert.equal(presentation.messageRole,'log')
+  assert.equal(presentation.messageLive,'polite')
+  assert.equal(presentation.focusWidth,'3px')
+  assert.equal(presentation.focusOffset,'2px')
+  assert.equal(presentation.overflowing,false)
+  for (const width of [390,1440]) {
+    await page.setViewportSize({width,height:900})
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>document.documentElement.clientWidth),false,`no document overflow at ${width}px`)
+  }
+  outcomes.push('accessible operator chrome, visible keyboard focus, no document overflow at 320/390/1440px')
+  const themedContext=await browser.newContext()
+  const themedPage=await themedContext.newPage()
+  await themedPage.addInitScript(()=>{
+    window.OpenCodeWidget={theme:{primary:'#1261a0',header:'#1d3557',userBg:'#1261a0',userText:'#ffffff',botBg:'#f8fbff',botText:'#14213a'}}
+  })
+  await themedPage.goto(`${origin}/test`)
+  await themedPage.waitForFunction(()=>document.querySelector('#oc-status')?.textContent==='Online')
+  assert.equal(await themedPage.locator('.oc-send').evaluate(element=>getComputedStyle(element).backgroundColor),'rgb(18, 97, 160)')
+  assert.equal(await themedPage.locator('.oc-hdr').evaluate(element=>getComputedStyle(element).backgroundColor),'rgb(29, 53, 87)')
+  await themedContext.close()
+  outcomes.push('embed configuration keeps caller primary and header theme overrides')
   await page.locator('.oc-inp').fill('browser prompt')
   await page.locator('.oc-send').click()
   await page.waitForFunction(()=>document.querySelector('.oc-msg--bot h2')?.textContent==='Browser answer')
