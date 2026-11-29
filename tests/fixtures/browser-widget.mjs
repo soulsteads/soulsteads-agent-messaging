@@ -59,6 +59,33 @@ async function stop() {
   const timer=setTimeout(()=>child.kill('SIGKILL'),5000)
   try { const [code]=await exit; assert.equal(code,0,stderr) } finally {clearTimeout(timer)}
 }
+function luminance([r,g,b]) {
+  const linear = value => value<=0.04045 ? value/12.92 : ((value+0.055)/1.055)**2.4
+  return 0.2126*linear(r)+0.7152*linear(g)+0.0722*linear(b)
+}
+async function assertHeaderFocus(button) {
+  const { focused, outline, style, width, opacity, background } = await button.evaluate(element=>{
+    const css=getComputedStyle(element)
+    return {
+      focused:element===document.activeElement && element.matches(':focus-visible'),
+      outline:css.outlineColor, style:css.outlineStyle, width:parseFloat(css.outlineWidth),
+      opacity:Number(css.opacity), background:getComputedStyle(element.closest('.oc-hdr')).backgroundColor,
+    }
+  })
+  const name=await button.getAttribute('aria-label')
+  assert(focused,`${name} must receive visible keyboard focus`)
+  assert.equal(style,'solid')
+  assert(width>=2,`${name} needs a visible outline`)
+  const rgb=color=>{
+    assert.match(color,/^rgb\(\d+, \d+, \d+\)$/)
+    return color.match(/\d+/g).map(value=>Number(value)/255)
+  }
+  const backdrop=rgb(background)
+  const ring=rgb(outline).map((value,i)=>value*opacity+backdrop[i]*(1-opacity))
+  const levels=[luminance(ring),luminance(backdrop)].sort((a,b)=>a-b)
+  const contrast=(levels[1]+0.05)/(levels[0]+0.05)
+  assert(contrast>=3,`${name} focus outline contrast is ${contrast.toFixed(2)}:1; expected at least 3:1`)
+}
 try {
   await start()
   browser=await chromium.launch({headless:true,args:['--no-sandbox'],executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE||undefined})
@@ -73,6 +100,11 @@ try {
   await page.setViewportSize({width:320,height:640})
   await page.goto(`${origin}/chat`)
   await page.waitForFunction(()=>document.querySelector('#oc-status')?.textContent==='Online')
+  await page.keyboard.press('Tab')
+  await assertHeaderFocus(page.getByRole('button',{name:'Clear chat'}))
+  await page.emulateMedia({forcedColors:'active'})
+  await assertHeaderFocus(page.getByRole('button',{name:'Clear chat'}))
+  await page.emulateMedia({forcedColors:'none'})
   await page.locator('.oc-inp').focus()
   const presentation=await page.evaluate(()=>{
     const input=document.querySelector('.oc-inp')
@@ -106,10 +138,37 @@ try {
   })
   await themedPage.goto(`${origin}/test`)
   await themedPage.waitForFunction(()=>document.querySelector('#oc-status')?.textContent==='Online')
-  assert.equal(await themedPage.locator('.oc-send').evaluate(element=>getComputedStyle(element).backgroundColor),'rgb(18, 97, 160)')
+  await themedPage.keyboard.press('Tab')
+  await themedPage.keyboard.press('Enter')
+  assert(await themedPage.getByRole('textbox',{name:'Message'}).evaluate(element=>element===document.activeElement))
+  await themedPage.keyboard.press('Shift+Tab') // Attach image
+  await themedPage.keyboard.press('Shift+Tab') // Close chat
+  await assertHeaderFocus(themedPage.getByRole('button',{name:'Close chat'}))
+  await themedPage.emulateMedia({forcedColors:'active'})
+  await assertHeaderFocus(themedPage.getByRole('button',{name:'Close chat'}))
+  await themedPage.keyboard.press('Shift+Tab')
+  await assertHeaderFocus(themedPage.getByRole('button',{name:'Clear chat'}))
+  await themedPage.emulateMedia({forcedColors:'none'})
+  await assertHeaderFocus(themedPage.getByRole('button',{name:'Clear chat'}))
+  outcomes.push('embedded and floating header controls have at least 3:1 keyboard focus contrast, including forced colors')
+  const send=themedPage.getByRole('button',{name:'Send message'})
+  const sendStyle=()=>send.evaluate(async element=>{
+    await Promise.all(element.getAnimations().map(animation=>animation.finished))
+    const css=getComputedStyle(element)
+    return { background:css.backgroundColor, border:css.borderTopColor, shadow:css.boxShadow }
+  })
+  const rest=await sendStyle()
+  assert.equal(rest.background,'rgb(18, 97, 160)')
+  assert.equal(rest.border,rest.background)
+  assert.equal(await send.isEnabled(),true)
+  await send.hover()
+  const hover=await sendStyle()
+  assert.equal(hover.background,rest.background,'Send must retain the configured primary color on hover')
+  assert.equal(hover.border,rest.border,'Send must retain the configured border color on hover')
+  assert.notEqual(hover.shadow,rest.shadow,'Send must still give visible hover feedback')
   assert.equal(await themedPage.locator('.oc-hdr').evaluate(element=>getComputedStyle(element).backgroundColor),'rgb(29, 53, 87)')
   await themedContext.close()
-  outcomes.push('embed configuration keeps caller primary and header theme overrides')
+  outcomes.push('embed configuration keeps caller primary and header theme overrides, including Send hover')
   await page.locator('.oc-inp').fill('browser prompt')
   await page.locator('.oc-send').click()
   await page.waitForFunction(()=>document.querySelector('.oc-msg--bot h2')?.textContent==='Browser answer')
