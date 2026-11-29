@@ -308,8 +308,8 @@
       ".oc-inp:focus{border-color:var(--ss-primary);}",
       ".oc-inp::placeholder{color:#64748b;}",
       ".oc-send{width:42px;height:42px;border-radius:8px;background:var(--ss-primary);color:#fff;border:1px solid var(--ss-primary);cursor:pointer;" +
-        "display:flex;align-items:center;justify-content:center;flex-shrink:0;transition:background .2s,border-color .2s,opacity .2s;align-self:flex-end;}",
-      ".oc-send:not(:disabled):hover{background:#3730a3;border-color:#3730a3;}",
+        "display:flex;align-items:center;justify-content:center;flex-shrink:0;transition:box-shadow .2s,opacity .2s;align-self:flex-end;}",
+      ".oc-send:not(:disabled):hover{box-shadow:inset 0 0 0 2px rgba(0,0,0,.24);}",
       ".oc-send:disabled{opacity:.4;cursor:not-allowed;}",
       ".oc-send svg{width:18px;height:18px;fill:currentColor;}",
       ".oc-attach{width:42px;height:42px;border-radius:8px;background:var(--ss-surface);color:var(--ss-muted);border:1px solid var(--ss-form-border);cursor:pointer;display:flex;align-items:center;justify-content:center;flex-shrink:0;}",
@@ -330,8 +330,10 @@
 
       // --- Accessibility and motion ---
       ".oc-root button:focus-visible,.oc-root textarea:focus-visible,.oc-root summary:focus-visible,.oc-root a:focus-visible{outline:3px solid var(--ss-primary);outline-offset:2px;}",
+      // Pair a light outline with a dark inner ring for caller-supplied headers.
+      ".oc-root .oc-hdr .oc-btn-icon:focus-visible{opacity:1;outline-color:#fff;box-shadow:0 0 0 2px #14213a;}",
       "@media(prefers-reduced-motion:reduce){.oc-root *{animation-duration:.01ms!important;animation-iteration-count:1!important;scroll-behavior:auto!important;transition-duration:.01ms!important;}}",
-      "@media(forced-colors:active){.oc-root .oc-msg--bot,.oc-root .oc-inp,.oc-root .oc-attach{border:1px solid CanvasText}.oc-root .oc-send{border:1px solid ButtonText}.oc-root .oc-msgs{background:Canvas}.oc-root .oc-hdr{border-bottom:1px solid CanvasText}}",
+      "@media(forced-colors:active){.oc-root .oc-msg--bot,.oc-root .oc-inp,.oc-root .oc-attach{border:1px solid CanvasText}.oc-root .oc-send{border:1px solid ButtonText}.oc-root .oc-msgs{background:Canvas}.oc-root .oc-hdr{background:Canvas;border-bottom:1px solid CanvasText}.oc-root .oc-hdr .oc-btn-icon:focus-visible{outline-color:CanvasText;box-shadow:none}}",
 
       // --- Mobile ---
       "@media(max-width:480px){" +
