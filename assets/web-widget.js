@@ -780,9 +780,11 @@
   }
 
   function onKey(e) {
+    // Some IMEs report keyCode 229 at the end of composition instead.
+    if (e.isComposing || e.keyCode === 229) return
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault()
-      doSend()
+      if (!e.repeat) doSend()
     }
   }
 
