@@ -244,7 +244,7 @@ async fn owner_can_create_and_reopen_a_conversation_after_restart() {
         (None, StatusCode::UNAUTHORIZED),
         (Some("another-owner"), StatusCode::FORBIDDEN),
     ] {
-        for path in ["/", "/workspace.js", "/api/workspace"] {
+        for path in ["/", "/workspace.js", "/favicon.svg", "/api/workspace"] {
             assert_eq!(
                 call(&client, Method::GET, path, who, None, None)
                     .await
@@ -254,6 +254,32 @@ async fn owner_can_create_and_reopen_a_conversation_after_restart() {
             );
         }
     }
+    let page = call(&client, Method::GET, "/", Some(OWNER), None, None)
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains(r#"rel="icon" type="image/svg+xml" href="/favicon.svg""#));
+    let icon = call(
+        &client,
+        Method::GET,
+        "/favicon.svg",
+        Some(OWNER),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(icon.status(), StatusCode::OK);
+    assert_eq!(
+        icon.headers()["content-type"],
+        "image/svg+xml; charset=utf-8"
+    );
+    assert_eq!(
+        icon.text().await.unwrap(),
+        include_str!("../assets/favicon.svg")
+    );
     let create = "/api/conversations";
     let body = || Some(json!({"agent":"research","title":"Project notes"}));
     for origin in [None, Some("https://other.example.org")] {
@@ -1125,15 +1151,17 @@ async fn legacy_web_listener_does_not_serve_private_workspace_routes() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(ready, "legacy Web listener did not start");
-    assert_eq!(
-        client
-            .get(format!("{origin}/chat"))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
-    );
+    for path in ["/chat", "/test-embedded"] {
+        let response = client.get(format!("{origin}{path}")).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response
+                .text()
+                .await
+                .unwrap()
+                .contains(r#"rel="icon" type="image/svg+xml" href="/favicon.svg""#)
+        );
+    }
     for path in [
         "/api/workspace",
         "/api/conversations",
