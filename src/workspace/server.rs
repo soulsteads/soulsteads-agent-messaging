@@ -1,0 +1,1390 @@
+use super::Config;
+use crate::{
+    private_journal::Disk,
+    runtime::{Bridge, Sink},
+};
+use anyhow::{Context, Result, ensure};
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Path, Request, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    future::IntoFuture,
+    os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
+    path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
+    sync::{Arc, Mutex as RegistryLock},
+    time::Duration,
+};
+use tokio::{
+    net::UnixListener,
+    sync::{Mutex, watch},
+};
+use uuid::Uuid;
+
+const MAX_JOURNAL: usize = 32 * 1024 * 1024;
+const MAX_SESSIONS: usize = 128;
+const MAX_TURNS: usize = 128;
+const MAX_PROMPT: usize = 24 * 1024;
+const MAX_REPLY: usize = 64 * 1024;
+const MAX_ACTIVE: usize = 4;
+const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+type Error = (StatusCode, &'static str);
+type Api<T> = std::result::Result<T, Error>;
+const NOT_FOUND: Error = (StatusCode::NOT_FOUND, "Conversation or agent not found");
+const CONFLICT: Error = (
+    StatusCode::CONFLICT,
+    "The conversation changed. Reload it before saving.",
+);
+const STORAGE: Error = (
+    StatusCode::SERVICE_UNAVAILABLE,
+    "Workspace state is unavailable",
+);
+const STOPPING: Error = (StatusCode::SERVICE_UNAVAILABLE, "Workspace is stopping");
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Conversation {
+    id: Uuid,
+    agent: String,
+    title: String,
+    archived: bool,
+    revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    creation: Option<Creation>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Creation {
+    request: Uuid,
+    title: String,
+}
+
+fn summary(row: &Conversation) -> Value {
+    json!({"id": row.id, "agent": row.agent, "title": row.title,
+           "archived": row.archived, "revision": row.revision})
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum TurnState {
+    Running,
+    Completed,
+    Cancelled,
+    Stopped,
+    Interrupted,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Turn {
+    id: Uuid,
+    conversation: Uuid,
+    state: TurnState,
+    text: String,
+    attachments: usize,
+    reply: String,
+    reply_truncated: bool,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Document {
+    version: u8,
+    owner: String,
+    settings: Settings,
+    conversations: Vec<Conversation>,
+    turns: Vec<Turn>,
+}
+
+impl Document {
+    fn validate(&self, owner: &str) -> Result<()> {
+        ensure!(
+            self.version == 1 && self.owner == owner,
+            "Workspace journal version or owner mismatch"
+        );
+        ensure!(
+            self.settings.revision > 0
+                && self
+                    .settings
+                    .default_agent
+                    .as_deref()
+                    .is_none_or(valid_agent),
+            "Invalid workspace settings"
+        );
+        ensure!(
+            self.conversations.len() <= MAX_SESSIONS,
+            "Workspace conversation limit exceeded"
+        );
+        let mut ids = BTreeSet::new();
+        let mut requests = BTreeSet::new();
+        for row in &self.conversations {
+            ensure!(
+                row.id.get_version_num() == 4
+                    && ids.insert(row.id)
+                    && row.revision > 0
+                    && valid_agent(&row.agent)
+                    && valid_title(&row.title)
+                    && row.creation.as_ref().is_none_or(|creation| {
+                        creation.request.get_version_num() == 4
+                            && requests.insert(creation.request)
+                            && valid_title(&creation.title)
+                    }),
+                "Invalid workspace conversation"
+            );
+        }
+        ensure!(
+            self.turns.len() <= MAX_TURNS,
+            "Workspace turn limit exceeded"
+        );
+        let mut turn_ids = BTreeSet::new();
+        let mut active = BTreeSet::new();
+        for turn in &self.turns {
+            ensure!(
+                turn.id.get_version_num() == 4
+                    && turn_ids.insert(turn.id)
+                    && ids.contains(&turn.conversation)
+                    && valid_prompt(&turn.text, turn.attachments)
+                    && turn.reply.len() <= MAX_REPLY
+                    && (turn.state != TurnState::Running
+                        || turn.reply.is_empty()
+                            && !turn.reply_truncated
+                            && active.insert(turn.conversation)),
+                "Invalid workspace turn"
+            );
+        }
+        ensure!(
+            active.len() <= MAX_ACTIVE,
+            "Too many active workspace turns"
+        );
+        Ok(())
+    }
+}
+
+fn valid_agent(id: &str) -> bool {
+    let alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    id.len() <= 64
+        && id.bytes().next().is_some_and(alnum)
+        && id.bytes().all(|b| alnum(b) || b == b'-')
+}
+
+fn valid_title(title: &str) -> bool {
+    !title.is_empty()
+        && title == title.trim()
+        && title.len() <= 240
+        && !title.chars().any(char::is_control)
+}
+
+fn valid_prompt(text: &str, images: usize) -> bool {
+    (!text.trim().is_empty() || images > 0)
+        && images <= 4
+        && text.len() <= MAX_PROMPT
+        && text.chars().all(valid_transcript_char)
+}
+
+fn valid_transcript_char(c: char) -> bool {
+    !c.is_control() || matches!(c, '\n' | '\r' | '\t')
+}
+
+#[derive(Clone)]
+struct App {
+    core: Arc<Core>,
+    workers: Arc<Mutex<tokio::task::JoinSet<()>>>,
+    stop: watch::Receiver<bool>,
+}
+
+struct Core {
+    config: Arc<Config>,
+    agents: Arc<BTreeMap<String, Arc<Bridge>>>,
+    disk: Arc<Mutex<Disk>>,
+    turns: Arc<RegistryLock<Workers>>,
+    stopping: AtomicBool,
+    #[cfg(test)]
+    write_fault: Arc<std::sync::atomic::AtomicU8>,
+}
+
+impl std::ops::Deref for App {
+    type Target = Core;
+    fn deref(&self) -> &Core {
+        &self.core
+    }
+}
+
+impl Core {
+    // All reads and writes re-admit the actual journal. No successful memory-only writes.
+    async fn journal<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(&mut Document) -> Api<(T, bool)> + Send + 'static,
+    ) -> Api<T> {
+        self.journal_transaction(false, op).await
+    }
+
+    async fn journal_transaction<T: Send + 'static>(
+        &self,
+        settle: bool,
+        op: impl FnOnce(&mut Document) -> Api<(T, bool)> + Send + 'static,
+    ) -> Api<T> {
+        let disk = self.disk.clone().lock_owned().await;
+        // Check under the same lock used for publication. An already-started
+        // blocking transaction keeps the guard even if its caller is dropped.
+        if !settle && self.stopping.load(Ordering::Acquire) {
+            return Err(STOPPING);
+        }
+        let config = self.config.clone();
+        let turns = self.turns.clone();
+        #[cfg(test)]
+        let fault = self.write_fault.clone();
+        tokio::task::spawn_blocking(move || {
+            disk.confirm_pending_publication().map_err(|_| STORAGE)?;
+            let bytes = disk.read().map_err(|_| STORAGE)?.ok_or(STORAGE)?;
+            let mut doc: Document = serde_json::from_slice(&bytes).map_err(|_| STORAGE)?;
+            doc.validate(&config.owner).map_err(|_| STORAGE)?;
+            let save = |doc: &Document| -> Api<()> {
+                doc.validate(&config.owner).map_err(|_| STORAGE)?;
+                #[cfg(test)]
+                let fault = fault.swap(0, std::sync::atomic::Ordering::SeqCst);
+                #[cfg(test)]
+                if fault == 1 {
+                    return Err(STORAGE);
+                }
+                disk.write(&serde_json::to_vec(doc).map_err(|_| STORAGE)?, false)
+                    .map_err(|_| STORAGE)?;
+                #[cfg(test)]
+                if fault == 2 {
+                    return Err(STORAGE);
+                }
+                Ok(())
+            };
+            // Browser requests can retain progress handles, but only the turn
+            // task owns its registration. Recover results before lost workers.
+            let (live, pending) = {
+                let turns = turns.lock().unwrap();
+                let live = turns.active.keys().copied().collect::<BTreeSet<_>>();
+                let ready = turns
+                    .pending
+                    .iter()
+                    .filter(|(id, _)| !live.contains(*id))
+                    .map(|(id, result)| (*id, result.clone()))
+                    .collect::<BTreeMap<_, _>>();
+                (live, ready)
+            };
+            let mut recovered = false;
+            for (id, result) in &pending {
+                let row = doc
+                    .turns
+                    .iter_mut()
+                    .find(|row| row.id == *id)
+                    .ok_or(STORAGE)?;
+                if row.state == TurnState::Running {
+                    row.state = result.state;
+                    row.reply.clone_from(&result.reply);
+                    row.reply_truncated = result.reply_truncated;
+                    recovered = true;
+                } else if row.state != result.state
+                    || row.reply != result.reply
+                    || row.reply_truncated != result.reply_truncated
+                {
+                    return Err(STORAGE);
+                }
+            }
+            recovered |= interrupt_abandoned(&mut doc, &live);
+            if recovered {
+                save(&doc)?;
+            }
+            if !pending.is_empty() {
+                let mut turns = turns.lock().unwrap();
+                for id in pending.keys() {
+                    turns.pending.remove(id);
+                }
+            }
+            let (output, changed) = op(&mut doc)?;
+            if changed {
+                save(&doc)?;
+            }
+            Ok(output)
+        })
+        .await
+        .map_err(|_| STORAGE)?
+    }
+
+    fn register(&self, id: Uuid, sink: Arc<TurnSink>) -> Worker<'_> {
+        self.turns.lock().unwrap().active.insert(id, sink);
+        Worker { core: self, id }
+    }
+
+    fn progress(&self, id: Uuid) -> Option<Arc<TurnSink>> {
+        let turns = self.turns.lock().unwrap();
+        turns.active.get(&id).cloned()
+    }
+}
+
+fn interrupt_abandoned(doc: &mut Document, live: &BTreeSet<Uuid>) -> bool {
+    let mut changed = false;
+    for turn in &mut doc.turns {
+        if turn.state == TurnState::Running && !live.contains(&turn.id) {
+            turn.state = TurnState::Interrupted;
+            changed = true;
+        }
+    }
+    changed
+}
+
+struct SocketPath {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+impl SocketPath {
+    fn remove_owned(&self) -> Result<()> {
+        use std::io::ErrorKind::NotFound;
+
+        let metadata = match fs::symlink_metadata(&self.path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == NotFound => return Ok(()),
+            Err(error) => return Err(error).context("Could not inspect private workspace socket"),
+        };
+        ensure!(
+            metadata.file_type().is_socket()
+                && (metadata.dev(), metadata.ino()) == (self.dev, self.ino),
+            "Private workspace socket path changed; replacement left untouched"
+        );
+        match fs::remove_file(&self.path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == NotFound => Ok(()),
+            Err(error) => Err(error).context("Could not remove private workspace socket"),
+        }
+    }
+}
+
+impl Drop for SocketPath {
+    fn drop(&mut self) {
+        let _ = self.remove_owned();
+    }
+}
+
+pub struct Workspace {
+    core: Arc<Core>,
+    listener: UnixListener,
+    socket: SocketPath,
+}
+
+impl Workspace {
+    pub fn bind(config: Config, agents: BTreeMap<String, Arc<Bridge>>) -> Result<Self> {
+        config.validate_directory()?;
+        ensure!(
+            agents.len() == config.agents.len()
+                && config.agents.iter().all(|id| agents.contains_key(id)),
+            "Workspace agent bindings do not match configuration"
+        );
+        let disk = Disk::open(&config.directory, "workspace.json", MAX_JOURNAL)?;
+        // Acquire the listener before initializing or recovering the journal.
+        // A failed bind must not change conversation state. The guard removes
+        // our socket if the journal cannot be admitted.
+        let path = config.directory.join("workspace.sock");
+        let listener = UnixListener::bind(&path).context("Cannot bind private workspace socket; check the configured directory and existing listener")?;
+        let metadata = fs::symlink_metadata(&path)?;
+        ensure!(
+            metadata.file_type().is_socket(),
+            "Unexpected workspace listener type"
+        );
+        let socket = SocketPath {
+            path,
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        };
+        fs::set_permissions(&socket.path, fs::Permissions::from_mode(0o600))?;
+        if let Some(bytes) = disk.read()? {
+            let mut doc: Document =
+                serde_json::from_slice(&bytes).context("Invalid workspace journal")?;
+            doc.validate(&config.owner)?;
+            if interrupt_abandoned(&mut doc, &BTreeSet::new()) {
+                disk.write(&serde_json::to_vec(&doc)?, false)?;
+            } else {
+                disk.sync_directory()?;
+            }
+        } else {
+            let doc = Document {
+                version: 1,
+                owner: config.owner.clone(),
+                settings: Settings {
+                    revision: 1,
+                    default_agent: None,
+                    show_live_progress: true,
+                },
+                conversations: Vec::new(),
+                turns: Vec::new(),
+            };
+            disk.write(&serde_json::to_vec(&doc)?, true)?;
+        }
+        Ok(Self {
+            core: Arc::new(Core {
+                config: Arc::new(config),
+                agents: Arc::new(agents),
+                disk: Arc::new(Mutex::new(disk)),
+                turns: Arc::default(),
+                stopping: AtomicBool::new(false),
+                #[cfg(test)]
+                write_fault: Arc::default(),
+            }),
+            listener,
+            socket,
+        })
+    }
+
+    pub async fn serve(self, stop: watch::Receiver<bool>) -> Result<()> {
+        let app = App {
+            core: self.core,
+            workers: Arc::default(),
+            stop: stop.clone(),
+        };
+        let router = Router::new()
+            .route("/", get(page))
+            .route("/workspace.js", get(script))
+            .route("/workspace.css", get(styles))
+            .route("/api/workspace", get(workspace))
+            .route("/api/settings", get(settings).patch(save_settings))
+            .route("/api/conversations", get(list).post(create))
+            .route("/api/conversations/{id}", get(open).patch(edit))
+            .route(
+                "/api/conversations/{id}/turns",
+                post(send).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+            )
+            .route("/api/conversations/{id}/turns/{turn}/cancel", post(cancel))
+            .fallback(|| async { StatusCode::NOT_FOUND })
+            .layer(DefaultBodyLimit::max(16 * 1024))
+            .layer(middleware::from_fn_with_state(app.clone(), admit))
+            .with_state(app.clone());
+        let server = axum::serve(self.listener, router)
+            .with_graceful_shutdown(wait_for_stop(stop.clone()))
+            .into_future();
+        tokio::pin!(server);
+        let served = tokio::select! {
+            result = &mut server => Some(result),
+            () = wait_for_stop(stop) => None,
+        };
+        app.stopping.store(true, Ordering::Release);
+        // A slow HTTP client must not keep turn settlement from running. The
+        // gateway awaits both phases and cannot call this a clean stop after
+        // a timeout or storage failure.
+        let (http, settlement) = tokio::join!(
+            async {
+                match served {
+                    Some(result) => Ok(result),
+                    None => tokio::time::timeout(Duration::from_secs(5), &mut server).await,
+                }
+            },
+            tokio::time::timeout(Duration::from_secs(5), async {
+                app.workers.lock().await.shutdown().await;
+                app.journal_transaction(true, |_| Ok(((), false))).await
+            }),
+        );
+        let socket = self.socket.remove_owned();
+        let settlement = settlement
+            .context("Timed out settling private workspace turns")
+            .and_then(|result| {
+                result.map_err(|_| {
+                    anyhow::anyhow!("Could not settle private workspace turns on shutdown")
+                })
+            });
+        if settlement.is_err() {
+            eprintln!("Could not settle private workspace turns on shutdown");
+        }
+        if socket.is_err() {
+            eprintln!("Could not confirm private workspace socket removal on shutdown");
+        }
+        settlement
+            .and(
+                http.context("Timed out draining private workspace HTTP connections")
+                    .and_then(|result| result.map_err(Into::into)),
+            )
+            .and(socket)
+    }
+}
+
+async fn wait_for_stop(mut stop: watch::Receiver<bool>) {
+    let _ = stop.wait_for(|requested| *requested).await;
+}
+
+fn exact_header(headers: &HeaderMap, name: &'static str, expected: &str) -> bool {
+    let mut values = headers.get_all(name).iter();
+    values
+        .next()
+        .is_some_and(|value| value.as_bytes() == expected.as_bytes())
+        && values.next().is_none()
+}
+
+async fn admit(State(app): State<App>, request: Request, next: Next) -> Response {
+    let owner = request.headers().contains_key("x-workspace-user");
+    let mut response = if *app.stop.borrow() || app.stop.has_changed().is_err() {
+        (StatusCode::SERVICE_UNAVAILABLE, "Workspace is stopping").into_response()
+    } else if !owner {
+        (
+            StatusCode::UNAUTHORIZED,
+            "Sign in through the private proxy",
+        )
+            .into_response()
+    } else if !exact_header(request.headers(), "x-workspace-user", &app.config.owner) {
+        (StatusCode::FORBIDDEN, "Workspace access denied").into_response()
+    } else if request.method() != Method::GET
+        && request.method() != Method::HEAD
+        && !exact_header(request.headers(), "origin", &app.config.origin)
+    {
+        (StatusCode::FORBIDDEN, "Workspace origin denied").into_response()
+    } else {
+        next.run(request).await
+    };
+    for (name, value) in [
+        ("cache-control", "no-store"),
+        ("referrer-policy", "no-referrer"),
+        ("x-content-type-options", "nosniff"),
+        ("content-security-policy", CSP),
+    ] {
+        response
+            .headers_mut()
+            .insert(name, HeaderValue::from_static(value));
+    }
+    response
+}
+
+async fn page() -> impl IntoResponse {
+    (
+        [("content-type", "text/html; charset=utf-8")],
+        include_str!("../../assets/workspace.html"),
+    )
+}
+async fn script() -> impl IntoResponse {
+    (
+        [("content-type", "text/javascript; charset=utf-8")],
+        include_str!("../../assets/workspace.js"),
+    )
+}
+async fn styles() -> impl IntoResponse {
+    (
+        [("content-type", "text/css; charset=utf-8")],
+        include_str!("../../assets/workspace.css"),
+    )
+}
+
+async fn workspace(State(app): State<App>) -> Json<Value> {
+    let agent_options: BTreeMap<_, _> = app.agents.iter().map(|(id, bridge)| {
+        let limits = &bridge.config["web"]["attachments"];
+        let images = if limits["enabled"] == true {
+            json!({
+                "maxFiles": limits["maxFilesPerMessage"].as_u64().unwrap_or(1).min(4),
+                "maxBytes": limits["maxFileBytes"].as_u64().unwrap_or(5 * 1024 * 1024).min(5 * 1024 * 1024),
+                "mimeTypes": crate::config::strings(limits, "allowedMimeTypes").into_iter().filter(|mime| matches!(mime.as_str(), "image/jpeg" | "image/png" | "image/webp")).collect::<Vec<_>>(),
+            })
+        } else { Value::Null };
+        (id, json!({"images": images}))
+    }).collect();
+    Json(
+        json!({"agents": app.agents.keys().collect::<Vec<_>>(), "agentOptions": agent_options, "scope":"private workspace"}),
+    )
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Settings {
+    revision: u64,
+    #[serde(deserialize_with = "required_agent")]
+    default_agent: Option<String>,
+    show_live_progress: bool,
+}
+
+fn required_agent<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    Option::deserialize(input)
+}
+
+async fn settings(State(app): State<App>) -> Api<Json<Settings>> {
+    app.journal(|doc| Ok((Json(doc.settings.clone()), false)))
+        .await
+}
+
+async fn save_settings(State(app): State<App>, Json(input): Json<Settings>) -> Api<Json<Settings>> {
+    if input
+        .default_agent
+        .as_ref()
+        .is_some_and(|id| !app.agents.contains_key(id))
+    {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Choose an available workspace agent",
+        ));
+    }
+    app.journal(move |doc| {
+        if input.revision != doc.settings.revision {
+            return Err(CONFLICT);
+        }
+        let changed = input.default_agent != doc.settings.default_agent
+            || input.show_live_progress != doc.settings.show_live_progress;
+        if changed {
+            doc.settings = Settings {
+                revision: input.revision.checked_add(1).ok_or(STORAGE)?,
+                ..input
+            };
+        }
+        Ok((Json(doc.settings.clone()), changed))
+    })
+    .await
+}
+
+async fn list(State(app): State<App>) -> Api<Json<Vec<Value>>> {
+    let agents = app.agents.clone();
+    app.journal(move |doc| {
+        Ok((
+            Json(
+                doc.conversations
+                    .iter()
+                    .rev()
+                    .filter(|row| agents.contains_key(&row.agent))
+                    .map(summary)
+                    .collect(),
+            ),
+            false,
+        ))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewConversation {
+    agent: String,
+    title: String,
+    request: Option<Uuid>,
+}
+
+async fn create(
+    State(app): State<App>,
+    Json(input): Json<NewConversation>,
+) -> Api<(StatusCode, Json<Value>)> {
+    if !app.agents.contains_key(&input.agent) {
+        return Err(NOT_FOUND);
+    }
+    create_conversation(&app, input).await
+}
+
+async fn create_conversation(app: &Core, input: NewConversation) -> Api<(StatusCode, Json<Value>)> {
+    let title = title(input.title)?;
+    if input.request.is_some_and(|id| id.get_version_num() != 4) {
+        return Err((StatusCode::UNPROCESSABLE_ENTITY, "Invalid creation request"));
+    }
+    app.journal(move |doc| {
+        if let Some(request) = input.request
+            && let Some(row) = doc.conversations.iter().find(|row| {
+                row.creation
+                    .as_ref()
+                    .is_some_and(|creation| creation.request == request)
+            })
+        {
+            if row.agent != input.agent
+                || row
+                    .creation
+                    .as_ref()
+                    .is_some_and(|creation| creation.title != title)
+            {
+                return Err(CONFLICT);
+            }
+            return Ok(((StatusCode::OK, Json(summary(row))), false));
+        }
+        if doc.conversations.len() >= MAX_SESSIONS {
+            return Err((StatusCode::CONFLICT, "Workspace conversation limit reached"));
+        }
+        let row = Conversation {
+            id: Uuid::new_v4(),
+            creation: input.request.map(|request| Creation {
+                request,
+                title: title.clone(),
+            }),
+            title,
+            agent: input.agent,
+            archived: false,
+            revision: 1,
+        };
+        let result = summary(&row);
+        doc.conversations.push(row);
+        Ok(((StatusCode::CREATED, Json(result)), true))
+    })
+    .await
+}
+
+async fn open(State(app): State<App>, Path(id): Path<Uuid>) -> Api<Json<Value>> {
+    let agents = app.agents.clone();
+    let (mut value, running) = app
+        .journal(move |doc| {
+            let row = doc
+                .conversations
+                .iter()
+                .find(|row| row.id == id && agents.contains_key(&row.agent))
+                .ok_or(NOT_FOUND)?;
+            let mut value = summary(row);
+            value["turns"] = serde_json::to_value(
+                doc.turns
+                    .iter()
+                    .filter(|turn| turn.conversation == id)
+                    .collect::<Vec<_>>(),
+            )
+            .map_err(|_| STORAGE)?;
+            let running = doc
+                .turns
+                .iter()
+                .find(|turn| turn.conversation == id && turn.state == TurnState::Running)
+                .map(|turn| turn.id);
+            Ok(((value, running), false))
+        })
+        .await?;
+    let sink = running.and_then(|turn| app.progress(turn));
+    value["progress"] = if let Some(sink) = sink {
+        json!(*sink.progress.lock().await)
+    } else {
+        Value::Null
+    };
+    Ok(Json(value))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditConversation {
+    revision: u64,
+    title: String,
+    archived: bool,
+}
+
+async fn edit(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    Json(input): Json<EditConversation>,
+) -> Api<Json<Value>> {
+    let title = title(input.title)?;
+    let agents = app.agents.clone();
+    app.journal(move |doc| {
+        let row = doc
+            .conversations
+            .iter_mut()
+            .find(|row| row.id == id && agents.contains_key(&row.agent))
+            .ok_or(NOT_FOUND)?;
+        if row.revision != input.revision {
+            return Err(CONFLICT);
+        }
+        let changed = row.title != title || row.archived != input.archived;
+        if input.archived
+            && doc
+                .turns
+                .iter()
+                .any(|turn| turn.conversation == id && turn.state == TurnState::Running)
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                "Wait for the current turn before archiving",
+            ));
+        }
+        if changed {
+            row.revision = row.revision.checked_add(1).ok_or(STORAGE)?;
+            row.title = title;
+            row.archived = input.archived;
+        }
+        Ok((Json(summary(row)), changed))
+    })
+    .await
+}
+
+fn title(text: String) -> Api<String> {
+    let text = text.trim();
+    if valid_title(text) {
+        Ok(text.into())
+    } else {
+        Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Use a nonempty conversation title of at most 240 bytes",
+        ))
+    }
+}
+
+#[derive(Default, Serialize)]
+struct Progress {
+    text: String,
+    cancellation: Option<&'static str>,
+}
+
+struct TurnSink {
+    progress: Mutex<Progress>,
+    cancel: watch::Sender<bool>,
+}
+
+#[derive(Clone)]
+struct TerminalResult {
+    state: TurnState,
+    reply: String,
+    reply_truncated: bool,
+}
+
+#[derive(Default)]
+struct Workers {
+    active: BTreeMap<Uuid, Arc<TurnSink>>,
+    pending: BTreeMap<Uuid, TerminalResult>,
+}
+
+// Only the spawned turn task owns this registration. Dropping that task,
+// including at shutdown, cannot discard an already collected result.
+struct Worker<'a> {
+    core: &'a Core,
+    id: Uuid,
+}
+
+impl Drop for Worker<'_> {
+    fn drop(&mut self) {
+        self.core.turns.lock().unwrap().active.remove(&self.id);
+    }
+}
+
+fn append_bounded(output: &mut String, text: &str) -> bool {
+    for c in text.chars().filter(|c| valid_transcript_char(*c)) {
+        if output.len() + c.len_utf8() > MAX_REPLY {
+            return true;
+        }
+        output.push(c);
+    }
+    false
+}
+
+#[async_trait::async_trait]
+impl Sink for TurnSink {
+    async fn emit(&self, event: Value) -> Result<()> {
+        if event["type"] == "chunk"
+            && let Some(text) = event["text"].as_str()
+        {
+            append_bounded(&mut self.progress.lock().await.text, text);
+        }
+        if event["type"] == "workspace_cancel_status" {
+            self.progress.lock().await.cancellation = Some(if event["sent"] == true {
+                "sent"
+            } else {
+                "unconfirmed"
+            });
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewTurn {
+    revision: u64,
+    text: String,
+    #[serde(default)]
+    images: Value,
+}
+
+async fn send(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    Json(input): Json<NewTurn>,
+) -> Api<(StatusCode, Json<Turn>)> {
+    let mut workers = app.workers.lock().await;
+    while let Some(result) = workers.try_join_next() {
+        if result.is_err() {
+            eprintln!("Private workspace turn task failed");
+        }
+    }
+    if *app.stop.borrow() || app.stop.has_changed().is_err() || workers.len() >= MAX_ACTIVE {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Workspace is stopping or busy",
+        ));
+    }
+    let core = app.core.clone();
+    let (ack, receipt) = tokio::sync::oneshot::channel();
+    // The owned worker, not a cancellable HTTP future, handles admission and dispatch.
+    workers.spawn(async move {
+        let turn_id = Uuid::new_v4();
+        let (cancel, receiver) = watch::channel(false);
+        let sink = Arc::new(TurnSink {
+            progress: Mutex::default(),
+            cancel,
+        });
+        let worker = core.register(turn_id, sink.clone());
+        match reserve(&core, id, turn_id, input).await {
+            Ok((turn, bridge, images)) => {
+                let _ = ack.send(Ok((StatusCode::ACCEPTED, Json(turn.clone()))));
+                run_turn(worker, turn, bridge, images, &sink, receiver).await;
+            }
+            Err(error) => {
+                let _ = ack.send(Err(error));
+            }
+        }
+    });
+    drop(workers);
+    receipt.await.map_err(|_| STORAGE)?
+}
+
+async fn reserve(
+    core: &Core,
+    id: Uuid,
+    turn_id: Uuid,
+    input: NewTurn,
+) -> Api<(Turn, Arc<Bridge>, Vec<Value>)> {
+    let agents = core.agents.clone();
+    core.journal(move |doc| {
+        let conversation = doc
+            .conversations
+            .iter_mut()
+            .find(|row| row.id == id)
+            .ok_or(NOT_FOUND)?;
+        let bridge = agents.get(&conversation.agent).ok_or(NOT_FOUND)?.clone();
+        if conversation.archived
+            || conversation.revision != input.revision
+            || doc
+                .turns
+                .iter()
+                .any(|turn| turn.conversation == id && turn.state == TurnState::Running)
+        {
+            return Err(CONFLICT);
+        }
+        if doc.turns.len() >= MAX_TURNS {
+            return Err((StatusCode::CONFLICT, "Workspace transcript limit reached"));
+        }
+        let images =
+            crate::web::validate_images(&input.images, &bridge.config["web"]["attachments"])
+                .map_err(|_| {
+                    (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "Image attachments do not meet this agent's configured limits",
+                    )
+                })?;
+        if images.iter().any(|img| {
+            !matches!(
+                img["mimeType"].as_str(),
+                Some("image/jpeg" | "image/png" | "image/webp")
+            ) || img["data"]
+                .as_str()
+                .is_none_or(|data| data.len() > (5usize * 1024 * 1024).div_ceil(3) * 4)
+        }) {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Attachment exceeds the workspace format or size limit",
+            ));
+        }
+        let text = input.text.trim().to_owned();
+        if !valid_prompt(&text, images.len()) {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Enter a message or attach an allowed image",
+            ));
+        }
+        conversation.revision = conversation.revision.checked_add(1).ok_or(STORAGE)?;
+        let turn = Turn {
+            id: turn_id,
+            conversation: id,
+            state: TurnState::Running,
+            text,
+            attachments: images.len(),
+            reply: String::new(),
+            reply_truncated: false,
+        };
+        doc.turns.push(turn.clone());
+        Ok(((turn, bridge, images), true))
+    })
+    .await
+}
+
+async fn run_turn(
+    worker: Worker<'_>,
+    turn: Turn,
+    bridge: Arc<Bridge>,
+    images: Vec<Value>,
+    sink: &TurnSink,
+    cancel: watch::Receiver<bool>,
+) {
+    let turns = worker.core.turns.clone();
+    let id = worker.id;
+    let collected = Arc::new(move |text: &str, stop: Option<&str>| {
+        let state = match stop {
+            Some("end_turn") => TurnState::Completed,
+            Some("cancelled") => TurnState::Cancelled,
+            _ => TurnState::Stopped,
+        };
+        let text =
+            crate::core::sanitize(&crate::core::media(&crate::core::media(text, false).1, true).1);
+        let mut reply = String::new();
+        let reply_truncated = append_bounded(&mut reply, &text);
+        let mut turns = turns.lock().unwrap();
+        // Only the owning worker can publish a terminal result.
+        if turns.active.contains_key(&id) {
+            turns.pending.entry(id).or_insert(TerminalResult {
+                state,
+                reply,
+                reply_truncated,
+            });
+        }
+    });
+    let result = bridge
+        .workspace_prompt(
+            &worker.core.config.owner,
+            turn.conversation,
+            turn.id,
+            &turn.text,
+            images,
+            (sink, cancel, collected),
+        )
+        .await;
+    if let Err(error) = result {
+        worker.record(TerminalResult {
+            state: if error.is::<crate::backend::PromptNotDispatched>() {
+                TurnState::Cancelled
+            } else {
+                TurnState::Interrupted
+            },
+            reply: String::new(),
+            reply_truncated: false,
+        });
+    }
+    let core = worker.core;
+    // Keep the durable turn running until this worker releases its transport
+    // fence. Shutdown also releases it, but only after disabling admission.
+    drop(worker);
+    if core.journal(|_| Ok(((), false))).await.is_err() {
+        eprintln!("Could not confirm private workspace turn completion");
+    }
+}
+
+impl Worker<'_> {
+    fn record(&self, result: TerminalResult) {
+        self.core
+            .turns
+            .lock()
+            .unwrap()
+            .pending
+            .entry(self.id)
+            .or_insert(result);
+    }
+}
+
+async fn cancel(
+    State(app): State<App>,
+    Path((id, turn)): Path<(Uuid, Uuid)>,
+) -> Api<(StatusCode, Json<Value>)> {
+    let agents = app.agents.clone();
+    app.journal(move |doc| {
+        if !doc
+            .conversations
+            .iter()
+            .any(|row| row.id == id && agents.contains_key(&row.agent))
+        {
+            return Err(NOT_FOUND);
+        }
+        let row = doc
+            .turns
+            .iter()
+            .find(|row| row.id == turn && row.conversation == id)
+            .ok_or(NOT_FOUND)?;
+        if row.state != TurnState::Running {
+            return Err(CONFLICT);
+        }
+        Ok(((), false))
+    })
+    .await?;
+    let sink = app.progress(turn).ok_or(CONFLICT)?;
+    let mut progress = sink.progress.lock().await;
+    if progress.cancellation.is_none() {
+        sink.cancel.send(true).map_err(|_| CONFLICT)?;
+        progress.cancellation = Some("requested");
+    }
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({"cancellation":progress.cancellation})),
+    ))
+}
+
+#[cfg(test)]
+mod durability_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    fn fixture() -> (tempfile::TempDir, Workspace) {
+        let dir = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let config = Config {
+            directory: dir.path().canonicalize().unwrap(),
+            owner: "fixture-owner".into(),
+            origin: "https://workspace.example.org".into(),
+            agents: vec![],
+        };
+        let workspace = Workspace::bind(config, BTreeMap::new()).unwrap();
+        (dir, workspace)
+    }
+
+    #[tokio::test]
+    async fn shutdown_reports_a_replaced_socket_path_without_removing_it() {
+        let (dir, workspace) = fixture();
+        let path = dir.path().join("workspace.sock");
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, "replacement").unwrap();
+        let (_shutdown, stop) = watch::channel(true);
+        let result = workspace.serve(stop).await;
+        assert_eq!(fs::read_to_string(path).unwrap(), "replacement");
+        assert!(
+            result.is_err(),
+            "reported clean shutdown despite a replaced socket path"
+        );
+    }
+
+    #[tokio::test]
+    async fn settings_read_and_noop_cannot_confirm_unsynced_revision() {
+        let (_dir, workspace) = fixture();
+        let core = workspace.core;
+        let app = App {
+            core: core.clone(),
+            workers: Arc::default(),
+            stop: watch::channel(false).1,
+        };
+        let setting = |revision| {
+            Json(Settings {
+                revision,
+                default_agent: None,
+                show_live_progress: false,
+            })
+        };
+        core.disk.lock().await.fail_next_directory_sync();
+        assert_eq!(
+            save_settings(State(app.clone()), setting(1)).await.err(),
+            Some(STORAGE)
+        );
+        core.disk.lock().await.fail_next_directory_sync();
+        assert_eq!(
+            settings(State(app.clone())).await.err(),
+            Some(STORAGE),
+            "read exposed an unsynced revision"
+        );
+        core.disk.lock().await.fail_next_directory_sync();
+        assert_eq!(
+            save_settings(State(app.clone()), setting(2)).await.err(),
+            Some(STORAGE),
+            "no-op save acknowledged an unsynced revision"
+        );
+        let Json(saved) = settings(State(app)).await.unwrap();
+        assert_eq!(saved.revision, 2);
+        assert!(!saved.show_live_progress);
+    }
+
+    #[tokio::test]
+    async fn settings_admitted_before_stop_cannot_write_after_final_settlement() {
+        let (_dir, workspace) = fixture();
+        let core = workspace.core.clone();
+        let before = core.disk.lock().await.read().unwrap().unwrap();
+        let (shutdown, stop) = watch::channel(false);
+        let admitted = App {
+            core: core.clone(),
+            workers: Arc::default(),
+            stop: stop.clone(),
+        };
+        let settings = Json(Settings {
+            revision: 1,
+            default_agent: None,
+            show_live_progress: false,
+        });
+        // Model a handler that already crossed HTTP admission, but whose
+        // decoded body only reaches the transaction after shutdown settles.
+        let server = tokio::spawn(workspace.serve(stop));
+        shutdown.send(true).unwrap();
+        server.await.unwrap().unwrap();
+        let result = save_settings(State(admitted), settings).await;
+        assert_eq!(
+            core.disk.lock().await.read().unwrap().unwrap(),
+            before,
+            "a settings transaction wrote after shutdown settlement"
+        );
+        assert_eq!(
+            result.err().map(|(status, _)| status),
+            Some(StatusCode::SERVICE_UNAVAILABLE)
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_result_survives_a_transient_journal_write_failure() {
+        let (_dir, workspace) = fixture();
+        let core = workspace.core;
+        let conversation = Uuid::new_v4();
+        let turn = Uuid::new_v4();
+        let sink = Arc::new(TurnSink {
+            progress: Mutex::default(),
+            cancel: watch::channel(false).0,
+        });
+        let worker = core.register(turn, sink);
+        core.journal(move |doc| {
+            doc.conversations.push(Conversation {
+                id: conversation,
+                agent: "fixture".into(),
+                title: "Notes".into(),
+                archived: false,
+                revision: 2,
+                creation: None,
+            });
+            doc.turns.push(Turn {
+                id: turn,
+                conversation,
+                state: TurnState::Running,
+                text: "Fixture".into(),
+                attachments: 0,
+                reply: String::new(),
+                reply_truncated: false,
+            });
+            Ok(((), true))
+        })
+        .await
+        .unwrap();
+        worker.record(TerminalResult {
+            state: TurnState::Completed,
+            reply: "Actual reply".into(),
+            reply_truncated: false,
+        });
+        drop(worker);
+        core.write_fault.store(1, Ordering::SeqCst);
+        assert_eq!(core.journal(|_| Ok(((), false))).await, Err(STORAGE));
+        let settled = core
+            .journal(|doc| Ok((doc.turns[0].clone(), false)))
+            .await
+            .unwrap();
+        assert!(
+            settled.state == TurnState::Completed,
+            "known backend completion was lost after a journal fault"
+        );
+        assert_eq!(settled.reply, "Actual reply");
+    }
+
+    #[tokio::test]
+    async fn repeated_create_does_not_acknowledge_unsynced_publication() {
+        let dir = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let config = Config {
+            directory: dir.path().canonicalize().unwrap(),
+            owner: "fixture-owner".into(),
+            origin: "https://workspace.example.org".into(),
+            agents: vec![],
+        };
+        let workspace = Workspace::bind(config, BTreeMap::new()).unwrap();
+        let core = workspace.core;
+        let request = Uuid::new_v4();
+        let input = || NewConversation {
+            agent: "fixture".into(),
+            title: "Notes".into(),
+            request: Some(request),
+        };
+        core.disk.lock().await.fail_next_directory_sync();
+        assert_eq!(
+            create_conversation(&core, input()).await.unwrap_err(),
+            STORAGE
+        );
+        let read = || async {
+            let bytes = core.disk.lock().await.read().unwrap().unwrap();
+            let doc: Document = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(doc.conversations.len(), 1);
+            doc.conversations[0].id
+        };
+        let id = read().await;
+        core.disk.lock().await.fail_next_directory_sync();
+        assert_eq!(
+            create_conversation(&core, input()).await.map(|row| row.0),
+            Err(STORAGE),
+            "retry acknowledged without successful directory sync"
+        );
+        let (status, Json(row)) = create_conversation(&core, input()).await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(row["id"], json!(id));
+        assert_eq!(id, read().await);
+    }
+
+    #[tokio::test]
+    async fn journal_recovers_abandoned_turns_after_write_failures() {
+        for fault in [1, 2] {
+            let dir = tempfile::Builder::new()
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let config = Config {
+                directory: dir.path().canonicalize().unwrap(),
+                owner: "fixture-owner".into(),
+                origin: "https://workspace.example.org".into(),
+                agents: vec![],
+            };
+            let workspace = Workspace::bind(config, BTreeMap::new()).unwrap();
+            let core = workspace.core;
+            let conversation = Uuid::new_v4();
+            let turn = Uuid::new_v4();
+            let (cancel, _receive) = watch::channel(false);
+            let sink = Arc::new(TurnSink {
+                progress: Mutex::default(),
+                cancel,
+            });
+            let worker = core.register(turn, sink);
+            if fault == 2 {
+                core.write_fault.store(fault, Ordering::SeqCst);
+            }
+            let admitted = core
+                .journal(move |doc| {
+                    doc.conversations.push(Conversation {
+                        id: conversation,
+                        agent: "fixture".into(),
+                        title: "Notes".into(),
+                        archived: false,
+                        revision: 2,
+                        creation: None,
+                    });
+                    doc.turns.push(Turn {
+                        id: turn,
+                        conversation,
+                        state: TurnState::Running,
+                        text: "Fixture".into(),
+                        attachments: 0,
+                        reply: String::new(),
+                        reply_truncated: false,
+                    });
+                    Ok(((), true))
+                })
+                .await;
+            if fault == 1 {
+                admitted.unwrap();
+                core.write_fault.store(fault, Ordering::SeqCst);
+                assert!(
+                    core.journal(|doc| {
+                        doc.turns[0].state = TurnState::Completed;
+                        Ok(((), true))
+                    })
+                    .await
+                    .is_err()
+                );
+            } else {
+                assert!(admitted.is_err());
+            }
+            // A browser read may still own a progress handle after its worker exits.
+            let browser_read = core.progress(turn).unwrap();
+            drop(worker);
+            assert!(
+                core.journal(|doc| Ok((doc.turns[0].state == TurnState::Interrupted, false)))
+                    .await
+                    .unwrap(),
+                "abandoned turn still running after write fault {fault}"
+            );
+            drop(browser_read);
+            let bytes = core.disk.lock().await.read().unwrap().unwrap();
+            let doc: Document = serde_json::from_slice(&bytes).unwrap();
+            assert!(doc.turns[0].state == TurnState::Interrupted);
+        }
+    }
+}

@@ -1,7 +1,69 @@
 pub use crate::acp::{InlineImage, Options, Output, Response};
 use anyhow::{Result, bail};
 use serde_json::Value;
-use tokio::sync::{broadcast, mpsc};
+use std::sync::Arc;
+use tokio::sync::{broadcast, mpsc, watch};
+
+pub(crate) type CollectedReply = Arc<dyn Fn(&str, Option<&str>) + Send + Sync>;
+
+pub(crate) struct PromptControl {
+    cancel: watch::Receiver<bool>,
+    dispatched: watch::Sender<bool>,
+    collected: CollectedReply,
+}
+
+#[derive(Debug)]
+pub(crate) struct PromptNotDispatched;
+
+impl std::fmt::Display for PromptNotDispatched {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("Prompt cancelled before dispatch")
+    }
+}
+impl std::error::Error for PromptNotDispatched {}
+
+impl PromptControl {
+    #[cfg(unix)]
+    pub(crate) fn new(
+        cancel: watch::Receiver<bool>,
+        collected: CollectedReply,
+    ) -> (Self, watch::Receiver<bool>) {
+        let (dispatched, receipt) = watch::channel(false);
+        (
+            Self {
+                cancel,
+                dispatched,
+                collected,
+            },
+            receipt,
+        )
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn was_dispatched(&self) -> bool {
+        *self.dispatched.borrow()
+    }
+
+    pub(crate) fn recorder(&self) -> CollectedReply {
+        Arc::clone(&self.collected)
+    }
+
+    /// Ordering point shared with the cancellation sender. After this point the
+    /// transport may have accepted the request; keep collecting its result.
+    pub(crate) fn dispatch<T>(control: Option<&Self>, submit: impl FnOnce() -> T) -> Result<T> {
+        if let Some(control) = control {
+            let cancelled = control.cancel.borrow();
+            if *cancelled {
+                return Err(PromptNotDispatched.into());
+            }
+            let result = submit();
+            control.dispatched.send_replace(true);
+            Ok(result)
+        } else {
+            Ok(submit())
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transport {
@@ -132,6 +194,14 @@ impl Client {
     pub async fn prompt(&self, text: &str, images: Vec<Value>) -> Result<Response> {
         dispatch_async!(self, prompt, text, images)
     }
+    pub(crate) async fn prompt_controlled(
+        &self,
+        text: &str,
+        images: Vec<Value>,
+        control: Option<&PromptControl>,
+    ) -> Result<Response> {
+        dispatch_async!(self, prompt_controlled, text, images, control)
+    }
     pub async fn forward(&self, text: &str) -> Result<()> {
         dispatch_async!(self, forward, text)
     }
@@ -146,6 +216,20 @@ impl Client {
     }
     pub async fn cancel(&self) -> Result<()> {
         dispatch_async!(self, cancel)
+    }
+    #[cfg(unix)]
+    pub(crate) async fn request_workspace_cancellation(&self) -> Result<()> {
+        match self {
+            Self::Acp(client) => client.request_cancellation().await,
+            Self::Native(client) => client.cancel().await,
+        }
+    }
+    #[cfg(unix)]
+    pub(crate) async fn retire_workspace_transport(&self) -> Result<()> {
+        match self {
+            Self::Acp(client) => client.shutdown().await,
+            Self::Native(client) => client.retire_workspace_transport().await,
+        }
     }
     pub async fn set_mode(&self, mode: &str) -> Result<()> {
         dispatch_async!(self, set_mode, mode)

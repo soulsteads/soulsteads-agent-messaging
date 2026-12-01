@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Messaging · Soulsteads</title>
+  <link rel="stylesheet" href="/workspace.css">
+  <script type="module" src="/workspace.js"></script>
+</head>
+<body>
+  <header class="topbar"><div class="wrap"><span class="brand">Soulsteads</span><h1>Messaging</h1><span class="badge">Private workspace</span></div></header>
+  <main class="wrap">
+    <p id="status" role="status">Loading your workspace…</p>
+    <div class="layout" id="workspace" hidden>
+      <aside class="panel" aria-labelledby="conversations-heading">
+        <h2 id="conversations-heading">Conversations</h2>
+        <form id="create">
+          <label for="agent">Agent</label>
+          <select id="agent" required></select>
+          <label for="new-title">New conversation title</label>
+          <input id="new-title" name="title" maxlength="240" required autocomplete="off">
+          <button type="submit" class="primary">Create conversation</button>
+        </form>
+        <div class="list-tools"><label><input id="archived" type="checkbox"> Show archived</label><button id="refresh" type="button">Refresh</button></div>
+        <ul id="conversations" aria-label="Saved conversations"></ul>
+        <details>
+          <summary>Settings</summary>
+          <form id="settings">
+            <label for="default-agent">Default agent for new conversations</label>
+            <select id="default-agent"></select>
+            <label><input id="live-progress" type="checkbox"> Show live progress</label>
+            <div class="actions">
+              <button type="submit">Save settings</button>
+              <button id="reload-settings" type="button">Reload settings</button>
+            </div>
+          </form>
+          <p>These preferences apply to this workspace. Connector permissions, credentials, and agent profiles are managed on the host.</p>
+        </details>
+      </aside>
+      <section class="panel" aria-labelledby="detail-heading">
+        <h2 id="detail-heading" tabindex="-1">No conversation selected</h2>
+        <p id="detail-hint">Create a conversation or select one from the list.</p>
+        <form id="edit" hidden>
+          <label for="title">Conversation title</label>
+          <input id="title" maxlength="240" required autocomplete="off">
+          <div class="actions">
+            <button type="submit" class="primary">Save title</button>
+            <button id="archive" type="button">Archive</button>
+            <button id="reload" type="button">Reload conversation</button>
+          </div>
+        </form>
+        <div id="conversation" hidden>
+          <h3>Transcript</h3>
+          <ol id="transcript" aria-label="Conversation transcript"></ol>
+          <p id="turn-state" role="status"></p>
+          <pre id="progress" hidden></pre>
+          <div class="actions"><button id="cancel-turn" type="button" hidden>Cancel turn</button></div>
+          <form id="prompt">
+            <label for="message">Message</label>
+            <textarea id="message" rows="4" maxlength="24576"></textarea>
+            <div id="attachments" hidden>
+              <label for="images">Images</label>
+              <input id="images" type="file" multiple>
+              <p id="image-limits"></p>
+            </div>
+            <div class="actions"><button type="submit" class="primary">Send message</button></div>
+          </form>
+        </div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

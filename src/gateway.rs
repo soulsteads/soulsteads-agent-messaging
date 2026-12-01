@@ -24,6 +24,7 @@ pub const PLATFORMS: [&str; 7] = [
 struct Manifest {
     state_dir: PathBuf,
     agents: Vec<AgentConfig>,
+    private_workspace: Option<crate::workspace::Config>,
 }
 
 #[derive(Deserialize)]
@@ -42,16 +43,22 @@ pub struct Agent {
 pub struct Gateway {
     pub state: PathBuf,
     pub agents: Vec<Agent>,
+    pub workspace: Option<crate::workspace::Config>,
 }
 
 impl Gateway {
     pub fn load(value: Value, environment: &BTreeMap<String, String>) -> Result<Self> {
-        let Manifest { state_dir, agents } = serde_json::from_value(value).map_err(|_| {
-            anyhow::anyhow!("Expected only stateDir and an agents list of {{id, config}} entries")
+        let Manifest { state_dir, agents, private_workspace } = serde_json::from_value(value).map_err(|_| {
+            anyhow::anyhow!("Expected stateDir, an agents list of {{id, config}} entries, and optional privateWorkspace")
         })?;
         ensure!(!agents.is_empty(), "agents must not be empty");
-        Disk::validate_directory(&state_dir)
-            .context("stateDir must be an existing, owned, non-symlink directory with mode 0700")?;
+        if private_workspace.is_some() {
+            crate::workspace::validate_private_directory(&state_dir)?;
+        } else {
+            Disk::validate_directory(&state_dir).context(
+                "stateDir must be an existing, owned, non-symlink directory with mode 0700",
+            )?;
+        }
         let mut ids = BTreeSet::new();
         let mut telegram_bots = BTreeSet::new();
         let mut matrix_tokens = BTreeSet::new();
@@ -65,7 +72,14 @@ impl Gateway {
             );
             ensure!(ids.insert(id.clone()), "Duplicate agent ID: {id}");
             let state = state_dir.join(&id);
-            let config = prepare_agent(config, &state, environment)?;
+            let config = prepare_agent(
+                config,
+                &state,
+                environment,
+                private_workspace
+                    .as_ref()
+                    .is_some_and(|workspace| workspace.includes(&id)),
+            )?;
             if config["telegram"]["enabled"] == true {
                 let token = config::string(&config["telegram"], "token");
                 let Some((bot, suffix)) = token.split_once(':') else {
@@ -128,9 +142,13 @@ impl Gateway {
             }
             result.push(Agent { id, config, state });
         }
+        if let Some(workspace) = &private_workspace {
+            workspace.validate(&state_dir, &result)?;
+        }
         Ok(Self {
             state: state_dir,
             agents: result,
+            workspace: private_workspace,
         })
     }
 }
@@ -149,14 +167,25 @@ fn prepare_agent(
     mut input: Value,
     state: &Path,
     environment: &BTreeMap<String, String>,
+    private_workspace: bool,
 ) -> Result<Value> {
-    Disk::validate_directory(state).context(
-        "Each agent state directory must exist, be owned, non-symlink and have mode 0700",
-    )?;
+    if private_workspace {
+        crate::workspace::validate_private_directory(state)?;
+    } else {
+        Disk::validate_directory(state).context(
+            "Each agent state directory must exist, be owned, non-symlink and have mode 0700",
+        )?;
+    }
     let fields = input
         .as_object()
         .context("An agent config must be an object")?;
-    for field in ["agents", "stateDir", "sessionStorePath", "agentMessaging"] {
+    for field in [
+        "agents",
+        "stateDir",
+        "sessionStorePath",
+        "agentMessaging",
+        "privateWorkspace",
+    ] {
         ensure!(
             !fields.contains_key(field),
             "{field} is not supported in a gateway agent config"
@@ -199,7 +228,7 @@ fn prepare_agent(
         "Gateway manifests support Telegram, Matrix, Mattermost and Web bindings"
     );
     ensure!(
-        PLATFORMS.iter().any(|p| config[*p]["enabled"] == true),
+        private_workspace || PLATFORMS.iter().any(|p| config[*p]["enabled"] == true),
         "No connectors enabled for agent"
     );
     config::validate_platform_sdk_support(&config)?;

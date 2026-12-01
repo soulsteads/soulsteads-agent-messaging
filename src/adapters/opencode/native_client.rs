@@ -1,5 +1,7 @@
 use crate::{
-    backend::{InlineImage, Options, Output, Response},
+    backend::{
+        CollectedReply, InlineImage, Options, Output, PromptControl, PromptNotDispatched, Response,
+    },
     native_queue::NativeQueue,
     native_server::NativeServer,
 };
@@ -35,6 +37,8 @@ struct State {
     settled_tools: HashSet<String>,
     command: bool,
     cancelled: bool,
+    require_confirmed_stop: bool,
+    collected_reply: Option<CollectedReply>,
     collector_error: Option<String>,
     partial_text: String,
 }
@@ -551,7 +555,12 @@ impl Client {
         self.inner.state.lock().await.session = None;
         Ok(())
     }
-    async fn admit(&self, text: &str, files: Vec<Value>) -> Result<()> {
+    async fn admit(
+        &self,
+        text: &str,
+        files: Vec<Value>,
+        control: Option<&PromptControl>,
+    ) -> Result<()> {
         let session = self.session().await?;
         let compact = text.split_whitespace().next() == Some("/compact");
         if compact && (text.trim() != "/compact" || !files.is_empty()) {
@@ -576,6 +585,7 @@ impl Client {
                         );
                     }
                 }
+                PromptControl::dispatch(control, || ())?;
                 tokio::time::timeout(
                     self.inner.timeout,
                     self.inner.api.no_content(
@@ -601,6 +611,9 @@ impl Client {
                 state.admitted.push(id.clone());
             }
         }
+        // The native admission lock stays held across the POST. A cancellation
+        // after this boundary waits for the POST before interrupting the session.
+        PromptControl::dispatch(control, || ())?;
         let result = if compact {
             self.api(
                 reqwest::Method::POST,
@@ -653,9 +666,17 @@ impl Client {
         bail!("Native admission was not confirmed; not replaying uncertain submission")
     }
     pub async fn prompt(&self, text: &str, images: Vec<Value>) -> Result<Response> {
+        self.prompt_controlled(text, images, None).await
+    }
+    pub(crate) async fn prompt_controlled(
+        &self,
+        text: &str,
+        images: Vec<Value>,
+        control: Option<&PromptControl>,
+    ) -> Result<Response> {
         let files = image_files(images)?;
         let mut completion = self.inner.completion.subscribe();
-        {
+        let owned_collection = {
             let _gate = self.inner.admission.lock().await;
             if self.accepts_followups() {
                 bail!("Native session is busy");
@@ -676,6 +697,8 @@ impl Client {
                 state.settled_tools.clear();
                 state.command = false;
                 state.cancelled = false;
+                state.require_confirmed_stop = control.is_some();
+                state.collected_reply = control.map(PromptControl::recorder);
                 state.collector_error = None;
                 state.partial_text.clear();
                 state.baseline = baseline
@@ -693,15 +716,31 @@ impl Client {
                 permissions.since = None;
             }
             self.inner.active.store(true, Ordering::SeqCst);
-            if let Err(error) = self.admit(text, files).await {
+            if let Err(error) = self.admit(text, files, control).await {
                 self.inner.active.store(false, Ordering::SeqCst);
-                self.inner.state.lock().await.output.output_lost = true;
+                let mut state = self.inner.state.lock().await;
+                state.collected_reply = None;
+                if !error.is::<PromptNotDispatched>() {
+                    state.output.output_lost = true;
+                }
                 return Err(error);
             }
-            let client = self.clone();
-            *self.inner.collector.lock().await = Some(tokio::spawn(async move {
-                client.collect(session, stream).await;
-            }));
+            if control.is_some() {
+                Some((session, stream))
+            } else {
+                // Legacy follow-ups depend on an independently polled collector.
+                let client = self.clone();
+                *self.inner.collector.lock().await = Some(tokio::spawn(async move {
+                    client.collect(session, stream).await;
+                }));
+                None
+            }
+        };
+        // Workspace worker abort drops this collector before releasing the
+        // turn registration. A separate collector could complete after the
+        // journal had already classified the turn as interrupted.
+        if let Some((session, stream)) = owned_collection {
+            self.collect(session, stream).await;
         }
         loop {
             let result = completion.borrow_and_update().clone();
@@ -733,7 +772,7 @@ impl Client {
             bail!("Native queue is full");
         }
         drop(state);
-        self.admit(text, files).await
+        self.admit(text, files, None).await
     }
     async fn collect(
         &self,
@@ -849,7 +888,7 @@ impl Client {
             state.stop = Some("failed".into());
             bail!("Native execution failed; partial result retained");
         }
-        if state.cancelled && inbox.is_empty() {
+        if state.cancelled && !state.require_confirmed_stop && inbox.is_empty() {
             state.stop = Some("cancelled".into());
             let text: String = rows
                 .iter()
@@ -859,6 +898,7 @@ impl Client {
                 })
                 .map(message_text)
                 .collect();
+            Self::record_terminal(&mut state, &text);
             drop(state);
             self.complete_locked(Ok(text.clone())).await;
             return Ok(Some(text));
@@ -877,6 +917,7 @@ impl Client {
                     })
                     .map(message_text)
                     .collect();
+                Self::record_terminal(&mut state, &text);
                 drop(state);
                 self.complete_locked(Ok(text.clone())).await;
                 return Ok(Some(text));
@@ -938,9 +979,17 @@ impl Client {
         }
         state.output.raw_chars = text.encode_utf16().count();
         state.stop = Some("end_turn".into());
+        Self::record_terminal(&mut state, &text);
         drop(state);
         self.complete_locked(Ok(text.clone())).await;
         Ok(Some(text))
+    }
+    fn record_terminal(state: &mut State, text: &str) {
+        // Publish to the workspace in the same poll that confirms the
+        // terminal outcome, before any further await or consumer wakeup.
+        if let Some(record) = state.collected_reply.take() {
+            record(text, state.stop.as_deref());
+        }
     }
     async fn finish(&self, result: Result<String>) {
         let _gate = self.inner.admission.lock().await;
@@ -957,6 +1006,7 @@ impl Client {
         if result.is_err() && state.stop.is_none() {
             state.stop = Some("failed".into());
         }
+        state.collected_reply = None;
         let result = result
             .map(|text| (text, state.output.clone(), state.stop.clone()))
             .map_err(|error| PromptFailure {
@@ -1669,6 +1719,33 @@ impl Client {
             PermissionGuard(Arc::downgrade(&self.inner), permissions.generation),
         )
     }
+    #[cfg(unix)]
+    pub(crate) async fn retire_workspace_transport(&self) -> Result<()> {
+        let _shutdown = self.inner.shutdown_gate.lock().await;
+        self.inner.closed.store(true, Ordering::SeqCst);
+        {
+            let mut slot = self.inner.collector.lock().await;
+            if let Some(collector) = slot.as_mut() {
+                collector.abort();
+                let _ = collector.await;
+                slot.take();
+            }
+        }
+        {
+            // A caller can be cancelled while waiting for the child. Keep
+            // the owned handle until a later call can confirm it exited.
+            let mut slot = self.inner.server.lock().await;
+            if let Some(server) = slot.as_mut() {
+                server.retire().await?;
+                slot.take();
+            }
+        }
+        self.finish(Err(anyhow::anyhow!("Native workspace transport retired")))
+            .await;
+        self.inner.state.lock().await.session = None;
+        Ok(())
+    }
+
     pub async fn shutdown(&self) -> Result<()> {
         let _shutdown = self.inner.shutdown_gate.lock().await;
         if self.inner.closed.load(Ordering::SeqCst) {

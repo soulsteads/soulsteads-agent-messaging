@@ -97,7 +97,8 @@ Setup for every platform is in the **[setup guide](docs/SETUP.md)**.
 | Slack | [Manual setup](docs/SETUP.md#slack) |
 | Discord | [Manual setup](docs/SETUP.md#discord) |
 | WhatsApp | [Manual setup](docs/SETUP.md#whatsapp) |
-| Web interface | [Manual setup](docs/SETUP.md#web-interface) |
+| Web chat and widget | [Manual setup](docs/SETUP.md#web-interface) |
+| Private browser workspace | [Single-owner setup](docs/PRIVATE-WORKSPACE.md) |
 
 One service can [run several connectors for one agent](docs/MANUAL-SERVICE.md#multiple-connectors-one-agent)
 or [bind different chat accounts to different agents](docs/SETUP.md#run-multiple-agents-in-one-gateway).

@@ -138,6 +138,16 @@ impl NativeServer {
     pub fn client(&self) -> NativeQueue {
         self.client.clone()
     }
+
+    #[cfg(unix)]
+    pub(crate) async fn retire(&mut self) -> Result<()> {
+        // Do not wait for outstanding HTTP work or send another interrupt.
+        // The next client may load the same session only after this server exits.
+        terminate_owned_group(&mut self.child);
+        self.child.kill().await?;
+        Ok(())
+    }
+
     pub async fn shutdown(mut self) -> Result<()> {
         self.lease.take();
         #[cfg(test)]

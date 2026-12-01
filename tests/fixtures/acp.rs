@@ -21,17 +21,31 @@ fn update(session: &str, kind: &str, content: Value) {
 // Keep the default fixture's fixed session and scripted replies unchanged.
 fn echo_prompt() {
     let mut sessions = std::collections::HashSet::new();
+    let mut held = None;
     for line in io::stdin().lock().lines() {
         let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
         let id = &request["id"];
         let result = match request["method"].as_str() {
             Some("initialize") => {
-                json!({"protocolVersion":1,"agentInfo":{"name":"echo-fixture"}})
+                json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true},"agentInfo":{"name":"echo-fixture"}})
             }
             Some("session/new") => {
                 let session = uuid::Uuid::new_v4().to_string();
                 sessions.insert(session.clone());
                 json!({"sessionId":session})
+            }
+            Some("session/load") => {
+                let session = request["params"]["sessionId"].as_str().unwrap();
+                uuid::Uuid::parse_str(session).unwrap();
+                sessions.insert(session.to_owned());
+                json!({})
+            }
+            Some("session/cancel") => {
+                if let Some((pending, session, reason)) = held.take() {
+                    assert_eq!(request["params"]["sessionId"], session);
+                    send(json!({"id":pending,"result":{"stopReason":reason}}));
+                }
+                continue;
             }
             Some("session/prompt") => {
                 let session = request["params"]["sessionId"].as_str().unwrap();
@@ -42,11 +56,37 @@ fn echo_prompt() {
                     "agent_message_chunk",
                     json!({"type":"text","text":format!("{prompt} via {session}")}),
                 );
+                if matches!(
+                    prompt,
+                    "Hold for cancellation" | "Finish despite cancellation"
+                ) {
+                    let reason = if prompt == "Hold for cancellation" {
+                        "cancelled"
+                    } else {
+                        "end_turn"
+                    };
+                    assert!(
+                        held.replace((id.clone(), session.to_owned(), reason))
+                            .is_none()
+                    );
+                    continue;
+                }
                 json!({"stopReason":"end_turn"})
             }
             _ => continue,
         };
         send(json!({"id":id,"result":result}));
+    }
+    if let (Some(closing), Some(release)) = (
+        std::env::var_os("ACP_ECHO_FIXTURE_CLOSING"),
+        std::env::var_os("ACP_ECHO_FIXTURE_RELEASE_CLOSE"),
+    ) {
+        std::fs::write(closing, "").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let release = std::path::PathBuf::from(release);
+        while !release.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 }
 fn main() {
