@@ -713,6 +713,15 @@ Then open `http://127.0.0.1:3420/chat`. The page address must match an entry in 
 `WEB_PUBLIC_URL` and `WEB_ALLOWED_ORIGINS` can set the same options from your
 environment file.
 
+**Reconnect** reopens an online browser connection without sending another
+prompt. If the connection drops, the browser already retries automatically.
+**Clear browser transcript** clears the saved messages for this browser origin
+and thumbnails saved in this tab. It keeps the draft and does not reset the
+relay conversation. Close other chat tabs before clearing; they can have copies
+in memory. To also reset the relay conversation, use **Reset relay conversation**
+in the chat header while connected. Neither control grants access to other chat
+surfaces.
+
 > [!CAUTION]
 > The web interface has no login of its own, and the defaults listen on all
 > network interfaces and allow any origin. Keep `host` on `127.0.0.1` and list

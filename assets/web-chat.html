@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#14213a">
+  <title>Soulsteads Messaging</title>
+  <style>
+    :root { color-scheme: light; font-family: system-ui, sans-serif; background: #f5f7fb; color: #14213a; }
+    body { margin: 0; }
+    .ss-chat-page { box-sizing: border-box; max-width: 70rem; margin: auto; padding: clamp(12px, 3vw, 32px); }
+    h1 { margin: 0; font-size: 1.5rem; }
+    p { margin: .45rem 0; }
+    #ss-chat-controls:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-block: .75rem; }
+    #ss-chat-connection-status { font-weight: 600; }
+    #ss-chat-controls button, dialog button {
+      font: inherit; color: inherit; background: #fff; padding: .5rem .75rem;
+      min-height: 44px; border: 1px solid #53617a; border-radius: .5rem;
+    }
+    #ss-chat-controls button:disabled { opacity: .65; }
+    #ss-chat-controls button:focus-visible, dialog button:focus-visible {
+      outline: 3px solid #14213a; outline-offset: 2px;
+    }
+    #chat {
+      height: clamp(19rem, 67vh, 44rem); height: clamp(19rem, 67dvh, 44rem);
+      border: 1px solid #aeb8c9; border-radius: 1rem; overflow: hidden;
+    }
+    #ss-chat-feedback:empty { margin: 0; }
+    dialog:not([open]) { display: none; }
+    dialog { box-sizing: border-box; max-width: min(calc(100% - 24px), 29rem); border: 1px solid; border-radius: .75rem; padding: 1rem; }
+    dialog h2 { margin: 0; font-size: 1.25rem; }
+    dialog form { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .75rem; }
+    dialog::backdrop { background: rgb(20 33 58 / .6); }
+    @media (forced-colors: active) {
+      #ss-chat-controls button:focus-visible, dialog button:focus-visible { outline-color: Highlight; }
+    }
+  </style>
+</head>
+<body>
+  <main class="ss-chat-page" aria-label="Soulsteads Messaging chat">
+    <h1>Messaging</h1>
+    <p id="ss-chat-scope-note">This is a browser chat, not a signed-in account. The browser saves a local transcript; the relay keeps its own conversation.</p>
+    <div id="ss-chat-controls" role="group" aria-label="Browser chat controls" aria-describedby="ss-chat-scope-note" hidden>
+      <span id="ss-chat-connection-status" role="status">Connecting...</span>
+      <button id="ss-chat-reconnect" type="button">Reconnect</button>
+      <button id="ss-chat-clear" type="button">Clear browser transcript</button>
+    </div>
+    <p id="ss-chat-feedback" role="status"></p>
+    <div id="chat"></div>
+    <dialog id="ss-chat-clear-dialog" aria-labelledby="ss-chat-clear-title" aria-describedby="ss-chat-clear-description">
+      <h2 id="ss-chat-clear-title">Clear browser transcript?</h2>
+      <p id="ss-chat-clear-description">This removes the saved transcript and this tab’s saved thumbnails. It does not clear the relay's conversation or your unsent draft. Close other chat tabs first; they can still have copies in memory.</p>
+      <form method="dialog">
+        <button type="submit" autofocus>Cancel</button>
+        <button id="ss-chat-confirm-clear" type="button">Clear saved transcript</button>
+      </form>
+    </dialog>
+    <noscript>Enable JavaScript to use browser chat.</noscript>
+  </main>
+  <script>window.OpenCodeWidget = {mode:'embedded', container:'#chat', standaloneControls:true};</script>
+  <script src="/widget.js"></script>
+</body>
+</html>

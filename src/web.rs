@@ -47,7 +47,7 @@ pub fn router(bridge: Arc<Bridge>, config: Value) -> Router {
         .route("/ws", get(upgrade))
         .route("/widget.js", get(widget))
         .route("/favicon.svg", get(favicon))
-        .route("/chat", get(page))
+        .route("/chat", get(standalone_page))
         .route("/test", get(test_page))
         .route("/test-embedded", get(page))
         .layer(middleware::from_fn_with_state(state.clone(), cors))
@@ -111,6 +111,9 @@ async fn favicon() -> impl IntoResponse {
         [("content-type", "image/svg+xml; charset=utf-8")],
         include_str!("../assets/favicon.svg"),
     )
+}
+async fn standalone_page() -> Html<&'static str> {
+    Html(include_str!("../assets/web-chat.html"))
 }
 async fn page() -> Html<&'static str> {
     Html(

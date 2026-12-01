@@ -77,6 +77,7 @@
   var THUMBNAIL_MAX_CHARS = 220000
   var THUMBNAIL_TOTAL_CHARS = 2000000
   var ws = null
+  var registeredSocket = null // The relay sends "connected" after registration.
   var state = loadState()
   var clientId = state.clientId || uid()
   var messages = state.messages || []
@@ -97,6 +98,7 @@
   // DOM refs
   var root, bubble, panel, msgsEl, inputEl, sendBtn, statusEl, thinkingEl
   var imageInputEl, imagePreviewEl, imageErrorEl
+  var pageStatus, pageReconnect, pageClear, pageFeedback, relayClear
   var activityEls = Object.create(null)
 
   // ==========================================================================
@@ -182,7 +184,8 @@
         var key = sessionStorage.key(i)
         if (key && key.indexOf(prefix) === 0) sessionStorage.removeItem(key)
       }
-    } catch (e) { /* storage unavailable */ }
+      return true
+    } catch (e) { return false }
   }
 
   function persistThumbnails(messageId, images) {
@@ -509,6 +512,98 @@
     }
 
     renderHistory()
+    if (MODE === "embedded" && UC.standaloneControls === true) bindStandaloneControls(clearBtn)
+  }
+
+  function bindStandaloneControls(clearBtn) {
+    relayClear = clearBtn
+    relayClear.title = "Reset relay conversation"
+    relayClear.setAttribute("aria-label", relayClear.title)
+    relayClear.onclick = function () {
+      if (isProcessing || pendingMessage || !relayConnected()) return
+      if (window.confirm("Reset the relay conversation and clear this browser's transcript?") &&
+          relayConnected()) clearChat()
+    }
+    syncStandaloneControls()
+    var controls = document.getElementById("ss-chat-controls")
+    var dialog = document.getElementById("ss-chat-clear-dialog")
+    var status = document.getElementById("ss-chat-connection-status")
+    var reconnect = document.getElementById("ss-chat-reconnect")
+    var clear = document.getElementById("ss-chat-clear")
+    var feedback = document.getElementById("ss-chat-feedback")
+    var confirmClear = document.getElementById("ss-chat-confirm-clear")
+    if (!controls || !status || !reconnect || !clear || !feedback) return
+    var supportsDialog = dialog && confirmClear && typeof dialog.showModal === "function"
+    pageStatus = status
+    pageReconnect = reconnect
+    pageClear = clear
+    pageFeedback = feedback
+    statusEl.setAttribute("aria-hidden", "true")
+    controls.hidden = false
+    pageReconnect.onclick = function () {
+      if (isProcessing || pendingMessage || !relayConnected()) return
+      var previous = ws
+      ws = null // Ignore events from the replaced socket.
+      registeredSocket = null
+      previous.close()
+      reconnAttempts = 0
+      pageFeedback.textContent = ""
+      connect()
+    }
+    pageClear.onclick = function () {
+      if (isProcessing || pendingMessage || (supportsDialog && dialog.open)) return
+      pageFeedback.textContent = ""
+      if (supportsDialog) {
+        dialog.showModal()
+      } else {
+        var description = document.getElementById("ss-chat-clear-description")
+        var message = description ? description.textContent : "This does not clear the relay's conversation."
+        if (window.confirm("Clear browser transcript?\n\n" + message)) clearBrowserTranscript()
+        pageClear.focus()
+      }
+    }
+    if (supportsDialog) {
+      confirmClear.onclick = function () {
+        if (!dialog.open) return
+        dialog.close()
+        clearBrowserTranscript()
+      }
+      dialog.addEventListener("close", function () { pageClear.focus() })
+    }
+    syncStandaloneControls()
+  }
+
+  function relayConnected() {
+    return ws && registeredSocket === ws && ws.readyState === WebSocket.OPEN
+  }
+
+  function syncStandaloneControls() {
+    var busy = isProcessing || pendingMessage !== null
+    if (pageReconnect) pageReconnect.disabled = busy || !relayConnected()
+    if (pageClear) pageClear.disabled = busy
+    if (relayClear) relayClear.disabled = busy || !relayConnected()
+  }
+
+  function clearBrowserTranscript() {
+    if (isProcessing || pendingMessage) {
+      pageFeedback.textContent = "Wait for the current request to finish."
+      return
+    }
+    try {
+      localStorage.setItem(STORE_KEY, JSON.stringify({ clientId: clientId, messages: [] }))
+    } catch (e) {
+      pageFeedback.textContent = "Could not clear the saved transcript. Browser storage is unavailable."
+      return
+    }
+    messages = []
+    var thumbnailsCleared = clearStoredThumbnails()
+    curBotEl = null
+    curBotText = ""
+    curBotSupplementalText = ""
+    renderHistory()
+    pageFeedback.textContent = thumbnailsCleared
+      ? "Browser transcript cleared. The relay conversation was not reset."
+      : "Transcript cleared, but this tab's saved thumbnails could not be removed."
   }
 
   // ==========================================================================
@@ -865,6 +960,7 @@
     showThinking()
     isProcessing = true
     sendBtn.disabled = true
+    syncStandaloneControls()
     armProcessingTimer()
 
     if (ws && ws.readyState === WebSocket.OPEN) {
@@ -947,6 +1043,8 @@
 
   function setStatus(t) {
     if (statusEl) statusEl.textContent = t
+    if (pageStatus) pageStatus.textContent = t === "Online" && !relayConnected() ? "Connecting..." : t
+    syncStandaloneControls()
   }
 
   function clearConnectTimer() {
@@ -970,8 +1068,7 @@
       curBotEl = null
       curBotText = ""
       curBotSupplementalText = ""
-      isProcessing = false
-      sendBtn.disabled = false
+      finishProcessing()
       addMsg("bot", "The request timed out. Please try again.")
     }, PROCESSING_TIMEOUT_MS)
   }
@@ -980,6 +1077,7 @@
     clearProcessingTimer()
     isProcessing = false
     sendBtn.disabled = false
+    syncStandaloneControls()
   }
 
   // ==========================================================================
@@ -993,6 +1091,7 @@
 
   function connect() {
     clearConnectTimer()
+    registeredSocket = null
     if (reconnTimer) {
       clearTimeout(reconnTimer)
       reconnTimer = null
@@ -1045,6 +1144,7 @@
       if (ws !== socket) return
       clearConnectTimer()
       ws = null
+      registeredSocket = null
       setStatus("Disconnected")
       scheduleReconn()
     }
@@ -1074,6 +1174,10 @@
 
       case "connected":
         clientId = d.clientId
+        if (relayClear) {
+          registeredSocket = ws
+          setStatus("Online")
+        }
         // Connection state is informational. A bridge restart or unavailable
         // backend must never erase browser-local conversation history.
         saveState()
