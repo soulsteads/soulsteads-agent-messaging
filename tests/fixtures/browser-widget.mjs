@@ -27,6 +27,7 @@ await writeFile(script, JSON.stringify([
   {waitForFollowup:true},
   {error:true},
   {text:'recovered after cancellation and error',stopReason:'end_turn'},
+  {text:'same relay conversation after browser clear',stopReason:'end_turn'},
 ]))
 const configuration = {
   rateLimitSeconds:0, sessionStorePath:path.join(directory,'store.json'),
@@ -95,15 +96,35 @@ try {
     const Native=window.WebSocket
     window.fixtureSockets=[]
     window.fixtureWireEvents=[]
-    window.WebSocket=class extends Native {constructor(...args){super(...args);window.fixtureSockets.push(this);this.addEventListener('message',event=>window.fixtureWireEvents.push(JSON.parse(event.data)))}}
+    window.fixtureOutbound=[]
+    window.WebSocket=class extends Native {
+      constructor(...args){
+        super(...args)
+        window.fixtureSockets.push(this)
+        this.addEventListener('message',event=>window.fixtureWireEvents.push(JSON.parse(event.data)))
+      }
+      send(data){window.fixtureOutbound.push(String(data));return super.send(data)}
+    }
   })
   await page.setViewportSize({width:320,height:640})
   await page.goto(`${origin}/chat`)
-  await page.waitForFunction(()=>document.querySelector('#oc-status')?.textContent==='Online')
+  await page.waitForFunction(()=>document.querySelector('#ss-chat-connection-status')?.textContent==='Online')
+  const reconnect=page.getByRole('button',{name:'Reconnect',exact:true})
+  const clearBrowserTranscript=page.getByRole('button',{name:'Clear browser transcript',exact:true})
+  const resetRelay=page.getByRole('button',{name:'Reset relay conversation',exact:true})
+  const browserControls=page.getByRole('group',{name:'Browser chat controls'})
+  assert.equal(await page.getByRole('heading',{name:'Messaging',level:1}).count(),1)
+  assert.equal(await browserControls.isVisible(),true)
+  assert.equal(await browserControls.getByRole('status').textContent(),'Online')
+  assert.match(await page.locator('#ss-chat-scope-note').textContent(),/not a signed-in account/i)
   await page.keyboard.press('Tab')
-  await assertHeaderFocus(page.getByRole('button',{name:'Clear chat'}))
+  assert(await reconnect.evaluate(el=>el.matches(':focus-visible')))
+  await page.keyboard.press('Tab')
+  assert(await clearBrowserTranscript.evaluate(el=>el.matches(':focus-visible')))
+  await page.keyboard.press('Tab')
+  await assertHeaderFocus(resetRelay)
   await page.emulateMedia({forcedColors:'active'})
-  await assertHeaderFocus(page.getByRole('button',{name:'Clear chat'}))
+  await assertHeaderFocus(resetRelay)
   await page.emulateMedia({forcedColors:'none'})
   await page.locator('.oc-inp').focus()
   const presentation=await page.evaluate(()=>{
@@ -130,7 +151,59 @@ try {
     await page.setViewportSize({width,height:900})
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>document.documentElement.clientWidth),false,`no document overflow at ${width}px`)
   }
-  outcomes.push('accessible operator chrome, visible keyboard focus, no document overflow at 320/390/1440px')
+  outcomes.push('standalone controls, visible keyboard focus, no document overflow at 320/390/1440px')
+  const embedded=await browser.newPage()
+  await embedded.goto(`${origin}/test-embedded`)
+  await embedded.waitForFunction(()=>document.querySelector('#oc-status')?.textContent==='Online')
+  assert.equal(await embedded.getByRole('group',{name:'Browser chat controls'}).count(),0)
+  assert.equal(await embedded.getByRole('button',{name:'Reset relay conversation'}).count(),0)
+  assert.equal(await embedded.getByRole('button',{name:'Clear chat',exact:true}).isVisible(),true)
+  await embedded.close()
+  const connecting=await browser.newPage()
+  let releaseRegistration
+  const registration=new Promise(resolve=>{releaseRegistration=resolve})
+  await connecting.routeWebSocket('**/ws?*',client=>{
+    const relay=client.connectToServer()
+    relay.onMessage(message=>{
+      assert.equal(JSON.parse(String(message)).type,'connected')
+      releaseRegistration(()=>client.send(message))
+    })
+  })
+  await connecting.goto(`${origin}/chat`)
+  const acknowledge=await Promise.race([registration,connecting.waitForTimeout(5000).then(()=>{
+    throw new Error('relay did not send a registration acknowledgement')
+  })])
+  const waitingReconnect=connecting.getByRole('button',{name:'Reconnect',exact:true})
+  assert.equal(await waitingReconnect.isDisabled(),true,'do not replace an unacknowledged relay connection')
+  acknowledge()
+  await connecting.waitForFunction(()=>!document.getElementById('ss-chat-reconnect').disabled)
+  await connecting.close()
+  const fallback=await browser.newPage()
+  await fallback.addInitScript(()=>{HTMLDialogElement.prototype.showModal=undefined})
+  await fallback.goto(`${origin}/chat`)
+  await fallback.waitForFunction(()=>document.querySelector('#ss-chat-connection-status')?.textContent==='Online')
+  await fallback.addStyleTag({content:'dialog { display: block }'})
+  assert.equal(await fallback.locator('#ss-chat-clear-dialog').isVisible(),false,
+    'closed confirmation must remain hidden without browser default styling')
+  assert.equal(await fallback.getByRole('button',{name:'Reset relay conversation',exact:true}).count(),1,
+    'standalone relay reset must require confirmation even without dialog support')
+  const confirmation=fallback.waitForEvent('dialog')
+  const fallbackClick=fallback.getByRole('button',{name:'Reset relay conversation',exact:true}).click()
+  const fallbackDialog=await confirmation
+  assert.equal(fallbackDialog.type(),'confirm')
+  await fallbackDialog.dismiss()
+  await fallbackClick
+  assert.equal(await fallback.getByRole('button',{name:'Reconnect',exact:true}).isVisible(),true,
+    'standalone reconnect remains available without dialog support')
+  const fallbackClear=fallback.getByRole('button',{name:'Clear browser transcript',exact:true})
+  const fallbackLocal=fallback.waitForEvent('dialog')
+  const localClick=fallbackClear.click()
+  const localDialog=await fallbackLocal
+  assert.match(localDialog.message(),/does not clear the relay's conversation/i)
+  await localDialog.dismiss()
+  await localClick
+  assert(await fallbackClear.evaluate(el=>el===document.activeElement))
+  await fallback.close()
   const themedContext=await browser.newContext()
   const themedPage=await themedContext.newPage()
   await themedPage.addInitScript(()=>{
@@ -138,6 +211,7 @@ try {
   })
   await themedPage.goto(`${origin}/test`)
   await themedPage.waitForFunction(()=>document.querySelector('#oc-status')?.textContent==='Online')
+  assert.equal(await themedPage.getByRole('group',{name:'Browser chat controls'}).count(),0)
   await themedPage.keyboard.press('Tab')
   await themedPage.keyboard.press('Enter')
   assert(await themedPage.getByRole('textbox',{name:'Message'}).evaluate(element=>element===document.activeElement))
@@ -211,6 +285,8 @@ try {
   await page.locator('.oc-inp').fill('waiting prompt')
   await page.locator('.oc-send').click()
   await page.waitForFunction(()=>window.fixtureWireEvents.some(event=>event.type==='thinking'))
+  assert.equal(await reconnect.isDisabled(),true)
+  assert.equal(await clearBrowserTranscript.isDisabled(),true)
   for(let attempt=0;attempt<100;attempt++) {
     const requests=(await readFile(audit,'utf8')).trim().split('\n').map(line=>JSON.parse(line))
     if(requests.filter(request=>request.method==='session/prompt').length===3) break
@@ -244,14 +320,85 @@ try {
   await page.waitForFunction(()=>document.querySelector('#oc-status')?.textContent==='Online')
   assert.equal(await page.locator('.oc-msg--bot h2').textContent(),'Browser answer')
   outcomes.push('actual binary restart reuses stored backend mapping and browser history')
-  await page.locator('button[title="Clear chat"]').click()
+
+  const storeFile=path.join(directory,'store.json')
+  const before=JSON.parse(await readFile(storeFile,'utf8'))
+  assert.equal(before.sessions.length,1)
+  const saved=()=>page.evaluate(()=>JSON.parse(localStorage.getItem('oc-widget')||'{}'))
+  const storedBeforeClear=await saved()
+  assert.ok(storedBeforeClear.messages.length>=2)
+  const thumbnailKeys=()=>page.evaluate(()=>Object.keys(sessionStorage).filter(key=>key.startsWith('oc-thumbnail:')))
+  const thumbnailsBeforeClear=await thumbnailKeys()
+  assert.equal(thumbnailsBeforeClear.length,1)
+  const outboundBeforeClear=await page.evaluate(()=>window.fixtureOutbound.length)
+  await page.locator('.oc-inp').fill('keep this unsent draft')
+  const clearDialog=page.getByRole('dialog',{name:'Clear browser transcript?'})
+  await clearBrowserTranscript.click()
+  assert.equal(await clearDialog.isVisible(),true)
+  assert.match(await clearDialog.textContent(),/does not clear the relay's conversation/i)
+  await clearDialog.getByRole('button',{name:'Cancel'}).click()
+  assert.deepEqual(await saved(),storedBeforeClear)
+  assert(await clearBrowserTranscript.evaluate(el=>el===document.activeElement))
+  await clearBrowserTranscript.click()
+  await page.keyboard.press('Escape')
+  assert.equal(await clearDialog.isVisible(),false)
+  assert.deepEqual(await saved(),storedBeforeClear)
+  await page.evaluate(()=>{
+    const setItem=Storage.prototype.setItem
+    Storage.prototype.setItem=function(key,value){
+      if(this===localStorage&&key==='oc-widget') throw new DOMException('fixture denied storage','QuotaExceededError')
+      return setItem.call(this,key,value)
+    }
+    window.restoreFixtureStorage=()=>{Storage.prototype.setItem=setItem}
+  })
+  await clearBrowserTranscript.click()
+  await clearDialog.getByRole('button',{name:'Clear saved transcript'}).click()
+  assert.match(await page.locator('#ss-chat-feedback').textContent(),/could not/i)
+  assert.deepEqual(await saved(),storedBeforeClear)
+  assert.equal(await page.locator('.oc-msg--bot h2').textContent(),'Browser answer')
+  assert.deepEqual(await thumbnailKeys(),thumbnailsBeforeClear)
+  await page.evaluate(()=>window.restoreFixtureStorage())
+  await clearBrowserTranscript.click()
+  await clearDialog.getByRole('button',{name:'Clear saved transcript'}).click()
+  assert.deepEqual(await saved(),{clientId:storedBeforeClear.clientId,messages:[]})
+  assert.deepEqual(await thumbnailKeys(),[])
+  assert.equal(await page.locator('.oc-msg--user, .oc-msg--bot').count(),0)
+  assert.equal(await page.locator('.oc-inp').inputValue(),'keep this unsent draft')
+  assert.equal(await page.evaluate(()=>window.fixtureOutbound.length),outboundBeforeClear)
+  assert.deepEqual(JSON.parse(await readFile(storeFile,'utf8')),before)
+
+  const previousSockets=await page.evaluate(()=>window.fixtureSockets.length)
+  await reconnect.click()
+  await page.waitForFunction(previous=>window.fixtureSockets.length>previous && !document.getElementById('ss-chat-reconnect').disabled,previousSockets)
+  const reconnectUrl=new URL(await page.evaluate(()=>window.fixtureSockets.at(-1).url))
+  assert.equal(reconnectUrl.pathname,'/ws')
+  assert.equal(reconnectUrl.searchParams.get('clientId'),storedBeforeClear.clientId)
+  assert.equal(await page.evaluate(()=>window.fixtureOutbound.length),outboundBeforeClear)
+  assert.equal(await page.locator('.oc-inp').inputValue(),'keep this unsent draft')
+  await page.reload()
+  await page.waitForFunction(()=>document.querySelector('#oc-status')?.textContent==='Online')
+  assert.deepEqual(await saved(),{clientId:storedBeforeClear.clientId,messages:[]})
+  assert.deepEqual(JSON.parse(await readFile(storeFile,'utf8')),before)
+  await page.locator('.oc-inp').fill('continue the same relay conversation')
+  await page.locator('.oc-send').click()
+  await page.waitForFunction(()=>window.fixtureWireEvents.some(event=>event.type==='done'))
+  assert.equal(await page.locator('.oc-msg--bot').last().textContent(),'same relay conversation after browser clear')
+  assert.deepEqual(JSON.parse(await readFile(storeFile,'utf8')).sessions.map(s=>s.sessionId),before.sessions.map(s=>s.sessionId))
+  outcomes.push('standalone transcript clear is browser-only; reconnect resumes the same relay conversation')
+
+  page.once('dialog',dialog=>dialog.dismiss())
+  await resetRelay.click()
+  assert.equal(await page.locator('.oc-msg--bot').count(),1)
+  assert.equal(await page.evaluate(()=>window.fixtureOutbound.length),1)
+  page.once('dialog',dialog=>dialog.accept())
+  await resetRelay.click()
   await page.waitForFunction(()=>document.querySelectorAll('.oc-msg').length===0)
-  outcomes.push('explicit clear confirmation removes browser history')
+  outcomes.push('only confirmed reset removes the relay binding')
   for(let attempt=0;attempt<100;attempt++) {
-    if(JSON.parse(await readFile(path.join(directory,'store.json'),'utf8')).sessions.length===0) break
+    if(JSON.parse(await readFile(storeFile,'utf8')).sessions.length===0) break
     await new Promise(resolve=>setTimeout(resolve,20))
   }
-  const clearedStore=JSON.parse(await readFile(path.join(directory,'store.json'),'utf8'))
+  const clearedStore=JSON.parse(await readFile(storeFile,'utf8'))
   assert.equal(clearedStore.sessions.length,0)
   await context.close()
   console.log(JSON.stringify({directory,binary,outcomes,passed:outcomes.length}))
