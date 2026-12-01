@@ -1,12 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <title>Robot</title>
-  <rect width="64" height="64" rx="14" fill="#2563eb"/>
-  <path d="M32 9v7" stroke="#ffffff" stroke-width="4" stroke-linecap="round"/>
-  <circle cx="32" cy="8" r="3" fill="#ffffff"/>
-  <rect x="10" y="27" width="6" height="16" rx="3" fill="#bfdbfe"/>
-  <rect x="48" y="27" width="6" height="16" rx="3" fill="#bfdbfe"/>
-  <rect x="14" y="17" width="36" height="36" rx="10" fill="#ffffff"/>
-  <circle cx="25" cy="31" r="4" fill="#1e3a8a"/>
-  <circle cx="39" cy="31" r="4" fill="#1e3a8a"/>
-  <path d="M23 42h18" stroke="#1e3a8a" stroke-width="4" stroke-linecap="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <title>Agent Messaging</title>
+  <rect width="64" height="64" rx="14" fill="#111827"/>
+  <g fill="none" stroke="#60a5fa" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M16.42 42.92 L47.58 42.92 C50.45 42.92 52.77 40.59 52.77 37.72 L52.77 18.68 C52.77 15.81 50.45 13.49 47.58 13.49 L16.42 13.49 C13.55 13.49 11.23 15.81 11.23 18.68 L11.23 37.72 C11.23 40.59 13.55 42.92 16.42 42.92 Z" stroke-width="3.10"/>
+    <path d="M19.88 42.92 L19.88 49.84" stroke-width="3.10"/>
+    <path d="M19.88 49.84 L30.27 42.92" stroke-width="3.10"/>
+    <path d="M19.88 25.61 L44.12 25.61" stroke-width="3.10"/>
+  </g>
 </svg>
