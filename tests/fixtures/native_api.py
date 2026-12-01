@@ -162,6 +162,11 @@ class Api(http.server.BaseHTTPRequestHandler):
             self.reply({}, 401)
             return
         path = urllib.parse.urlsplit(self.path).path
+        if os.environ.get('NATIVE_FIXTURE_HOLD_PROMPT_PREPARATION') and path == '/api/event':
+            (root / 'preparing-prompt').touch()
+            deadline = time.monotonic() + 5
+            while not (root / 'release-preparation').exists() and time.monotonic() < deadline:
+                time.sleep(.01)
         if os.environ.get('NATIVE_FIXTURE_REQUIRE_SCOPE') and (path in ['/api/model', '/api/model/default', '/api/agent', '/api/command', '/api/mcp'] or path.startswith('/api/experimental/mcp/')):
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             if query.get('location[directory]') != [str(root)] or 'directory' in query:
@@ -304,6 +309,12 @@ class Api(http.server.BaseHTTPRequestHandler):
                     return
                 if parts[4] == 'prompt':
                     assert body['resume'] is True
+                    if os.environ.get('NATIVE_FIXTURE_FAIL_FIRST_PROMPT_ACK') and not (root / 'ack-failed').exists():
+                        (root / 'ack-failed').touch()
+                        session['submissions'] += 1
+                        save()
+                        self.reply({}, 503)
+                        return
                     session['submissions'] += 1
                 else:
                     session['command'] = body['name']
@@ -332,6 +343,23 @@ class Api(http.server.BaseHTTPRequestHandler):
                     self.reply({'data': session['inbox']})
             elif parts[4] == 'interrupt':
                 assert urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)['resume'] == ['false']
+                if os.environ.get('NATIVE_FIXTURE_FINISH_DESPITE_INTERRUPT'):
+                    (root / 'release').touch()
+                    self.reply({'interrupted': False})
+                    return
+                if os.environ.get('NATIVE_FIXTURE_UNCERTAIN_INTERRUPT') and not (root / 'interrupt-pending').exists():
+                    (root / 'interrupt-pending').touch()
+                    (root / 'release').touch()
+                    def delayed_interrupt():
+                        deadline = time.monotonic() + 5
+                        while not (root / 'apply-interrupt').exists() and time.monotonic() < deadline:
+                            time.sleep(.01)
+                        with lock:
+                            session['cancelled'] = True
+                            save()
+                    threading.Thread(target=delayed_interrupt, daemon=True).start()
+                    self.reply({}, 503)
+                    return
                 session['cancelled'] = True
                 save()
                 self.reply({'interrupted': session['running']})
@@ -408,6 +436,9 @@ if os.environ.get('BRIDGE_TEST_NATIVE_STDIO'):
     sys.exit(0)
 server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Api)
 threading.Thread(target=server.serve_forever, daemon=True).start()
+if os.environ.get('NATIVE_FIXTURE_UNCERTAIN_INTERRUPT') or os.environ.get('NATIVE_FIXTURE_FAIL_FIRST_PROMPT_ACK'):
+    with (root / 'backend-starts').open('a') as starts:
+        starts.write('start\n')
 print(json.dumps({'url': 'http://127.0.0.1:' + str(server.server_port)}), flush=True)
 sys.stdin.read()
 server.shutdown()

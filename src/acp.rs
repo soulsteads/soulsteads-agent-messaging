@@ -831,6 +831,14 @@ impl Client {
         bail!("ACP session list exceeded page limit")
     }
     pub async fn request(&self, method: &str, params: Value) -> Result<Value> {
+        self.request_controlled(method, params, None).await
+    }
+    async fn request_controlled(
+        &self,
+        method: &str,
+        params: Value,
+        control: Option<&crate::backend::PromptControl>,
+    ) -> Result<Value> {
         if self.inner.closed.load(Ordering::SeqCst) {
             bail!(
                 self.inner
@@ -863,9 +871,10 @@ impl Client {
             if method == "session/prompt" && queue.enabled && !queue.accepting {
                 bail!("ACP queued work discarded; prompt was not submitted");
             }
-            connection
-                .send_request(protocol_request(method, params)?)
-                .block_task()
+            let request = protocol_request(method, params)?;
+            crate::backend::PromptControl::dispatch(control, || {
+                connection.send_request(request).block_task()
+            })?
         };
         let operation = async {
             tokio::select! {
@@ -886,6 +895,14 @@ impl Client {
         }
     }
     pub async fn prompt(&self, text: &str, images: Vec<Value>) -> Result<Response> {
+        self.prompt_controlled(text, images, None).await
+    }
+    pub(crate) async fn prompt_controlled(
+        &self,
+        text: &str,
+        images: Vec<Value>,
+        control: Option<&crate::backend::PromptControl>,
+    ) -> Result<Response> {
         if self.inner.active.swap(true, Ordering::SeqCst) {
             bail!("An ACP response collector is already active");
         }
@@ -914,9 +931,10 @@ impl Client {
         let mut content = vec![json!({"type":"text","text":text})];
         content.extend(images);
         let mut result = self
-            .request(
+            .request_controlled(
                 "session/prompt",
                 json!({"sessionId":session,"prompt":content}),
+                control,
             )
             .await;
         if self.queues_followups() {
@@ -986,11 +1004,16 @@ impl Client {
         if let Some(error) = state.collector_error.take() {
             bail!(error);
         }
-        Ok(Response {
+        let response = Response {
             text: std::mem::take(&mut state.collected_text),
             stop_reason: state.stop_reason.clone(),
             output: state.output.clone(),
-        })
+        };
+        drop(state);
+        if let Some(control) = control {
+            control.recorder()(&response.text, response.stop_reason.as_deref());
+        }
+        Ok(response)
     }
     pub async fn forward(&self, text: &str) -> Result<()> {
         {
@@ -1042,6 +1065,13 @@ impl Client {
         Ok(())
     }
     pub async fn cancel(&self) -> Result<()> {
+        self.request_cancellation().await?;
+        self.inner.state.lock().await.stop_reason = Some("cancelled".into());
+        Ok(())
+    }
+
+    /// A written notification is not a backend stop response.
+    pub(crate) async fn request_cancellation(&self) -> Result<()> {
         self.inner.serial_followups.lock().unwrap().discard();
         let _gate = self.inner.cancel_gate.lock().await;
         self.inner.permissions.lock().unwrap().clear();
@@ -1082,9 +1112,7 @@ impl Client {
         result
             .context("ACP cancellation write timed out")?
             .context("ACP cancellation write closed")?
-            .map_err(anyhow::Error::msg)?;
-        self.inner.state.lock().await.stop_reason = Some("cancelled".into());
-        Ok(())
+            .map_err(anyhow::Error::msg)
     }
     pub async fn set_mode(&self, mode: &str) -> Result<()> {
         let modes = self.modes().await;

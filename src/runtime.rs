@@ -5,7 +5,7 @@ use crate::connectors::matrix_restart::{
 #[cfg(feature = "agent-network")]
 use crate::delivery::{DirectAdmission, DirectRefusal, DirectRequest, DirectResult};
 use crate::{
-    backend::{Client, Options, Transport},
+    backend::{Client, Options, PromptControl, Transport},
     config::{boolean, string, strings, validate_agent_tools},
     delivery::{
         AdmissionConfig, AdmittedOrigin, ConversationKey, LocalClient, OwnerRegistry, SourceClass,
@@ -478,6 +478,31 @@ struct ConversationSlot {
     state: Mutex<Conversation>,
     matrix_admission: std::sync::Mutex<MatrixAdmission>,
     expiry_cleanup: Mutex<Option<Client>>,
+    #[cfg(unix)]
+    workspace_gate: Mutex<()>,
+    #[cfg(unix)]
+    workspace_needs_retirement: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(unix)]
+impl ConversationSlot {
+    async fn retire_workspace_client(&self, state: &mut Conversation) -> Result<()> {
+        use std::sync::atomic::Ordering;
+
+        if self.workspace_needs_retirement.load(Ordering::Acquire) {
+            let client = state
+                .client
+                .as_ref()
+                .context("Missing owned workspace transport")?;
+            tokio::time::timeout(Duration::from_secs(8), client.retire_workspace_transport())
+                .await
+                .context("Timed out waiting for workspace transport retirement")??;
+            state.client = None;
+            self.workspace_needs_retirement
+                .store(false, Ordering::Release);
+        }
+        Ok(())
+    }
 }
 
 async fn cleanup_expired_client(cleanup: &mut Option<Client>) -> bool {
@@ -1052,6 +1077,26 @@ impl Bridge {
         bridge.inherit_opencode_env = false;
         Ok(bridge)
     }
+    /// Pin the private agent state directory before admitting workspace traffic.
+    #[cfg(unix)]
+    pub fn bind_workspace_state(&mut self, state: &Path) -> Result<()> {
+        anyhow::ensure!(
+            self.workspace == state.join("sessions"),
+            "Workspace agent state does not match the bridge session paths"
+        );
+        self.store.bind_workspace_directory(state)
+    }
+
+    #[cfg(unix)]
+    fn check_workspace_state(&self) -> Result<()> {
+        let state = self
+            .store
+            .0
+            .parent()
+            .context("Missing workspace agent state")?;
+        crate::workspace::validate_private_directory(state)?;
+        self.store.check_workspace_directory()
+    }
     pub fn new_with_restart_dispatcher(
         mut config: Value,
         env: BTreeMap<String, String>,
@@ -1416,7 +1461,7 @@ impl Bridge {
             },
         );
         let (response, _, _, _, _) = self
-            .prompt_attempt(&client, &submission, &InertSink)
+            .prompt_attempt(&client, &submission, &InertSink, None)
             .await
             .map_err(|_| DirectRefusal::Uncertain)?;
         // This recheck is the terminal ownership decision: a revocation observed
@@ -1472,6 +1517,104 @@ impl Bridge {
             bail!("Web ingress requires a Web event");
         }
         self.handle_inner(event, sink, true, None).await
+    }
+
+    /// Trusted private-workspace ingress, reached only after owner, agent and
+    /// conversation admission. It never interprets connector slash commands.
+    #[cfg(unix)]
+    pub(crate) async fn workspace_prompt(
+        &self,
+        owner: &str,
+        conversation_id: uuid::Uuid,
+        turn_id: uuid::Uuid,
+        text: &str,
+        images: Vec<Value>,
+        control: (
+            &dyn Sink,
+            tokio::sync::watch::Receiver<bool>,
+            crate::backend::CollectedReply,
+        ),
+    ) -> Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (sink, mut cancel, collected) = control;
+        self.check_workspace_state()?;
+        let context = conversation_id.to_string();
+        let mut event = Event::web(owner, text);
+        event.platform = "workspace".into();
+        event.room = context.clone();
+        event.id = turn_id.to_string();
+        event.images = images;
+        if !self.take_rate(&event, sink).await? {
+            bail!("Workspace rate limit");
+        }
+        let conversation = self.conversation(&event.platform, &context).await?;
+        let _workspace = conversation.workspace_gate.lock().await;
+        conversation.matrix_admission.lock().unwrap().requests += 1;
+        let _admitted = RequestAdmissionGuard(&conversation);
+        let backend = self.selected(&event.platform, &context)?;
+        let client = {
+            let mut state = conversation.lock().await;
+            conversation.retire_workspace_client(&mut state).await?;
+            self.open(&event.platform, &context, &backend, &mut state)
+                .await?
+        };
+        self.check_workspace_state()?;
+        if *cancel.borrow() {
+            return Err(crate::backend::PromptNotDispatched.into());
+        }
+        let submission = tokio::select! {
+            biased;
+            Ok(_) = cancel.wait_for(|requested| *requested) => return Err(crate::backend::PromptNotDispatched.into()),
+            result = self.resolve_human_prompt(&client, &event, sink) => result?,
+        };
+        let (control, mut dispatched) = PromptControl::new(cancel.clone(), collected);
+        // Arm before polling the adapter, including its admission setup. If
+        // this future is dropped, the conversation still owns the old client.
+        conversation
+            .workspace_needs_retirement
+            .store(true, Ordering::Release);
+        let attempt = self.prompt_attempt(&client, &submission, sink, Some(&control));
+        tokio::pin!(attempt);
+        let cancellation_started = AtomicBool::new(false);
+        let mut cancellation = std::pin::pin!(async {
+            if cancel.wait_for(|requested| *requested).await.is_ok()
+                && dispatched.wait_for(|sent| *sent).await.is_ok()
+            {
+                cancellation_started.store(true, Ordering::Relaxed);
+                let result = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    client.request_workspace_cancellation(),
+                )
+                .await;
+                let _ = sink
+                    .emit(json!({"type":"workspace_cancel_status", "sent":matches!(result, Ok(Ok(())))}))
+                    .await;
+            }
+        });
+        let result = tokio::select! {
+            biased;
+            result = &mut attempt => {
+                // A delivered interrupt is session-scoped. Keep waiting once
+                // it started, even if the original prompt has already finished.
+                if cancellation_started.load(Ordering::Relaxed) {
+                    cancellation.await;
+                }
+                result
+            },
+            () = &mut cancellation => attempt.await,
+        };
+        if cancellation_started.load(Ordering::Relaxed)
+            || (control.was_dispatched() && result.is_err())
+        {
+            let mut state = conversation.lock().await;
+            conversation.retire_workspace_client(&mut state).await?;
+        } else {
+            conversation
+                .workspace_needs_retirement
+                .store(false, Ordering::Release);
+        }
+        result.map(|_| ())
     }
 
     async fn handle_inner(
@@ -3106,8 +3249,9 @@ impl Bridge {
                 drop(dispatch);
             }
             let submission = self.resolve_human_prompt(&client, event, sink).await?;
-            let (result, tool_results, had_activity, observation, delivery) =
-                self.prompt_attempt(&client, &submission, sink).await?;
+            let (result, tool_results, had_activity, observation, delivery) = self
+                .prompt_attempt(&client, &submission, sink, None)
+                .await?;
             if event.platform == "web" {
                 let empty = crate::core::sanitize(&crate::core::media(&result.text, false).1)
                     .trim()
@@ -3418,6 +3562,7 @@ impl Bridge {
         client: &Client,
         submission: &ResolvedPrompt<'_>,
         sink: &dyn Sink,
+        control: Option<&PromptControl>,
     ) -> Result<(crate::acp::Response, String, bool, Value, InlineDelivery)> {
         use futures_util::{StreamExt, stream::FuturesUnordered};
         if !submission.source.admits_human_brokers()
@@ -3449,7 +3594,7 @@ impl Bridge {
         let mut approvals = FuturesUnordered::new();
         let scope = submission.interaction.scope.clone();
         let mut receiver = client.subscribe();
-        let prompt = client.prompt(submission.text, submission.images.to_vec());
+        let prompt = client.prompt_controlled(submission.text, submission.images.to_vec(), control);
         tokio::pin!(prompt);
         let mut captured = String::new();
         let mut presentation_lost = false;
@@ -3724,6 +3869,9 @@ impl Bridge {
             let Some((platform, context)) = key.split_once('\0') else {
                 continue;
             };
+            if platform == "workspace" {
+                continue;
+            }
             let Ok(mut state) = session.try_lock() else {
                 continue;
             };
@@ -3783,7 +3931,10 @@ impl Bridge {
             .values()
             .cloned()
             .collect::<Vec<_>>();
+        let mut failure = None;
         for session in sessions {
+            #[cfg(unix)]
+            let _workspace = session.workspace_gate.lock().await;
             let mut state = session.lock().await;
             #[cfg(feature = "agent-network")]
             if let Some(tools) = state.agent_tools.take() {
@@ -3792,11 +3943,18 @@ impl Bridge {
             let mut cleanup = session.expiry_cleanup.lock().await;
             cleanup_expired_client(&mut cleanup).await;
             state.mirror = None;
+            #[cfg(unix)]
+            if let Err(error) = session.retire_workspace_client(&mut state).await {
+                failure.get_or_insert(error);
+                continue;
+            }
             if let Some(client) = state.client.take() {
-                client.shutdown().await?;
+                if let Err(error) = client.shutdown().await {
+                    failure.get_or_insert(error);
+                }
             }
         }
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
 }
 

@@ -203,6 +203,9 @@ async fn start() -> Result<()> {
         }
         return start_gateway(configuration, &environment, arguments.check_config).await;
     }
+    if configuration.get("privateWorkspace").is_some() {
+        bail!("privateWorkspace requires a multi-agent gateway manifest");
+    }
     config::apply_runtime_overrides(&mut configuration, &environment)?;
     // Validate even for --check-config, before connecting any chat service.
     config::validate_connector_access(&configuration, &environment).map_err(|error| {
@@ -266,6 +269,7 @@ async fn start() -> Result<()> {
                 .unwrap_or_else(|| home.join(".local/share/opencode-matrix-bot")),
         }],
         false,
+        None,
     )
     .await
 }
@@ -275,6 +279,11 @@ struct ServiceAgent {
     #[cfg(feature = "platform-sdks")]
     matrix_storage: PathBuf,
 }
+
+type WorkspaceBinding = (
+    soulsteads_messaging::workspace::Config,
+    BTreeMap<String, Arc<Bridge>>,
+);
 
 async fn start_gateway(
     configuration: serde_json::Value,
@@ -288,11 +297,24 @@ async fn start_gateway(
     })?;
     let env = agent_environment(environment);
     let mut agents = Vec::new();
+    let mut workspace_agents = BTreeMap::new();
     for agent in gateway.agents {
-        let bridge =
+        #[allow(unused_mut)]
+        let mut bridge =
             Bridge::new_for_gateway(agent.config, env.clone(), agent.state.join("sessions"))
                 .with_context(|| format!("Invalid bridge configuration for agent {}", agent.id))?;
+        let private = gateway
+            .workspace
+            .as_ref()
+            .is_some_and(|config| config.includes(&agent.id));
+        #[cfg(unix)]
+        if private {
+            bridge.bind_workspace_state(&agent.state)?;
+        }
         let bridge = Arc::new(bridge);
+        if private {
+            workspace_agents.insert(agent.id, bridge.clone());
+        }
         agents.push(ServiceAgent {
             bridge,
             #[cfg(feature = "platform-sdks")]
@@ -306,7 +328,12 @@ async fn start_gateway(
     // A second gateway must not poll bots or write stores under the same root.
     let lock = std::fs::File::open(&gateway.state)?;
     lock.try_lock().context("Gateway state is already in use")?;
-    serve_agents(&agents, true).await
+    serve_agents(
+        &agents,
+        true,
+        gateway.workspace.map(|config| (config, workspace_agents)),
+    )
+    .await
 }
 
 type ServiceTask = futures_util::future::BoxFuture<'static, Result<()>>;
@@ -314,6 +341,7 @@ type ServiceTask = futures_util::future::BoxFuture<'static, Result<()>>;
 async fn prepare_agent_tasks(
     agent: &ServiceAgent,
     multi_agent: bool,
+    has_workspace: bool,
     receiver: tokio::sync::watch::Receiver<bool>,
     identities: &mut std::collections::BTreeSet<(String, String, String)>,
 ) -> Result<Vec<ServiceTask>> {
@@ -420,7 +448,7 @@ async fn prepare_agent_tasks(
             }));
         }
     }
-    if tasks.is_empty() {
+    if tasks.is_empty() && !has_workspace {
         bail!("No connectors enabled");
     }
     let mirror_bridge = bridge.clone();
@@ -459,22 +487,51 @@ async fn prepare_agent_tasks(
     Ok(tasks)
 }
 
-async fn serve_agents(agents: &[ServiceAgent], multi_agent: bool) -> Result<()> {
+async fn serve_agents(
+    agents: &[ServiceAgent],
+    multi_agent: bool,
+    workspace: Option<WorkspaceBinding>,
+) -> Result<()> {
     let (shutdown, receiver) = tokio::sync::watch::channel(false);
     let mut stop = std::pin::pin!(shutdown_signal());
     let prepare = async {
         let mut pending = Vec::new();
         let mut identities = std::collections::BTreeSet::new();
         for agent in agents {
+            let has_workspace = workspace.as_ref().is_some_and(|(_, bindings)| {
+                bindings
+                    .values()
+                    .any(|bridge| Arc::ptr_eq(bridge, &agent.bridge))
+            });
             pending.extend(
-                prepare_agent_tasks(agent, multi_agent, receiver.clone(), &mut identities).await?,
+                prepare_agent_tasks(
+                    agent,
+                    multi_agent,
+                    has_workspace,
+                    receiver.clone(),
+                    &mut identities,
+                )
+                .await?,
             );
         }
-        Ok::<_, anyhow::Error>(pending)
+        let mut workspace_task: Option<ServiceTask> = None;
+        if let Some((config, bindings)) = workspace {
+            #[cfg(unix)]
+            {
+                let workspace = soulsteads_messaging::workspace::Workspace::bind(config, bindings)?;
+                workspace_task = Some(Box::pin(workspace.serve(receiver.clone())));
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (config, bindings);
+                bail!("The private workspace requires Unix sockets");
+            }
+        }
+        Ok::<_, anyhow::Error>((pending, workspace_task))
     };
     // Register signal handlers before transport startup, and do not dispatch
     // any prompts until all bindings have been prepared successfully.
-    let pending = tokio::select! {
+    let (pending, mut workspace_task) = tokio::select! {
         biased;
         result = &mut stop => return result.map_err(Into::into),
         result = prepare => result?,
@@ -483,25 +540,46 @@ async fn serve_agents(agents: &[ServiceAgent], multi_agent: bool) -> Result<()> 
     for task in pending {
         tasks.spawn(task);
     }
-    let result = supervise(
+    let connectors = supervise(
         agents.iter().map(|agent| agent.bridge.as_ref()),
         &mut tasks,
         stop,
         Instant::now,
-    )
-    .await;
+        workspace_task.is_some(),
+    );
+    let result = tokio::select! {
+        result = connectors => result,
+        result = async {
+            match workspace_task.as_mut() {
+                Some(task) => task.await,
+                None => std::future::pending().await,
+            }
+        } => {
+            workspace_task = None;
+            result
+        }
+    };
     let _ = shutdown.send(true);
-    let drained = tokio::time::timeout(Duration::from_secs(5), async {
-        while tasks.join_next().await.is_some() {}
-    })
-    .await;
+    let (drained, settled) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while tasks.join_next().await.is_some() {}
+        }),
+        async {
+            match workspace_task {
+                Some(task) => task.await,
+                None => Ok(()),
+            }
+        },
+    );
     if drained.is_err() {
         tasks.shutdown().await;
     }
     // Attempt every bridge cleanup even when one backend reports an error.
     let cleanup =
         futures_util::future::join_all(agents.iter().map(|agent| agent.bridge.shutdown())).await;
-    result.and(cleanup.into_iter().collect::<Result<()>>())
+    result
+        .and(settled)
+        .and(cleanup.into_iter().collect::<Result<()>>())
 }
 
 fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
@@ -540,6 +618,7 @@ async fn supervise<'a>(
     tasks: &mut tokio::task::JoinSet<Result<()>>,
     stop: impl std::future::Future<Output = std::io::Result<()>>,
     sweep_time: impl Fn() -> Instant,
+    has_workspace: bool,
 ) -> Result<()> {
     let retention: Vec<_> = bridges
         .into_iter()
@@ -569,7 +648,7 @@ async fn supervise<'a>(
                     bridge.expire_with_policy(policy, now).await?;
                 }
             },
-            result=tasks.join_next()=>break match result{Some(Ok(result))=>result,Some(Err(error))=>Err(error.into()),None=>Ok(())},
+            result=tasks.join_next(), if !has_workspace || !tasks.is_empty()=>break match result{Some(Ok(result))=>result,Some(Err(error))=>Err(error.into()),None=>Ok(())},
         }
     }
 }
@@ -660,10 +739,16 @@ mod retention_startup_tests {
                 120
             };
             let ticks = std::cell::Cell::new(0);
-            supervise([&bridge], &mut tasks, stop, || {
-                ticks.set(ticks.get() + 1);
-                Instant::now() + Duration::from_secs(age)
-            })
+            supervise(
+                [&bridge],
+                &mut tasks,
+                stop,
+                || {
+                    ticks.set(ticks.get() + 1);
+                    Instant::now() + Duration::from_secs(age)
+                },
+                false,
+            )
             .await
             .unwrap();
             let after = store.get("web", "startup", "opencode").unwrap();

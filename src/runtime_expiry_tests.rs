@@ -224,6 +224,83 @@ async fn open_stale(bridge: &Bridge, platform: &str, context: &str) -> Arc<Conve
 }
 
 #[tokio::test]
+#[cfg(unix)]
+async fn dropped_workspace_worker_reaps_old_transport_before_resuming() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path();
+    std::fs::set_permissions(state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let configuration = config::load(
+        &json!({"rateLimitSeconds":0,"sessionStorePath":state.join("sessions.json"),"acp":{"command":fixture_path::acp_fixture(),"args":["--echo-prompt"]}}).to_string(),
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    let mut bridge = Bridge::new(configuration, BTreeMap::new(), state.join("sessions")).unwrap();
+    bridge.bind_workspace_state(state).unwrap();
+    let bridge = Arc::new(bridge);
+    let conversation = uuid::Uuid::new_v4();
+    let sink = Recorder::default();
+    let (_cancel, receiver) = tokio::sync::watch::channel(false);
+    let pending = {
+        let bridge = bridge.clone();
+        let sink = sink.clone();
+        tokio::spawn(async move {
+            bridge
+                .workspace_prompt(
+                    "owner-fixture",
+                    conversation,
+                    uuid::Uuid::new_v4(),
+                    "Hold for cancellation",
+                    vec![],
+                    (&sink, receiver, Arc::new(|_, _| {})),
+                )
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !sink.0.lock().await.iter().any(|e| e["type"] == "chunk") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let slot = bridge
+        .conversation("workspace", &conversation.to_string())
+        .await
+        .unwrap();
+    let old = slot.lock().await.client.clone().unwrap();
+    let session = old.session_id().await.unwrap();
+    pending.abort();
+    assert!(pending.await.unwrap_err().is_cancelled());
+
+    let (_cancel, receiver) = tokio::sync::watch::channel(false);
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        bridge.workspace_prompt(
+            "owner-fixture",
+            conversation,
+            uuid::Uuid::new_v4(),
+            "Resume after retirement",
+            vec![],
+            (&sink, receiver, Arc::new(|_, _| {})),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let new = slot.lock().await.client.clone().unwrap();
+    assert_eq!(new.session_id().await.as_deref(), Some(session.as_str()));
+    let previous_reaped = old.session_id().await.is_none();
+    let opened_fresh = !new.same_expiry_client(&old);
+    bridge.shutdown().await.unwrap();
+    assert!(
+        opened_fresh && previous_reaped,
+        "resumed work reused the abandoned transport"
+    );
+}
+
+#[tokio::test]
 async fn zero_expiry_is_disabled_at_runtime_seam() {
     let (_directory, bridge) = fixture();
     let slot = open_stale(&bridge, "web", "zero").await;

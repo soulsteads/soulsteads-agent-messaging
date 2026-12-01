@@ -1,0 +1,1153 @@
+#![cfg(unix)]
+
+use reqwest::{Client, Method, Response, StatusCode};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitStatus, Stdio},
+    time::Duration,
+};
+
+const OWNER: &str = "fixture-owner";
+const ORIGIN: &str = "https://workspace.example.org";
+const BINARY: &str = env!("CARGO_BIN_EXE_soulsteads-messaging");
+
+struct Fixture {
+    root: tempfile::TempDir,
+    config: PathBuf,
+    dir: PathBuf,
+    manifest: Value,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let canonical = root.path().canonicalize().unwrap();
+        let state = canonical.join("agents");
+        let dir = canonical.join("workspace");
+        for path in [&state, &state.join("research"), &state.join("build"), &dir] {
+            fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+        }
+        let agent = json!({
+            "rateLimitSeconds":0,
+            "acp":{"command":env!("CARGO_BIN_EXE_acp-fixture"),"args":["--echo-prompt"]},
+        });
+        let legacy = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = legacy.local_addr().unwrap().port();
+        let manifest = json!({
+            "stateDir":state,
+            "agents":[{"id":"research","config":agent}, {"id":"build","config":{"web":{"enabled":true,"host":"127.0.0.1","port":port,"allowedOrigins":[ORIGIN]}}}],
+            "privateWorkspace":{"directory":dir,"owner":OWNER,"origin":ORIGIN,"agents":["research"]},
+        });
+        let config = canonical.join("gateway.json");
+        fs::write(&config, manifest.to_string()).unwrap();
+        Self {
+            root,
+            config,
+            dir,
+            manifest,
+        }
+    }
+
+    fn command(&self, mode: &str) -> Command {
+        let mut command = Command::new(BINARY);
+        command
+            .current_dir(self.root.path())
+            .env_clear()
+            .args([mode, "--config"])
+            .arg(&self.config);
+        command
+    }
+
+    fn check(&self) -> std::process::Output {
+        self.command("--check-config").output().unwrap()
+    }
+
+    async fn start(&self) -> (Service, Client) {
+        let socket = self.dir.join("workspace.sock");
+        let mut service = Service(
+            self.command("--serve")
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let client = Client::builder()
+            .unix_socket(socket.clone())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        for _ in 0..200 {
+            assert!(
+                service.0.try_wait().unwrap().is_none(),
+                "workspace process stopped before readiness"
+            );
+            if let Ok(response) = call(
+                &client,
+                Method::GET,
+                "/api/workspace",
+                Some(OWNER),
+                None,
+                None,
+            )
+            .await
+            {
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(
+                    fs::metadata(socket).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+                return (service, client);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("workspace did not start");
+    }
+}
+
+struct Service(Child);
+impl Service {
+    async fn stop(self) {
+        let exit = self.stop_status().await;
+        assert!(exit.success(), "{exit}");
+    }
+
+    async fn stop_status(mut self) -> ExitStatus {
+        // SAFETY: this PID belongs to the started, unreaped fixture child.
+        assert_eq!(unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) }, 0);
+        for _ in 0..200 {
+            if let Some(exit) = self.0.try_wait().unwrap() {
+                return exit;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("workspace failed to stop");
+    }
+}
+impl Drop for Service {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+async fn call(
+    client: &Client,
+    method: Method,
+    path: &str,
+    owner: Option<&str>,
+    origin: Option<&str>,
+    data: Option<Value>,
+) -> reqwest::Result<Response> {
+    let mut request = client.request(method, format!("http://workspace.example.org{path}"));
+    if let Some(owner) = owner {
+        request = request.header("X-Workspace-User", owner);
+    }
+    if let Some(origin) = origin {
+        request = request.header("Origin", origin);
+    }
+    if let Some(data) = data {
+        request = request.json(&data);
+    }
+    request.send().await
+}
+
+#[test]
+fn workspace_manifest_validates_before_binding_or_creating_state() {
+    let f = Fixture::new();
+    let output = f.check();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read_dir(&f.dir).unwrap().count(), 0);
+    for (field, invalid) in [
+        ("owner", json!(" ")),
+        ("origin", json!("http://workspace.example.org")),
+        ("agents", json!(["missing"])),
+    ] {
+        let mut candidate = f.manifest.clone();
+        candidate["privateWorkspace"][field] = invalid;
+        fs::write(&f.config, candidate.to_string()).unwrap();
+        assert!(!f.check().status.success(), "accepted invalid {field}");
+        assert_eq!(fs::read_dir(&f.dir).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn workspace_rejects_an_unsafe_parent_before_binding() {
+    let f = Fixture::new();
+    let parent = f.root.path().join("shared");
+    let workspace = parent.join("work");
+    fs::DirBuilder::new().mode(0o700).create(&parent).unwrap();
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&workspace)
+        .unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o777)).unwrap();
+    let mut manifest = f.manifest.clone();
+    manifest["privateWorkspace"]["directory"] = json!(workspace.canonicalize().unwrap());
+    fs::write(&f.config, manifest.to_string()).unwrap();
+    let check = f.check();
+    assert!(
+        !check.status.success(),
+        "admitted a workspace below a shared writable directory"
+    );
+    assert_eq!(fs::read_dir(workspace).unwrap().count(), 0);
+}
+
+#[test]
+fn workspace_rejects_an_unsafe_ancestor_of_agent_state() {
+    let f = Fixture::new();
+    let parent = f.root.path().join("shared-state");
+    fs::DirBuilder::new().mode(0o700).create(&parent).unwrap();
+    let state = parent.join("agents");
+    fs::rename(f.manifest["stateDir"].as_str().unwrap(), &state).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o777)).unwrap();
+    let mut manifest = f.manifest.clone();
+    manifest["stateDir"] = json!(state);
+    fs::write(&f.config, manifest.to_string()).unwrap();
+    assert!(
+        !f.check().status.success(),
+        "admitted agent state below a shared writable directory"
+    );
+    assert!(!state.join("research/sessions.json").exists());
+    assert_eq!(fs::read_dir(&f.dir).unwrap().count(), 0);
+}
+
+#[test]
+fn workspace_rejects_non_private_session_bindings_before_serve() {
+    let f = Fixture::new();
+    let bindings = f.root.path().join("agents/research/sessions.json");
+    fs::write(
+        &bindings,
+        r#"{"version":2,"sessions":[],"selectedBackends":[]}"#,
+    )
+    .unwrap();
+    fs::set_permissions(&bindings, fs::Permissions::from_mode(0o640)).unwrap();
+    assert!(
+        !f.check().status.success(),
+        "admitted a non-private agent session binding file"
+    );
+    assert_eq!(fs::read_dir(&f.dir).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn owner_can_create_and_reopen_a_conversation_after_restart() {
+    let f = Fixture::new();
+    let (service, client) = f.start().await;
+    for (who, status) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some("another-owner"), StatusCode::FORBIDDEN),
+    ] {
+        for path in ["/", "/workspace.js", "/api/workspace"] {
+            assert_eq!(
+                call(&client, Method::GET, path, who, None, None)
+                    .await
+                    .unwrap()
+                    .status(),
+                status
+            );
+        }
+    }
+    let create = "/api/conversations";
+    let body = || Some(json!({"agent":"research","title":"Project notes"}));
+    for origin in [None, Some("https://other.example.org")] {
+        assert_eq!(
+            call(&client, Method::POST, create, Some(OWNER), origin, body())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    let denied = call(
+        &client,
+        Method::POST,
+        create,
+        Some(OWNER),
+        Some(ORIGIN),
+        Some(json!({"agent":"build","title":"Not allowed"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+    let created = call(
+        &client,
+        Method::POST,
+        create,
+        Some(OWNER),
+        Some(ORIGIN),
+        body(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = created.json::<Value>().await.unwrap();
+    let id = uuid::Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
+    let path = format!("/api/conversations/{id}");
+    assert_eq!(
+        call(
+            &client,
+            Method::GET,
+            &path,
+            Some("another-owner"),
+            None,
+            None
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    service.stop().await;
+    assert!(!Path::new(&f.dir).join("workspace.sock").exists());
+    let (restarted, fresh_client) = f.start().await;
+    let opened = call(&fresh_client, Method::GET, &path, Some(OWNER), None, None)
+        .await
+        .unwrap();
+    assert_eq!(opened.status(), StatusCode::OK);
+    assert_eq!(
+        opened.json::<Value>().await.unwrap()["title"],
+        "Project notes"
+    );
+    restarted.stop().await;
+}
+
+#[tokio::test]
+async fn prompts_are_durable_and_routed_to_separate_agent_sessions() {
+    let f = Fixture::new();
+    let (service, client) = f.start().await;
+    let mut paths = Vec::new();
+    let mut sessions = Vec::new();
+    for (title, text) in [
+        ("One", "First fixture message"),
+        ("Two", "Second fixture message"),
+    ] {
+        let session = call(
+            &client,
+            Method::POST,
+            "/api/conversations",
+            Some(OWNER),
+            Some(ORIGIN),
+            Some(json!({"agent":"research","title":title})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(session.status(), StatusCode::CREATED);
+        let session: Value = session.json().await.unwrap();
+        let path = format!("/api/conversations/{}", session["id"].as_str().unwrap());
+        let turn = format!("{path}/turns");
+        let response = call(
+            &client,
+            Method::POST,
+            &turn,
+            Some(OWNER),
+            Some(ORIGIN),
+            Some(json!({"text":text, "revision":session["revision"]})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        for _ in 0..200 {
+            let current: Value = call(&client, Method::GET, &path, Some(OWNER), None, None)
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if current["turns"][0]["state"] == "completed" {
+                assert_eq!(current["turns"][0]["text"], text);
+                let reply = current["turns"][0]["reply"].as_str().unwrap();
+                sessions.push(
+                    uuid::Uuid::parse_str(reply.strip_prefix(&format!("{text} via ")).unwrap())
+                        .unwrap(),
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        paths.push(path);
+        assert_eq!(paths.len(), sessions.len(), "turn did not durably complete");
+    }
+    assert_ne!(sessions[0], sessions[1]);
+    service.stop().await;
+    let (restarted, client) = f.start().await;
+    let current: Value = call(&client, Method::GET, &paths[0], Some(OWNER), None, None)
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(current["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        current["turns"][0]["reply"],
+        format!("First fixture message via {}", sessions[0])
+    );
+    let response = call(
+        &client,
+        Method::POST,
+        &format!("{}/turns", paths[0]),
+        Some(OWNER),
+        Some(ORIGIN),
+        Some(json!({"text":"Resumed fixture message", "revision":current["revision"]})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let settled = wait_for_detail(&client, &paths[0], |doc| {
+        doc["turns"][1]["state"] == "completed"
+    })
+    .await;
+    assert_eq!(
+        settled["turns"][1]["reply"],
+        format!("Resumed fixture message via {}", sessions[0])
+    );
+    restarted.stop().await;
+}
+
+async fn wait_for_detail(client: &Client, path: &str, check: impl Fn(&Value) -> bool) -> Value {
+    for _ in 0..200 {
+        let detail = call(client, Method::GET, path, Some(OWNER), None, None)
+            .await
+            .unwrap();
+        assert_eq!(detail.status(), StatusCode::OK);
+        let detail: Value = detail.json().await.unwrap();
+        if check(&detail) {
+            return detail;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("workspace condition did not settle");
+}
+
+#[tokio::test]
+async fn only_the_owner_can_cancel_the_exact_running_turn() {
+    let f = Fixture::new();
+    let (service, client) = f.start().await;
+    let created: Value = call(
+        &client,
+        Method::POST,
+        "/api/conversations",
+        Some(OWNER),
+        Some(ORIGIN),
+        Some(json!({"agent":"research","title":"Cancel fixture"})),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let path = format!("/api/conversations/{}", created["id"].as_str().unwrap());
+    let sent: Value = call(
+        &client,
+        Method::POST,
+        &format!("{path}/turns"),
+        Some(OWNER),
+        Some(ORIGIN),
+        Some(json!({"text":"Hold for cancellation", "revision":created["revision"]})),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let cancel = format!("{path}/turns/{}/cancel", sent["id"].as_str().unwrap());
+    wait_for_detail(&client, &path, |doc| {
+        doc["progress"]["text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("Hold for cancellation"))
+    })
+    .await;
+    for (who, origin) in [("another-owner", Some(ORIGIN)), (OWNER, None)] {
+        assert_eq!(
+            call(&client, Method::POST, &cancel, Some(who), origin, None)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(
+        call(
+            &client,
+            Method::POST,
+            &format!("{path}/turns/{}/cancel", uuid::Uuid::new_v4()),
+            Some(OWNER),
+            Some(ORIGIN),
+            None
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(
+            &client,
+            Method::POST,
+            &cancel,
+            Some(OWNER),
+            Some(ORIGIN),
+            None
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::ACCEPTED
+    );
+    wait_for_detail(&client, &path, |doc| {
+        doc["turns"][0]["state"] == "cancelled"
+    })
+    .await;
+    assert_eq!(
+        call(
+            &client,
+            Method::POST,
+            &cancel,
+            Some(OWNER),
+            Some(ORIGIN),
+            None
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::CONFLICT
+    );
+    service.stop().await;
+}
+
+#[tokio::test]
+async fn workspace_settings_are_revisioned_and_cannot_change_host_authority() {
+    let f = Fixture::new();
+    let (service, client) = f.start().await;
+    let path = "/api/settings";
+    let settings = call(&client, Method::GET, path, Some(OWNER), None, None)
+        .await
+        .unwrap();
+    assert_eq!(settings.status(), StatusCode::OK);
+    let settings: Value = settings.json().await.unwrap();
+    assert_eq!(
+        settings,
+        json!({"revision":1,"defaultAgent":null,"showLiveProgress":true})
+    );
+    let save = json!({"revision":1,"defaultAgent":"research","showLiveProgress":false});
+    for (who, origin) in [("another-owner", Some(ORIGIN)), (OWNER, None)] {
+        assert_eq!(
+            call(
+                &client,
+                Method::PATCH,
+                path,
+                Some(who),
+                origin,
+                Some(save.clone())
+            )
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    let mut invalid = save.clone();
+    invalid["defaultAgent"] = json!("build");
+    assert_eq!(
+        call(
+            &client,
+            Method::PATCH,
+            path,
+            Some(OWNER),
+            Some(ORIGIN),
+            Some(invalid)
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let mut invalid = save.clone();
+    invalid["connector"] = json!({"enabled":true});
+    assert_eq!(
+        call(
+            &client,
+            Method::PATCH,
+            path,
+            Some(OWNER),
+            Some(ORIGIN),
+            Some(invalid)
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let saved = call(
+        &client,
+        Method::PATCH,
+        path,
+        Some(OWNER),
+        Some(ORIGIN),
+        Some(save.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved.status(), StatusCode::OK);
+    let saved: Value = saved.json().await.unwrap();
+    assert_eq!(
+        saved,
+        json!({"revision":2,"defaultAgent":"research","showLiveProgress":false})
+    );
+    assert_eq!(
+        call(
+            &client,
+            Method::PATCH,
+            path,
+            Some(OWNER),
+            Some(ORIGIN),
+            Some(save)
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        fs::read_to_string(&f.config).unwrap(),
+        f.manifest.to_string()
+    );
+    service.stop().await;
+    let (restarted, client) = f.start().await;
+    let settings: Value = call(&client, Method::GET, path, Some(OWNER), None, None)
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(settings, saved);
+    restarted.stop().await;
+}
+
+#[tokio::test]
+async fn restart_after_interruption_keeps_history_without_replaying() {
+    let f = Fixture::new();
+    let (mut service, client) = f.start().await;
+    let created: Value = call(
+        &client,
+        Method::POST,
+        "/api/conversations",
+        Some(OWNER),
+        Some(ORIGIN),
+        Some(json!({"agent":"research","title":"Interrupted turn"})),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let path = format!("/api/conversations/{}", created["id"].as_str().unwrap());
+    call(
+        &client,
+        Method::POST,
+        &format!("{path}/turns"),
+        Some(OWNER),
+        Some(ORIGIN),
+        Some(json!({"text":"Hold for cancellation", "revision":created["revision"]})),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+    wait_for_detail(&client, &path, |doc| {
+        doc["progress"]["text"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty())
+    })
+    .await;
+    service.0.kill().unwrap();
+    assert!(!service.0.wait().unwrap().success());
+    // A trusted host operator can remove a stale socket only after proving the
+    // old server is gone. Startup must not unlink an unknown listener itself.
+    let socket = f.dir.join("workspace.sock");
+    assert!(socket.exists());
+    let journal = f.dir.join("workspace.json");
+    let before = fs::read(&journal).unwrap();
+    let blocked = f.command("--serve").output().unwrap();
+    assert!(!blocked.status.success());
+    assert!(socket.exists());
+    assert_eq!(
+        fs::read(journal).unwrap(),
+        before,
+        "failed bind changed the journal"
+    );
+    fs::remove_file(socket).unwrap();
+    let (restarted, client) = f.start().await;
+    let row = wait_for_detail(&client, &path, |doc| {
+        doc["turns"][0]["state"] == "interrupted"
+    })
+    .await;
+    assert_eq!(row["turns"].as_array().unwrap().len(), 1);
+    assert!(row["progress"].is_null());
+    restarted.stop().await;
+}
+
+async fn start_fixture_turn(client: &Client, text: &str) -> (String, String) {
+    let created: Value = call(
+        client,
+        Method::POST,
+        "/api/conversations",
+        Some(OWNER),
+        Some(ORIGIN),
+        Some(json!({"agent":"research","title":"Cancellation fixture"})),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let path = format!("/api/conversations/{}", created["id"].as_str().unwrap());
+    let turn: Value = call(
+        client,
+        Method::POST,
+        &format!("{path}/turns"),
+        Some(OWNER),
+        Some(ORIGIN),
+        Some(json!({"revision":created["revision"], "text":text})),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let cancel = format!("{path}/turns/{}/cancel", turn["id"].as_str().unwrap());
+    (path, cancel)
+}
+
+async fn request_cancel(client: &Client, path: &str) {
+    let response = call(client, Method::POST, path, Some(OWNER), Some(ORIGIN), None)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+}
+
+async fn wait_for_file(path: &Path) {
+    for _ in 0..200 {
+        if path.is_file() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!(
+        "Native fixture did not reach {}",
+        path.file_name().unwrap().to_string_lossy()
+    );
+}
+
+fn native_fixture(flag: Option<&str>) -> Fixture {
+    let mut f = Fixture::new();
+    let mut agent = json!({
+        "transport":"native", "command":"/usr/bin/python3",
+        "args":[concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/native_api.py")],
+        "env":{"NATIVE_FIXTURE_ROOT": f.root.path()}
+    });
+    if let Some(flag) = flag {
+        agent["env"][flag] = json!("1");
+    }
+    f.manifest["agents"][0]["config"]["acp"] = agent;
+    fs::write(&f.config, f.manifest.to_string()).unwrap();
+    f
+}
+
+#[tokio::test]
+async fn workspace_cancellation_during_native_preparation_prevents_dispatch() {
+    let f = native_fixture(Some("NATIVE_FIXTURE_HOLD_PROMPT_PREPARATION"));
+    let (service, client) = f.start().await;
+    let (path, cancel) = start_fixture_turn(&client, "Do not dispatch").await;
+    wait_for_file(&f.root.path().join("preparing-prompt")).await;
+    request_cancel(&client, &cancel).await;
+    fs::write(f.root.path().join("release-preparation"), "").unwrap();
+    let detail = wait_for_detail(&client, &path, |doc| doc["turns"][0]["state"] != "running").await;
+    let state: Value =
+        serde_json::from_slice(&fs::read(f.root.path().join("native-state.json")).unwrap())
+            .unwrap();
+    assert!(
+        state["sessions"]
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|row| row["submissions"] == 0),
+        "post-cancel native dispatch occurred"
+    );
+    assert_eq!(detail["turns"][0]["state"], "cancelled");
+    service.stop().await;
+}
+
+#[tokio::test]
+async fn workspace_reports_native_completion_when_interrupt_is_not_confirmed() {
+    let f = native_fixture(Some("NATIVE_FIXTURE_FINISH_DESPITE_INTERRUPT"));
+    let (service, client) = f.start().await;
+    let (path, cancel) = start_fixture_turn(&client, "Finish normally").await;
+    wait_for_file(&f.root.path().join("started")).await;
+    request_cancel(&client, &cancel).await;
+    let detail = wait_for_detail(&client, &path, |doc| doc["turns"][0]["state"] != "running").await;
+    assert_eq!(
+        detail["turns"][0]["state"], "completed",
+        "native interrupt request is not a terminal result"
+    );
+    assert_eq!(detail["turns"][0]["reply"], "reply:Finish normally");
+    service.stop().await;
+}
+
+#[tokio::test]
+async fn workspace_reports_acp_completion_when_backend_did_not_cancel() {
+    let f = Fixture::new();
+    let (service, client) = f.start().await;
+    let (path, cancel) = start_fixture_turn(&client, "Finish despite cancellation").await;
+    wait_for_detail(&client, &path, |doc| {
+        doc["progress"]["text"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("Finish despite cancellation"))
+    })
+    .await;
+    request_cancel(&client, &cancel).await;
+    let settled =
+        wait_for_detail(&client, &path, |doc| doc["turns"][0]["state"] != "running").await;
+    assert_eq!(settled["turns"][0]["state"], "completed");
+    service.stop().await;
+}
+
+#[tokio::test]
+async fn workspace_retires_transport_after_uncertain_interrupt_before_reusing_session() {
+    let f = native_fixture(Some("NATIVE_FIXTURE_UNCERTAIN_INTERRUPT"));
+    let (service, client) = f.start().await;
+    let (path, cancel) = start_fixture_turn(&client, "Finish while interruption is pending").await;
+    let root = f.root.path();
+    wait_for_file(&root.join("started")).await;
+    request_cancel(&client, &cancel).await;
+    wait_for_file(&root.join("interrupt-pending")).await;
+    let first = wait_for_detail(&client, &path, |doc| doc["turns"][0]["state"] != "running").await;
+    assert_eq!(first["turns"][0]["state"], "completed");
+    fs::remove_file(root.join("started")).unwrap();
+    fs::remove_file(root.join("release")).unwrap();
+    let response = call(
+        &client,
+        Method::POST,
+        &format!("{path}/turns"),
+        Some(OWNER),
+        Some(ORIGIN),
+        Some(json!({"revision": first["revision"], "text": "Follow-up"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    wait_for_file(&root.join("started")).await;
+    assert_eq!(
+        fs::read_to_string(root.join("backend-starts"))
+            .unwrap()
+            .lines()
+            .count(),
+        2,
+        "new turn reused transport with unresolved cancellation"
+    );
+    fs::write(root.join("apply-interrupt"), "").unwrap();
+    fs::write(root.join("release"), "").unwrap();
+    let detail = wait_for_detail(&client, &path, |doc| doc["turns"][1]["state"] != "running").await;
+    assert_eq!(detail["turns"][1]["state"], "completed");
+    let state: Value =
+        serde_json::from_slice(&fs::read(root.join("native-state.json")).unwrap()).unwrap();
+    assert_eq!(state["sessions"].as_object().unwrap().len(), 1);
+    service.stop().await;
+}
+
+#[tokio::test]
+async fn orderly_stop_retains_a_reply_during_transport_retirement() {
+    let mut f = Fixture::new();
+    let closing = f.root.path().join("fixture-closing");
+    let release = f.root.path().join("release-close");
+    f.manifest["agents"][0]["config"]["acp"]["env"] = json!({
+        "ACP_ECHO_FIXTURE_CLOSING": closing,
+        "ACP_ECHO_FIXTURE_RELEASE_CLOSE": release,
+    });
+    fs::write(&f.config, f.manifest.to_string()).unwrap();
+    let (service, client) = f.start().await;
+    let (path, cancel) = start_fixture_turn(&client, "Finish despite cancellation").await;
+    let held = wait_for_detail(&client, &path, |doc| {
+        doc["progress"]["text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("Finish despite cancellation via "))
+    })
+    .await;
+    request_cancel(&client, &cancel).await;
+    // EOF here means the gateway collected the successful response and is
+    // reaping the old transport. A second turn still cannot enter this session.
+    wait_for_file(&closing).await;
+    let early = call(
+        &client,
+        Method::POST,
+        &format!("{path}/turns"),
+        Some(OWNER),
+        Some(ORIGIN),
+        Some(json!({"revision": held["revision"], "text": "Too early"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(early.status(), StatusCode::CONFLICT);
+    let stop = service.stop();
+    let settle = async {
+        // Check the durable terminal result before allowing the old peer to exit.
+        for _ in 0..200 {
+            let doc: Value =
+                serde_json::from_slice(&fs::read(f.dir.join("workspace.json")).unwrap()).unwrap();
+            if doc["turns"][0]["state"] != "running" {
+                fs::write(&release, "").unwrap();
+                return doc["turns"][0]["state"].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("shutdown did not settle the journal before backend exit");
+    };
+    let (_, state) = tokio::join!(stop, settle);
+    assert_eq!(state, "completed", "shutdown lost a collected result");
+    let (service, client) = f.start().await;
+    let detail = wait_for_detail(&client, &path, |doc| doc["turns"][0]["state"] != "running").await;
+    assert_eq!(
+        detail["turns"][0]["state"], "completed",
+        "shutdown lost a collected result"
+    );
+    assert!(
+        detail["turns"][0]["reply"]
+            .as_str()
+            .unwrap()
+            .starts_with("Finish despite cancellation via ")
+    );
+    assert_eq!(detail["turns"].as_array().unwrap().len(), 1);
+    service.stop().await;
+}
+
+#[tokio::test]
+async fn orderly_stop_reports_failed_workspace_settlement() {
+    let f = Fixture::new();
+    let (service, client) = f.start().await;
+    let (path, _) = start_fixture_turn(&client, "Hold for cancellation").await;
+    wait_for_detail(&client, &path, |doc| doc["progress"]["text"].is_string()).await;
+    fs::set_permissions(
+        f.dir.join("workspace.json"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    assert!(
+        !service.stop_status().await.success(),
+        "reported clean shutdown despite failed settlement"
+    );
+}
+
+#[tokio::test]
+async fn uncertain_native_admission_retires_transport_without_replaying() {
+    let f = native_fixture(Some("NATIVE_FIXTURE_FAIL_FIRST_PROMPT_ACK"));
+    let (service, client) = f.start().await;
+    let (path, _) = start_fixture_turn(&client, "Unconfirmed fixture prompt").await;
+    let first = wait_for_detail(&client, &path, |doc| doc["turns"][0]["state"] != "running").await;
+    assert_eq!(first["turns"][0]["state"], "interrupted");
+    let root = f.root.path();
+    fs::write(root.join("release"), "").unwrap();
+    let response = call(
+        &client,
+        Method::POST,
+        &format!("{path}/turns"),
+        Some(OWNER),
+        Some(ORIGIN),
+        Some(json!({"revision": first["revision"], "text": "Follow-up"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let detail = wait_for_detail(&client, &path, |doc| doc["turns"][1]["state"] != "running").await;
+    assert_eq!(detail["turns"][1]["reply"], "reply:Follow-up");
+    assert_eq!(
+        fs::read_to_string(root.join("backend-starts"))
+            .unwrap()
+            .lines()
+            .count(),
+        2,
+        "follow-up reused a transport with unconfirmed admission"
+    );
+    let state: Value =
+        serde_json::from_slice(&fs::read(root.join("native-state.json")).unwrap()).unwrap();
+    let sessions = state["sessions"].as_object().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions.values().next().unwrap()["submissions"], 2);
+    service.stop().await;
+}
+
+#[tokio::test]
+async fn same_agent_workspace_and_widget_keep_sessions_and_interactions_separate() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let mut f = native_fixture(None);
+    let web = f.manifest["agents"][1]["config"]
+        .as_object_mut()
+        .unwrap()
+        .remove("web")
+        .unwrap();
+    let port = web["port"].as_u64().unwrap();
+    f.manifest["agents"][0]["config"]["web"] = web;
+    // Both routes use the same bridge. The second agent is workspace-only.
+    f.manifest["privateWorkspace"]["agents"] = json!(["research", "build"]);
+    fs::write(&f.config, f.manifest.to_string()).unwrap();
+    fs::write(f.root.path().join("release"), "").unwrap();
+    let (service, client) = f.start().await;
+    let (path, _) = start_fixture_turn(&client, "permission").await;
+    let first = wait_for_detail(&client, &path, |doc| doc["turns"][0]["state"] != "running").await;
+    assert_eq!(first["turns"][0]["state"], "completed");
+    let response = call(
+        &client,
+        Method::POST,
+        &format!("{path}/turns"),
+        Some(OWNER),
+        Some(ORIGIN),
+        Some(json!({"revision": first["revision"], "text": "form"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let second = wait_for_detail(&client, &path, |doc| doc["turns"][1]["state"] != "running").await;
+    assert_eq!(second["turns"][1]["state"], "completed");
+    let mut request = format!("ws://127.0.0.1:{port}/ws?clientId=widget-fixture")
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("Origin", ORIGIN.parse().unwrap());
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    let connected = tokio::time::timeout(Duration::from_secs(5), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let connected: Value = serde_json::from_str(connected.to_text().unwrap()).unwrap();
+    assert_eq!(connected["type"], "connected");
+    assert_eq!(connected["hasSession"], false);
+    socket
+        .send(
+            json!({"type":"message", "text":"Widget-only message"})
+                .to_string()
+                .into(),
+        )
+        .await
+        .unwrap();
+    let mut received = String::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let frame = socket.next().await.unwrap().unwrap();
+            let row: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            if row["type"] == "chunk" {
+                received.push_str(row["text"].as_str().unwrap());
+            }
+            if row["type"] == "done" {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(received, "reply:Widget-only message");
+    socket.close(None).await.unwrap();
+
+    let state: Value =
+        serde_json::from_slice(&fs::read(f.root.path().join("native-state.json")).unwrap())
+            .unwrap();
+    let bindings: Value = serde_json::from_slice(
+        &fs::read(f.root.path().join("agents/research/sessions.json")).unwrap(),
+    )
+    .unwrap();
+    let bindings = bindings["sessions"].as_array().unwrap();
+    assert_eq!(bindings.len(), 2);
+    let binding = |connector| {
+        bindings
+            .iter()
+            .find(|row| row["connector"] == connector)
+            .unwrap()
+    };
+    let workspace = binding("workspace");
+    let widget = binding("web");
+    assert_ne!(workspace["sessionId"], widget["sessionId"]);
+    let session = &state["sessions"][workspace["sessionId"].as_str().unwrap()];
+    assert_eq!(session["decisions"], json!(["reject"]));
+    assert_eq!(session["formCancelled"], true);
+    assert!(session["formAnswers"].is_null());
+    assert_eq!(session["submissions"], 2);
+    assert_eq!(
+        state["sessions"][widget["sessionId"].as_str().unwrap()]["submissions"],
+        1
+    );
+    service.stop().await;
+}
+
+#[tokio::test]
+async fn legacy_web_listener_does_not_serve_private_workspace_routes() {
+    let f = Fixture::new();
+    let (service, _) = f.start().await;
+    let port = f.manifest["agents"][1]["config"]["web"]["port"]
+        .as_u64()
+        .unwrap();
+    let origin = format!("http://127.0.0.1:{port}");
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let mut ready = false;
+    for _ in 0..40 {
+        if client
+            .get(format!("{origin}/health"))
+            .send()
+            .await
+            .is_ok_and(|response| response.status() == StatusCode::OK)
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(ready, "legacy Web listener did not start");
+    assert_eq!(
+        client
+            .get(format!("{origin}/chat"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    for path in [
+        "/api/workspace",
+        "/api/conversations",
+        "/api/settings",
+        "/workspace.js",
+    ] {
+        let response = client
+            .get(format!("{origin}{path}"))
+            .header("X-Workspace-User", OWNER)
+            .header("Origin", ORIGIN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+    service.stop().await;
+}

@@ -9,10 +9,13 @@ pub(crate) use platform::Disk;
 mod platform {
     use super::*;
     use std::{
+        ffi::CString,
         fs::{self, File, OpenOptions},
         io::{Read, Write},
+        os::fd::{AsRawFd, FromRawFd},
         os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
         path::PathBuf,
+        sync::atomic::{AtomicBool, Ordering},
     };
 
     pub(crate) struct Disk {
@@ -20,6 +23,9 @@ mod platform {
         directory: File,
         filename: &'static str,
         limit: usize,
+        pending_publication: AtomicBool,
+        #[cfg(test)]
+        fail_directory_sync: AtomicBool,
     }
     impl Disk {
         pub(crate) fn open(path: &Path, filename: &'static str, limit: usize) -> Result<Self> {
@@ -32,6 +38,9 @@ mod platform {
                 directory,
                 filename,
                 limit,
+                pending_publication: AtomicBool::new(false),
+                #[cfg(test)]
+                fail_directory_sync: AtomicBool::new(false),
             };
             disk.rebind()?;
             Ok(disk)
@@ -61,7 +70,7 @@ mod platform {
             Ok(directory)
         }
 
-        fn rebind(&self) -> Result<()> {
+        pub(crate) fn rebind(&self) -> Result<()> {
             Self::check_binding(&self.path, &self.directory)
         }
 
@@ -73,6 +82,7 @@ mod platform {
                 named.is_dir()
                     && named.dev() == opened.dev()
                     && named.ino() == opened.ino()
+                    && named.uid() == unsafe { libc::geteuid() }
                     && named.mode() & 0o777 == 0o700,
                 "Journal directory changed"
             );
@@ -82,15 +92,26 @@ mod platform {
         pub(crate) fn read(&self) -> Result<Option<Vec<u8>>> {
             self.rebind()?;
             let path = self.path.join(self.filename);
-            let file = match OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(&path)
-            {
-                Ok(file) => file,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(error) => return Err(error.into()),
+            let name = CString::new(self.filename)?;
+            ensure!(!self.filename.contains('/'), "Invalid journal filename");
+            // SAFETY: the directory and NUL-terminated name remain live for openat.
+            let fd = unsafe {
+                libc::openat(
+                    self.directory.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
             };
+            if fd < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    self.rebind()?;
+                    return Ok(None);
+                }
+                return Err(error.into());
+            }
+            // SAFETY: openat returned a new descriptor, transferred to this File.
+            let file = unsafe { File::from_raw_fd(fd) };
             let before = file.metadata()?;
             ensure!(
                 before.is_file()
@@ -144,8 +165,8 @@ mod platform {
                 tmp.persist(&path)
             }
             .map_err(|e| e.error)?;
-            self.directory.sync_all()?;
-            self.rebind()?;
+            self.pending_publication.store(true, Ordering::Relaxed);
+            self.sync_directory()?;
             let named = fs::symlink_metadata(self.path.join(self.filename))?;
             let opened = file.metadata()?;
             ensure!(
@@ -156,7 +177,33 @@ mod platform {
                     && named.len() == bytes.len() as u64,
                 "Journal publication changed"
             );
+            self.pending_publication.store(false, Ordering::Relaxed);
             Ok(())
+        }
+
+        #[cfg(test)]
+        pub(crate) fn fail_next_directory_sync(&self) {
+            self.fail_directory_sync.store(true, Ordering::SeqCst);
+        }
+
+        /// Called under the same transaction lock as read/write. A visible
+        /// rename is not durable until the parent directory has been synced.
+        pub(crate) fn confirm_pending_publication(&self) -> Result<()> {
+            if self.pending_publication.load(Ordering::Relaxed) {
+                self.sync_directory()?;
+                self.pending_publication.store(false, Ordering::Relaxed);
+            }
+            Ok(())
+        }
+
+        pub(crate) fn sync_directory(&self) -> Result<()> {
+            self.rebind()?;
+            #[cfg(test)]
+            if self.fail_directory_sync.swap(false, Ordering::SeqCst) {
+                anyhow::bail!("Synthetic failure before directory sync");
+            }
+            self.directory.sync_all()?;
+            self.rebind()
         }
     }
 }

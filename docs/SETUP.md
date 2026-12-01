@@ -696,6 +696,9 @@ folder holds your WhatsApp session, so keep it private and out of Git.
 
 ## Web interface
 
+For signed-in conversations across devices, use the separate [private workspace](PRIVATE-WORKSPACE.md).
+Enabling the widget does not enable the private workspace or grant access to its conversations.
+
 The built-in web chat page and widget are off by default.
 
 ```json

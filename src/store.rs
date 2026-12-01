@@ -41,12 +41,71 @@ struct Document {
     selected_backends: Vec<Selection>,
 }
 
-pub struct Store(pub PathBuf);
+const MAX_STORE_BYTES: usize = 16 * 1024 * 1024;
+
+pub struct Store(
+    pub PathBuf,
+    #[cfg(unix)] Option<std::sync::Mutex<crate::private_journal::Disk>>,
+);
 impl Store {
     pub fn new(path: impl AsRef<Path>) -> Self {
-        Self(path.as_ref().to_owned())
+        Self(
+            path.as_ref().to_owned(),
+            #[cfg(unix)]
+            None,
+        )
     }
+
+    #[cfg(unix)]
+    pub(crate) fn bind_workspace_directory(&mut self, state: &Path) -> Result<()> {
+        anyhow::ensure!(
+            self.0 == state.join("sessions.json"),
+            "Unexpected workspace session store"
+        );
+        crate::workspace::validate_private_directory(state)?;
+        let disk = crate::private_journal::Disk::open(state, "sessions.json", MAX_STORE_BYTES)?;
+        Self::read_private(&disk)?;
+        self.1 = Some(std::sync::Mutex::new(disk));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn check_workspace_directory(&self) -> Result<()> {
+        let disk = self
+            .1
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Workspace session store is not bound"))?;
+        let disk = disk
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Workspace session store lock failed"))?;
+        Self::read_private(&disk).map(|_| ())
+    }
+
+    fn empty() -> Document {
+        Document {
+            version: 2,
+            sessions: vec![],
+            selected_backends: vec![],
+        }
+    }
+
+    #[cfg(unix)]
+    fn read_private(disk: &crate::private_journal::Disk) -> Result<(Document, bool)> {
+        disk.confirm_pending_publication()?;
+        match disk.read()? {
+            Some(data) => Ok((Self::decode(&data)?, false)),
+            None => Ok((Self::empty(), true)),
+        }
+    }
+
     fn read(&self) -> Result<Document> {
+        #[cfg(unix)]
+        if let Some(disk) = &self.1 {
+            let disk = disk
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Workspace session store lock failed"))?;
+            return Ok(Self::read_private(&disk)?.0);
+        }
         reject_symlinks(&self.0)?;
         let mut options = OpenOptions::new();
         options.read(true);
@@ -58,20 +117,21 @@ impl Store {
         let file = match options.open(&self.0) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Document {
-                    version: 2,
-                    sessions: vec![],
-                    selected_backends: vec![],
-                });
+                return Ok(Self::empty());
             }
             Err(error) => return Err(error.into()),
         };
         let mut data = Vec::new();
-        file.take(16 * 1024 * 1024 + 1).read_to_end(&mut data)?;
-        if data.len() > 16 * 1024 * 1024 {
+        file.take(MAX_STORE_BYTES as u64 + 1)
+            .read_to_end(&mut data)?;
+        if data.len() > MAX_STORE_BYTES {
             bail!("session store exceeds size limit");
         }
-        let parsed: serde_json::Value = serde_json::from_slice(&data)?;
+        Self::decode(&data)
+    }
+
+    fn decode(data: &[u8]) -> Result<Document> {
+        let parsed: serde_json::Value = serde_json::from_slice(data)?;
         if parsed["version"] == 2 && !parsed["selectedBackends"].is_array() {
             bail!("invalid backend selections");
         }
@@ -150,6 +210,15 @@ impl Store {
         })
     }
     fn update(&self, action: impl FnOnce(&mut Document)) -> Result<()> {
+        #[cfg(unix)]
+        if let Some(disk) = &self.1 {
+            let disk = disk
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Workspace session store lock failed"))?;
+            let (mut document, missing) = Self::read_private(&disk)?;
+            action(&mut document);
+            return disk.write(&serde_json::to_vec_pretty(&document)?, missing);
+        }
         let parent = self
             .0
             .parent()

@@ -797,6 +797,59 @@ async fn native_resume_refuses_foreign_running_execution_without_binding() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
+async fn workspace_native_collection_stays_owned_by_the_prompt() {
+    let root = tempfile::tempdir().unwrap();
+    let client = Client::connect(Transport::OpenCodeNative, options(root.path()), vec![])
+        .await
+        .unwrap();
+    client.new_session().await.unwrap();
+    let reply = Arc::new(std::sync::Mutex::new(None));
+    let capture = Arc::clone(&reply);
+    let record = Arc::new(move |text: &str, stop: Option<&str>| {
+        *capture.lock().unwrap() = Some((text.to_owned(), stop.map(str::to_owned)));
+    });
+    let (_cancel, receiver) = tokio::sync::watch::channel(false);
+    let (control, _) = crate::backend::PromptControl::new(receiver, record);
+    {
+        let prompt = client.prompt_controlled("first", vec![], Some(&control));
+        tokio::pin!(prompt);
+        tokio::select! {
+            output = &mut prompt => panic!("prompt completed before fixture release: {output:?}"),
+            ready = tokio::time::timeout(Duration::from_secs(3), async {
+                while !root.path().join("started").exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }) => ready.unwrap(),
+        }
+        std::fs::write(root.path().join("release"), "").unwrap();
+        // The fixture can finish independently, but the workspace collector
+        // must not finish independently of its owning prompt future.
+        let finished_while_unpolled = tokio::time::timeout(Duration::from_secs(2), async {
+            while !client.prompt_observation().await.0.collector_closed {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            finished_while_unpolled.is_err(),
+            "workspace collector outlived its poll owner"
+        );
+        let result = tokio::time::timeout(Duration::from_secs(3), &mut prompt)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.text, "reply:first");
+    }
+    let captured = reply.lock().unwrap().take();
+    client.shutdown().await.unwrap();
+    assert_eq!(
+        captured,
+        Some(("reply:first".into(), Some("end_turn".into())))
+    );
+}
+
+#[tokio::test]
 async fn native_queue_keeps_one_collector_through_both_replies_and_reloads_history() {
     let root = tempfile::tempdir().unwrap();
     let client = Client::connect(Transport::OpenCodeNative, options(root.path()), vec![])
