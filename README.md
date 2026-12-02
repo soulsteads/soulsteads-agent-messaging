@@ -3,18 +3,23 @@
 </p>
 
 <p align="center">
-  <strong>Talk to your coding agent from your chat app.</strong><br/>
-  Talk to Claude Code, Codex, OpenCode, Pi, or GitHub Copilot from the messaging app you already use.
+  <strong>Reach your coding agent from the chat apps you already use.</strong><br/>
+  Run the bridge yourself and keep control of the harness, workspace, and chat access.
 </p>
 
 <p align="center">
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License: Apache 2.0" /></a>
-  <img src="https://img.shields.io/badge/version-0.4.0-orange" alt="Version 0.4.0" />
   <img src="https://img.shields.io/badge/rust-2024-informational?logo=rust" alt="Rust 2024" />
   <img src="https://img.shields.io/badge/status-early%20release-yellow" alt="Status: early release" />
 </p>
 
 ---
+
+[![CI](https://github.com/soulsteads/soulsteads-agent-messaging/actions/workflows/rust.yml/badge.svg)](https://github.com/soulsteads/soulsteads-agent-messaging/actions/workflows/rust.yml) · [Release v0.4.0](https://github.com/soulsteads/soulsteads-agent-messaging/releases/tag/v0.4.0)
+
+[Quickstart](#get-started) · [Documentation](docs/SETUP.md) · [Architecture](docs/ARCHITECTURE.md) · [Ecosystem](https://soulsteads.github.io/soulsteads/#agent-messaging)
+
+**[Try the tagged Telegram setup](https://github.com/soulsteads/soulsteads-agent-messaging/blob/v0.4.0/docs/SETUP.md#telegram)**. Start with a dedicated bot and one allowlisted sender. The bridge does not replace the harness or its permission checks.
 
 ## Why this bridge?
 
@@ -213,6 +218,13 @@ from the checkout. Installation does not create or start a service. A build
 reflects the build host’s library ABI; use one of the stated distributions for
 portable artifacts. The release workflow also builds a downloadable test `.deb`
 on pull requests or manual runs, without attaching it to a GitHub Release.
+
+## Ecosystem and contributions
+
+Use Messaging on its own, or add [Agent Home](https://github.com/soulsteads/soulsteads-agent-home) to keep agent definitions portable across compatible harnesses.
+See the [Soulsteads lineup](https://soulsteads.github.io/soulsteads/) for other components.
+
+For planned or in-review changes, see the [issue tracker](https://github.com/soulsteads/soulsteads-agent-messaging/issues) and [open pull requests](https://github.com/soulsteads/soulsteads-agent-messaging/pulls). Test changes with disposable state and include the version, platform, and a minimal reproduction. Do not include private logs, credentials, or agent files.
 
 ## License
 
