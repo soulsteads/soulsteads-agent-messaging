@@ -24,6 +24,10 @@
           <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="M9 5v14m-3-10h.1M6 12h.1m-.1 3h.1"/></svg>
           <span>Conversations</span>
         </button>
+        <button id="new-chat" class="primary" type="button" aria-label="New chat" title="New chat">
+            <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+            <span>New chat</span>
+        </button>
         <aside id="conversation-sidebar" class="sidebar" aria-labelledby="conversations-heading">
           <h2 id="conversations-heading" class="sr-only">Conversations</h2>
           <div class="conversation-search">
@@ -34,14 +38,6 @@
           <div class="list-tools"><label><input id="archived" type="checkbox"> Show archived</label><button id="refresh" type="button">Refresh</button></div>
           <p id="conversation-results" role="status"></p>
           <ul id="conversations" aria-label="Saved conversations"></ul>
-          <form id="create">
-            <h3>New conversation</h3>
-            <label for="agent">Agent</label>
-            <select id="agent" required></select>
-            <label for="new-title">New conversation title</label>
-            <input id="new-title" name="title" maxlength="240" required autocomplete="off" placeholder="Give it a title">
-            <button type="submit" class="secondary">Create conversation</button>
-          </form>
           <details>
             <summary>Settings</summary>
             <form id="settings">
@@ -60,8 +56,8 @@
       <section class="panel thread" aria-labelledby="detail-heading">
         <header class="thread-header">
           <div>
-            <h2 id="detail-heading" tabindex="-1">No conversation selected</h2>
-            <p id="detail-hint">Create a conversation or select one from the list.</p>
+            <h2 id="detail-heading" tabindex="-1">New chat</h2>
+            <p id="detail-hint">Start with a message. No title needed.</p>
           </div>
           <details id="conversation-options" hidden>
             <summary>Conversation options</summary>
@@ -78,24 +74,52 @@
         </header>
         <div id="conversation" hidden>
           <div class="transcript-scroll" role="region" aria-label="Conversation history" tabindex="0">
+            <div id="welcome" class="welcome" hidden>
+              <span class="welcome-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l2.4 6.6L21 12l-6.6 2.4L12 21l-2.4-6.6L3 12l6.6-2.4L12 3Z"/></svg></span>
+              <h3>What would you like to work on?</h3>
+              <p>Ask a question, share an idea, or hand off a task.</p>
+              <div class="starter-actions" aria-label="Message starters">
+                <button type="button" data-starter="Help me plan ">Plan a project <span aria-hidden="true">↗</span></button>
+                <button type="button" data-starter="Help me understand ">Explore a question <span aria-hidden="true">↗</span></button>
+                <button type="button" id="file-starter" data-starter="Create a Markdown file about [describe what you need]. Include the complete file in a fenced code block that opens with ```file notes.md and closes with ``` on its own line." data-select="[describe what you need]">Create a file <span aria-hidden="true">↗</span></button>
+              </div>
+            </div>
             <ol id="transcript" aria-label="Conversation transcript"></ol>
-            <pre id="progress" hidden></pre>
+            <section id="activity" aria-labelledby="activity-heading" hidden>
+              <h3 id="activity-heading">Tool activity</h3>
+              <ul id="activity-items"></ul>
+            </section>
+            <div id="streaming-reply" class="chat-line chat-agent" hidden>
+              <strong>Agent</strong>
+              <div id="progress" class="message"></div>
+            </div>
           </div>
+          <section id="approval-panel" aria-labelledby="approval-heading" hidden>
+            <h3 id="approval-heading">Approval required</h3>
+            <div id="approval-items"></div>
+          </section>
           <div class="turn-tools">
             <span id="turn-activity" aria-hidden="true" hidden><span>.</span><span>.</span><span>.</span></span>
             <p id="turn-state" role="status"></p>
-            <button id="cancel-turn" type="button" hidden>Cancel turn</button>
+            <button id="cancel-turn" type="button" aria-label="Stop generation" hidden><span aria-hidden="true">■</span> Stop</button>
           </div>
           <form id="prompt">
-            <p class="composer-recipient">Message to <strong id="recipient"></strong></p>
+            <div class="composer-recipient">
+              <div id="agent-choice"><label for="agent">Agent</label> <select id="agent"></select></div>
+              <p id="saved-recipient" hidden>Message to <strong id="recipient"></strong></p>
+            </div>
             <div class="compose-row">
+              <div id="workspace-commands" class="command-palette" role="group" aria-label="Workspace commands" hidden>
+                <div class="command-heading"><strong>Workspace commands</strong><span>↑ ↓ to browse · Esc to close</span></div>
+                <div id="command-options"></div>
+              </div>
               <label id="attachments" class="attachment-button" hidden>
                 <span class="sr-only">Attach images</span>
                 <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m20 11-7.7 7.7a4 4 0 0 1-5.7-5.7l8.4-8.4a2.8 2.8 0 0 1 4 4l-8.5 8.5a1.4 1.4 0 0 1-2-2l7.2-7.2"/></svg>
                 <input id="images" type="file" multiple aria-describedby="image-limits">
               </label>
               <label class="sr-only" for="message">Message</label>
-              <textarea id="message" rows="2" maxlength="24576" placeholder="Message your agent…" aria-describedby="composer-help"></textarea>
+              <textarea id="message" rows="2" maxlength="24576" placeholder="Message your agent…" aria-describedby="composer-help" aria-controls="workspace-commands"></textarea>
               <button id="send" type="submit" class="primary" aria-label="Send message">Send <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5m-6 6 6-6 6 6"/></svg></button>
             </div>
             <div id="image-selection" hidden>
@@ -103,7 +127,7 @@
               <button id="clear-images" type="button">Clear attachments</button>
             </div>
             <div class="composer-notes">
-              <p id="composer-help">Verify AI responses. Shift+Enter for a new line.</p>
+              <p id="composer-help">Type <kbd>/</kbd> for commands · Shift+Enter for a new line</p>
               <p id="image-limits" hidden></p>
             </div>
           </form>

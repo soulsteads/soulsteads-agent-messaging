@@ -350,10 +350,8 @@ async fn prompts_are_durable_and_routed_to_separate_agent_sessions() {
     let (service, client) = f.start().await;
     let mut paths = Vec::new();
     let mut sessions = Vec::new();
-    for (title, text) in [
-        ("One", "First fixture message"),
-        ("Two", "Second fixture message"),
-    ] {
+    let first_text = "First fixture message with /sample/reports/report.txt";
+    for (title, text) in [("One", first_text), ("Two", "Second fixture message")] {
         let session = call(
             &client,
             Method::POST,
@@ -412,7 +410,7 @@ async fn prompts_are_durable_and_routed_to_separate_agent_sessions() {
     assert_eq!(current["turns"].as_array().unwrap().len(), 1);
     assert_eq!(
         current["turns"][0]["reply"],
-        format!("First fixture message via {}", sessions[0])
+        format!("{first_text} via {}", sessions[0])
     );
     let response = call(
         &client,
@@ -437,6 +435,7 @@ async fn prompts_are_durable_and_routed_to_separate_agent_sessions() {
 }
 
 async fn wait_for_detail(client: &Client, path: &str, check: impl Fn(&Value) -> bool) -> Value {
+    let mut last = Value::Null;
     for _ in 0..200 {
         let detail = call(client, Method::GET, path, Some(OWNER), None, None)
             .await
@@ -446,9 +445,10 @@ async fn wait_for_detail(client: &Client, path: &str, check: impl Fn(&Value) -> 
         if check(&detail) {
             return detail;
         }
+        last = detail;
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    panic!("workspace condition did not settle");
+    panic!("workspace condition did not settle: {last}");
 }
 
 #[tokio::test]
@@ -1177,5 +1177,234 @@ async fn legacy_web_listener_does_not_serve_private_workspace_routes() {
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
+    service.stop().await;
+}
+
+#[tokio::test]
+async fn workspace_live_activity_and_opt_in_approval_are_scoped_and_once_only() {
+    let mut f = Fixture::new();
+    let approval_receipt = f.root.path().join("approval-response.json");
+    f.manifest["agents"][0]["config"]["acp"] = json!({
+        "command":env!("CARGO_BIN_EXE_acp-fixture"),
+        "args":[],
+        "env":{"ACP_FIXTURE_PERMISSION_RESPONSE":approval_receipt},
+    });
+    f.manifest["privateWorkspace"]["toolApprovals"] = json!(true);
+    fs::write(&f.config, f.manifest.to_string()).unwrap();
+
+    let (service, client) = f.start().await;
+    let created: Value = call(
+        &client,
+        Method::POST,
+        "/api/conversations",
+        Some(OWNER),
+        Some(ORIGIN),
+        Some(json!({"agent":"research","title":"Approval fixture"})),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let path = format!("/api/conversations/{}", created["id"].as_str().unwrap());
+    let turn: Value = call(
+        &client,
+        Method::POST,
+        &format!("{path}/turns"),
+        Some(OWNER),
+        Some(ORIGIN),
+        Some(json!({"revision":created["revision"], "text":"workspace-approval"})),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let turn_id = turn["id"].as_str().unwrap();
+    let pending = wait_for_detail(&client, &path, |doc| {
+        doc["progress"]["activity"].as_array().is_some_and(|rows| {
+            rows.iter().any(|row| {
+                row["id"] == "workspace-tool"
+                    && row["title"] == "Run fixture command"
+                    && row["status"] == "running"
+                    && row["kind"] == "execute"
+            })
+        }) && doc["progress"]["approvals"]
+            .as_array()
+            .is_some_and(|rows| rows.len() == 1)
+    })
+    .await;
+    assert_eq!(pending["progress"]["status"], "working");
+    let approval = pending["progress"]["approvals"][0].clone();
+    assert_eq!(approval["title"], "Run fixture command");
+    assert_eq!(approval["canApprove"], true);
+    assert!(
+        approval["preview"]
+            .as_str()
+            .is_some_and(|preview| preview.contains("printf workspace-approval")),
+        "command preview was not derived from the native operation"
+    );
+    let approval_id = approval["id"].as_str().unwrap();
+    let approval_path = format!("{path}/turns/{turn_id}/approvals/{approval_id}");
+
+    let foreign = format!(
+        "/api/conversations/{}/turns/{turn_id}/approvals/{approval_id}",
+        uuid::Uuid::new_v4()
+    );
+    assert_eq!(
+        call(
+            &client,
+            Method::POST,
+            &foreign,
+            Some(OWNER),
+            Some(ORIGIN),
+            Some(json!({"decision":"approve"})),
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    for (owner, origin) in [("another-owner", Some(ORIGIN)), (OWNER, None)] {
+        assert_eq!(
+            call(
+                &client,
+                Method::POST,
+                &approval_path,
+                Some(owner),
+                origin,
+                Some(json!({"decision":"approve"})),
+            )
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(
+        call(
+            &client,
+            Method::POST,
+            &approval_path,
+            Some(OWNER),
+            Some(ORIGIN),
+            Some(json!({"decision":"approve"})),
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        call(
+            &client,
+            Method::POST,
+            &approval_path,
+            Some(OWNER),
+            Some(ORIGIN),
+            Some(json!({"decision":"approve"})),
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::CONFLICT,
+        "an exact native approval must be single-use"
+    );
+    let settled = wait_for_detail(&client, &path, |doc| {
+        doc["turns"][0]["state"] == "completed"
+    })
+    .await;
+    assert_eq!(settled["turns"][0]["reply"], "approved once");
+    assert!(settled["progress"].is_null());
+    let response: Value = serde_json::from_slice(&fs::read(&approval_receipt).unwrap()).unwrap();
+    assert_eq!(
+        response["result"]["outcome"],
+        json!({"outcome":"selected", "optionId":"allow-once"}),
+        "approval selected anything other than the offered one-time native option"
+    );
+    let denial_turn: Value = call(
+        &client,
+        Method::POST,
+        &format!("{path}/turns"),
+        Some(OWNER),
+        Some(ORIGIN),
+        Some(json!({"revision":settled["revision"], "text":"workspace-denial"})),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let denial_turn_id = denial_turn["id"].as_str().unwrap();
+    let pending_denial = wait_for_detail(&client, &path, |doc| {
+        doc["progress"]["approvals"]
+            .as_array()
+            .is_some_and(|rows| rows.len() == 1)
+    })
+    .await;
+    let denial_id = pending_denial["progress"]["approvals"][0]["id"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        call(
+            &client,
+            Method::POST,
+            &format!("{path}/turns/{denial_turn_id}/approvals/{denial_id}"),
+            Some(OWNER),
+            Some(ORIGIN),
+            Some(json!({"decision":"deny"})),
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::ACCEPTED
+    );
+    let denied = wait_for_detail(&client, &path, |doc| {
+        doc["turns"][1]["state"] == "completed"
+    })
+    .await;
+    assert_eq!(denied["turns"][1]["reply"], "denied safely");
+    let response: Value = serde_json::from_slice(&fs::read(&approval_receipt).unwrap()).unwrap();
+    assert_eq!(
+        response["result"]["outcome"],
+        json!({"outcome":"selected", "optionId":"deny-once"}),
+        "denial selected anything other than the offered one-time native option"
+    );
+    service.stop().await;
+}
+
+#[tokio::test]
+async fn workspace_script_loads_the_shared_message_renderer_first() {
+    let f = Fixture::new();
+    let (service, client) = f.start().await;
+    let script = call(
+        &client,
+        Method::GET,
+        "/workspace.js",
+        Some(OWNER),
+        None,
+        None,
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .text()
+    .await
+    .unwrap();
+    assert_eq!(
+        script,
+        format!(
+            "{}\n{}",
+            include_str!("../assets/web-message-renderer.js"),
+            include_str!("../assets/workspace.js"),
+        )
+    );
     service.stop().await;
 }

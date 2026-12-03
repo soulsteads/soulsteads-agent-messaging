@@ -1,7 +1,7 @@
 use super::Config;
 use crate::{
     private_journal::Disk,
-    runtime::{Bridge, Sink},
+    runtime::{Bridge, Sink, WorkspaceToolApprovals},
 };
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -22,7 +22,7 @@ use std::{
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
     sync::{Arc, Mutex as RegistryLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     net::UnixListener,
@@ -36,6 +36,10 @@ const MAX_TURNS: usize = 128;
 const MAX_PROMPT: usize = 24 * 1024;
 const MAX_REPLY: usize = 64 * 1024;
 const MAX_ACTIVE: usize = 4;
+const MAX_ACTIVITY: usize = 64;
+const MAX_APPROVALS: usize = 32;
+const APPROVAL_LIFETIME: Duration = Duration::from_secs(45 * 60);
+const TYPING_WINDOW: Duration = Duration::from_secs(2);
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 type Error = (StatusCode, &'static str);
@@ -462,6 +466,10 @@ impl Workspace {
                 post(send).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
             )
             .route("/api/conversations/{id}/turns/{turn}/cancel", post(cancel))
+            .route(
+                "/api/conversations/{id}/turns/{turn}/approvals/{approval}",
+                post(decide_approval),
+            )
             .fallback(|| async { StatusCode::NOT_FOUND })
             .layer(DefaultBodyLimit::max(16 * 1024))
             .layer(middleware::from_fn_with_state(app.clone(), admit))
@@ -567,7 +575,11 @@ async fn page() -> impl IntoResponse {
 async fn script() -> impl IntoResponse {
     (
         [("content-type", "text/javascript; charset=utf-8")],
-        include_str!("../../assets/workspace.js"),
+        format!(
+            "{}\n{}",
+            include_str!("../../assets/web-message-renderer.js"),
+            include_str!("../../assets/workspace.js"),
+        ),
     )
 }
 async fn styles() -> impl IntoResponse {
@@ -749,7 +761,7 @@ async fn open(State(app): State<App>, Path(id): Path<Uuid>) -> Api<Json<Value>> 
         .await?;
     let sink = running.and_then(|turn| app.progress(turn));
     value["progress"] = if let Some(sink) = sink {
-        json!(*sink.progress.lock().await)
+        sink.snapshot().await
     } else {
         Value::Null
     };
@@ -814,15 +826,63 @@ fn title(text: String) -> Api<String> {
     }
 }
 
-#[derive(Default, Serialize)]
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Activity {
+    id: String,
+    title: String,
+    status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Approval {
+    id: Uuid,
+    title: String,
+    preview: String,
+    can_approve: bool,
+}
+
+struct PendingApproval {
+    view: Approval,
+    allow_once: String,
+    reject_once: Option<String>,
+    expires: Instant,
+    current: Arc<std::sync::atomic::AtomicBool>,
+    reply: tokio::sync::oneshot::Sender<Value>,
+}
+
+#[derive(Default)]
+struct Approvals {
+    closed: bool,
+    pending: BTreeMap<Uuid, PendingApproval>,
+}
+
+#[derive(Clone)]
 struct Progress {
     text: String,
     cancellation: Option<&'static str>,
+    activity: Vec<Activity>,
+    typing_until: Option<Instant>,
+}
+
+impl Default for Progress {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            cancellation: None,
+            activity: Vec::new(),
+            typing_until: None,
+        }
+    }
 }
 
 struct TurnSink {
     progress: Mutex<Progress>,
     cancel: watch::Sender<bool>,
+    approvals: Mutex<Approvals>,
 }
 
 #[derive(Clone)]
@@ -861,13 +921,185 @@ fn append_bounded(output: &mut String, text: &str) -> bool {
     false
 }
 
+fn bounded_label(value: &str, maximum: usize) -> Option<String> {
+    if value.is_empty() || value.chars().any(char::is_control) {
+        return None;
+    }
+    let mut output = String::new();
+    for character in value.chars() {
+        if output.len().saturating_add(character.len_utf8()) > maximum {
+            break;
+        }
+        output.push(character);
+    }
+    (!output.is_empty()).then_some(output)
+}
+
+struct ActivityUpdate {
+    id: String,
+    title: Option<String>,
+    status: Option<String>,
+    kind: Option<String>,
+}
+
+fn activity(update: &Value) -> Option<ActivityUpdate> {
+    let id = update["toolCallId"]
+        .as_str()
+        .and_then(|value| bounded_label(value, 1024))?;
+    let title = update["title"]
+        .as_str()
+        .or_else(|| update["name"].as_str())
+        .and_then(|value| bounded_label(value, 240));
+    let status = match update["status"].as_str() {
+        Some("in_progress" | "running") => Some("running".into()),
+        Some("completed") => Some("completed".into()),
+        Some("failed") => Some("failed".into()),
+        _ => None,
+    };
+    Some(ActivityUpdate {
+        id,
+        title,
+        status,
+        kind: update["kind"]
+            .as_str()
+            .and_then(|value| bounded_label(value, 64)),
+    })
+}
+
+impl TurnSink {
+    async fn snapshot(&self) -> Value {
+        let progress = self.progress.lock().await.clone();
+        let typing = progress
+            .typing_until
+            .is_some_and(|until| Instant::now() < until);
+        let mut approvals = self.approvals.lock().await;
+        let expired = approvals
+            .pending
+            .iter()
+            .filter_map(|(id, pending)| (Instant::now() >= pending.expires).then_some(*id))
+            .collect::<Vec<_>>();
+        for id in expired {
+            if let Some(pending) = approvals.pending.remove(&id) {
+                pending
+                    .current
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                let _ = pending
+                    .reply
+                    .send(crate::connectors::matrix_permissions::cancelled());
+            }
+        }
+        let rows = approvals
+            .pending
+            .values()
+            .map(|pending| pending.view.clone())
+            .collect::<Vec<_>>();
+        json!({
+            "text":progress.text,
+            "cancellation":progress.cancellation,
+            "status":if typing { "typing" } else { "working" },
+            "typing":typing,
+            "activity":progress.activity,
+            "approvals":rows,
+        })
+    }
+
+    async fn request_approval(&self, request: crate::acp::PermissionRequest, cwd: PathBuf) {
+        let cancelled = crate::connectors::matrix_permissions::cancelled;
+        let Some((preview, allow_once, reject_once)) =
+            crate::connectors::matrix_permissions::native_preview(&request.params, &cwd)
+        else {
+            let _ = request.reply.send(cancelled());
+            return;
+        };
+        if !request.current.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = request.reply.send(cancelled());
+            return;
+        }
+        let title = request.params["toolCall"]["title"]
+            .as_str()
+            .or_else(|| request.params["toolCall"]["name"].as_str())
+            .and_then(|value| bounded_label(value, 240))
+            .unwrap_or_else(|| "Tool operation".into());
+        let mut approvals = self.approvals.lock().await;
+        if approvals.closed || approvals.pending.len() >= MAX_APPROVALS {
+            drop(approvals);
+            let _ = request.reply.send(cancelled());
+            return;
+        }
+        let id = Uuid::new_v4();
+        approvals.pending.insert(
+            id,
+            PendingApproval {
+                view: Approval {
+                    id,
+                    title,
+                    preview,
+                    can_approve: true,
+                },
+                allow_once,
+                reject_once,
+                expires: Instant::now() + APPROVAL_LIFETIME,
+                current: request.current,
+                reply: request.reply,
+            },
+        );
+    }
+
+    async fn decide_approval(&self, id: Uuid, approve: bool) -> bool {
+        let pending = {
+            let mut approvals = self.approvals.lock().await;
+            if approvals.closed {
+                return false;
+            }
+            approvals.pending.remove(&id)
+        };
+        let Some(pending) = pending else {
+            return false;
+        };
+        if Instant::now() >= pending.expires
+            || !pending.current.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            pending
+                .current
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            let _ = pending
+                .reply
+                .send(crate::connectors::matrix_permissions::cancelled());
+            return false;
+        }
+        let outcome = if approve {
+            json!({"outcome":"selected", "optionId":pending.allow_once})
+        } else if let Some(reject_once) = pending.reject_once {
+            json!({"outcome":"selected", "optionId":reject_once})
+        } else {
+            crate::connectors::matrix_permissions::cancelled()
+        };
+        pending.reply.send(outcome).is_ok()
+    }
+
+    async fn cancel_approvals(&self) {
+        let mut approvals = self.approvals.lock().await;
+        approvals.closed = true;
+        for (_, pending) in std::mem::take(&mut approvals.pending) {
+            pending
+                .current
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            let _ = pending
+                .reply
+                .send(crate::connectors::matrix_permissions::cancelled());
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl Sink for TurnSink {
     async fn emit(&self, event: Value) -> Result<()> {
         if event["type"] == "chunk"
             && let Some(text) = event["text"].as_str()
         {
-            append_bounded(&mut self.progress.lock().await.text, text);
+            let mut progress = self.progress.lock().await;
+            append_bounded(&mut progress.text, text);
+            progress.typing_until = Some(Instant::now() + TYPING_WINDOW);
         }
         if event["type"] == "workspace_cancel_status" {
             self.progress.lock().await.cancellation = Some(if event["sent"] == true {
@@ -877,6 +1109,44 @@ impl Sink for TurnSink {
             });
         }
         Ok(())
+    }
+
+    async fn record_tool_activity(&self, update: &Value) -> Result<()> {
+        let Some(activity) = activity(update) else {
+            return Ok(());
+        };
+        let mut progress = self.progress.lock().await;
+        progress.typing_until = None;
+        if let Some(existing) = progress
+            .activity
+            .iter_mut()
+            .find(|existing| existing.id == activity.id)
+        {
+            if let Some(title) = activity.title {
+                existing.title = title;
+            }
+            if let Some(status) = activity.status {
+                existing.status = status;
+            }
+            if let Some(kind) = activity.kind {
+                existing.kind = Some(kind);
+            }
+        } else if progress.activity.len() < MAX_ACTIVITY {
+            progress.activity.push(Activity {
+                id: activity.id,
+                title: activity.title.unwrap_or_else(|| "Tool operation".into()),
+                status: activity.status.unwrap_or_else(|| "pending".into()),
+                kind: activity.kind,
+            });
+        }
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl WorkspaceToolApprovals for TurnSink {
+    async fn request(&self, request: crate::acp::PermissionRequest, cwd: PathBuf) {
+        self.request_approval(request, cwd).await;
     }
 }
 
@@ -915,6 +1185,7 @@ async fn send(
         let sink = Arc::new(TurnSink {
             progress: Mutex::default(),
             cancel,
+            approvals: Mutex::default(),
         });
         let worker = core.register(turn_id, sink.clone());
         match reserve(&core, id, turn_id, input).await {
@@ -1017,8 +1288,7 @@ async fn run_turn(
             Some("cancelled") => TurnState::Cancelled,
             _ => TurnState::Stopped,
         };
-        let text =
-            crate::core::sanitize(&crate::core::media(&crate::core::media(text, false).1, true).1);
+        let text = text.to_owned();
         let mut reply = String::new();
         let reply_truncated = append_bounded(&mut reply, &text);
         let mut turns = turns.lock().unwrap();
@@ -1031,6 +1301,11 @@ async fn run_turn(
             });
         }
     });
+    let approval_sink = worker
+        .core
+        .config
+        .tool_approvals
+        .then_some(sink as &dyn WorkspaceToolApprovals);
     let result = bridge
         .workspace_prompt(
             &worker.core.config.owner,
@@ -1038,9 +1313,10 @@ async fn run_turn(
             turn.id,
             &turn.text,
             images,
-            (sink, cancel, collected),
+            (sink, cancel, collected, approval_sink),
         )
         .await;
+    sink.cancel_approvals().await;
     if let Err(error) = result {
         worker.record(TerminalResult {
             state: if error.is::<crate::backend::PromptNotDispatched>() {
@@ -1073,6 +1349,58 @@ impl Worker<'_> {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovalInput {
+    decision: ApprovalDecision,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ApprovalDecision {
+    Approve,
+    Deny,
+}
+
+async fn decide_approval(
+    State(app): State<App>,
+    Path((id, turn, approval)): Path<(Uuid, Uuid, Uuid)>,
+    Json(input): Json<ApprovalInput>,
+) -> Api<(StatusCode, Json<Value>)> {
+    if !app.config.tool_approvals {
+        return Err(CONFLICT);
+    }
+    let agents = app.agents.clone();
+    app.journal(move |doc| {
+        if !doc
+            .conversations
+            .iter()
+            .any(|row| row.id == id && agents.contains_key(&row.agent))
+        {
+            return Err(NOT_FOUND);
+        }
+        let row = doc
+            .turns
+            .iter()
+            .find(|row| row.id == turn && row.conversation == id)
+            .ok_or(NOT_FOUND)?;
+        (row.state == TurnState::Running)
+            .then_some(())
+            .ok_or(CONFLICT)?;
+        Ok(((), false))
+    })
+    .await?;
+    let sink = app.progress(turn).ok_or(CONFLICT)?;
+    let approve = matches!(input.decision, ApprovalDecision::Approve);
+    if !sink.decide_approval(approval, approve).await {
+        return Err(CONFLICT);
+    }
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({"approval":approval, "decision":if approve {"approve"} else {"deny"}})),
+    ))
+}
+
 async fn cancel(
     State(app): State<App>,
     Path((id, turn)): Path<(Uuid, Uuid)>,
@@ -1098,14 +1426,18 @@ async fn cancel(
     })
     .await?;
     let sink = app.progress(turn).ok_or(CONFLICT)?;
+    // Closing this lock first makes Stop and a decision a single ordered race:
+    // a decision already accepted may finish; later decisions are rejected.
+    sink.cancel_approvals().await;
     let mut progress = sink.progress.lock().await;
     if progress.cancellation.is_none() {
         sink.cancel.send(true).map_err(|_| CONFLICT)?;
         progress.cancellation = Some("requested");
     }
+    let cancellation = progress.cancellation;
     Ok((
         StatusCode::ACCEPTED,
-        Json(json!({"cancellation":progress.cancellation})),
+        Json(json!({"cancellation":cancellation})),
     ))
 }
 
@@ -1124,6 +1456,7 @@ mod durability_tests {
             owner: "fixture-owner".into(),
             origin: "https://workspace.example.org".into(),
             agents: vec![],
+            tool_approvals: false,
         };
         let workspace = Workspace::bind(config, BTreeMap::new()).unwrap();
         (dir, workspace)
@@ -1224,6 +1557,7 @@ mod durability_tests {
         let sink = Arc::new(TurnSink {
             progress: Mutex::default(),
             cancel: watch::channel(false).0,
+            approvals: Mutex::default(),
         });
         let worker = core.register(turn, sink);
         core.journal(move |doc| {
@@ -1278,6 +1612,7 @@ mod durability_tests {
             owner: "fixture-owner".into(),
             origin: "https://workspace.example.org".into(),
             agents: vec![],
+            tool_approvals: false,
         };
         let workspace = Workspace::bind(config, BTreeMap::new()).unwrap();
         let core = workspace.core;
@@ -1323,6 +1658,7 @@ mod durability_tests {
                 owner: "fixture-owner".into(),
                 origin: "https://workspace.example.org".into(),
                 agents: vec![],
+                tool_approvals: false,
             };
             let workspace = Workspace::bind(config, BTreeMap::new()).unwrap();
             let core = workspace.core;
@@ -1332,6 +1668,7 @@ mod durability_tests {
             let sink = Arc::new(TurnSink {
                 progress: Mutex::default(),
                 cancel,
+                approvals: Mutex::default(),
             });
             let worker = core.register(turn, sink);
             if fault == 2 {

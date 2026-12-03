@@ -283,6 +283,11 @@ impl<'a> ResolvedPrompt<'a> {
 #[async_trait]
 pub trait Sink: Send + Sync {
     async fn emit(&self, event: Value) -> Result<()>;
+    /// Receives an ACP-originated tool update before connector presentation.
+    /// Implementations may project a bounded live view but must not fabricate it.
+    async fn record_tool_activity(&self, _update: &Value) -> Result<()> {
+        Ok(())
+    }
     /// Trusted in-process identity of the Mattermost server and authenticated bot.
     fn mattermost_receipt_identity(&self, _event: &Event) -> Option<String> {
         None
@@ -318,6 +323,13 @@ pub trait Sink: Send + Sync {
     async fn upload(&self, _name: &str, _mime: &str, _bytes: Vec<u8>) -> Result<()> {
         bail!("This connector does not support media uploads")
     }
+}
+
+/// The private workspace owns its short-lived approval handles. Runtime only
+/// routes genuine native requests and retains no approval authority itself.
+#[async_trait]
+pub(crate) trait WorkspaceToolApprovals: Send + Sync {
+    async fn request(&self, request: crate::acp::PermissionRequest, cwd: PathBuf);
 }
 
 #[cfg(feature = "agent-network")]
@@ -435,6 +447,7 @@ async fn present_update(
             let _ = sink.emit(json!({"type":"notice","text":format!("> {}", update["message"].as_str().unwrap_or("Permission denied")),"permission":update["permission"],"path":update["path"],"sessionId":update["sessionId"],"toolCallId":update["toolCallId"]})).await;
         }
         "tool_call" | "tool_call_update" => {
+            let _ = sink.record_tool_activity(update).await;
             for activity in presenter.update(update) {
                 let _ = sink.emit(activity).await;
             }
@@ -1461,7 +1474,7 @@ impl Bridge {
             },
         );
         let (response, _, _, _, _) = self
-            .prompt_attempt(&client, &submission, &InertSink, None)
+            .prompt_attempt(&client, &submission, &InertSink, None, None)
             .await
             .map_err(|_| DirectRefusal::Uncertain)?;
         // This recheck is the terminal ownership decision: a revocation observed
@@ -1533,11 +1546,12 @@ impl Bridge {
             &dyn Sink,
             tokio::sync::watch::Receiver<bool>,
             crate::backend::CollectedReply,
+            Option<&dyn WorkspaceToolApprovals>,
         ),
     ) -> Result<()> {
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        let (sink, mut cancel, collected) = control;
+        let (sink, mut cancel, collected, approval_sink) = control;
         self.check_workspace_state()?;
         let context = conversation_id.to_string();
         let mut event = Event::web(owner, text);
@@ -1563,10 +1577,11 @@ impl Bridge {
         if *cancel.borrow() {
             return Err(crate::backend::PromptNotDispatched.into());
         }
+        let tool_approvals = approval_sink.is_some();
         let submission = tokio::select! {
             biased;
             Ok(_) = cancel.wait_for(|requested| *requested) => return Err(crate::backend::PromptNotDispatched.into()),
-            result = self.resolve_human_prompt(&client, &event, sink) => result?,
+            result = self.resolve_workspace_prompt(&client, &event, tool_approvals) => result?,
         };
         let (control, mut dispatched) = PromptControl::new(cancel.clone(), collected);
         // Arm before polling the adapter, including its admission setup. If
@@ -1574,7 +1589,8 @@ impl Bridge {
         conversation
             .workspace_needs_retirement
             .store(true, Ordering::Release);
-        let attempt = self.prompt_attempt(&client, &submission, sink, Some(&control));
+        let attempt =
+            self.prompt_attempt(&client, &submission, sink, Some(&control), approval_sink);
         tokio::pin!(attempt);
         let cancellation_started = AtomicBool::new(false);
         let mut cancellation = std::pin::pin!(async {
@@ -3250,7 +3266,7 @@ impl Bridge {
             }
             let submission = self.resolve_human_prompt(&client, event, sink).await?;
             let (result, tool_results, had_activity, observation, delivery) = self
-                .prompt_attempt(&client, &submission, sink, None)
+                .prompt_attempt(&client, &submission, sink, None, None)
                 .await?;
             if event.platform == "web" {
                 let empty = crate::core::sanitize(&crate::core::media(&result.text, false).1)
@@ -3557,14 +3573,39 @@ impl Bridge {
             presentation,
         ))
     }
+    async fn resolve_workspace_prompt<'a>(
+        &'a self,
+        _client: &'a Client,
+        event: &'a Event,
+        tool_approvals: bool,
+    ) -> Result<ResolvedPrompt<'a>> {
+        let permissions = tool_approvals;
+        Ok(ResolvedPrompt::human(
+            &event.text,
+            &event.images,
+            PromptInteraction {
+                permissions,
+                forms: false,
+                scope: None,
+            },
+            PromptPresentation {
+                live_updates: true,
+                tool_messages: json!({"showCalls":false}),
+                platform: "workspace".into(),
+                terminal_thread: Value::Null,
+                matrix_full_paths: false,
+            },
+        ))
+    }
     async fn prompt_attempt(
         &self,
         client: &Client,
         submission: &ResolvedPrompt<'_>,
         sink: &dyn Sink,
         control: Option<&PromptControl>,
+        workspace_approvals: Option<&dyn WorkspaceToolApprovals>,
     ) -> Result<(crate::acp::Response, String, bool, Value, InlineDelivery)> {
-        use futures_util::{StreamExt, stream::FuturesUnordered};
+        use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
         if !submission.source.admits_human_brokers()
             && (submission.interaction.permissions
                 || submission.interaction.forms
@@ -3591,7 +3632,7 @@ impl Bridge {
             (None, None)
         };
         let mut questions = FuturesUnordered::new();
-        let mut approvals = FuturesUnordered::new();
+        let mut approvals = FuturesUnordered::<BoxFuture<'_, ()>>::new();
         let scope = submission.interaction.scope.clone();
         let mut receiver = client.subscribe();
         let prompt = client.prompt_controlled(submission.text, submission.images.to_vec(), control);
@@ -3653,8 +3694,14 @@ impl Bridge {
                     }
                     Some(()) = questions.next(), if !questions.is_empty() => {}
                     request = async { match permission_requests.as_mut() { Some(requests) => requests.recv().await, None => std::future::pending().await } } => {
-                        if let (Some(request), Some(scope)) = (request, scope.as_ref()) {
-                            approvals.push(self.permissions.request(scope.clone(), request, sink));
+                        if let Some(request) = request {
+                            if let Some(workspace) = workspace_approvals {
+                                approvals.push(workspace.request(request, client.working_directory().to_owned()));
+                            } else if let Some(scope) = scope.as_ref() {
+                                approvals.push(Box::pin(self.permissions.request(scope.clone(), request, sink)));
+                            } else {
+                                permission_requests = None;
+                            }
                         } else { permission_requests = None; }
                     }
                     _ = approvals.next(), if !approvals.is_empty() => {},

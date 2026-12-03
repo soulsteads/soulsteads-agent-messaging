@@ -1,8 +1,22 @@
 # Private Messaging workspace
 
-The private workspace is an opt-in browser app for one owner. Use it to choose an agent, create and reopen conversations from your other devices, rename or archive them, send messages with permitted images, follow progress, and request cancellation. Your default agent and live-progress preference are saved on the server. Archived conversations stay readable and can be restored.
+The private workspace is an opt-in browser app for one owner. Open it, choose an agent if needed, and start typing. The first send saves the conversation with a short title from the message; you can rename it in **Conversation options**. Reopen saved conversations from the sidebar on any authorized device. Reloading the same tab reopens its selected conversation if it is still accessible. Your default agent and live-progress preference are saved on the server. Archived conversations stay readable and can be restored.
 
-This app is separate from `/chat` and the embedded widget. It does not import their sessions, accept widget client IDs, or expose a WebSocket. The browser uses same-origin HTTP requests to send messages and read progress. Agent Home profiles, connector credentials and permissions, backend configuration, and tool-approval policy remain host-managed. The workspace does not handle interactive tool approvals or questions; an agent must run within its host-configured capabilities.
+This app is separate from `/chat` and the embedded widget. It does not import their sessions, accept widget client IDs, or expose a WebSocket. The browser uses same-origin HTTP requests to send messages and read progress. It shows live replies and the tool statuses reported by the agent, including when a command is running. Short tool updates may be missed between polls. **Stop** asks the agent to cancel the current turn; it is not a kill switch.
+
+Agent Home profiles, connector credentials, backend configuration, and tool-approval policy remain host-managed. With `privateWorkspace.toolApprovals` set to `true`, supported ACP agents can ask the signed-in workspace owner to **Approve once** or **Deny** a tool request in chat. The setting defaults to `false`. Review the request before approving it: the workspace is not a sandbox, and tools that the harness already permits can run without asking. Decisions are specific to the pending request; there is no “always allow” control. Interactive agent questions are not supported.
+
+## Slash commands
+
+Type `/` in the message box to browse workspace commands. Use the arrow keys and Enter or select a command with the pointer. Esc closes the menu without discarding the draft.
+
+- `/new` opens a blank chat without creating a saved session until you send a message.
+- `/search` focuses the saved conversation filter.
+- `/file` drafts a request for a downloadable text file without sending it.
+- `/status` shows the current turn status. `/stop` (also `/cancel`) requests cancellation in the current chat, just like the **Stop** button.
+- `/help` (also `/commands`) shows the menu.
+
+The workspace handles these exact command names locally. Other slash-prefixed messages are sent to your selected agent like ordinary messages; agent-native command support depends on the backend. Matrix and Mattermost connector commands are not available in this workspace unless documented above.
 
 ## Configure a private HTTPS ingress
 
@@ -26,9 +40,10 @@ This app is separate from `/chat` and the embedded widget. It does not import th
 ## Data and recovery
 
 - The workspace stores titles, conversation-to-agent bindings, preferences, and bounded text transcripts in `workspace.json` with mode `0600`. The selected agent's `sessions.json` keeps workspace and widget bindings in separate namespaces. If that file exists, it must be a regular, single-linked file owned by the service user with mode `0600`. Keep both files in private backups. Back up or restore while Messaging is stopped. An agent removed from the allowlist becomes inaccessible; adding it back does not transfer its history to a different owner. Do not reuse an agent ID for a different trust boundary.
-- Attachments follow the selected agent's Web image limits, additionally capped at four images, 5 MiB per image, and 8 MiB for the whole encoded request. The transcript stores an attachment count, not the uploaded bytes; the chosen agent runtime may retain the original input under its own policy. Agent replies are shown as plain text.
-- The workspace retains up to 128 conversations and 128 turns total, with at most four active turns. If creation could not be confirmed, **Retry create** checks the same request without creating a duplicate. If you already reloaded the page, check the conversation list before creating it again.
-- The workspace does not automatically delete transcripts or retry a prompt after an interruption. If you lose the connection after sending, reopen the conversation and check the recorded turn before sending again. Cancellation before dispatch prevents submission. After dispatch, requesting cancellation does not prove that the backend stopped the turn.
+- Image uploads follow the selected agent's Web image limits, additionally capped at four images, 5 MiB per image, and 8 MiB for the whole encoded request. The transcript stores an attachment count, not the uploaded bytes; the chosen agent runtime may retain the original input under its own policy.
+- Agent replies support headings, emphasis, lists, code blocks, tables, and HTTP(S) links. Raw HTML is not executed. Completed replies can include up to four downloadable text files within the saved reply size limit. Use **Create a file** on the new-chat screen to draft a request, or ask your agent to return a fenced block opening with <code>```file notes.md</code>, followed by the file text and a closing <code>```</code> on its own line. Downloads come from the saved reply, not from paths on the gateway. Binary files and arbitrary host-file downloads are not supported.
+- The workspace retains up to 128 conversations and 128 turns total, with at most four active turns. If the chat could not be created or confirmed, using **Send** again in the same draft checks the original creation request. If you already reloaded, check the conversation list before starting over.
+- The workspace does not automatically delete transcripts or retry a prompt after an interruption. If you lose the connection after sending, reopen the conversation and check the recorded turn before sending again. Live typing, activity, and approval prompts are not part of the saved transcript and are not replayed after a restart.
 - A clean stop removes the socket. After a crash, confirm the prior service has stopped and the entry is a stale socket before a trusted host operator removes it. Messaging does not remove a pre-existing socket on startup. If storage cannot confirm a write, the workspace returns an unavailable response instead of reporting the change as saved. A completed reply awaiting a write is retained in memory until a later request or orderly shutdown confirms the write. A process crash before that confirmation can still lose the reply. Saved running turns with neither a worker nor a retained outcome become interrupted; they are not replayed. A malformed journal or a different configured owner blocks startup. Preserve the affected data and restore a verified backup rather than discarding history.
 
 ## Test with disposable state

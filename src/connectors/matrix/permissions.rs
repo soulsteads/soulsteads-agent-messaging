@@ -40,7 +40,12 @@ pub(crate) fn cancelled() -> Value {
     json!({"outcome":"cancelled"})
 }
 
-fn preview(scope: &Scope, params: &Value) -> Option<(String, String, Option<String>)> {
+/// Returns a bounded command preview and only the exact native once-options.
+/// Callers must still retain and use the returned option IDs verbatim.
+pub(crate) fn native_preview(
+    params: &Value,
+    working_directory: &Path,
+) -> Option<(String, String, Option<String>)> {
     let tool = &params["toolCall"];
     if tool["kind"] != "execute" || tool["toolCallId"].as_str()?.trim().is_empty() {
         return None;
@@ -70,10 +75,10 @@ fn preview(scope: &Scope, params: &Value) -> Option<(String, String, Option<Stri
     let directory = input.get("workdir").or_else(|| input.get("cwd"));
     let directory = match directory {
         Some(value) => Path::new(value.as_str()?),
-        None => &scope.cwd,
+        None => working_directory,
     };
     let mut cwd = PathBuf::new();
-    for component in scope.cwd.join(directory).components() {
+    for component in working_directory.join(directory).components() {
         match component {
             Component::ParentDir => {
                 cwd.pop();
@@ -96,6 +101,12 @@ fn preview(scope: &Scope, params: &Value) -> Option<(String, String, Option<Stri
         || display.chars().any(|character| (character.is_control() && !matches!(character, '\n' | '\t')) || matches!(character, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')) { return None; }
     Some((display, once, deny))
 }
+
+#[cfg(test)]
+fn preview(scope: &Scope, params: &Value) -> Option<(String, String, Option<String>)> {
+    native_preview(params, &scope.cwd)
+}
+
 pub(crate) fn native_options(params: &Value) -> Option<(String, Option<String>)> {
     let options = params["options"].as_array()?;
     if options.len() > 128 {
@@ -174,7 +185,7 @@ impl Broker {
         sink: &dyn Sink,
         expires: tokio::time::Instant,
     ) {
-        let Some((display, once, deny)) = preview(&scope, &request.params) else {
+        let Some((display, once, deny)) = native_preview(&request.params, &scope.cwd) else {
             let _ = request.reply.send(cancelled());
             return;
         };
