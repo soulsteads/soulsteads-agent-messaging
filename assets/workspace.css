@@ -23,7 +23,10 @@ button:disabled { opacity: .6; cursor: default; }
 button[aria-current=true] { border-color: #34309a; background: #ebeaff; font-weight: 700; }
 :focus-visible { outline: 3px solid #594ce0; outline-offset: 3px; }
 .list-tools, .actions { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; }
-.list-tools { margin-block: 1rem .5rem; }
+.conversation-search { display: grid; gap: .35rem; margin-top: 1rem; }
+.list-tools { margin-block: .5rem; }
+#conversation-results { margin: 0 0 .5rem; }
+#conversation-results:empty { margin: 0; }
 ul { list-style: none; padding: 0; margin: 0; }
 #conversations li + li { margin-top: .35rem; }
 #conversations button { width: 100%; text-align: start; overflow-wrap: anywhere; }

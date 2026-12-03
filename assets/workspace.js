@@ -46,13 +46,17 @@ function clearWorkspace() {
   state.pendingCreate = null;
   $('workspace').hidden = true;
   for (const id of ['create', 'settings', 'edit', 'prompt']) $(id).reset();
+  $('conversation-search').value = '';
   $('agent').replaceChildren();
   $('default-agent').replaceChildren();
   show(null);
 }
 
 function drawList() {
-  const rows = state.rows.filter(row => $('archived').checked || !row.archived);
+  const available = state.rows.filter(row => $('archived').checked || !row.archived);
+  const query = $('conversation-search').value.trim().toLowerCase();
+  const rows = query ? available.filter(({title, agent}) =>
+    title.toLowerCase().includes(query) || agent.toLowerCase().includes(query)) : available;
   const items = rows.map(row => {
     const item = document.createElement('li');
     const button = document.createElement('button');
@@ -67,7 +71,10 @@ function drawList() {
     item.append(button);
     return item;
   });
-  if (!items.length) {
+  const result = query ? (rows.length ? `${rows.length} of ${available.length} conversations` :
+    'No conversations match your search.') : '';
+  if ($('conversation-results').textContent !== result) $('conversation-results').textContent = result;
+  if (!items.length && !query) {
     const empty = document.createElement('li');
     empty.textContent = 'No conversations to show.';
     items.push(empty);
@@ -227,6 +234,7 @@ async function encodeFiles() {
   })));
 }
 
+$('conversation-search').addEventListener('input', drawList);
 $('archived').addEventListener('change', drawList);
 $('refresh').addEventListener('click', () => void perform(async () => {
   await refresh();
