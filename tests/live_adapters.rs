@@ -324,15 +324,9 @@ async fn pi_matrix() -> Result<()> {
         json!({"type":"http","name":"live_http","url":format!("{}/mcp",http.url),"headers":[{"name":"X-Adapter-Probe","value":"owned"},{"name":"X-Adapter-Literal","value":"!literal-${HOME}"}]}),
         json!({"type":"sse","name":"live_sse","url":format!("{}/sse",http.url),"headers":[{"name":"X-Adapter-Probe","value":"owned"}]}),
     ];
-    let native = std::fs::canonicalize(&command)?;
-    let ai = native
-        .ancestors()
-        .map(|parent| parent.join("pi-ai/dist/index.js"))
-        .find(|path| path.exists())
-        .context("Cannot locate the installed Pi TypeBox export")?;
     std::fs::create_dir_all(agent.join("extensions"))?;
     let extension = r#"
-import { Type } from __PI_AI__;
+import { Type } from "typebox";
 import fs from "node:fs";
 import path from "node:path";
 export default function(pi) {
@@ -351,7 +345,7 @@ export default function(pi) {
     }
   });
 }
-"#.replace("__PI_AI__", &serde_json::to_string(&ai)?);
+"#;
     std::fs::write(agent.join("extensions/owned-gate.ts"), extension)?;
     let mut models: Value =
         serde_json::from_str(&std::fs::read_to_string(agent.join("models.json"))?)?;
