@@ -146,6 +146,7 @@ pub async fn build(config: &Value, bridge: Arc<Bridge>) -> Result<Bot> {
         config,
         bridge,
         whatsapp_rust::transport::TokioWebSocketTransportFactory::new(),
+        None,
     )
     .await
 }
@@ -154,12 +155,27 @@ pub async fn build_with_transport<Factory: whatsapp_rust::transport::TransportFa
     bridge: Arc<Bridge>,
     transport: Factory,
 ) -> Result<Bot> {
-    build_inner(config, bridge, transport).await
+    build_inner(config, bridge, transport, None).await
 }
+
+/// Build with a fixed WhatsApp Web version for deterministic SDK tests.
+#[doc(hidden)]
+pub async fn build_with_transport_and_version<
+    Factory: whatsapp_rust::transport::TransportFactory + 'static,
+>(
+    config: &Value,
+    bridge: Arc<Bridge>,
+    transport: Factory,
+    version: (u32, u32, u32),
+) -> Result<Bot> {
+    build_inner(config, bridge, transport, Some(version)).await
+}
+
 async fn build_inner<Factory: whatsapp_rust::transport::TransportFactory + 'static>(
     config: &Value,
     bridge: Arc<Bridge>,
     transport: Factory,
+    version_override: Option<(u32, u32, u32)>,
 ) -> Result<Bot> {
     let directory = std::path::Path::new(string(config, "authFolder"));
     std::fs::create_dir_all(directory)?;
@@ -168,9 +184,12 @@ async fn build_inner<Factory: whatsapp_rust::transport::TransportFactory + 'stat
     let store = SqliteStore::new(&database.to_string_lossy()).await?;
     let permits = Arc::new(tokio::sync::Semaphore::new(32));
     let respond_to_others = boolean(config, "respondToOthers");
-    let builder = Bot::builder()
+    let mut builder = Bot::builder()
         .with_backend(store)
         .with_transport_factory(transport);
+    if let Some(version) = version_override {
+        builder = builder.with_version(version);
+    }
     let bot = builder
         .on_qr_code(move |code, _timeout| {
             let directory = pairing_directory.clone();
