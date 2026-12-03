@@ -10,6 +10,9 @@ const sessions = '/api/conversations';
 const settingsPath = '/api/settings';
 const endpoint = id => `${sessions}/${encodeURIComponent(id)}`;
 const status = text => { $('status').textContent = text; };
+const narrowScreen = matchMedia('(max-width: 45rem)');
+const sidebarOpen = {desktop: true, mobile: true};
+const sidebarMode = () => narrowScreen.matches ? 'mobile' : 'desktop';
 const turnLabels = {
   running: 'Agent is working…', completed: 'Turn completed.', cancelled: 'Turn cancelled.',
   stopped: 'Agent stopped before completing the turn.',
@@ -62,7 +65,14 @@ function drawList() {
     const button = document.createElement('button');
     button.dataset.conversation = row.id;
     button.type = 'button';
-    button.textContent = `${row.title} · ${row.agent}${row.archived ? ' (archived)' : ''}`;
+    const title = document.createElement('span');
+    title.className = 'row-title';
+    title.textContent = row.title;
+    const agent = document.createElement('span');
+    agent.className = 'row-agent';
+    agent.textContent = `${row.agent}${row.archived ? ' (archived)' : ''}`;
+    button.setAttribute('aria-label', `${title.textContent} · ${agent.textContent}`);
+    button.append(title, agent);
     button.setAttribute('aria-current', String(row.id === state.selected?.id));
     button.addEventListener('click', () => {
       if (row.id === state.selected?.id || !mayLeave()) return;
@@ -87,30 +97,38 @@ function activeTurn() {
   return state.selected?.turns?.find(turn => turn.state === 'running');
 }
 
-function drawTranscript() {
+function drawTranscript(toLatest = false) {
+  const history = $('transcript').parentElement;
+  const atBottom = history.scrollHeight - history.scrollTop - history.clientHeight < 24;
+  const previousTop = history.scrollTop;
   const turns = state.selected?.turns ?? [];
   const items = turns.map(turn => {
     const item = document.createElement('li');
-    const line = (label, text) => {
+    const line = (speaker, label, text) => {
+      const block = document.createElement('div');
+      block.className = `chat-line chat-${speaker}`;
       const heading = document.createElement('strong');
       heading.textContent = label;
       const p = document.createElement('p');
       p.className = 'message';
       p.textContent = text;
-      item.append(heading, p);
+      block.append(heading, p);
+      item.append(block);
     };
     const media = turn.attachments ? `\n${turn.attachments} image attachment(s)` : '';
-    line('You', turn.text + media);
-    if (turn.reply) line('Agent', turn.reply + (turn.reply_truncated ? '\n[Saved reply truncated]' : ''));
-    if (turn.state !== 'running' && turn.state !== 'completed') line('Status', turnLabels[turn.state]);
+    line('you', 'You', turn.text + media);
+    if (turn.reply) line('agent', 'Agent', turn.reply + (turn.reply_truncated ? '\n[Saved reply truncated]' : ''));
+    if (turn.state !== 'running' && turn.state !== 'completed') line('status', 'Status', turnLabels[turn.state]);
     return item;
   });
   if (!items.length) {
     const item = document.createElement('li');
+    item.className = 'empty-thread';
     item.textContent = 'No messages yet.';
     items.push(item);
   }
   $('transcript').replaceChildren(...items);
+  history.scrollTop = toLatest || atBottom ? history.scrollHeight : previousTop;
 }
 
 function drawProgress() {
@@ -121,33 +139,58 @@ function drawProgress() {
   let label = last ? turnLabels[last.state] : '';
   if (live && cancellation === 'unconfirmed') label = 'Cancellation could not be confirmed. Waiting for the agent.';
   else if (live && cancellation) label = 'Cancellation requested. Waiting for the agent.';
-  if ($('turn-state').textContent !== label) $('turn-state').textContent = label;
+  const replying = Boolean(live && !cancellation);
+  const turnStatus = $('turn-state');
+  if (turnStatus.textContent !== label) turnStatus.textContent = label;
+  turnStatus.classList.toggle('sr-only', replying);
+  $('turn-activity').hidden = !replying;
   const text = live && state.settings?.showLiveProgress ? progress?.text ?? '' : '';
-  if ($('progress').textContent !== text) $('progress').textContent = text;
-  $('progress').hidden = !text;
+  const output = $('progress');
+  if (output.textContent !== text) {
+    const history = output.parentElement;
+    const atBottom = history.scrollHeight - history.scrollTop - history.clientHeight < 24;
+    output.textContent = text;
+    output.hidden = !text;
+    if (atBottom) history.scrollTop = history.scrollHeight;
+  }
   $('cancel-turn').hidden = !live || Boolean(cancellation);
   syncControls();
 }
 
 function show(row, focus = false, preservePrompt = false) {
+  const changedConversation = state.selected?.id !== row?.id;
   state.selection++;
   state.selected = row;
   state.follow = Boolean(activeTurn());
   state.writeUnconfirmed = false;
   $('detail-heading').textContent = row?.title ?? 'No conversation selected';
   $('detail-hint').textContent = row ? `${row.agent} · ${row.archived ? 'Archived' : 'Active'}` : 'Create a conversation or select one from the list.';
-  $('edit').hidden = !row;
+  if (!row || changedConversation) {
+    sidebarOpen.mobile = !row;
+    drawSidebar();
+  }
+  $('conversation-options').hidden = !row;
+  if (!row || changedConversation) $('conversation-options').open = false;
   $('title').value = row?.title ?? '';
   $('archive').textContent = row?.archived ? 'Restore conversation' : 'Archive conversation';
   $('conversation').hidden = !row;
   $('prompt').hidden = !row || row.archived;
   if (!preservePrompt) $('prompt').reset();
+  drawAttachments();
+  $('recipient').textContent = row?.agent ?? '';
   const images = state.agentOptions[row?.agent]?.images;
-  $('attachments').hidden = !(images?.maxFiles && images.mimeTypes.length);
+  const canAttach = Boolean(images?.maxFiles && images.mimeTypes.length);
+  $('attachments').hidden = $('image-limits').hidden = !canAttach;
   $('images').accept = images?.mimeTypes.join(',') ?? '';
-  $('image-limits').textContent = images ? `Up to ${images.maxFiles} image(s), ${images.maxBytes.toLocaleString()} bytes each.` : '';
+  if (canAttach) {
+    const mib = 1024 ** 2;
+    const size = images.maxBytes % mib === 0 ? `${(images.maxBytes / mib).toLocaleString()} MiB` : `${images.maxBytes.toLocaleString()} bytes`;
+    $('image-limits').textContent = `Up to ${images.maxFiles} ${images.maxFiles === 1 ? 'image' : 'images'} · ${size} each`;
+  } else {
+    $('image-limits').textContent = '';
+  }
   drawList();
-  drawTranscript();
+  drawTranscript(changedConversation);
   drawProgress();
   if (focus) $('detail-heading').focus();
 }
@@ -161,7 +204,7 @@ function mayLeave() {
 function syncControls() {
   $('workspace').querySelectorAll('button, input, select, textarea').forEach(el => { el.disabled = state.busy; });
   const active = Boolean(activeTurn());
-  $('prompt').querySelector('button').disabled = state.busy || active || state.writeUnconfirmed;
+  $('send').disabled = state.busy || active || state.writeUnconfirmed;
   $('archive').disabled = state.busy || active || state.writeUnconfirmed;
   $('edit').querySelector('button[type=submit]').disabled = state.busy || state.writeUnconfirmed;
   for (const id of ['new-title', 'agent']) $(id).disabled = state.busy || Boolean(state.pendingCreate);
@@ -234,7 +277,41 @@ async function encodeFiles() {
   })));
 }
 
+function drawAttachments() {
+  const names = Array.from($('images').files, file => file.name);
+  $('image-names').textContent = names.join(', ');
+  $('image-selection').hidden = !names.length;
+}
+
+$('images').addEventListener('change', drawAttachments);
+$('clear-images').addEventListener('click', () => {
+  $('images').value = '';
+  drawAttachments();
+  $('images').focus();
+});
+$('message').addEventListener('keydown', event => {
+  if (event.key !== 'Enter' || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey ||
+      event.isComposing || event.keyCode === 229) return;
+  event.preventDefault();
+  if (!event.repeat && !$('send').disabled) $('prompt').requestSubmit($('send'));
+});
+
 $('conversation-search').addEventListener('input', drawList);
+function drawSidebar() {
+  const open = sidebarOpen[sidebarMode()];
+  const button = $('toggle-conversations');
+  const sidebar = $('conversation-sidebar');
+  if (!open && sidebar.contains(document.activeElement)) button.focus();
+  button.setAttribute('aria-expanded', String(open));
+  button.title = open ? 'Hide conversations' : 'Show conversations';
+  sidebar.hidden = !open;
+}
+narrowScreen.addEventListener('change', drawSidebar);
+$('toggle-conversations').addEventListener('click', () => {
+  const mode = sidebarMode();
+  sidebarOpen[mode] = !sidebarOpen[mode];
+  drawSidebar();
+});
 $('archived').addEventListener('change', drawList);
 $('refresh').addEventListener('click', () => void perform(async () => {
   await refresh();
@@ -304,11 +381,12 @@ $('prompt').addEventListener('submit', event => {
       throw error;
     }
     $('prompt').reset();
+    drawAttachments();
     state.selected = {...row, revision: row.revision + 1, turns: [...(row.turns ?? []), turn], progress: null};
     state.follow = true;
-    drawTranscript();
+    drawTranscript(true);
     drawProgress();
-    status('Message accepted. Follow the turn below.');
+    status('Message sent.');
   });
 });
 $('cancel-turn').addEventListener('click', () => {

@@ -69,11 +69,13 @@ try {
   }
   await chmod(root, 0o700);
   const origin = `https://${host}:${await port()}`;
-  const agent = {rateLimitSeconds: 0, acp: {command: backend, args: ['--echo-prompt']},
-    web: {attachments: {enabled: true, allowedMimeTypes: ['image/png']}}};
+  const agent = {rateLimitSeconds: 0, acp: {command: backend, args: ['--echo-prompt']}};
   await writeFile(manifest, JSON.stringify({
     stateDir: join(root, 'agents'),
-    agents: ['research', 'build'].map(id => ({id, config: agent})),
+    agents: [
+      {id: 'research', config: {...agent, web: {attachments: {enabled: true, allowedMimeTypes: ['image/png']}}}},
+      {id: 'build', config: agent},
+    ],
     privateWorkspace: {directory: join(root, 'work'), owner, origin, agents: ['research', 'build']},
   }), {mode: 0o600});
   run(binary, ['--check-config', '--config', manifest], {env: {}});
@@ -134,8 +136,12 @@ http {
   assert.equal(response.status(), 200);
   assert.equal(response.headers()['cache-control'], 'no-store');
   await says(page, '#status', 'Connected');
+  const desktopToggle = page.getByRole('button', {name: 'Conversations', exact: true});
+  assert.equal(await desktopToggle.isVisible(), true, 'Desktop must have a sidebar toggle');
   await page.keyboard.press('Tab');
-  assert.equal(await page.locator('#agent').evaluate(el => el === document.activeElement && getComputedStyle(el).outlineStyle !== 'none'), true);
+  assert.equal(await desktopToggle.evaluate(el => el === document.activeElement && getComputedStyle(el).outlineStyle !== 'none'), true);
+  await page.keyboard.press('Tab');
+  assert.equal(await page.getByRole('searchbox', {name: 'Find conversations'}).evaluate(el => el === document.activeElement && getComputedStyle(el).outlineStyle !== 'none'), true);
 
   const title = '<fixture-title> durable chat';
   await page.getByLabel('Agent', {exact: true}).selectOption('research');
@@ -161,21 +167,69 @@ http {
   assert.equal(rows.length, 1);
   const path = `/api/conversations/${rows[0].id}`;
   assert.equal((await reader.request.get(path)).status(), 403);
-  await page.getByLabel('Message', {exact: true}).fill('First browser message');
+  const message = page.getByLabel('Message', {exact: true});
+  assert.equal(await message.getAttribute('placeholder'), 'Message your agent…');
+  assert.equal(await page.getByRole('button', {name: 'Save title'}).isVisible(), false);
+  await says(page, '#image-limits', '1 image');
+  await message.fill('Test newline');
+  await message.dispatchEvent('keydown', {key: 'Enter', isComposing: true});
+  assert.equal((await (await context.request.get(path)).json()).turns.length, 0);
+  await message.press('Shift+Enter');
+  assert.equal(await message.inputValue(), 'Test newline\n');
+  await message.fill('First browser message');
+  const desktopSearch = page.getByRole('searchbox', {name: 'Find conversations'});
+  await desktopSearch.fill('durable');
+  assert.equal(await desktopToggle.getAttribute('aria-expanded'), 'true', 'Desktop stays open after selecting a chat');
+  const expandedWidth = (await message.boundingBox()).width;
+  await desktopToggle.focus();
+  await page.keyboard.press('Enter');
+  assert.equal(await desktopToggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(await desktopSearch.isVisible(), false);
+  assert.equal(await desktopToggle.evaluate(el => el === document.activeElement), true);
+  assert.ok((await message.boundingBox()).width > expandedWidth, 'Collapsing the sidebar should widen the chat');
+  assert.equal(await message.inputValue(), 'First browser message');
+  await says(page, '#detail-heading', title);
+  await page.setViewportSize({width: 375, height: 812});
+  assert.equal(await desktopSearch.isVisible(), false);
+  await page.setViewportSize({width: 1280, height: 800});
+  assert.equal(await desktopSearch.isVisible(), false, 'Desktop collapse should survive a viewport change');
+  await page.keyboard.press('Space');
+  assert.equal(await desktopToggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(await desktopSearch.inputValue(), 'durable');
+  assert.equal(await page.getByRole('button', {name: `${title} · research`, exact: true}).getAttribute('aria-current'), 'true');
   // A one-pixel image created by Chromium, not an external fixture asset.
   const data = await page.evaluate(() => {
     const canvas = document.createElement('canvas');
     canvas.width = canvas.height = 1;
     return canvas.toDataURL('image/png').split(',')[1];
   });
-  await page.getByLabel('Images').setInputFiles({name: 'pixel.png', mimeType: 'image/png', buffer: Buffer.from(data, 'base64')});
-  await page.getByRole('button', {name: 'Send message'}).click();
+  const attachment = {name: 'pixel.png', mimeType: 'image/png', buffer: Buffer.from(data, 'base64')};
+  const chooser = page.waitForEvent('filechooser');
+  await page.getByLabel('Attach images').click();
+  await (await chooser).setFiles(attachment);
+  await says(page, '#image-selection', 'pixel.png');
+  await page.getByRole('button', {name: 'Clear attachments'}).click();
+  assert.equal(await page.locator('#image-selection').isVisible(), false);
+  assert.equal(await message.inputValue(), 'First browser message');
+  await page.getByLabel('Attach images').setInputFiles(attachment);
+  await message.press('Enter');
   await says(page, '#turn-state', 'Turn completed.');
+  assert.equal(await page.locator('#image-selection').isVisible(), false);
   const transcript = await (await context.request.get(path)).json();
   assert.equal(transcript.turns[0].text, 'First browser message');
   assert.equal(transcript.turns[0].attachments, 1);
   assert.match(transcript.turns[0].reply, /^First browser message via /);
   await says(page, '#transcript', transcript.turns[0].reply);
+  const promptBox = await page.locator('#prompt').boundingBox();
+  const sentBox = await page.locator('.chat-you').boundingBox();
+  assert.ok(Math.abs((sentBox.x + sentBox.width) - (promptBox.x + promptBox.width)) < 1,
+    'Outgoing bubble and composer should share a right edge when the history does not scroll');
+  const replyBox = await page.locator('.chat-agent').boundingBox();
+  assert.ok(Math.abs(replyBox.x - promptBox.x) < 1, 'Agent reply and composer should share a left edge');
+  const createHeight = (await create.boundingBox()).height;
+  for (const control of [desktopSearch, page.getByLabel('Agent', {exact: true}), page.getByLabel('New conversation title')]) {
+    assert.ok(Math.abs((await control.boundingBox()).height - createHeight) < 1, 'Sidebar inputs and primary action should have equal heights');
+  }
 
   // A second device edits the same document. The stale editor must not overwrite it.
   const narrow = await browser.newContext({baseURL: origin, ignoreHTTPSErrors: true,
@@ -187,7 +241,25 @@ http {
   await mobile.goto('/');
   await mobile.getByRole('button', {name: `${title} · research`, exact: true}).click();
   await says(mobile, '#transcript', transcript.turns[0].reply);
+  assert.equal(await mobile.getByRole('searchbox').isVisible(), false, 'Opening a thread should collapse the mobile sidebar');
+  assert.equal(await mobile.getByRole('button', {name: 'Conversations', exact: true}).getAttribute('aria-expanded'), 'false');
+  for (const viewport of [{width: 320, height: 660}, {width: 375, height: 812}]) {
+    await mobile.setViewportSize(viewport);
+    assert.equal(await mobile.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    for (const selector of ['#message', '#images', '#send']) {
+      const box = await mobile.locator(selector).boundingBox();
+      assert.ok(box && box.width > 0 && box.x >= 0 && box.x + box.width <= viewport.width,
+        `${selector} must fit at ${viewport.width}px`);
+    }
+    const [draft, attach, send] = await Promise.all(['#message', '#attachments', '#send'].map(sel => mobile.locator(sel).boundingBox()));
+    assert.ok(Math.abs(attach.y - send.y) < 1 && Math.abs(attach.height - send.height) < 1,
+      'Mobile attachment and send controls should share a row and height');
+    assert.ok(Math.abs(draft.x - attach.x) < 1 && Math.abs(draft.x + draft.width - send.x - send.width) < 1,
+      'Mobile composer actions should line up with the draft edges');
+  }
   assert.equal(await mobile.locator('#detail-heading fixture-title').count(), 0);
+  await page.getByText('Conversation options', {exact: true}).click();
+  await mobile.getByText('Conversation options', {exact: true}).click();
   await page.getByLabel('Conversation title', {exact: true}).fill('Unsaved desktop draft');
   await mobile.getByLabel('Conversation title', {exact: true}).fill('Updated on mobile');
   await mobile.getByRole('button', {name: 'Save title'}).click();
@@ -198,6 +270,9 @@ http {
   assert.equal(await page.getByRole('button', {name: 'Save title'}).isDisabled(), true);
   assert.equal((await (await context.request.get(path)).json()).title, 'Updated on mobile');
 
+  const conversationsButton = mobile.getByRole('button', {name: 'Conversations', exact: true});
+  await conversationsButton.click();
+  assert.equal(await conversationsButton.getAttribute('aria-expanded'), 'true');
   await mobile.getByText('Settings', {exact: true}).click();
   await mobile.getByLabel('Default agent for new conversations').selectOption('build');
   await mobile.getByLabel('Show live progress').uncheck();
@@ -207,9 +282,22 @@ http {
   await mobile.getByRole('button', {name: 'Send message'}).click();
   const running = await waitFor(async () => (await narrow.request.get(path)).json(), row => Boolean(row.progress?.text), gateway);
   assert.equal(await mobile.locator('#progress').isVisible(), false);
+  await says(mobile, '#turn-state', 'Agent is working');
+  const activity = mobile.locator('#turn-activity');
+  assert.equal(await activity.isVisible(), true);
+  assert.equal(await activity.textContent(), '...');
+  assert.equal(await activity.getAttribute('aria-hidden'), 'true');
+  assert.equal(await mobile.locator('#turn-state').evaluate(el => getComputedStyle(el).clipPath), 'inset(50%)',
+    'Only the ellipsis should be visible while the agent is working');
+  await mobile.emulateMedia({reducedMotion: 'no-preference'});
+  await mobile.waitForFunction(() => document.getElementById('turn-activity').getAnimations({subtree: true}).length === 3);
+  await mobile.emulateMedia({reducedMotion: 'reduce'});
+  assert.equal(await activity.evaluate(el => el.getAnimations({subtree: true}).length), 0);
   assert.equal((await reader.request.post(`${path}/turns/${running.turns.at(-1).id}/cancel`, {headers: {Origin: origin}})).status(), 403);
   await mobile.getByRole('button', {name: 'Cancel turn'}).click();
   await says(mobile, '#turn-state', 'Turn cancelled.');
+  assert.equal(await activity.isVisible(), false);
+  assert.equal(await mobile.locator('#turn-state').evaluate(el => getComputedStyle(el).clipPath), 'none');
   await mobile.getByRole('button', {name: 'Archive conversation'}).click();
   await says(mobile, '#status', 'Conversation archived.');
   assert.equal(await mobile.getByRole('button', {name: 'Send message'}).isVisible(), false);
@@ -220,18 +308,23 @@ http {
   await mobile.getByRole('button', {name: 'Create conversation'}).click();
   await says(mobile, '#detail-hint', 'build · Active');
   await says(mobile, '#transcript', 'No messages yet.');
+  assert.equal(await mobile.getByLabel('Attach images').isVisible(), false);
+  assert.equal(await mobile.locator('#image-limits').isVisible(), false);
   assert.equal(await mobile.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
 
+  await conversationsButton.click();
   const search = mobile.getByRole('searchbox', {name: 'Find conversations'});
   const saved = mobile.getByRole('list', {name: 'Saved conversations'});
   await mobile.getByLabel('Message', {exact: true}).fill('Keep this unsent draft');
   await search.fill('  MOBILE  ');
-  assert.deepEqual(await saved.getByRole('button').allTextContents(), ['Updated on mobile · research']);
+  assert.equal(await saved.getByRole('button').count(), 1);
+  assert.equal(await saved.getByRole('button', {name: 'Updated on mobile · research', exact: true}).count(), 1);
   await says(mobile, '#conversation-results', '1 of 2 conversations');
   assert.equal(await mobile.getByLabel('Message', {exact: true}).inputValue(), 'Keep this unsent draft');
   await says(mobile, '#detail-heading', 'Second agent chat');
   await search.fill('BUILD');
-  assert.deepEqual(await saved.getByRole('button').allTextContents(), ['Second agent chat · build']);
+  assert.equal(await saved.getByRole('button').count(), 1);
+  assert.equal(await saved.getByRole('button', {name: 'Second agent chat · build', exact: true}).count(), 1);
   await search.fill('missing');
   await says(mobile, '#conversation-results', 'No conversations match your search.');
   assert.equal(await saved.getByRole('button').count(), 0);
@@ -245,7 +338,9 @@ http {
   await mobile.reload();
   await mobile.getByRole('button', {name: 'Updated on mobile · research', exact: true}).click();
   await says(mobile, '#transcript', 'Turn cancelled.');
+  await conversationsButton.click();
   assert.equal(await mobile.getByLabel('Agent', {exact: true}).inputValue(), 'build');
+  await conversationsButton.click();
   await mobile.getByLabel('Message', {exact: true}).fill('Resumed browser message');
   await mobile.getByRole('button', {name: 'Send message'}).click();
   await says(mobile, '#turn-state', 'Turn completed.');
