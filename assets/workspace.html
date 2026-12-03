@@ -9,67 +9,103 @@
   <script type="module" src="/workspace.js"></script>
 </head>
 <body>
-  <header class="topbar"><div class="wrap"><span class="brand">Soulsteads</span><h1>Messaging</h1><span class="badge">Private workspace</span></div></header>
-  <main class="wrap">
+  <header class="topbar">
+    <div class="wrap">
+      <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H5l1.9-3.1A7.5 7.5 0 1 1 20 11.5Z"/><path d="M9 10h7m-7 4h4"/></svg></span>
+      <div class="brand"><span>Soulsteads</span><h1>Messaging</h1></div>
+      <span class="badge">Private workspace</span>
+    </div>
+  </header>
+  <main class="wrap dashboard">
     <p id="status" role="status">Loading your workspace…</p>
     <div class="layout" id="workspace" hidden>
-      <aside class="panel" aria-labelledby="conversations-heading">
-        <h2 id="conversations-heading">Conversations</h2>
-        <form id="create">
-          <label for="agent">Agent</label>
-          <select id="agent" required></select>
-          <label for="new-title">New conversation title</label>
-          <input id="new-title" name="title" maxlength="240" required autocomplete="off">
-          <button type="submit" class="primary">Create conversation</button>
-        </form>
-        <div class="conversation-search">
-          <label for="conversation-search">Find conversations</label>
-          <input id="conversation-search" type="search" placeholder="Filter by title or agent" autocomplete="off" spellcheck="false" aria-controls="conversations">
-        </div>
-        <div class="list-tools"><label><input id="archived" type="checkbox"> Show archived</label><button id="refresh" type="button">Refresh</button></div>
-        <p id="conversation-results" role="status"></p>
-        <ul id="conversations" aria-label="Saved conversations"></ul>
-        <details>
-          <summary>Settings</summary>
-          <form id="settings">
-            <label for="default-agent">Default agent for new conversations</label>
-            <select id="default-agent"></select>
-            <label><input id="live-progress" type="checkbox"> Show live progress</label>
-            <div class="actions">
-              <button type="submit">Save settings</button>
-              <button id="reload-settings" type="button">Reload settings</button>
-            </div>
-          </form>
-          <p>These preferences apply to this workspace. Connector permissions, credentials, and agent profiles are managed on the host.</p>
-        </details>
-      </aside>
-      <section class="panel" aria-labelledby="detail-heading">
-        <h2 id="detail-heading" tabindex="-1">No conversation selected</h2>
-        <p id="detail-hint">Create a conversation or select one from the list.</p>
-        <form id="edit" hidden>
-          <label for="title">Conversation title</label>
-          <input id="title" maxlength="240" required autocomplete="off">
-          <div class="actions">
-            <button type="submit" class="primary">Save title</button>
-            <button id="archive" type="button">Archive</button>
-            <button id="reload" type="button">Reload conversation</button>
+      <div class="panel sidebar-shell">
+        <button id="toggle-conversations" type="button" aria-label="Conversations" aria-controls="conversation-sidebar" aria-expanded="true" title="Hide conversations">
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="M9 5v14m-3-10h.1M6 12h.1m-.1 3h.1"/></svg>
+          <span>Conversations</span>
+        </button>
+        <aside id="conversation-sidebar" class="sidebar" aria-labelledby="conversations-heading">
+          <h2 id="conversations-heading" class="sr-only">Conversations</h2>
+          <div class="conversation-search">
+            <label class="sr-only" for="conversation-search">Find conversations</label>
+            <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 4 4"/></svg>
+            <input id="conversation-search" type="search" placeholder="Filter by title or agent" autocomplete="off" spellcheck="false" aria-controls="conversations">
           </div>
-        </form>
+          <div class="list-tools"><label><input id="archived" type="checkbox"> Show archived</label><button id="refresh" type="button">Refresh</button></div>
+          <p id="conversation-results" role="status"></p>
+          <ul id="conversations" aria-label="Saved conversations"></ul>
+          <form id="create">
+            <h3>New conversation</h3>
+            <label for="agent">Agent</label>
+            <select id="agent" required></select>
+            <label for="new-title">New conversation title</label>
+            <input id="new-title" name="title" maxlength="240" required autocomplete="off" placeholder="Give it a title">
+            <button type="submit" class="secondary">Create conversation</button>
+          </form>
+          <details>
+            <summary>Settings</summary>
+            <form id="settings">
+              <label for="default-agent">Default agent for new conversations</label>
+              <select id="default-agent"></select>
+              <label><input id="live-progress" type="checkbox"> Show live progress</label>
+              <div class="actions">
+                <button type="submit">Save settings</button>
+                <button id="reload-settings" type="button">Reload settings</button>
+              </div>
+            </form>
+            <p>These preferences apply to this workspace. Connector permissions, credentials, and agent profiles are managed on the host.</p>
+          </details>
+        </aside>
+      </div>
+      <section class="panel thread" aria-labelledby="detail-heading">
+        <header class="thread-header">
+          <div>
+            <h2 id="detail-heading" tabindex="-1">No conversation selected</h2>
+            <p id="detail-hint">Create a conversation or select one from the list.</p>
+          </div>
+          <details id="conversation-options" hidden>
+            <summary>Conversation options</summary>
+            <form id="edit">
+              <label for="title">Conversation title</label>
+              <input id="title" maxlength="240" required autocomplete="off">
+              <div class="actions">
+                <button type="submit" class="secondary">Save title</button>
+                <button id="archive" type="button">Archive</button>
+                <button id="reload" type="button">Reload conversation</button>
+              </div>
+            </form>
+          </details>
+        </header>
         <div id="conversation" hidden>
-          <h3>Transcript</h3>
-          <ol id="transcript" aria-label="Conversation transcript"></ol>
-          <p id="turn-state" role="status"></p>
-          <pre id="progress" hidden></pre>
-          <div class="actions"><button id="cancel-turn" type="button" hidden>Cancel turn</button></div>
+          <div class="transcript-scroll" role="region" aria-label="Conversation history" tabindex="0">
+            <ol id="transcript" aria-label="Conversation transcript"></ol>
+            <pre id="progress" hidden></pre>
+          </div>
+          <div class="turn-tools">
+            <span id="turn-activity" aria-hidden="true" hidden><span>.</span><span>.</span><span>.</span></span>
+            <p id="turn-state" role="status"></p>
+            <button id="cancel-turn" type="button" hidden>Cancel turn</button>
+          </div>
           <form id="prompt">
-            <label for="message">Message</label>
-            <textarea id="message" rows="4" maxlength="24576"></textarea>
-            <div id="attachments" hidden>
-              <label for="images">Images</label>
-              <input id="images" type="file" multiple>
-              <p id="image-limits"></p>
+            <p class="composer-recipient">Message to <strong id="recipient"></strong></p>
+            <div class="compose-row">
+              <label id="attachments" class="attachment-button" hidden>
+                <span class="sr-only">Attach images</span>
+                <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m20 11-7.7 7.7a4 4 0 0 1-5.7-5.7l8.4-8.4a2.8 2.8 0 0 1 4 4l-8.5 8.5a1.4 1.4 0 0 1-2-2l7.2-7.2"/></svg>
+                <input id="images" type="file" multiple aria-describedby="image-limits">
+              </label>
+              <label class="sr-only" for="message">Message</label>
+              <textarea id="message" rows="2" maxlength="24576" placeholder="Message your agent…" aria-describedby="composer-help"></textarea>
+              <button id="send" type="submit" class="primary" aria-label="Send message">Send <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5m-6 6 6-6 6 6"/></svg></button>
             </div>
-            <div class="actions"><button type="submit" class="primary">Send message</button></div>
+            <div id="image-selection" hidden>
+              <p id="image-names" role="status"></p>
+              <button id="clear-images" type="button">Clear attachments</button>
+            </div>
+            <div class="composer-notes">
+              <p id="composer-help">Verify AI responses. Shift+Enter for a new line.</p>
+              <p id="image-limits" hidden></p>
+            </div>
           </form>
         </div>
       </section>
