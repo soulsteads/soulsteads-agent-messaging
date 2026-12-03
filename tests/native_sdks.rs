@@ -155,9 +155,14 @@ async fn whatsapp_native_noise_handshake_uses_local_websocket_and_stops() {
     );
     let transport = whatsapp_rust::transport::TokioWebSocketTransportFactory::new()
         .with_url(format!("ws://{address}/ws"));
-    let bot = whatsapp::build_with_transport(&config["whatsapp"], bridge, transport)
-        .await
-        .unwrap();
+    let bot = whatsapp::build_with_transport_and_version(
+        &config["whatsapp"],
+        bridge,
+        transport,
+        (2, 3000, 0),
+    )
+    .await
+    .unwrap();
     let (sender, receiver) = tokio::sync::watch::channel(false);
     let task = tokio::spawn(whatsapp::run(bot, receiver));
     tokio::time::timeout(std::time::Duration::from_secs(5), saw)
