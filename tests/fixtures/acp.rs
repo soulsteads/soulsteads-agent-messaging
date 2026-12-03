@@ -401,6 +401,23 @@ fn main() {
                 }
                 let text = params["prompt"][0]["text"].as_str().unwrap_or("");
                 match text {
+                    "workspace-approval" | "workspace-denial" => {
+                        send(
+                            json!({"method":"session/update","params":{"sessionId":"fixture","update":{"sessionUpdate":"tool_call","toolCallId":"workspace-tool","title":"Run fixture command","kind":"execute"}}}),
+                        );
+                        send(
+                            json!({"method":"session/update","params":{"sessionId":"fixture","update":{"sessionUpdate":"tool_call_update","toolCallId":"workspace-tool","status":"in_progress"}}}),
+                        );
+                        permission = Some(id);
+                        expected_permission_outcome = Some(json!({
+                            "outcome":"selected",
+                            "optionId":if text == "workspace-approval" { "allow-once" } else { "deny-once" },
+                        }));
+                        send(
+                            json!({"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"fixture","toolCall":{"toolCallId":"workspace-tool","title":"Run fixture command","kind":"execute","rawInput":{"command":"printf workspace-approval"}},"options":[{"optionId":"allow-once","kind":"allow_once"},{"optionId":"deny-once","kind":"reject_once"},{"optionId":"allow-always","kind":"allow_always"}]}}),
+                        );
+                        continue;
+                    }
                     "tools" => {
                         for update in [
                             json!({"sessionUpdate":"tool_call","toolCallId":"read-1","title":"read","rawInput":{"filePath":"notes.txt"}}),
@@ -587,7 +604,7 @@ fn main() {
                 }
                 let rejected = matches!(
                     request["result"]["outcome"]["optionId"].as_str(),
-                    Some("deny-id" | "reject" | "foreign-deny")
+                    Some("deny-id" | "deny-once" | "reject" | "foreign-deny")
                 ) || request["result"]["outcome"]["outcome"] == "cancelled";
                 if std::env::var("ACP_FIXTURE_MATRIX_SCRIPT").is_ok() {
                     assert!(rejected, "permission must be auto-denied");
@@ -595,7 +612,7 @@ fn main() {
                     update(
                         "fixture",
                         "agent_message_chunk",
-                        json!({"type":"text","text":if rejected { "denied safely" } else { "UNSAFE" }}),
+                        json!({"type":"text","text":if rejected { "denied safely" } else if request["result"]["outcome"]["optionId"] == "allow-once" { "approved once" } else { "UNSAFE" }}),
                     );
                 }
                 if let Some(first) = permission.take() {

@@ -12,6 +12,8 @@ pub struct Config {
     owner: String,
     origin: String,
     agents: Vec<String>,
+    #[serde(default, rename = "toolApprovals")]
+    pub(crate) tool_approvals: bool,
 }
 
 impl Config {

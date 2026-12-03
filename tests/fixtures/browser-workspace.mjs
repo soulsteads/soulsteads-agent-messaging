@@ -76,7 +76,7 @@ async function assertTurnStatusExposed(page, stage) {
 function credential(username) { return {username, password}; }
 
 try {
-  for (const dir of ['work', 'agents', 'agents/research', 'agents/build']) {
+  for (const dir of ['work', 'agents', 'agents/research', 'agents/build', 'agents/operations']) {
     await mkdir(join(root, dir), {mode: 0o700});
   }
   await chmod(root, 0o700);
@@ -87,8 +87,9 @@ try {
     agents: [
       {id: 'research', config: {...agent, web: {attachments: {enabled: true, allowedMimeTypes: ['image/png']}}}},
       {id: 'build', config: agent},
+      {id: 'operations', config: {rateLimitSeconds: 0, acp: {command: backend, args: []}}},
     ],
-    privateWorkspace: {directory: join(root, 'work'), owner, origin, agents: ['research', 'build']},
+    privateWorkspace: {directory: join(root, 'work'), owner, origin, agents: ['research', 'build', 'operations'], toolApprovals: true},
   }), {mode: 0o600});
   run(binary, ['--check-config', '--config', manifest], {env: {}});
   let gateway = start(binary, ['--serve', '--config', manifest], {});
@@ -148,69 +149,63 @@ http {
   assert.equal(response.status(), 200);
   assert.equal(response.headers()['cache-control'], 'no-store');
   await says(page, '#status', 'Connected');
+  assert.equal(await page.getByRole('textbox', {name: 'Message', exact: true}).isVisible(), true,
+    'A fresh workspace must have a message composer before any conversation exists');
+  assert.equal((await (await context.request.get('/api/conversations')).json()).length, 0);
   const desktopToggle = page.getByRole('button', {name: 'Conversations', exact: true});
   assert.equal(await desktopToggle.isVisible(), true, 'Desktop must have a sidebar toggle');
   await page.keyboard.press('Tab');
   assert.equal(await desktopToggle.evaluate(el => el === document.activeElement && getComputedStyle(el).outlineStyle !== 'none'), true);
   await page.keyboard.press('Tab');
+  assert.equal(await page.getByRole('button', {name: 'New chat', exact: true}).evaluate(el => el === document.activeElement), true);
+  await page.keyboard.press('Tab');
   assert.equal(await page.getByRole('searchbox', {name: 'Find conversations'}).evaluate(el => el === document.activeElement && getComputedStyle(el).outlineStyle !== 'none'), true);
 
   const title = '<fixture-title> durable chat';
-  await page.getByLabel('Agent', {exact: true}).selectOption('research');
-  await page.getByLabel('New conversation title').fill(title);
-  // Lose the response after the real gateway acknowledges the durable create.
-  const create = page.getByRole('button', {name: 'Create conversation'});
-  await page.route('**/api/conversations', async route => {
-    assert.equal(route.request().method(), 'POST');
-    const committed = await route.fetch();
-    assert.equal(committed.status(), 201);
-    await route.abort('failed');
-  }, {times: 1});
-  await create.click();
-  await page.waitForFunction(() => /could not be confirmed|Connection interrupted/.test(document.getElementById('status').textContent));
-  const firstRows = await (await context.request.get('/api/conversations')).json();
-  assert.equal(firstRows.length, 1);
-  assert.equal(await page.getByLabel('New conversation title').inputValue(), title);
-  assert.equal(await page.getByLabel('New conversation title').isDisabled(), true);
-  await page.getByRole('button', {name: 'Retry create', exact: true}).click();
-  await says(page, '#detail-heading', title);
-  const rows = await (await context.request.get('/api/conversations')).json();
-  assert.equal(rows[0].id, firstRows[0].id);
-  assert.equal(rows.length, 1);
-  const path = `/api/conversations/${rows[0].id}`;
-  assert.equal((await reader.request.get(path)).status(), 403);
   const message = page.getByLabel('Message', {exact: true});
+  const send = page.getByRole('button', {name: 'Send message'});
+  await page.getByLabel('Agent', {exact: true}).selectOption('research');
   assert.equal(await message.getAttribute('placeholder'), 'Message your agent…');
   assert.equal(await page.getByRole('button', {name: 'Save title'}).isVisible(), false);
   await says(page, '#image-limits', '1 image');
   assert.equal(await page.locator('#turn-state').textContent(), '');
   await assertTurnStatusExposed(page, 'before the first send');
+  const commands = page.getByRole('group', {name: 'Workspace commands'});
+  await message.fill('/');
+  assert.equal(await commands.isVisible(), true, 'Typing / should reveal workspace commands');
+  await message.press('Escape');
+  assert.equal(await commands.isVisible(), false);
+  assert.equal(await message.inputValue(), '/');
+  await message.press('Enter');
+  assert.equal(await commands.isVisible(), true);
+  await message.fill('/fi');
+  assert.equal(await commands.getByRole('button').count(), 1);
+  await message.press('ArrowDown');
+  assert.equal(await commands.getByRole('button', {name: /\/file/}).evaluate(el => el === document.activeElement), true);
+  await page.keyboard.press('Enter');
+  assert.match(await message.inputValue(), /```file notes\.md/);
+  assert.equal(await commands.isVisible(), false);
+  assert.equal((await (await context.request.get('/api/conversations')).json()).length, 0);
+  await message.fill('/help');
+  await send.click();
+  assert.equal(await commands.isVisible(), true);
+  assert.equal(await message.inputValue(), '/');
+  await commands.getByRole('button', {name: /\/search/}).click();
+  assert.equal(await page.getByRole('searchbox', {name: 'Find conversations'}).evaluate(el => el === document.activeElement), true);
+  assert.equal(await message.inputValue(), '');
+  await page.getByRole('button', {name: 'Create a file'}).click();
+  assert.match(await message.inputValue(), /```file notes\.md/);
+  assert.equal(await message.evaluate(el => el.value.slice(el.selectionStart, el.selectionEnd)), '[describe what you need]');
+  await message.fill('');
+  await page.getByRole('button', {name: 'Plan a project'}).click();
+  assert.equal(await message.inputValue(), 'Help me plan ');
   await message.fill('Test newline');
   await message.dispatchEvent('keydown', {key: 'Enter', isComposing: true});
-  assert.equal((await (await context.request.get(path)).json()).turns.length, 0);
   await message.press('Shift+Enter');
   assert.equal(await message.inputValue(), 'Test newline\n');
-  await message.fill('First browser message');
-  const desktopSearch = page.getByRole('searchbox', {name: 'Find conversations'});
-  await desktopSearch.fill('durable');
-  assert.equal(await desktopToggle.getAttribute('aria-expanded'), 'true', 'Desktop stays open after selecting a chat');
-  const expandedWidth = (await message.boundingBox()).width;
-  await desktopToggle.focus();
-  await page.keyboard.press('Enter');
-  assert.equal(await desktopToggle.getAttribute('aria-expanded'), 'false');
-  assert.equal(await desktopSearch.isVisible(), false);
-  assert.equal(await desktopToggle.evaluate(el => el === document.activeElement), true);
-  assert.ok((await message.boundingBox()).width > expandedWidth, 'Collapsing the sidebar should widen the chat');
-  assert.equal(await message.inputValue(), 'First browser message');
-  await says(page, '#detail-heading', title);
-  await page.setViewportSize({width: 375, height: 812});
-  assert.equal(await desktopSearch.isVisible(), false);
-  await page.setViewportSize({width: 1280, height: 800});
-  assert.equal(await desktopSearch.isVisible(), false, 'Desktop collapse should survive a viewport change');
-  await page.keyboard.press('Space');
-  assert.equal(await desktopToggle.getAttribute('aria-expanded'), 'true');
-  assert.equal(await desktopSearch.inputValue(), 'durable');
-  assert.equal(await page.getByRole('button', {name: `${title} · research`, exact: true}).getAttribute('aria-current'), 'true');
+  assert.equal((await (await context.request.get('/api/conversations')).json()).length, 0);
+  const firstMessage = `${title}\nFirst browser message`;
+  await message.fill(firstMessage);
   // A one-pixel image created by Chromium, not an external fixture asset.
   const data = await page.evaluate(() => {
     const canvas = document.createElement('canvas');
@@ -224,28 +219,67 @@ http {
   await says(page, '#image-selection', 'pixel.png');
   await page.getByRole('button', {name: 'Clear attachments'}).click();
   assert.equal(await page.locator('#image-selection').isVisible(), false);
-  assert.equal(await message.inputValue(), 'First browser message');
+  assert.equal(await message.inputValue(), firstMessage);
   await page.getByLabel('Attach images').setInputFiles(attachment);
-  await message.press('Enter');
+  // Lose the response after the real gateway acknowledges the durable create.
+  await page.route('**/api/conversations', async route => {
+    assert.equal(route.request().method(), 'POST');
+    const committed = await route.fetch();
+    assert.equal(committed.status(), 201);
+    await route.abort('failed');
+  }, {times: 1});
+  await send.click();
+  await says(page, '#status', 'new chat could not be confirmed');
+  const firstRows = await (await context.request.get('/api/conversations')).json();
+  assert.equal(firstRows.length, 1);
+  assert.equal(firstRows[0].title, title);
+  assert.equal(await message.inputValue(), firstMessage);
+  assert.equal(await page.getByLabel('Agent', {exact: true}).isDisabled(), true);
+  const path = `/api/conversations/${firstRows[0].id}`;
+  assert.equal((await (await context.request.get(path)).json()).turns.length, 0);
+  await send.click();
+  await says(page, '#detail-heading', title);
   await says(page, '#turn-state', 'Turn completed.');
   await assertTurnStatusExposed(page, 'after the first turn');
+  const rows = await (await context.request.get('/api/conversations')).json();
+  assert.equal(rows[0].id, firstRows[0].id);
+  assert.equal(rows.length, 1);
+  assert.equal((await reader.request.get(path)).status(), 403);
+  await message.fill('Keep the draft when collapsing the sidebar');
+  const desktopSearch = page.getByRole('searchbox', {name: 'Find conversations'});
+  await desktopSearch.fill('durable');
+  assert.equal(await desktopToggle.getAttribute('aria-expanded'), 'true', 'Desktop stays open after selecting a chat');
+  const expandedWidth = (await message.boundingBox()).width;
+  await desktopToggle.focus();
+  await page.keyboard.press('Enter');
+  assert.equal(await desktopToggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(await desktopSearch.isVisible(), false);
+  assert.equal(await desktopToggle.evaluate(el => el === document.activeElement), true);
+  assert.ok((await message.boundingBox()).width > expandedWidth, 'Collapsing the sidebar should widen the chat');
+  assert.equal(await message.inputValue(), 'Keep the draft when collapsing the sidebar');
+  await says(page, '#detail-heading', title);
+  await page.setViewportSize({width: 375, height: 812});
+  assert.equal(await desktopSearch.isVisible(), false);
+  await page.setViewportSize({width: 1280, height: 800});
+  assert.equal(await desktopSearch.isVisible(), false, 'Desktop collapse should survive a viewport change');
+  await page.keyboard.press('Space');
+  assert.equal(await desktopToggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(await desktopSearch.inputValue(), 'durable');
+  assert.equal(await page.getByRole('button', {name: `${title} · research`, exact: true}).getAttribute('aria-current'), 'true');
+  await message.fill('');
   assert.equal(await page.locator('#image-selection').isVisible(), false);
   const transcript = await (await context.request.get(path)).json();
-  assert.equal(transcript.turns[0].text, 'First browser message');
+  assert.equal(transcript.turns.length, 1);
+  assert.equal(transcript.turns[0].text, firstMessage);
   assert.equal(transcript.turns[0].attachments, 1);
-  assert.match(transcript.turns[0].reply, /^First browser message via /);
+  assert.equal(transcript.turns[0].reply.startsWith(`${firstMessage} via `), true);
   await says(page, '#transcript', transcript.turns[0].reply);
   const promptBox = await page.locator('#prompt').boundingBox();
   const sentBox = await page.locator('.chat-you').boundingBox();
   assert.ok(Math.abs((sentBox.x + sentBox.width) - (promptBox.x + promptBox.width)) < 1,
     'Outgoing bubble and composer should share a right edge when the history does not scroll');
-  const replyBox = await page.locator('.chat-agent').boundingBox();
+  const replyBox = await page.locator('#transcript .chat-agent').boundingBox();
   assert.ok(Math.abs(replyBox.x - promptBox.x) < 1, 'Agent reply and composer should share a left edge');
-  const createHeight = (await create.boundingBox()).height;
-  for (const control of [desktopSearch, page.getByLabel('Agent', {exact: true}), page.getByLabel('New conversation title')]) {
-    assert.ok(Math.abs((await control.boundingBox()).height - createHeight) < 1, 'Sidebar inputs and primary action should have equal heights');
-  }
-
   // A second device edits the same document. The stale editor must not overwrite it.
   const narrow = await browser.newContext({baseURL: origin, ignoreHTTPSErrors: true,
     httpCredentials: {...credential(owner), origin, send: 'always'}, viewport: {width: 375, height: 812}});
@@ -254,12 +288,21 @@ http {
   mobile.on('pageerror', error => errors.push(error.message));
   mobile.on('dialog', dialog => dialog.accept());
   await mobile.goto('/');
+  const conversationsButton = mobile.getByRole('button', {name: 'Conversations', exact: true});
+  await conversationsButton.click();
   await mobile.getByRole('button', {name: `${title} · research`, exact: true}).click();
   await says(mobile, '#transcript', transcript.turns[0].reply);
   assert.equal(await mobile.getByRole('searchbox').isVisible(), false, 'Opening a thread should collapse the mobile sidebar');
   assert.equal(await mobile.getByRole('button', {name: 'Conversations', exact: true}).getAttribute('aria-expanded'), 'false');
   for (const viewport of [{width: 320, height: 660}, {width: 375, height: 812}]) {
     await mobile.setViewportSize(viewport);
+    const composer = mobile.getByLabel('Message', {exact: true});
+    await composer.fill('/');
+    const palette = await mobile.getByRole('group', {name: 'Workspace commands'}).boundingBox();
+    assert.ok(palette && palette.x >= 0 && palette.x + palette.width <= viewport.width,
+      `The command menu should fit the ${viewport.width}px viewport`);
+    await composer.press('Escape');
+    await composer.fill('');
     assert.equal(await mobile.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     for (const selector of ['#message', '#images', '#send']) {
       const box = await mobile.locator(selector).boundingBox();
@@ -285,7 +328,6 @@ http {
   assert.equal(await page.getByRole('button', {name: 'Save title'}).isDisabled(), true);
   assert.equal((await (await context.request.get(path)).json()).title, 'Updated on mobile');
 
-  const conversationsButton = mobile.getByRole('button', {name: 'Conversations', exact: true});
   await conversationsButton.click();
   assert.equal(await conversationsButton.getAttribute('aria-expanded'), 'true');
   await mobile.getByText('Settings', {exact: true}).click();
@@ -302,14 +344,19 @@ http {
   assert.equal(await activity.isVisible(), true);
   assert.equal(await activity.textContent(), '...');
   assert.equal(await activity.getAttribute('aria-hidden'), 'true');
-  assert.equal(await mobile.locator('#turn-state').evaluate(el => getComputedStyle(el).clipPath), 'inset(50%)',
-    'Only the ellipsis should be visible while the agent is working');
+  assert.equal(await mobile.getByText('Agent is working…').isVisible(), true);
   await mobile.emulateMedia({reducedMotion: 'no-preference'});
   await mobile.waitForFunction(() => document.getElementById('turn-activity').getAnimations({subtree: true}).length === 3);
   await mobile.emulateMedia({reducedMotion: 'reduce'});
   assert.equal(await activity.evaluate(el => el.getAnimations({subtree: true}).length), 0);
   assert.equal((await reader.request.post(`${path}/turns/${running.turns.at(-1).id}/cancel`, {headers: {Origin: origin}})).status(), 403);
-  await mobile.getByRole('button', {name: 'Cancel turn'}).click();
+  assert.equal(await mobile.getByRole('button', {name: 'Stop generation'}).isVisible(), true);
+  const mobileMessage = mobile.getByLabel('Message', {exact: true});
+  await mobileMessage.fill('/status');
+  await mobileMessage.press('Enter');
+  await says(mobile, '#status', 'Agent is working');
+  await mobileMessage.fill('/cancel');
+  await mobileMessage.press('Enter');
   await says(mobile, '#turn-state', 'Turn cancelled.');
   assert.equal(await activity.isVisible(), false);
   assert.equal(await mobile.locator('#turn-state').evaluate(el => getComputedStyle(el).clipPath), 'none');
@@ -319,12 +366,17 @@ http {
   await mobile.getByLabel('Show archived').check();
   await mobile.getByRole('button', {name: 'Restore conversation'}).click();
   await says(mobile, '#status', 'Conversation restored.');
-  await mobile.getByLabel('New conversation title').fill('Second agent chat');
-  await mobile.getByRole('button', {name: 'Create conversation'}).click();
-  await says(mobile, '#detail-hint', 'build · Active');
-  await says(mobile, '#transcript', 'No messages yet.');
+  await mobileMessage.fill('/new');
+  await mobileMessage.press('Enter');
+  await says(mobile, '#detail-heading', 'New chat');
+  assert.equal(await mobile.getByLabel('Agent', {exact: true}).inputValue(), 'build');
+  assert.equal((await (await narrow.request.get('/api/conversations')).json()).length, 1);
   assert.equal(await mobile.getByLabel('Attach images').isVisible(), false);
   assert.equal(await mobile.locator('#image-limits').isVisible(), false);
+  await mobile.getByLabel('Message', {exact: true}).fill('Second agent chat');
+  await mobile.getByLabel('Message', {exact: true}).press('Enter');
+  await says(mobile, '#detail-hint', 'build · Saved session');
+  await says(mobile, '#turn-state', 'Turn completed.');
   assert.equal(await mobile.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
 
   await conversationsButton.click();
@@ -351,19 +403,65 @@ http {
   gateway = start(binary, ['--serve', '--config', manifest], {});
   await waitFor(async () => (await context.request.get('/api/workspace', {timeout: 750})).status(), code => code === 200, gateway);
   await mobile.reload();
+  await says(mobile, '#detail-heading', 'Second agent chat');
+  await says(mobile, '#transcript', 'Second agent chat');
+  await conversationsButton.click();
   await mobile.getByRole('button', {name: 'Updated on mobile · research', exact: true}).click();
   await says(mobile, '#transcript', 'Turn cancelled.');
-  await conversationsButton.click();
-  assert.equal(await mobile.getByLabel('Agent', {exact: true}).inputValue(), 'build');
-  await conversationsButton.click();
-  await mobile.getByLabel('Message', {exact: true}).fill('Resumed browser message');
+  await mobileMessage.fill('/fixture-native resumed browser message');
   await mobile.getByRole('button', {name: 'Send message'}).click();
   await says(mobile, '#turn-state', 'Turn completed.');
   const resumed = await (await context.request.get(path)).json();
   assert.deepEqual(resumed.turns.map(t => t.state), ['completed', 'cancelled', 'completed']);
-  assert.equal(resumed.turns[2].reply, transcript.turns[0].reply.replace('First browser message', 'Resumed browser message'));
+  assert.equal(resumed.turns[2].text, '/fixture-native resumed browser message');
+  assert.equal(resumed.turns[2].reply, transcript.turns[0].reply.replace(firstMessage, '/fixture-native resumed browser message'));
+
+  // The echo fixture returns this text verbatim except for its session suffix.
+  // Verify rich output, literal user text, and exact downloaded bytes after reload.
+  await mobile.getByLabel('Message', {exact: true}).fill([
+    '## Release notes', '**Status:** ready.', '<b data-fixture="literal">Not HTML</b>',
+    '[Unsafe link](javascript:void(0))', '', '```file notes.txt', 'First line', '/sample/reports/report.txt', '```', '',
+    '```file ../ignored.txt', 'Should stay inert', '```', '', 'End of notes.',
+  ].join('\n'));
+  await mobile.getByRole('button', {name: 'Send message'}).click();
+  await says(mobile, '#turn-state', 'Turn completed.');
+  await mobile.reload();
+  await says(mobile, '#transcript', 'End of notes.');
+  assert.equal(await mobile.locator('#transcript .chat-agent').getByRole('heading', {name: 'Release notes'}).count(), 1);
+  assert.equal(await mobile.locator('#transcript .chat-you').getByRole('heading', {name: 'Release notes'}).count(), 0);
+  assert.equal(await mobile.locator('#transcript [data-fixture], #transcript a[href^="javascript:"]').count(), 0);
+  const downloadStarted = mobile.waitForEvent('download');
+  await mobile.getByRole('button', {name: 'Download notes.txt', exact: true}).click();
+  const download = await downloadStarted;
+  assert.equal(download.suggestedFilename(), 'notes.txt');
+  assert.equal(await readFile(await download.path(), 'utf8'), 'First line\n/sample/reports/report.txt\n');
+  assert.equal(await mobile.getByRole('button', {name: /Download .*ignored/}).count(), 0);
+
+  await mobile.getByRole('button', {name: 'New chat', exact: true}).click();
+  await mobile.getByLabel('Agent', {exact: true}).selectOption('operations');
+  await mobile.getByLabel('Message', {exact: true}).fill('workspace-approval');
+  await mobile.getByRole('button', {name: 'Send message'}).click();
+  await says(mobile, '#turn-state', 'Waiting for your decision.');
+  await says(mobile, '#approval-panel', 'Run fixture command');
+  await says(mobile, '#approval-panel', 'printf workspace-approval');
+  assert.equal(await mobile.locator('#activity').isVisible(), false, 'Disabling live progress does not hide approvals');
+  await mobile.getByRole('button', {name: 'Approve once: Run fixture command', exact: true}).click();
+  await says(mobile, '#turn-state', 'Turn completed.');
+  await says(mobile, '#transcript', 'approved once');
+  assert.equal(await mobile.locator('#approval-panel').isVisible(), false);
+  await mobile.getByLabel('Message', {exact: true}).fill('workspace-denial');
+  await mobile.getByRole('button', {name: 'Send message'}).click();
+  await says(mobile, '#turn-state', 'Waiting for your decision.');
+  await mobile.getByRole('button', {name: 'Deny: Run fixture command', exact: true}).click();
+  await says(mobile, '#turn-state', 'Turn completed.');
+  const approvalRow = (await (await narrow.request.get('/api/conversations')).json()).find(row => row.agent === 'operations');
+  const history = await (await narrow.request.get(`/api/conversations/${approvalRow.id}`)).json();
+  assert.equal(history.turns.length, 2);
+  assert.equal(history.turns[0].reply, 'approved once');
+  assert.equal(history.turns[1].reply, 'denied safely');
+  assert.equal(history.progress, null);
   assert.deepEqual(errors, []);
-  console.log('Private workspace HTTPS Chromium passed: owner/denied access, desktop and narrow UI, image input, stale edit, settings, cancellation, archive/restore and restart continuity.');
+  console.log('Private workspace HTTPS Chromium passed: owner/denied access, draft-first creation, desktop and narrow UI, slash commands and native pass-through, image input, stale edit, settings, cancellation, archive/restore, restart continuity, Markdown, file downloads and in-chat approvals.');
 } finally {
   await browser?.close();
   for (const child of children.reverse()) await stop(child);

@@ -114,9 +114,13 @@ validation unless you explicitly enable `allowAllUsers`. See the
 
 ### Private Messaging web UI
 
-Use the [private browser workspace](docs/PRIVATE-WORKSPACE.md) to choose an agent,
-reopen saved conversations, and filter the sidebar by title or agent. The example
-below shows a release checklist conversation with a scripted demo agent.
+Open the [private browser workspace](docs/PRIVATE-WORKSPACE.md), choose an agent,
+and send a message. The first message names the conversation automatically.
+Reopen sessions from the searchable sidebar, read Markdown replies, download
+generated text files, and follow tool activity. Type `/` for chat shortcuts.
+Use **Stop** to request
+cancellation, or decide on supported one-time approvals when your host enables
+them. The example below shows a release checklist with a scripted demo agent.
 
 ![Private Messaging workspace with the sidebar filtered to release conversations and an agent’s release checklist in the transcript](assets/private-workspace-demo.png)
 

@@ -304,7 +304,7 @@
     return index - startIndex
   }
 
-  function renderMessage(container, source, documentRef) {
+  function renderMessage(container, source, documentRef, renderFile) {
     var doc = documentRef || container.ownerDocument || global.document
     while (container.firstChild) container.removeChild(container.firstChild)
 
@@ -324,12 +324,17 @@
       if (/^\s*```/.test(line)) {
         flushParagraph()
         var codeLines = []
+        var file = renderFile && line.match(/^ {0,3}```file[ \t]+([A-Za-z0-9][A-Za-z0-9._-]{0,95})[ \t]*$/)
         index++
         while (index < lines.length && !/^\s*```\s*$/.test(lines[index])) {
           codeLines.push(lines[index])
           index++
         }
-        if (index < lines.length) index++
+        var closed = index < lines.length
+        if (closed) index++
+        var filename = file && file[1]
+        if (closed && filename && !filename.endsWith(".") && renderFile(container, filename,
+          codeLines.length ? codeLines.join("\n") + "\n" : "")) continue
         var pre = doc.createElement("pre")
         var code = doc.createElement("code")
         code.appendChild(doc.createTextNode(codeLines.join("\n")))
