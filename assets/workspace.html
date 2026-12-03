@@ -22,7 +22,12 @@
           <input id="new-title" name="title" maxlength="240" required autocomplete="off">
           <button type="submit" class="primary">Create conversation</button>
         </form>
+        <div class="conversation-search">
+          <label for="conversation-search">Find conversations</label>
+          <input id="conversation-search" type="search" placeholder="Filter by title or agent" autocomplete="off" spellcheck="false" aria-controls="conversations">
+        </div>
         <div class="list-tools"><label><input id="archived" type="checkbox"> Show archived</label><button id="refresh" type="button">Refresh</button></div>
+        <p id="conversation-results" role="status"></p>
         <ul id="conversations" aria-label="Saved conversations"></ul>
         <details>
           <summary>Settings</summary>

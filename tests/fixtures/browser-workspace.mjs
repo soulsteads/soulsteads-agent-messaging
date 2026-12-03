@@ -222,6 +222,22 @@ http {
   await says(mobile, '#transcript', 'No messages yet.');
   assert.equal(await mobile.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
 
+  const search = mobile.getByRole('searchbox', {name: 'Find conversations'});
+  const saved = mobile.getByRole('list', {name: 'Saved conversations'});
+  await mobile.getByLabel('Message', {exact: true}).fill('Keep this unsent draft');
+  await search.fill('  MOBILE  ');
+  assert.deepEqual(await saved.getByRole('button').allTextContents(), ['Updated on mobile · research']);
+  await says(mobile, '#conversation-results', '1 of 2 conversations');
+  assert.equal(await mobile.getByLabel('Message', {exact: true}).inputValue(), 'Keep this unsent draft');
+  await says(mobile, '#detail-heading', 'Second agent chat');
+  await search.fill('BUILD');
+  assert.deepEqual(await saved.getByRole('button').allTextContents(), ['Second agent chat · build']);
+  await search.fill('missing');
+  await says(mobile, '#conversation-results', 'No conversations match your search.');
+  assert.equal(await saved.getByRole('button').count(), 0);
+  await search.fill('');
+  assert.equal(await saved.getByRole('button').count(), 2);
+
   await stop(gateway);
   assert.equal(gateway.exitCode, 0, gateway.diagnostic);
   gateway = start(binary, ['--serve', '--config', manifest], {});

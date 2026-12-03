@@ -112,6 +112,14 @@ to the platform IDs you want to admit. An empty list now fails configuration
 validation unless you explicitly enable `allowAllUsers`. See the
 [setup guide](docs/SETUP.md#how-manual-configuration-works).
 
+### Private Messaging web UI
+
+Use the [private browser workspace](docs/PRIVATE-WORKSPACE.md) to choose an agent,
+reopen saved conversations, and filter the sidebar by title or agent. The example
+below shows a release checklist conversation with a scripted demo agent.
+
+![Private Messaging workspace with the sidebar filtered to release conversations and an agent’s release checklist in the transcript](assets/private-workspace-demo.png)
+
 ### Use a preconfigured agent directory
 
 If your agent already has a working directory with its normal instructions and
