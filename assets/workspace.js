@@ -5,7 +5,7 @@ const state = {
   rows: [], selected: null, settings: null, agents: [], agentOptions: {},
   busy: false, locked: false, polling: false, follow: false,
   selection: 0, writeUnconfirmed: false, pendingCreate: null,
-  activityKey: '', approvalKey: '', submittedApprovals: new Set(), liveUnavailable: false, streamText: '',
+  activityKey: '', approvalKey: '', submittedApprovals: new Map(), liveUnavailable: false, streamText: '',
   commandsDismissed: false,
 };
 const sessions = '/api/conversations';
@@ -352,6 +352,30 @@ function showSaved(row, options) {
   show(row, options);
 }
 
+function reconcileApprovalDecisions(row) {
+  if (state.locked || row.id !== state.selected?.id) return;
+  const turnId = activeTurn()?.id;
+  const turn = row.turns?.find(turn => turn.id === turnId);
+  if (!turn) return;
+  const actionable = turn.state === 'running' && !row.progress?.cancellation;
+  const approvals = row.progress?.approvals;
+  if (actionable && !Array.isArray(approvals)) return;
+  let recovered = false;
+  let unavailable = false;
+  for (const [id, attempt] of state.submittedApprovals) {
+    if (!attempt.unconfirmed || attempt.turn !== turn.id) continue;
+    if (actionable && approvals.some(request => request.id === id)) {
+      state.submittedApprovals.delete(id);
+      recovered = true;
+    } else {
+      attempt.unconfirmed = false;
+      unavailable = true;
+    }
+  }
+  if (recovered) return 'Approval is still pending. You can choose again.';
+  if (unavailable) return 'Decision could not be confirmed. The approval is no longer pending.';
+}
+
 function updateTurn(row) {
   const previous = state.selected;
   if (!previous || row.id !== previous.id || state.locked) return;
@@ -362,10 +386,12 @@ function updateTurn(row) {
     status('Conversation changed on another device. Reload before editing or sending.');
   }
   const changed = JSON.stringify(previous.turns ?? []) !== JSON.stringify(row.turns ?? []);
+  const decisionStatus = reconcileApprovalDecisions(row);
   state.selected = {...previous, turns: row.turns, progress: row.progress};
   if (changed) drawTranscript();
   state.follow = Boolean(activeTurn());
   drawProgress();
+  if (decisionStatus && row.revision === previous.revision) status(decisionStatus);
 }
 
 function loadSettings(settings, changeAgent = true) {
@@ -564,7 +590,12 @@ $('archive').addEventListener('click', () => {
 $('reload').addEventListener('click', () => {
   if (!state.selected || ($('title').value !== state.selected.title && !window.confirm('Discard the unsaved title?'))) return;
   const id = state.selected.id;
-  void perform(async () => { showSaved(await api(endpoint(id)), {preservePrompt: true}); status('Conversation reloaded.'); });
+  void perform(async () => {
+    const row = await api(endpoint(id));
+    const decisionStatus = reconcileApprovalDecisions(row);
+    showSaved(row, {preservePrompt: true});
+    status(decisionStatus ?? 'Conversation reloaded.');
+  });
 });
 
 function save(toggle) {
@@ -653,14 +684,20 @@ $('prompt').addEventListener('submit', event => {
 
 function decide(turn, approval, decision) {
   const row = state.selected;
-  if (state.busy || activeTurn()?.id !== turn || state.submittedApprovals.has(approval)) return;
-  state.submittedApprovals.add(approval);
+  if (state.busy || state.locked || activeTurn()?.id !== turn || state.submittedApprovals.has(approval)) return;
   void perform(async () => {
+    const attempt = {turn, unconfirmed: false};
+    state.submittedApprovals.set(approval, attempt);
     const path = `${endpoint(row.id)}/turns/${encodeURIComponent(turn)}/approvals/${encodeURIComponent(approval)}`;
     try { await api(path, 'POST', {decision}); }
     catch (error) {
       if (error.httpStatus === 404 || error.httpStatus === 409) throw new Error('That approval is no longer available.');
-      if (!error.httpStatus || error.httpStatus >= 500) throw new Error('Decision could not be confirmed. Check the turn before taking another action.');
+      if (!state.locked && (!error.httpStatus || error.httpStatus >= 500)) {
+        // Only a fresh detail read showing this exact request can reopen the choice.
+        // perform() invalidates reads started before the POST; no decision is replayed.
+        attempt.unconfirmed = true;
+        throw new Error('Decision could not be confirmed. Checking whether the approval is still pending.');
+      }
       throw error;
     }
     status('Decision submitted. Waiting for the agent.');
