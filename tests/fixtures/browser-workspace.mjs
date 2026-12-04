@@ -445,17 +445,70 @@ http {
   await says(mobile, '#approval-panel', 'Run fixture command');
   await says(mobile, '#approval-panel', 'printf workspace-approval');
   assert.equal(await mobile.locator('#activity').isVisible(), false, 'Disabling live progress does not hide approvals');
-  await mobile.getByRole('button', {name: 'Approve once: Run fixture command', exact: true}).click();
+  const approvalRow = (await (await narrow.request.get('/api/conversations')).json()).find(row => row.agent === 'operations');
+  const approvalDetail = `${origin}/api/conversations/${approvalRow.id}`;
+  const getApprovalDetail = async () => (await narrow.request.get(approvalDetail)).json();
+  const approvalUrl = detail => `${approvalDetail}/turns/${detail.turns.at(-1).id}/approvals/${detail.progress.approvals[0].id}`;
+  const approve = mobile.getByRole('button', {name: 'Approve once: Run fixture command', exact: true});
+  const deny = mobile.getByRole('button', {name: 'Deny: Run fixture command', exact: true});
+  const decisions = [];
+  mobile.on('request', request => {
+    if (request.method() === 'POST' && request.url().startsWith(`${approvalDetail}/turns/`) && request.url().includes('/approvals/')) {
+      decisions.push([request.url(), request.postDataJSON().decision]);
+    }
+  });
+  const firstApproval = approvalUrl(await getApprovalDetail());
+  let heldRead;
+  // Hold detail reads after a failed response so stale state cannot unlock the buttons.
+  await mobile.route(approvalDetail, async route => {
+    if (route.request().method() === 'GET') await heldRead?.promise;
+    await route.continue();
+  });
+  async function verifyBlockedUntilRead(action, url, respond, check) {
+    await mobile.route(url, async route => {
+      heldRead = Promise.withResolvers();
+      await respond(route);
+    }, {times: 1});
+    try {
+      await Promise.all([
+        mobile.waitForRequest(request => Boolean(heldRead) && request.method() === 'GET' && request.url() === approvalDetail),
+        action.click(),
+      ]);
+      await says(mobile, '#status', 'Decision could not be confirmed.');
+      check(await getApprovalDetail());
+      assert.equal(await approve.isDisabled(), true, 'No retry before an authoritative read');
+      assert.equal(await deny.isDisabled(), true, 'No alternative decision before an authoritative read');
+    } finally {
+      heldRead?.resolve();
+      heldRead = undefined;
+    }
+  }
+  // Never send the first attempt to the gateway.
+  await verifyBlockedUntilRead(approve, firstApproval, route => route.fulfill({status: 503}),
+    detail => assert.equal(approvalUrl(detail), firstApproval));
+  await mobile.waitForFunction(() => [...document.querySelectorAll('#approval-items button')].filter(button => !button.disabled).length === 2,
+    undefined, {timeout: 7500}).catch(error => assert.fail(`Both controls must recover for the same pending approval: ${error.message}`));
+  await says(mobile, '#status', 'Approval is still pending. You can choose again.');
+  assert.deepEqual(decisions, [[firstApproval, 'approve']], 'Recovery must not resend a decision');
+  await approve.click();
   await says(mobile, '#turn-state', 'Turn completed.');
   await says(mobile, '#transcript', 'approved once');
   assert.equal(await mobile.locator('#approval-panel').isVisible(), false);
   await mobile.getByLabel('Message', {exact: true}).fill('workspace-denial');
   await mobile.getByRole('button', {name: 'Send message'}).click();
   await says(mobile, '#turn-state', 'Waiting for your decision.');
-  await mobile.getByRole('button', {name: 'Deny: Run fixture command', exact: true}).click();
+  const secondApproval = approvalUrl(await getApprovalDetail());
+  assert.notEqual(secondApproval, firstApproval);
+  await verifyBlockedUntilRead(deny, secondApproval, async route => {
+    const admitted = await route.fetch();
+    assert.equal(admitted.status(), 202);
+    await route.abort('failed'); // The gateway consumed it; the browser did not get the receipt.
+  }, detail => assert.equal(detail.progress?.approvals.length ?? 0, 0));
+  await says(mobile, '#status', 'The approval is no longer pending.');
   await says(mobile, '#turn-state', 'Turn completed.');
-  const approvalRow = (await (await narrow.request.get('/api/conversations')).json()).find(row => row.agent === 'operations');
-  const history = await (await narrow.request.get(`/api/conversations/${approvalRow.id}`)).json();
+  assert.equal(await mobile.locator('#approval-panel').isVisible(), false, 'A consumed approval cannot be offered again');
+  assert.deepEqual(decisions, [[firstApproval, 'approve'], [firstApproval, 'approve'], [secondApproval, 'deny']]);
+  const history = await getApprovalDetail();
   assert.equal(history.turns.length, 2);
   assert.equal(history.turns[0].reply, 'approved once');
   assert.equal(history.turns[1].reply, 'denied safely');
