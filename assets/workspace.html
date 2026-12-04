@@ -20,28 +20,27 @@
     <p id="status" role="status">Loading your workspace…</p>
     <div class="layout" id="workspace" hidden>
       <div class="panel sidebar-shell">
-        <button id="toggle-conversations" type="button" aria-label="Conversations" aria-controls="conversation-sidebar" aria-expanded="true" title="Hide conversations">
+        <button id="toggle-conversations" type="button" aria-label="Agents" aria-controls="conversation-sidebar" aria-expanded="true" title="Hide agents">
           <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="M9 5v14m-3-10h.1M6 12h.1m-.1 3h.1"/></svg>
-          <span>Conversations</span>
-        </button>
-        <button id="new-chat" class="primary" type="button" aria-label="New chat" title="New chat">
-            <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
-            <span>New chat</span>
+          <span>Agents</span>
         </button>
         <aside id="conversation-sidebar" class="sidebar" aria-labelledby="conversations-heading">
-          <h2 id="conversations-heading" class="sr-only">Conversations</h2>
+          <h2 id="conversations-heading" class="sr-only">Agents</h2>
           <div class="conversation-search">
-            <label class="sr-only" for="conversation-search">Find conversations</label>
+            <label class="sr-only" for="conversation-search">Find agents</label>
             <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 4 4"/></svg>
-            <input id="conversation-search" type="search" placeholder="Filter by title or agent" autocomplete="off" spellcheck="false" aria-controls="conversations">
+            <input id="conversation-search" type="search" placeholder="Find agents" autocomplete="off" spellcheck="false" aria-controls="agents">
           </div>
-          <div class="list-tools"><label><input id="archived" type="checkbox"> Show archived</label><button id="refresh" type="button">Refresh</button></div>
           <p id="conversation-results" role="status"></p>
-          <ul id="conversations" aria-label="Saved conversations"></ul>
+          <ul id="agents" class="chat-list" aria-label="Direct chats"></ul>
+          <details id="history" hidden>
+            <summary>Earlier chats</summary>
+            <ul id="conversations" class="chat-list" aria-label="Earlier chats"></ul>
+          </details>
           <details>
             <summary>Settings</summary>
             <form id="settings">
-              <label for="default-agent">Default agent for new conversations</label>
+              <label for="default-agent">Default agent on open</label>
               <select id="default-agent"></select>
               <label><input id="live-progress" type="checkbox"> Show live progress</label>
               <div class="actions">
@@ -56,21 +55,10 @@
       <section class="panel thread" aria-labelledby="detail-heading">
         <header class="thread-header">
           <div>
-            <h2 id="detail-heading" tabindex="-1">New chat</h2>
-            <p id="detail-hint">Start with a message. No title needed.</p>
+            <h2 id="detail-heading" tabindex="-1">Direct chats</h2>
+            <p id="detail-hint">Choose an agent to start.</p>
           </div>
-          <details id="conversation-options" hidden>
-            <summary>Conversation options</summary>
-            <form id="edit">
-              <label for="title">Conversation title</label>
-              <input id="title" maxlength="240" required autocomplete="off">
-              <div class="actions">
-                <button type="submit" class="secondary">Save title</button>
-                <button id="archive" type="button">Archive</button>
-                <button id="reload" type="button">Reload conversation</button>
-              </div>
-            </form>
-          </details>
+          <button id="reload" type="button" hidden>Refresh chat</button>
         </header>
         <div id="conversation" hidden>
           <div class="transcript-scroll" role="region" aria-label="Conversation history" tabindex="0">
@@ -87,6 +75,7 @@
             <ol id="transcript" aria-label="Conversation transcript"></ol>
             <section id="activity" aria-labelledby="activity-heading" hidden>
               <h3 id="activity-heading">Tool activity</h3>
+              <p id="activity-summary" hidden></p>
               <ul id="activity-items"></ul>
             </section>
             <div id="streaming-reply" class="chat-line chat-agent" hidden>
@@ -105,8 +94,7 @@
           </div>
           <form id="prompt">
             <div class="composer-recipient">
-              <div id="agent-choice"><label for="agent">Agent</label> <select id="agent"></select></div>
-              <p id="saved-recipient" hidden>Message to <strong id="recipient"></strong></p>
+              <p>Message to <strong id="recipient"></strong></p>
             </div>
             <div class="compose-row">
               <div id="workspace-commands" class="command-palette" role="group" aria-label="Workspace commands" hidden>

@@ -15,7 +15,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     future::IntoFuture,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
@@ -36,7 +36,8 @@ const MAX_TURNS: usize = 128;
 const MAX_PROMPT: usize = 24 * 1024;
 const MAX_REPLY: usize = 64 * 1024;
 const MAX_ACTIVE: usize = 4;
-const MAX_ACTIVITY: usize = 64;
+const MAX_RECENT_ACTIVITY: usize = 8;
+const MAX_TOOL_OUTPUT: usize = 8 * 1024;
 const MAX_APPROVALS: usize = 32;
 const APPROVAL_LIFETIME: Duration = Duration::from_secs(45 * 60);
 const TYPING_WINDOW: Duration = Duration::from_secs(2);
@@ -459,12 +460,13 @@ impl Workspace {
             .route("/favicon.svg", get(crate::web::favicon))
             .route("/api/workspace", get(workspace))
             .route("/api/settings", get(settings).patch(save_settings))
-            .route("/api/conversations", get(list).post(create))
-            .route("/api/conversations/{id}", get(open).patch(edit))
+            .route("/api/agents/{agent}/chat", get(chat))
             .route(
-                "/api/conversations/{id}/turns",
+                "/api/agents/{agent}/chat/turns",
                 post(send).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
             )
+            .route("/api/conversations", get(list))
+            .route("/api/conversations/{id}", get(open))
             .route("/api/conversations/{id}/turns/{turn}/cancel", post(cancel))
             .route(
                 "/api/conversations/{id}/turns/{turn}/approvals/{approval}",
@@ -657,12 +659,16 @@ async fn save_settings(State(app): State<App>, Json(input): Json<Settings>) -> A
 async fn list(State(app): State<App>) -> Api<Json<Vec<Value>>> {
     let agents = app.agents.clone();
     app.journal(move |doc| {
+        let direct: BTreeSet<_> = agents
+            .keys()
+            .filter_map(|agent| direct_chat(doc, agent).map(|row| row.id))
+            .collect();
         Ok((
             Json(
                 doc.conversations
                     .iter()
                     .rev()
-                    .filter(|row| agents.contains_key(&row.agent))
+                    .filter(|row| agents.contains_key(&row.agent) && !direct.contains(&row.id))
                     .map(summary)
                     .collect(),
             ),
@@ -672,168 +678,169 @@ async fn list(State(app): State<App>) -> Api<Json<Vec<Value>>> {
     .await
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NewConversation {
-    agent: String,
-    title: String,
-    request: Option<Uuid>,
+// Rows are in creation order. Legacy writes that could change this selection are
+// no longer exposed. Keeping the chosen row's UUID preserves its ACP binding.
+fn direct_chat<'a>(doc: &'a Document, agent: &str) -> Option<&'a Conversation> {
+    doc.conversations
+        .iter()
+        .rev()
+        .find(|row| row.agent == agent && !row.archived)
 }
 
-async fn create(
-    State(app): State<App>,
-    Json(input): Json<NewConversation>,
-) -> Api<(StatusCode, Json<Value>)> {
-    if !app.agents.contains_key(&input.agent) {
+async fn chat(State(app): State<App>, Path(agent): Path<String>) -> Api<Json<Value>> {
+    if !app.agents.contains_key(&agent) {
         return Err(NOT_FOUND);
     }
-    create_conversation(&app, input).await
-}
-
-async fn create_conversation(app: &Core, input: NewConversation) -> Api<(StatusCode, Json<Value>)> {
-    let title = title(input.title)?;
-    if input.request.is_some_and(|id| id.get_version_num() != 4) {
-        return Err((StatusCode::UNPROCESSABLE_ENTITY, "Invalid creation request"));
-    }
-    app.journal(move |doc| {
-        if let Some(request) = input.request
-            && let Some(row) = doc.conversations.iter().find(|row| {
-                row.creation
-                    .as_ref()
-                    .is_some_and(|creation| creation.request == request)
-            })
-        {
-            if row.agent != input.agent
-                || row
-                    .creation
-                    .as_ref()
-                    .is_some_and(|creation| creation.title != title)
-            {
-                return Err(CONFLICT);
-            }
-            return Ok(((StatusCode::OK, Json(summary(row))), false));
+    detail(&app, move |doc| {
+        if let Some(row) = direct_chat(doc, &agent) {
+            conversation_detail(doc, row)
+        } else {
+            Ok((
+                json!({"id": null, "agent": agent, "title": agent, "archived": false,
+                "revision": 0, "turns": []}),
+                None,
+            ))
         }
-        if doc.conversations.len() >= MAX_SESSIONS {
-            return Err((StatusCode::CONFLICT, "Workspace conversation limit reached"));
-        }
-        let row = Conversation {
-            id: Uuid::new_v4(),
-            creation: input.request.map(|request| Creation {
-                request,
-                title: title.clone(),
-            }),
-            title,
-            agent: input.agent,
-            archived: false,
-            revision: 1,
-        };
-        let result = summary(&row);
-        doc.conversations.push(row);
-        Ok(((StatusCode::CREATED, Json(result)), true))
     })
     .await
 }
 
 async fn open(State(app): State<App>, Path(id): Path<Uuid>) -> Api<Json<Value>> {
     let agents = app.agents.clone();
-    let (mut value, running) = app
-        .journal(move |doc| {
-            let row = doc
-                .conversations
-                .iter()
-                .find(|row| row.id == id && agents.contains_key(&row.agent))
-                .ok_or(NOT_FOUND)?;
-            let mut value = summary(row);
-            value["turns"] = serde_json::to_value(
-                doc.turns
-                    .iter()
-                    .filter(|turn| turn.conversation == id)
-                    .collect::<Vec<_>>(),
-            )
-            .map_err(|_| STORAGE)?;
-            let running = doc
-                .turns
-                .iter()
-                .find(|turn| turn.conversation == id && turn.state == TurnState::Running)
-                .map(|turn| turn.id);
-            Ok(((value, running), false))
-        })
-        .await?;
-    let sink = running.and_then(|turn| app.progress(turn));
+    detail(&app, move |doc| {
+        let row = doc
+            .conversations
+            .iter()
+            .find(|row| row.id == id && agents.contains_key(&row.agent))
+            .ok_or(NOT_FOUND)?;
+        conversation_detail(doc, row)
+    })
+    .await
+}
+
+fn conversation_detail(doc: &Document, row: &Conversation) -> Api<(Value, Option<Uuid>)> {
+    let mut value = summary(row);
+    let turns: Vec<_> = doc
+        .turns
+        .iter()
+        .filter(|turn| turn.conversation == row.id)
+        .collect();
+    let latest = turns.last().map(|turn| turn.id);
+    value["turns"] = serde_json::to_value(turns).map_err(|_| STORAGE)?;
+    Ok((value, latest))
+}
+
+async fn detail(
+    app: &Core,
+    read: impl FnOnce(&Document) -> Api<(Value, Option<Uuid>)> + Send + 'static,
+) -> Api<Json<Value>> {
+    let (mut value, latest) = app.journal(move |doc| Ok((read(doc)?, false))).await?;
+    let sink = latest.and_then(|turn| app.progress(turn));
     value["progress"] = if let Some(sink) = sink {
         sink.snapshot().await
     } else {
         Value::Null
     };
+    if value["progress"].is_null()
+        && let Some(latest) = latest
+    {
+        let turns = app.turns.lock().unwrap();
+        if let Some((_, log)) = turns.recent_activity.iter().find(|(id, _)| *id == latest) {
+            value["recentActivity"] = log.view();
+        }
+    }
     Ok(Json(value))
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct EditConversation {
-    revision: u64,
-    title: String,
-    archived: bool,
-}
-
-async fn edit(
-    State(app): State<App>,
-    Path(id): Path<Uuid>,
-    Json(input): Json<EditConversation>,
-) -> Api<Json<Value>> {
-    let title = title(input.title)?;
-    let agents = app.agents.clone();
-    app.journal(move |doc| {
-        let row = doc
-            .conversations
-            .iter_mut()
-            .find(|row| row.id == id && agents.contains_key(&row.agent))
-            .ok_or(NOT_FOUND)?;
-        if row.revision != input.revision {
-            return Err(CONFLICT);
-        }
-        let changed = row.title != title || row.archived != input.archived;
-        if input.archived
-            && doc
-                .turns
-                .iter()
-                .any(|turn| turn.conversation == id && turn.state == TurnState::Running)
-        {
-            return Err((
-                StatusCode::CONFLICT,
-                "Wait for the current turn before archiving",
-            ));
-        }
-        if changed {
-            row.revision = row.revision.checked_add(1).ok_or(STORAGE)?;
-            row.title = title;
-            row.archived = input.archived;
-        }
-        Ok((Json(summary(row)), changed))
-    })
-    .await
-}
-
-fn title(text: String) -> Api<String> {
-    let text = text.trim();
-    if valid_title(text) {
-        Ok(text.into())
-    } else {
-        Err((
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "Use a nonempty conversation title of at most 240 bytes",
-        ))
-    }
-}
-
 #[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Activity {
+struct ToolOutput {
     id: String,
     title: String,
-    status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    kind: Option<String>,
+    text: String,
+    truncated: bool,
+}
+
+#[derive(Clone, Default)]
+struct ActivityLog {
+    notices: Vec<(String, Value)>,
+    output: Vec<ToolOutput>,
+    incomplete: bool,
+}
+
+impl ActivityLog {
+    fn record(&mut self, event: &Value) -> bool {
+        let Some(id) = event["activityId"].as_str() else {
+            return false;
+        };
+        let limit = crate::tools::WORKSPACE_TOOL_LIMIT;
+        match event["type"].as_str() {
+            Some("activity") => {
+                let p = &event["toolPresentation"];
+                if !matches!(p["kind"].as_str(), Some("tool_call" | "tool_page")) {
+                    return false;
+                }
+                if let Some((_, row)) = self.notices.iter_mut().find(|(key, _)| key == id) {
+                    row.clone_from(p);
+                } else if self.notices.len() < limit {
+                    self.notices.push((id.into(), p.clone()));
+                }
+            }
+            Some(kind @ ("tool_output" | "tool_result")) => {
+                let Some(text) = event["text"].as_str() else {
+                    return false;
+                };
+                let row = match self.output.iter().position(|row| row.id == id) {
+                    Some(i) => &mut self.output[i],
+                    None if self.output.len() < limit => {
+                        self.output.push(ToolOutput {
+                            id: id.into(),
+                            title: event["tool"].as_str().unwrap_or("Tool").into(),
+                            text: String::new(),
+                            truncated: false,
+                        });
+                        self.output.last_mut().unwrap()
+                    }
+                    None => return false,
+                };
+                if kind == "tool_result" {
+                    row.text.clear();
+                    row.truncated = false;
+                }
+                if !row.truncated {
+                    row.truncated = append_limited(&mut row.text, text, MAX_TOOL_OUTPUT);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn view(&self) -> Value {
+        let mut rows = Vec::new();
+        let mut completed = None;
+        let mut push = |p: &Value| {
+            rows.push(json!({"id":p["id"], "title":p["tool"], "kind":p["operation"],
+                "status":p["status"], "arguments":p["arguments"], "command":p["command"], "skill":p["skill"]}));
+        };
+        for (_, p) in &self.notices {
+            match p["kind"].as_str() {
+                Some("tool_call") => push(p),
+                Some("tool_page") if p["mode"] == "status" => {
+                    completed = p["completed"].as_u64();
+                    if !p["active"].is_null() {
+                        push(&p["active"]);
+                    }
+                }
+                Some("tool_page") => {
+                    for row in p["entries"].as_array().into_iter().flatten() {
+                        push(row);
+                    }
+                }
+                _ => {}
+            }
+        }
+        json!({"activity":rows,"toolOutput":self.output,"completedTools":completed,"activityIncomplete":self.incomplete})
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -864,7 +871,7 @@ struct Approvals {
 struct Progress {
     text: String,
     cancellation: Option<&'static str>,
-    activity: Vec<Activity>,
+    activity: ActivityLog,
     typing_until: Option<Instant>,
 }
 
@@ -873,7 +880,7 @@ impl Default for Progress {
         Self {
             text: String::new(),
             cancellation: None,
-            activity: Vec::new(),
+            activity: ActivityLog::default(),
             typing_until: None,
         }
     }
@@ -896,6 +903,7 @@ struct TerminalResult {
 struct Workers {
     active: BTreeMap<Uuid, Arc<TurnSink>>,
     pending: BTreeMap<Uuid, TerminalResult>,
+    recent_activity: VecDeque<(Uuid, ActivityLog)>,
 }
 
 // Only the spawned turn task owns this registration. Dropping that task,
@@ -912,8 +920,12 @@ impl Drop for Worker<'_> {
 }
 
 fn append_bounded(output: &mut String, text: &str) -> bool {
+    append_limited(output, text, MAX_REPLY)
+}
+
+fn append_limited(output: &mut String, text: &str, maximum: usize) -> bool {
     for c in text.chars().filter(|c| valid_transcript_char(*c)) {
-        if output.len() + c.len_utf8() > MAX_REPLY {
+        if output.len() + c.len_utf8() > maximum {
             return true;
         }
         output.push(c);
@@ -933,37 +945,6 @@ fn bounded_label(value: &str, maximum: usize) -> Option<String> {
         output.push(character);
     }
     (!output.is_empty()).then_some(output)
-}
-
-struct ActivityUpdate {
-    id: String,
-    title: Option<String>,
-    status: Option<String>,
-    kind: Option<String>,
-}
-
-fn activity(update: &Value) -> Option<ActivityUpdate> {
-    let id = update["toolCallId"]
-        .as_str()
-        .and_then(|value| bounded_label(value, 1024))?;
-    let title = update["title"]
-        .as_str()
-        .or_else(|| update["name"].as_str())
-        .and_then(|value| bounded_label(value, 240));
-    let status = match update["status"].as_str() {
-        Some("in_progress" | "running") => Some("running".into()),
-        Some("completed") => Some("completed".into()),
-        Some("failed") => Some("failed".into()),
-        _ => None,
-    };
-    Some(ActivityUpdate {
-        id,
-        title,
-        status,
-        kind: update["kind"]
-            .as_str()
-            .and_then(|value| bounded_label(value, 64)),
-    })
 }
 
 impl TurnSink {
@@ -993,14 +974,13 @@ impl TurnSink {
             .values()
             .map(|pending| pending.view.clone())
             .collect::<Vec<_>>();
-        json!({
-            "text":progress.text,
-            "cancellation":progress.cancellation,
-            "status":if typing { "typing" } else { "working" },
-            "typing":typing,
-            "activity":progress.activity,
-            "approvals":rows,
-        })
+        let mut view = progress.activity.view();
+        view["text"] = progress.text.into();
+        view["cancellation"] = json!(progress.cancellation);
+        view["status"] = (if typing { "typing" } else { "working" }).into();
+        view["typing"] = typing.into();
+        view["approvals"] = json!(rows);
+        view
     }
 
     async fn request_approval(&self, request: crate::acp::PermissionRequest, cwd: PathBuf) {
@@ -1108,36 +1088,19 @@ impl Sink for TurnSink {
                 "unconfirmed"
             });
         }
-        Ok(())
-    }
-
-    async fn record_tool_activity(&self, update: &Value) -> Result<()> {
-        let Some(activity) = activity(update) else {
-            return Ok(());
-        };
-        let mut progress = self.progress.lock().await;
-        progress.typing_until = None;
-        if let Some(existing) = progress
-            .activity
-            .iter_mut()
-            .find(|existing| existing.id == activity.id)
+        if matches!(
+            event["type"].as_str(),
+            Some("activity" | "tool_output" | "tool_result")
+        ) {
+            let mut progress = self.progress.lock().await;
+            if progress.activity.record(&event) {
+                progress.typing_until = None;
+            }
+        }
+        if event["type"] == "error"
+            && event["message"] == "Activity stream overflow; final response remains intact."
         {
-            if let Some(title) = activity.title {
-                existing.title = title;
-            }
-            if let Some(status) = activity.status {
-                existing.status = status;
-            }
-            if let Some(kind) = activity.kind {
-                existing.kind = Some(kind);
-            }
-        } else if progress.activity.len() < MAX_ACTIVITY {
-            progress.activity.push(Activity {
-                id: activity.id,
-                title: activity.title.unwrap_or_else(|| "Tool operation".into()),
-                status: activity.status.unwrap_or_else(|| "pending".into()),
-                kind: activity.kind,
-            });
+            self.progress.lock().await.activity.incomplete = true;
         }
         Ok(())
     }
@@ -1161,9 +1124,10 @@ struct NewTurn {
 
 async fn send(
     State(app): State<App>,
-    Path(id): Path<Uuid>,
+    Path(agent): Path<String>,
     Json(input): Json<NewTurn>,
 ) -> Api<(StatusCode, Json<Turn>)> {
+    let bridge = app.agents.get(&agent).ok_or(NOT_FOUND)?.clone();
     let mut workers = app.workers.lock().await;
     while let Some(result) = workers.try_join_next() {
         if result.is_err() {
@@ -1188,8 +1152,16 @@ async fn send(
             approvals: Mutex::default(),
         });
         let worker = core.register(turn_id, sink.clone());
-        match reserve(&core, id, turn_id, input).await {
-            Ok((turn, bridge, images)) => {
+        match reserve(
+            &core,
+            agent,
+            bridge.config["web"]["attachments"].clone(),
+            turn_id,
+            input,
+        )
+        .await
+        {
+            Ok((turn, images)) => {
                 let _ = ack.send(Ok((StatusCode::ACCEPTED, Json(turn.clone()))));
                 run_turn(worker, turn, bridge, images, &sink, receiver).await;
             }
@@ -1204,38 +1176,32 @@ async fn send(
 
 async fn reserve(
     core: &Core,
-    id: Uuid,
+    agent: String,
+    limits: Value,
     turn_id: Uuid,
     input: NewTurn,
-) -> Api<(Turn, Arc<Bridge>, Vec<Value>)> {
-    let agents = core.agents.clone();
+) -> Api<(Turn, Vec<Value>)> {
     core.journal(move |doc| {
-        let conversation = doc
-            .conversations
-            .iter_mut()
-            .find(|row| row.id == id)
-            .ok_or(NOT_FOUND)?;
-        let bridge = agents.get(&conversation.agent).ok_or(NOT_FOUND)?.clone();
-        if conversation.archived
-            || conversation.revision != input.revision
-            || doc
-                .turns
-                .iter()
-                .any(|turn| turn.conversation == id && turn.state == TurnState::Running)
+        let existing = direct_chat(doc, &agent);
+        let id = existing.map(|row| row.id);
+        if existing.map_or(0, |row| row.revision) != input.revision
+            || id.is_some_and(|id| {
+                doc.turns
+                    .iter()
+                    .any(|turn| turn.conversation == id && turn.state == TurnState::Running)
+            })
         {
             return Err(CONFLICT);
         }
         if doc.turns.len() >= MAX_TURNS {
             return Err((StatusCode::CONFLICT, "Workspace transcript limit reached"));
         }
-        let images =
-            crate::web::validate_images(&input.images, &bridge.config["web"]["attachments"])
-                .map_err(|_| {
-                    (
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        "Image attachments do not meet this agent's configured limits",
-                    )
-                })?;
+        let images = crate::web::validate_images(&input.images, &limits).map_err(|_| {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Image attachments do not meet this agent's configured limits",
+            )
+        })?;
         if images.iter().any(|img| {
             !matches!(
                 img["mimeType"].as_str(),
@@ -1256,7 +1222,29 @@ async fn reserve(
                 "Enter a message or attach an allowed image",
             ));
         }
-        conversation.revision = conversation.revision.checked_add(1).ok_or(STORAGE)?;
+        let revision = input.revision.checked_add(1).ok_or(STORAGE)?;
+        let id = if let Some(id) = id {
+            doc.conversations
+                .iter_mut()
+                .find(|row| row.id == id)
+                .ok_or(STORAGE)?
+                .revision = revision;
+            id
+        } else {
+            if doc.conversations.len() >= MAX_SESSIONS {
+                return Err((StatusCode::CONFLICT, "Workspace conversation limit reached"));
+            }
+            let id = Uuid::new_v4();
+            doc.conversations.push(Conversation {
+                id,
+                title: agent.clone(),
+                agent,
+                archived: false,
+                revision,
+                creation: None,
+            });
+            id
+        };
         let turn = Turn {
             id: turn_id,
             conversation: id,
@@ -1267,7 +1255,7 @@ async fn reserve(
             reply_truncated: false,
         };
         doc.turns.push(turn.clone());
-        Ok(((turn, bridge, images), true))
+        Ok(((turn, images), true))
     })
     .await
 }
@@ -1317,6 +1305,14 @@ async fn run_turn(
         )
         .await;
     sink.cancel_approvals().await;
+    let activity = sink.progress.lock().await.activity.clone();
+    if !activity.notices.is_empty() || !activity.output.is_empty() || activity.incomplete {
+        let mut turns = worker.core.turns.lock().unwrap();
+        if turns.recent_activity.len() >= MAX_RECENT_ACTIVITY {
+            turns.recent_activity.pop_front();
+        }
+        turns.recent_activity.push_back((turn.id, activity));
+    }
     if let Err(error) = result {
         worker.record(TerminalResult {
             state: if error.is::<crate::backend::PromptNotDispatched>() {
@@ -1602,48 +1598,28 @@ mod durability_tests {
     }
 
     #[tokio::test]
-    async fn repeated_create_does_not_acknowledge_unsynced_publication() {
-        let dir = tempfile::Builder::new()
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir()
-            .unwrap();
-        let config = Config {
-            directory: dir.path().canonicalize().unwrap(),
-            owner: "fixture-owner".into(),
-            origin: "https://workspace.example.org".into(),
-            agents: vec![],
-            tool_approvals: false,
-        };
-        let workspace = Workspace::bind(config, BTreeMap::new()).unwrap();
+    async fn first_send_does_not_acknowledge_or_repeat_unsynced_admission() {
+        let (_dir, workspace) = fixture();
         let core = workspace.core;
-        let request = Uuid::new_v4();
-        let input = || NewConversation {
-            agent: "fixture".into(),
-            title: "Notes".into(),
-            request: Some(request),
+        let input = || NewTurn {
+            revision: 0,
+            text: "Notes".into(),
+            images: Value::Null,
         };
+        let first = Uuid::new_v4();
+        let attempt = |turn| reserve(&core, "fixture".into(), Value::Null, turn, input());
         core.disk.lock().await.fail_next_directory_sync();
-        assert_eq!(
-            create_conversation(&core, input()).await.unwrap_err(),
-            STORAGE
-        );
-        let read = || async {
-            let bytes = core.disk.lock().await.read().unwrap().unwrap();
-            let doc: Document = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(doc.conversations.len(), 1);
-            doc.conversations[0].id
-        };
-        let id = read().await;
+        assert_eq!(attempt(first).await.err(), Some(STORAGE));
         core.disk.lock().await.fail_next_directory_sync();
-        assert_eq!(
-            create_conversation(&core, input()).await.map(|row| row.0),
-            Err(STORAGE),
-            "retry acknowledged without successful directory sync"
-        );
-        let (status, Json(row)) = create_conversation(&core, input()).await.unwrap();
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(row["id"], json!(id));
-        assert_eq!(id, read().await);
+        assert_eq!(attempt(Uuid::new_v4()).await.err(), Some(STORAGE));
+        assert_eq!(attempt(Uuid::new_v4()).await.err(), Some(CONFLICT));
+        let bytes = core.disk.lock().await.read().unwrap().unwrap();
+        let doc: Document = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(doc.conversations.len(), 1);
+        assert_eq!(doc.turns.len(), 1);
+        assert_eq!(doc.turns[0].id, first);
+        assert_eq!(doc.turns[0].conversation, doc.conversations[0].id);
+        assert!(doc.turns[0].state == TurnState::Interrupted);
     }
 
     #[tokio::test]

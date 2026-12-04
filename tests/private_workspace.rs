@@ -12,6 +12,8 @@ use std::{
 
 const OWNER: &str = "fixture-owner";
 const ORIGIN: &str = "https://workspace.example.org";
+const RESEARCH_CHAT: &str = "/api/agents/research/chat";
+const RESEARCH_TURNS: &str = "/api/agents/research/chat/turns";
 const BINARY: &str = env!("CARGO_BIN_EXE_soulsteads-messaging");
 
 struct Fixture {
@@ -155,6 +157,205 @@ async fn call(
     request.send().await
 }
 
+#[tokio::test]
+async fn direct_chat_is_lazy_and_has_one_backend_owned_thread_per_agent() {
+    let f = Fixture::new();
+    let (service, client) = f.start().await;
+    let chat = "/api/agents/research/chat";
+    let turns = "/api/agents/research/chat/turns";
+    let journal = fs::read(f.dir.join("workspace.json")).unwrap();
+    let initial = call(&client, Method::GET, chat, Some(OWNER), None, None)
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(initial["agent"], "research");
+    assert_eq!(initial["revision"], 0);
+    assert!(initial["id"].is_null());
+    assert_eq!(journal, fs::read(f.dir.join("workspace.json")).unwrap());
+    for (path, owner, origin, expected) in [
+        (turns, "other-owner", ORIGIN, StatusCode::FORBIDDEN),
+        (
+            turns,
+            OWNER,
+            "https://other.example.org",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "/api/agents/build/chat/turns",
+            OWNER,
+            ORIGIN,
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let response = call(
+            &client,
+            Method::POST,
+            path,
+            Some(owner),
+            Some(origin),
+            Some(json!({"revision":0,"text":"not admitted"})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+    let invalid = call(
+        &client,
+        Method::POST,
+        turns,
+        Some(OWNER),
+        Some(ORIGIN),
+        Some(json!({"revision":0,"text":" "})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(journal, fs::read(f.dir.join("workspace.json")).unwrap());
+    let first = || {
+        call(
+            &client,
+            Method::POST,
+            turns,
+            Some(OWNER),
+            Some(ORIGIN),
+            Some(json!({"revision":0,"text":"first direct message"})),
+        )
+    };
+    let (a, b) = tokio::join!(first(), first());
+    let mut statuses = [a.unwrap().status(), b.unwrap().status()];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::ACCEPTED, StatusCode::CONFLICT]);
+    let saved = wait_for_detail(&client, chat, |row| row["turns"][0]["state"] == "completed").await;
+    assert_eq!(saved["turns"].as_array().unwrap().len(), 1);
+    assert!(
+        saved["turns"][0]["reply"]
+            .as_str()
+            .unwrap()
+            .starts_with("first direct message via ")
+    );
+    service.stop().await;
+    let (service, client) = f.start().await;
+    let restored =
+        wait_for_detail(&client, chat, |row| row["turns"][0]["state"] == "completed").await;
+    assert_eq!(restored["id"], saved["id"]);
+    assert_eq!(restored["turns"], saved["turns"]);
+    service.stop().await;
+}
+
+#[tokio::test]
+async fn direct_chat_preserves_the_newest_unarchived_binding_and_earlier_history() {
+    let f = Fixture::new();
+    let [older, selected, archived, outside] =
+        std::array::from_fn::<_, 4, _>(|_| uuid::Uuid::new_v4());
+    let rows: Vec<_> = [(older, "research", false), (selected, "research", false),
+        (archived, "research", true), (outside, "build", false)]
+        .into_iter().map(|(id, agent, archived)| json!({"id":id,"agent":agent,"archived":archived,
+            "title":"Legacy chat","revision":2,"creation":{"request":uuid::Uuid::new_v4(),"title":"Seed chat"}})).collect();
+    let path = f.dir.join("workspace.json");
+    let bytes = serde_json::to_vec(&json!({"version":1,"owner":OWNER,"conversations":rows,
+        "settings":{"revision":1,"defaultAgent":null,"showLiveProgress":true},"turns":[]}))
+    .unwrap();
+    fs::write(&path, &bytes).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let (service, client) = f.start().await;
+    let chat = wait_for_detail(&client, RESEARCH_CHAT, |_| true).await;
+    assert_eq!(chat["id"], json!(selected));
+    let history: Vec<Value> = call(
+        &client,
+        Method::GET,
+        "/api/conversations",
+        Some(OWNER),
+        None,
+        None,
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .map(|row| row["id"].clone())
+            .collect::<Vec<_>>(),
+        [json!(archived), json!(older)]
+    );
+    for (method, route, data, expected) in [
+        (
+            Method::GET,
+            format!("/api/conversations/{older}"),
+            None,
+            StatusCode::OK,
+        ),
+        (
+            Method::GET,
+            format!("/api/conversations/{outside}"),
+            None,
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            Method::POST,
+            "/api/conversations".into(),
+            Some(json!({"agent":"research","title":"Extra"})),
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            Method::PATCH,
+            format!("/api/conversations/{selected}"),
+            Some(json!({"revision":2,"title":"Legacy chat","archived":true})),
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            Method::POST,
+            format!("/api/conversations/{older}/turns"),
+            Some(json!({"revision":2,"text":"Old chat"})),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        assert_eq!(
+            call(&client, method, &route, Some(OWNER), Some(ORIGIN), data)
+                .await
+                .unwrap()
+                .status(),
+            expected
+        );
+    }
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        bytes,
+        "reads and stale clients must not rewrite history"
+    );
+    let turn: Value = call(
+        &client,
+        Method::POST,
+        RESEARCH_TURNS,
+        Some(OWNER),
+        Some(ORIGIN),
+        Some(json!({"revision":chat["revision"],"text":"Continue the direct chat"})),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(turn["conversation"], json!(selected));
+    let completed = wait_for_detail(&client, RESEARCH_CHAT, |row| {
+        row["turns"][0]["state"] == "completed"
+    })
+    .await;
+    assert_eq!(completed["id"], json!(selected));
+    assert_eq!(completed["turns"][0]["text"], "Continue the direct chat");
+    service.stop().await;
+}
+
 #[test]
 fn workspace_manifest_validates_before_binding_or_creating_state() {
     let f = Fixture::new();
@@ -237,7 +438,7 @@ fn workspace_rejects_non_private_session_bindings_before_serve() {
 }
 
 #[tokio::test]
-async fn owner_can_create_and_reopen_a_conversation_after_restart() {
+async fn private_workspace_guards_its_pages_and_chat_routes() {
     let f = Fixture::new();
     let (service, client) = f.start().await;
     for (who, status) in [
@@ -280,47 +481,11 @@ async fn owner_can_create_and_reopen_a_conversation_after_restart() {
         icon.text().await.unwrap(),
         include_str!("../assets/favicon.svg")
     );
-    let create = "/api/conversations";
-    let body = || Some(json!({"agent":"research","title":"Project notes"}));
-    for origin in [None, Some("https://other.example.org")] {
-        assert_eq!(
-            call(&client, Method::POST, create, Some(OWNER), origin, body())
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::FORBIDDEN
-        );
-    }
-    let denied = call(
-        &client,
-        Method::POST,
-        create,
-        Some(OWNER),
-        Some(ORIGIN),
-        Some(json!({"agent":"build","title":"Not allowed"})),
-    )
-    .await
-    .unwrap();
-    assert_eq!(denied.status(), StatusCode::NOT_FOUND);
-    let created = call(
-        &client,
-        Method::POST,
-        create,
-        Some(OWNER),
-        Some(ORIGIN),
-        body(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(created.status(), StatusCode::CREATED);
-    let created = created.json::<Value>().await.unwrap();
-    let id = uuid::Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
-    let path = format!("/api/conversations/{id}");
     assert_eq!(
         call(
             &client,
             Method::GET,
-            &path,
+            RESEARCH_CHAT,
             Some("another-owner"),
             None,
             None
@@ -330,41 +495,39 @@ async fn owner_can_create_and_reopen_a_conversation_after_restart() {
         .status(),
         StatusCode::FORBIDDEN
     );
-    service.stop().await;
-    assert!(!Path::new(&f.dir).join("workspace.sock").exists());
-    let (restarted, fresh_client) = f.start().await;
-    let opened = call(&fresh_client, Method::GET, &path, Some(OWNER), None, None)
-        .await
-        .unwrap();
-    assert_eq!(opened.status(), StatusCode::OK);
     assert_eq!(
-        opened.json::<Value>().await.unwrap()["title"],
-        "Project notes"
+        call(
+            &client,
+            Method::POST,
+            RESEARCH_TURNS,
+            Some(OWNER),
+            None,
+            Some(json!({"revision":0,"text":"not admitted"}))
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::FORBIDDEN
     );
-    restarted.stop().await;
+    service.stop().await;
+    assert!(!f.dir.join("workspace.sock").exists());
 }
 
 #[tokio::test]
 async fn prompts_are_durable_and_routed_to_separate_agent_sessions() {
-    let f = Fixture::new();
+    let mut f = Fixture::new();
+    f.manifest["agents"][1]["config"] = f.manifest["agents"][0]["config"].clone();
+    f.manifest["privateWorkspace"]["agents"] = json!(["research", "build"]);
+    fs::write(&f.config, f.manifest.to_string()).unwrap();
     let (service, client) = f.start().await;
     let mut paths = Vec::new();
     let mut sessions = Vec::new();
     let first_text = "First fixture message with /sample/reports/report.txt";
-    for (title, text) in [("One", first_text), ("Two", "Second fixture message")] {
-        let session = call(
-            &client,
-            Method::POST,
-            "/api/conversations",
-            Some(OWNER),
-            Some(ORIGIN),
-            Some(json!({"agent":"research","title":title})),
-        )
-        .await
-        .unwrap();
-        assert_eq!(session.status(), StatusCode::CREATED);
-        let session: Value = session.json().await.unwrap();
-        let path = format!("/api/conversations/{}", session["id"].as_str().unwrap());
+    for (agent, text) in [
+        ("research", first_text),
+        ("build", "Second fixture message"),
+    ] {
+        let path = format!("/api/agents/{agent}/chat");
         let turn = format!("{path}/turns");
         let response = call(
             &client,
@@ -372,7 +535,7 @@ async fn prompts_are_durable_and_routed_to_separate_agent_sessions() {
             &turn,
             Some(OWNER),
             Some(ORIGIN),
-            Some(json!({"text":text, "revision":session["revision"]})),
+            Some(json!({"text":text, "revision":0})),
         )
         .await
         .unwrap();
@@ -455,29 +618,13 @@ async fn wait_for_detail(client: &Client, path: &str, check: impl Fn(&Value) -> 
 async fn only_the_owner_can_cancel_the_exact_running_turn() {
     let f = Fixture::new();
     let (service, client) = f.start().await;
-    let created: Value = call(
-        &client,
-        Method::POST,
-        "/api/conversations",
-        Some(OWNER),
-        Some(ORIGIN),
-        Some(json!({"agent":"research","title":"Cancel fixture"})),
-    )
-    .await
-    .unwrap()
-    .error_for_status()
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
-    let path = format!("/api/conversations/{}", created["id"].as_str().unwrap());
     let sent: Value = call(
         &client,
         Method::POST,
-        &format!("{path}/turns"),
+        RESEARCH_TURNS,
         Some(OWNER),
         Some(ORIGIN),
-        Some(json!({"text":"Hold for cancellation", "revision":created["revision"]})),
+        Some(json!({"text":"Hold for cancellation", "revision":0})),
     )
     .await
     .unwrap()
@@ -486,6 +633,10 @@ async fn only_the_owner_can_cancel_the_exact_running_turn() {
     .json()
     .await
     .unwrap();
+    let path = format!(
+        "/api/conversations/{}",
+        sent["conversation"].as_str().unwrap()
+    );
     let cancel = format!("{path}/turns/{}/cancel", sent["id"].as_str().unwrap());
     wait_for_detail(&client, &path, |doc| {
         doc["progress"]["text"]
@@ -666,35 +817,19 @@ async fn workspace_settings_are_revisioned_and_cannot_change_host_authority() {
 async fn restart_after_interruption_keeps_history_without_replaying() {
     let f = Fixture::new();
     let (mut service, client) = f.start().await;
-    let created: Value = call(
-        &client,
-        Method::POST,
-        "/api/conversations",
-        Some(OWNER),
-        Some(ORIGIN),
-        Some(json!({"agent":"research","title":"Interrupted turn"})),
-    )
-    .await
-    .unwrap()
-    .error_for_status()
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
-    let path = format!("/api/conversations/{}", created["id"].as_str().unwrap());
     call(
         &client,
         Method::POST,
-        &format!("{path}/turns"),
+        RESEARCH_TURNS,
         Some(OWNER),
         Some(ORIGIN),
-        Some(json!({"text":"Hold for cancellation", "revision":created["revision"]})),
+        Some(json!({"text":"Hold for cancellation", "revision":0})),
     )
     .await
     .unwrap()
     .error_for_status()
     .unwrap();
-    wait_for_detail(&client, &path, |doc| {
+    wait_for_detail(&client, RESEARCH_CHAT, |doc| {
         doc["progress"]["text"]
             .as_str()
             .is_some_and(|text| !text.is_empty())
@@ -718,7 +853,7 @@ async fn restart_after_interruption_keeps_history_without_replaying() {
     );
     fs::remove_file(socket).unwrap();
     let (restarted, client) = f.start().await;
-    let row = wait_for_detail(&client, &path, |doc| {
+    let row = wait_for_detail(&client, RESEARCH_CHAT, |doc| {
         doc["turns"][0]["state"] == "interrupted"
     })
     .await;
@@ -728,29 +863,13 @@ async fn restart_after_interruption_keeps_history_without_replaying() {
 }
 
 async fn start_fixture_turn(client: &Client, text: &str) -> (String, String) {
-    let created: Value = call(
-        client,
-        Method::POST,
-        "/api/conversations",
-        Some(OWNER),
-        Some(ORIGIN),
-        Some(json!({"agent":"research","title":"Cancellation fixture"})),
-    )
-    .await
-    .unwrap()
-    .error_for_status()
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
-    let path = format!("/api/conversations/{}", created["id"].as_str().unwrap());
     let turn: Value = call(
         client,
         Method::POST,
-        &format!("{path}/turns"),
+        RESEARCH_TURNS,
         Some(OWNER),
         Some(ORIGIN),
-        Some(json!({"revision":created["revision"], "text":text})),
+        Some(json!({"revision":0, "text":text})),
     )
     .await
     .unwrap()
@@ -759,6 +878,10 @@ async fn start_fixture_turn(client: &Client, text: &str) -> (String, String) {
     .json()
     .await
     .unwrap();
+    let path = format!(
+        "/api/conversations/{}",
+        turn["conversation"].as_str().unwrap()
+    );
     let cancel = format!("{path}/turns/{}/cancel", turn["id"].as_str().unwrap());
     (path, cancel)
 }
@@ -872,7 +995,7 @@ async fn workspace_retires_transport_after_uncertain_interrupt_before_reusing_se
     let response = call(
         &client,
         Method::POST,
-        &format!("{path}/turns"),
+        RESEARCH_TURNS,
         Some(OWNER),
         Some(ORIGIN),
         Some(json!({"revision": first["revision"], "text": "Follow-up"})),
@@ -924,7 +1047,7 @@ async fn orderly_stop_retains_a_reply_during_transport_retirement() {
     let early = call(
         &client,
         Method::POST,
-        &format!("{path}/turns"),
+        RESEARCH_TURNS,
         Some(OWNER),
         Some(ORIGIN),
         Some(json!({"revision": held["revision"], "text": "Too early"})),
@@ -993,7 +1116,7 @@ async fn uncertain_native_admission_retires_transport_without_replaying() {
     let response = call(
         &client,
         Method::POST,
-        &format!("{path}/turns"),
+        RESEARCH_TURNS,
         Some(OWNER),
         Some(ORIGIN),
         Some(json!({"revision": first["revision"], "text": "Follow-up"})),
@@ -1043,7 +1166,7 @@ async fn same_agent_workspace_and_widget_keep_sessions_and_interactions_separate
     let response = call(
         &client,
         Method::POST,
-        &format!("{path}/turns"),
+        RESEARCH_TURNS,
         Some(OWNER),
         Some(ORIGIN),
         Some(json!({"revision": first["revision"], "text": "form"})),
@@ -1163,6 +1286,7 @@ async fn legacy_web_listener_does_not_serve_private_workspace_routes() {
         );
     }
     for path in [
+        RESEARCH_CHAT,
         "/api/workspace",
         "/api/conversations",
         "/api/settings",
@@ -1193,29 +1317,13 @@ async fn workspace_live_activity_and_opt_in_approval_are_scoped_and_once_only() 
     fs::write(&f.config, f.manifest.to_string()).unwrap();
 
     let (service, client) = f.start().await;
-    let created: Value = call(
-        &client,
-        Method::POST,
-        "/api/conversations",
-        Some(OWNER),
-        Some(ORIGIN),
-        Some(json!({"agent":"research","title":"Approval fixture"})),
-    )
-    .await
-    .unwrap()
-    .error_for_status()
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
-    let path = format!("/api/conversations/{}", created["id"].as_str().unwrap());
     let turn: Value = call(
         &client,
         Method::POST,
-        &format!("{path}/turns"),
+        RESEARCH_TURNS,
         Some(OWNER),
         Some(ORIGIN),
-        Some(json!({"revision":created["revision"], "text":"workspace-approval"})),
+        Some(json!({"revision":0, "text":"workspace-approval"})),
     )
     .await
     .unwrap()
@@ -1224,6 +1332,10 @@ async fn workspace_live_activity_and_opt_in_approval_are_scoped_and_once_only() 
     .json()
     .await
     .unwrap();
+    let path = format!(
+        "/api/conversations/{}",
+        turn["conversation"].as_str().unwrap()
+    );
     let turn_id = turn["id"].as_str().unwrap();
     let pending = wait_for_detail(&client, &path, |doc| {
         doc["progress"]["activity"].as_array().is_some_and(|rows| {
@@ -1329,7 +1441,7 @@ async fn workspace_live_activity_and_opt_in_approval_are_scoped_and_once_only() 
     let denial_turn: Value = call(
         &client,
         Method::POST,
-        &format!("{path}/turns"),
+        RESEARCH_TURNS,
         Some(OWNER),
         Some(ORIGIN),
         Some(json!({"revision":settled["revision"], "text":"workspace-denial"})),
