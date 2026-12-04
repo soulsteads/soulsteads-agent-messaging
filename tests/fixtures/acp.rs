@@ -401,6 +401,24 @@ fn main() {
                 }
                 let text = params["prompt"][0]["text"].as_str().unwrap_or("");
                 match text {
+                    "workspace-tool-presentation" => {
+                        for notice in [
+                            json!({"sessionUpdate":"tool_call","toolCallId":"skill-1","title":"skill","status":"in_progress","rawInput":{"name":"release-checklist"}}),
+                            json!({"sessionUpdate":"tool_call_update","toolCallId":"skill-1","status":"completed","rawOutput":{"output":"unselected skill output"}}),
+                            json!({"sessionUpdate":"tool_call","toolCallId":"command-1","title":"bash","kind":"execute","status":"in_progress","rawInput":{"command":"printf 'workspace demo'"}}),
+                            json!({"sessionUpdate":"tool_call_update","toolCallId":"command-1","status":"in_progress","rawOutput":{"output":"**literal** <b data-demo>output</b>\n"}}),
+                            json!({"sessionUpdate":"tool_call_update","toolCallId":"command-1","status":"completed","rawOutput":{"output":"**literal** <b data-demo>output</b>\nworkspace demo"}}),
+                        ] {
+                            send(
+                                json!({"method":"session/update","params":{"sessionId":"fixture","update":notice}}),
+                            );
+                        }
+                        update(
+                            "fixture",
+                            "agent_message_chunk",
+                            json!({"type":"text","text":"Activity demo done."}),
+                        );
+                    }
                     "workspace-approval" | "workspace-denial" => {
                         send(
                             json!({"method":"session/update","params":{"sessionId":"fixture","update":{"sessionUpdate":"tool_call","toolCallId":"workspace-tool","title":"Run fixture command","kind":"execute"}}}),

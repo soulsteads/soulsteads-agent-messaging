@@ -283,11 +283,6 @@ impl<'a> ResolvedPrompt<'a> {
 #[async_trait]
 pub trait Sink: Send + Sync {
     async fn emit(&self, event: Value) -> Result<()>;
-    /// Receives an ACP-originated tool update before connector presentation.
-    /// Implementations may project a bounded live view but must not fabricate it.
-    async fn record_tool_activity(&self, _update: &Value) -> Result<()> {
-        Ok(())
-    }
     /// Trusted in-process identity of the Mattermost server and authenticated bot.
     fn mattermost_receipt_identity(&self, _event: &Event) -> Option<String> {
         None
@@ -447,7 +442,6 @@ async fn present_update(
             let _ = sink.emit(json!({"type":"notice","text":format!("> {}", update["message"].as_str().unwrap_or("Permission denied")),"permission":update["permission"],"path":update["path"],"sessionId":update["sessionId"],"toolCallId":update["toolCallId"]})).await;
         }
         "tool_call" | "tool_call_update" => {
-            let _ = sink.record_tool_activity(update).await;
             for activity in presenter.update(update) {
                 let _ = sink.emit(activity).await;
             }
@@ -3590,7 +3584,7 @@ impl Bridge {
             },
             PromptPresentation {
                 live_updates: true,
-                tool_messages: json!({"showCalls":false}),
+                tool_messages: self.config["toolMessages"].clone(),
                 platform: "workspace".into(),
                 terminal_thread: Value::Null,
                 matrix_full_paths: false,

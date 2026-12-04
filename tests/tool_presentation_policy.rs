@@ -19,6 +19,71 @@ fn call(id: &str, title: &str, input: Value) -> Value {
 }
 
 #[test]
+fn workspace_console_output_preserves_literal_cumulative_deltas() {
+    let mut presenter = OutputPresenter::new(
+        options("off", false, false, json!(["bash"]), 20),
+        "workspace",
+    );
+    assert!(presenter.update(&call("one", "bash", json!({}))).is_none());
+    for (cumulative, delta) in [
+        ("  first\n", "  first\n"),
+        ("  first\n  second\n", "  second\n"),
+    ] {
+        let update = json!({"sessionUpdate":"tool_call_update","toolCallId":"one",
+            "status":"in_progress","rawOutput":{"output":cumulative}});
+        let output = presenter.update(&update).expect("selected sparse update");
+        assert_eq!(output["activityId"], "one");
+        assert_eq!(output["text"], delta);
+        assert!(presenter.update(&update).is_none());
+    }
+}
+
+#[test]
+fn workspace_presentation_follows_shared_visibility_settings() {
+    for mode in ["events", "status", "trace", "hermes", "off"] {
+        for arguments in [false, true] {
+            let mut presenter = TurnPresenter::new(
+                options(mode, true, arguments, json!([]), 1),
+                "workspace",
+                Value::Null,
+            );
+            let mut terminal = call("one", "shell", json!({"command":"printf demo"}));
+            terminal["kind"] = "execute".into();
+            let notices = presenter.update(&terminal);
+            if mode == "off" {
+                assert!(notices.is_empty());
+                continue;
+            }
+            let p = &notices[0]["toolPresentation"];
+            let row = match mode {
+                "events" => p,
+                "status" => &p["active"],
+                _ => &p["entries"][0],
+            };
+            assert_eq!(row["operation"], "execute");
+            assert_eq!(row["command"].as_str(), arguments.then_some("printf demo"));
+            assert_eq!(row["arguments"].is_string(), arguments);
+            let terminal_update = presenter.update(&json!({"sessionUpdate":"tool_call_update",
+                "toolCallId":"one","status":"failed","rawOutput":{"error":"not selected"}}));
+            assert!(
+                terminal_update
+                    .iter()
+                    .all(|event| event["type"] == "activity")
+            );
+            let last = &terminal_update[0]["toolPresentation"];
+            match mode {
+                "status" => {
+                    assert!(last["active"].is_null());
+                    assert_eq!(last["completed"], 1);
+                }
+                "events" => assert_eq!(last["status"], "failed"),
+                _ => assert_eq!(last["entries"][0]["status"], "failed"),
+            }
+        }
+    }
+}
+
+#[test]
 fn sparse_output_never_matches_a_synthetic_truncation_label() {
     let mut presenter = OutputPresenter::new(
         options("off", false, false, json!(["truncated"]), 20),

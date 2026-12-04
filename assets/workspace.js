@@ -4,13 +4,14 @@ const $ = id => document.getElementById(id);
 const state = {
   rows: [], selected: null, settings: null, agents: [], agentOptions: {},
   busy: false, locked: false, polling: false, follow: false,
-  selection: 0, writeUnconfirmed: false, pendingCreate: null,
+  selection: 0, writeUnconfirmed: false,
   activityKey: '', approvalKey: '', submittedApprovals: new Map(), liveUnavailable: false, streamText: '',
   commandsDismissed: false,
 };
 const sessions = '/api/conversations';
 const settingsPath = '/api/settings';
 const endpoint = id => `${sessions}/${encodeURIComponent(id)}`;
+const chatEndpoint = agent => `/api/agents/${encodeURIComponent(agent)}/chat`;
 const status = text => { $('status').textContent = text; };
 const narrowScreen = matchMedia('(max-width: 45rem)');
 const sidebarOpen = {desktop: true, mobile: false};
@@ -35,7 +36,7 @@ async function api(url, method = 'GET', body) {
     const message = response.status === 409
       ? 'The workspace changed or a limit was reached. Reload before trying again.'
       : response.status === 413 ? 'This request exceeds the workspace size limit.'
-      : response.status === 422 ? 'Check the title, message, or attachment limits and try again.'
+      : response.status === 422 ? 'Check the message or attachment limits and try again.'
       : `Workspace request failed (${response.status}).`;
     throw Object.assign(new Error(message), {httpStatus: response.status});
   }
@@ -48,21 +49,40 @@ function clearWorkspace() {
   state.agents = [];
   state.agentOptions = {};
   state.settings = null;
-  state.pendingCreate = null;
   $('workspace').hidden = true;
-  for (const id of ['settings', 'edit', 'prompt']) $(id).reset();
+  for (const id of ['settings', 'prompt']) $(id).reset();
   $('conversation-search').value = '';
-  $('agent').replaceChildren();
   $('default-agent').replaceChildren();
   show(null, {remember: false});
 }
 
 function drawList() {
-  const available = state.rows.filter(row => $('archived').checked || !row.archived);
   const query = $('conversation-search').value.trim().toLowerCase();
-  const rows = query ? available.filter(({title, agent}) =>
-    title.toLowerCase().includes(query) || agent.toLowerCase().includes(query)) : available;
-  const items = rows.map(row => {
+  const agents = state.agents.filter(agent => agent.toLowerCase().includes(query));
+  $('agents').replaceChildren(...agents.map(agent => {
+    const item = node('li');
+    const button = node('button', 'row-title', agent);
+    button.type = 'button';
+    button.setAttribute('aria-current', String(!state.selected?.readOnly && state.selected?.agent === agent));
+    button.addEventListener('click', () => {
+      if (!state.selected?.readOnly && state.selected?.agent === agent) {
+        if (sidebarMode() === 'mobile') {
+          sidebarOpen.mobile = false;
+          drawSidebar();
+          $('detail-heading').focus();
+        }
+        return;
+      }
+      if (!mayLeave()) return;
+      void perform(async () => { show(await api(chatEndpoint(agent)), {focus: 'detail-heading'}); status(''); });
+    });
+    item.append(button);
+    return item;
+  }));
+  const result = query ? (agents.length ? `${agents.length} of ${state.agents.length} agents` : 'No agents match your search.') : '';
+  if ($('conversation-results').textContent !== result) $('conversation-results').textContent = result;
+  $('history').hidden = !state.rows.length;
+  $('conversations').replaceChildren(...state.rows.map(row => {
     const item = document.createElement('li');
     const button = document.createElement('button');
     button.dataset.conversation = row.id;
@@ -78,25 +98,19 @@ function drawList() {
     button.setAttribute('aria-current', String(row.id === state.selected?.id));
     button.addEventListener('click', () => {
       if (row.id === state.selected?.id || !mayLeave()) return;
-      void perform(async () => { showSaved(await api(endpoint(row.id)), {focus: 'detail-heading'}); status('Conversation opened.'); });
+      void perform(async () => {
+        show({...await api(endpoint(row.id)), readOnly: true}, {focus: 'detail-heading', remember: false});
+        status('');
+      });
     });
     item.append(button);
     return item;
-  });
-  const result = query ? (rows.length ? `${rows.length} of ${available.length} conversations` :
-    'No conversations match your search.') : '';
-  if ($('conversation-results').textContent !== result) $('conversation-results').textContent = result;
-  if (!items.length && !query) {
-    const empty = document.createElement('li');
-    empty.textContent = 'No conversations to show.';
-    items.push(empty);
-  }
-  $('conversations').replaceChildren(...items);
+  }));
   syncControls();
 }
 
 function activeTurn() {
-  return state.selected?.turns?.find(turn => turn.state === 'running');
+  if (!state.selected?.readOnly) return state.selected?.turns?.find(turn => turn.state === 'running');
 }
 
 function drawTranscript(toLatest = false) {
@@ -124,13 +138,8 @@ function drawTranscript(toLatest = false) {
     if (turn.state !== 'running' && turn.state !== 'completed') line('status', 'Status', turnLabels[turn.state]);
     return item;
   });
-  $('welcome').hidden = Boolean(state.selected);
-  if (!items.length && state.selected) {
-    const item = document.createElement('li');
-    item.className = 'empty-thread';
-    item.textContent = 'No messages yet.';
-    items.push(item);
-  }
+  $('welcome').hidden = !state.selected || state.selected.readOnly || Boolean(items.length);
+  if (!items.length && state.selected?.readOnly) items.push(node('li', 'empty-thread', 'No messages in this chat.'));
   $('transcript').replaceChildren(...items);
   history.scrollTop = toLatest || atBottom ? history.scrollHeight : previousTop;
 }
@@ -170,20 +179,49 @@ function renderReply(host, text, files = false) {
   } : undefined);
 }
 
-function drawActivity(activity) {
-  const key = JSON.stringify(activity);
+function drawActivity(view, live, turnId) {
+  const activity = view?.activity ?? [];
+  const output = view?.toolOutput ?? [];
+  const completed = view?.completedTools;
+  const key = JSON.stringify([turnId, live, activity, output, completed, view?.activityIncomplete]);
   if (key === state.activityKey) return;
   state.activityKey = key;
-  $('activity-items').replaceChildren(...activity.map(tool => {
+  const list = $('activity-items');
+  const position = list.scrollTop;
+  const open = new Set([...list.querySelectorAll('details[open]')].map(el => el.dataset.key));
+  const byId = new Map(output.map(item => [item.id, item]));
+  const rows = [...activity, ...output.filter(item => !activity.some(tool => tool.id === item.id))];
+  list.replaceChildren(...rows.map(tool => {
     const row = node('li', 'tool-row');
-    const label = Object.hasOwn(toolLabels, tool.status) ? toolLabels[tool.status] : 'Update';
-    row.append(node('span', 'tool-icon', tool.kind === 'execute' ? '>_' : '◇'),
-      node('span', 'tool-title', tool.title), node('span', 'tool-state', label));
+    const label = !live && ['running', 'pending'].includes(tool.status) ? 'Unfinished'
+      : Object.hasOwn(toolLabels, tool.status) ? toolLabels[tool.status] : '';
+    const title = tool.kind === 'skill' ? ['Loading skill', tool.skill].filter(Boolean).join(' ') : tool.title;
+    row.append(node('span', 'tool-icon', tool.kind === 'execute' ? '>_' : tool.kind === 'skill' ? '📚' : '◇'),
+      node('span', 'tool-title', title));
+    if (label) row.append(node('span', 'tool-state', label));
     row.firstElementChild.setAttribute('aria-hidden', 'true');
-    row.dataset.state = tool.status;
+    if (label) row.dataset.state = label === 'Unfinished' ? 'unfinished' : tool.status;
+    const excerpt = byId.get(tool.id);
+    const addDetails = (name, text, truncated = false) => {
+      const details = node('details', 'tool-details');
+      details.dataset.key = JSON.stringify([turnId, tool.id, name]);
+      details.open = open.has(details.dataset.key);
+      details.append(node('summary', '', name), node('pre', 'tool-literal', text));
+      if (truncated) details.append(node('span', 'tool-limit', 'Output truncated.'));
+      row.append(details);
+    };
+    if (tool.command) row.append(node('pre', 'tool-literal tool-command', tool.command));
+    if (tool.arguments && !tool.command && !tool.skill) addDetails('Show arguments', tool.arguments);
+    if (excerpt) addDetails('Show output', excerpt.text, excerpt.truncated);
     return row;
   }));
-  $('activity').hidden = !activity.length;
+  const notes = [];
+  if (completed !== null && completed !== undefined) notes.push(`${completed} finished`);
+  if (view?.activityIncomplete) notes.push('Some activity could not be shown.');
+  $('activity-summary').textContent = notes.join(' · ');
+  $('activity-summary').hidden = !notes.length;
+  $('activity').hidden = !rows.length && !notes.length;
+  list.scrollTop = position;
 }
 
 function drawApprovals(turn, approvals) {
@@ -222,6 +260,7 @@ function drawProgress() {
   const approvals = live && !cancellation ? progress?.approvals ?? [] : [];
   const text = live && state.settings?.showLiveProgress ? progress?.text ?? '' : '';
   const last = state.selected?.turns?.at(-1);
+  const activityView = state.settings?.showLiveProgress ? (live ? progress : state.selected?.recentActivity) : null;
   let label = last ? turnLabels[last.state] : '';
   if (live && cancellation === 'unconfirmed') label = 'Cancellation could not be confirmed. Waiting for the agent.';
   else if (live && cancellation) label = 'Cancellation requested. Waiting for the agent.';
@@ -238,7 +277,7 @@ function drawProgress() {
     renderReply($('progress'), text);
   }
   $('streaming-reply').hidden = !text;
-  drawActivity(activity);
+  drawActivity(activityView, Boolean(live), last?.id);
   drawApprovals(live, approvals);
   if (atBottom) scroller.scrollTop = scroller.scrollHeight;
   if (!live) state.submittedApprovals.clear();
@@ -247,28 +286,24 @@ function drawProgress() {
 }
 
 function show(row, {focus, preservePrompt = false, remember = true} = {}) {
-  const changedConversation = state.selected?.id !== row?.id;
+  if (row && state.locked) return;
+  const changedConversation = state.selected?.agent !== row?.agent || state.selected?.id !== row?.id;
   state.selection++;
   state.selected = row;
   state.follow = Boolean(activeTurn());
   state.writeUnconfirmed = false;
   state.liveUnavailable = false;
   if (changedConversation) state.submittedApprovals.clear();
-  if (remember) history.replaceState({conversation: row?.id ?? null}, '');
-  $('detail-heading').textContent = row?.title ?? 'New chat';
-  $('detail-hint').textContent = row ? `${row.agent} · ${row.archived ? 'Archived' : 'Saved session'}` : 'Start with a message. No title needed.';
+  if (remember) history.replaceState({agent: row?.agent ?? null}, '');
+  $('detail-heading').textContent = row ? (row.readOnly ? row.title : row.agent) : 'Direct chats';
+  $('detail-hint').textContent = row ? (row.readOnly ? `${row.agent} · Read-only history` : 'Direct chat') : 'Choose an agent to start.';
   if (!row || changedConversation) {
     sidebarOpen.mobile = false;
     drawSidebar();
   }
-  $('conversation-options').hidden = !row;
-  if (!row || changedConversation) $('conversation-options').open = false;
-  $('title').value = row?.title ?? '';
-  $('archive').textContent = row?.archived ? 'Restore conversation' : 'Archive conversation';
-  $('conversation').hidden = false;
-  $('prompt').hidden = Boolean(row?.archived);
-  $('agent-choice').hidden = Boolean(row);
-  $('saved-recipient').hidden = !row;
+  $('reload').hidden = !row || row.readOnly;
+  $('conversation').hidden = !row;
+  $('prompt').hidden = !row || row.readOnly;
   if (!preservePrompt) clearDraft();
   drawAttachments();
   $('recipient').textContent = row?.agent ?? '';
@@ -279,7 +314,7 @@ function show(row, {focus, preservePrompt = false, remember = true} = {}) {
   if (focus) $(focus).focus();
 }
 
-function draftAgent() { return state.selected?.agent ?? $('agent').value; }
+function draftAgent() { return state.selected?.readOnly ? undefined : state.selected?.agent; }
 
 function drawAttachmentLimits() {
   const images = state.agentOptions[draftAgent()]?.images;
@@ -303,23 +338,19 @@ function clearDraft() {
 
 function hasPromptDraft() { return Boolean($('message').value || $('images').files.length); }
 function mayLeave() {
-  return ((!state.selected || $('title').value === state.selected.title) && !hasPromptDraft() && !state.pendingCreate) ||
-    window.confirm('Discard the unsaved title or message?');
+  return !hasPromptDraft() || window.confirm('Discard the unsent message or attachments?');
 }
 
 function syncSend(active = Boolean(activeTurn())) {
   const local = $('message').value.trim() === '/' || Boolean(workspaceCommand($('message').value));
-  $('send').disabled = state.busy || (local ? Boolean(state.pendingCreate) : active || state.writeUnconfirmed || !draftAgent());
+  $('send').disabled = state.busy || !draftAgent() || (!local && (active || state.writeUnconfirmed));
 }
 
 function syncControls() {
   $('workspace').querySelectorAll('button, input, select, textarea').forEach(el => { el.disabled = state.busy; });
   const active = Boolean(activeTurn());
   syncSend(active);
-  $('archive').disabled = state.busy || active || state.writeUnconfirmed;
-  $('edit').querySelector('button[type=submit]').disabled = state.busy || state.writeUnconfirmed;
-  for (const id of ['agent', 'message', 'images', 'clear-images']) $(id).disabled = state.busy || Boolean(state.pendingCreate);
-  for (const button of $('welcome').querySelectorAll('button')) button.disabled = state.busy || Boolean(state.pendingCreate);
+
   for (const button of $('approval-items').querySelectorAll('button')) {
     button.disabled = state.busy || state.submittedApprovals.has(button.dataset.approval);
   }
@@ -339,18 +370,6 @@ async function perform(action) {
   } finally { state.busy = false; syncControls(); }
 }
 
-async function refresh() {
-  state.rows = await api(sessions);
-  drawList();
-}
-
-function showSaved(row, options) {
-  if (state.locked) return;
-  state.pendingCreate = null;
-  if (state.rows.some(other => other.id === row.id)) state.rows = state.rows.map(other => other.id === row.id ? row : other);
-  else state.rows = [row, ...state.rows];
-  show(row, options);
-}
 
 function reconcileApprovalDecisions(row) {
   if (state.locked || row.id !== state.selected?.id) return;
@@ -378,27 +397,26 @@ function reconcileApprovalDecisions(row) {
 
 function updateTurn(row) {
   const previous = state.selected;
-  if (!previous || row.id !== previous.id || state.locked) return;
-  // Only accept the metadata revision claimed by this tab's acknowledged send.
-  // Polls may show another device's changes but must not silently rebase a draft.
-  if (row.revision !== previous.revision) {
+  if (!previous || previous.readOnly || row.agent !== previous.agent || state.locked) return;
+  // Another device can advance the chat, but never silently rebase a draft.
+  if (row.revision !== previous.revision && hasPromptDraft() && !state.writeUnconfirmed) {
     state.writeUnconfirmed = true;
-    status('Conversation changed on another device. Reload before editing or sending.');
+    status('Chat changed on another device. Refresh before sending.');
   }
   const changed = JSON.stringify(previous.turns ?? []) !== JSON.stringify(row.turns ?? []);
   const decisionStatus = reconcileApprovalDecisions(row);
-  state.selected = {...previous, turns: row.turns, progress: row.progress};
+  state.selected = {...row, revision: state.writeUnconfirmed ? previous.revision : row.revision};
   if (changed) drawTranscript();
   state.follow = Boolean(activeTurn());
   drawProgress();
   if (decisionStatus && row.revision === previous.revision) status(decisionStatus);
 }
 
-function loadSettings(settings, changeAgent = true) {
+function loadSettings(settings) {
   state.settings = settings;
   $('default-agent').value = state.agents.includes(settings.defaultAgent) ? settings.defaultAgent : '';
   $('live-progress').checked = settings.showLiveProgress;
-  if (changeAgent && !state.pendingCreate && !hasPromptDraft()) $('agent').value = $('default-agent').value || state.agents[0];
+
   drawAttachmentLimits();
   drawProgress();
 }
@@ -426,11 +444,7 @@ function drawAttachments() {
 }
 
 $('images').addEventListener('change', drawAttachments);
-$('agent').addEventListener('change', () => {
-  $('images').value = '';
-  drawAttachments();
-  drawAttachmentLimits();
-});
+
 function useStarter(starter, replace = false) {
   const input = $('message');
   input.focus();
@@ -453,8 +467,7 @@ $('clear-images').addEventListener('click', () => {
   $('images').focus();
 });
 const workspaceCommands = [
-  {name: '/new', detail: 'Start a new chat'},
-  {name: '/search', detail: 'Find a saved conversation'},
+  {name: '/search', detail: 'Find an agent'},
   {name: '/file', detail: 'Draft a request for a downloadable file'},
   {name: '/status', detail: 'Show the current turn status'},
   {name: '/stop', alias: '/cancel', detail: 'Stop the active turn in this chat'},
@@ -468,7 +481,7 @@ function workspaceCommand(text) {
 
 function drawCommands() {
   const value = $('message').value.trim().toLowerCase();
-  const show = !state.commandsDismissed && !state.pendingCreate && /^\/[a-z]*$/.test(value);
+  const show = !state.commandsDismissed && /^\/[a-z]*$/.test(value);
   let found = false;
   for (const button of $('command-options').children) {
     button.hidden = !show || ![button.dataset.command, button.dataset.alias].some(name => name?.startsWith(value));
@@ -484,9 +497,9 @@ function updateCommandInput() {
 }
 
 function runWorkspaceCommand(command) {
-  if (state.busy || state.locked || state.pendingCreate || state.selected?.archived) return;
+  if (state.busy || state.locked || !draftAgent()) return;
   const input = $('message');
-  if (command.name === '/new') { newConversation(true); return; }
+
   if (command.name === '/file') { useStarter($('file-starter'), true); return; }
   input.value = command.name === '/help' ? '/' : '';
   updateCommandInput();
@@ -560,7 +573,7 @@ function drawSidebar() {
   const sidebar = $('conversation-sidebar');
   if (!open && sidebar.contains(document.activeElement)) button.focus();
   button.setAttribute('aria-expanded', String(open));
-  button.title = open ? 'Hide conversations' : 'Show conversations';
+  button.title = open ? 'Hide agents' : 'Show agents';
   sidebar.hidden = !open;
 }
 narrowScreen.addEventListener('change', drawSidebar);
@@ -569,76 +582,21 @@ $('toggle-conversations').addEventListener('click', () => {
   sidebarOpen[mode] = !sidebarOpen[mode];
   drawSidebar();
 });
-$('archived').addEventListener('change', drawList);
-$('refresh').addEventListener('click', () => void perform(async () => {
-  await refresh();
-  status('Conversation list refreshed.');
-}));
-function newConversation(fromCommand = false) {
-  const hasOtherDraft = $('images').files.length || (state.selected && $('title').value !== state.selected.title);
-  if (fromCommand ? hasOtherDraft && !window.confirm('Discard the unsaved title or attachments?') : !mayLeave()) return;
-  state.pendingCreate = null;
-  $('agent').value = $('default-agent').value || state.agents[0];
-  show(null, {focus: 'message'});
-  status('Ready for a new message.');
-}
-$('new-chat').addEventListener('click', () => newConversation());
-$('edit').addEventListener('submit', event => { event.preventDefault(); save(false); });
-$('archive').addEventListener('click', () => {
-  if (state.selected && mayLeave() && (state.selected.archived || window.confirm('Archive this conversation? You can restore it later.'))) save(true);
-});
 $('reload').addEventListener('click', () => {
-  if (!state.selected || ($('title').value !== state.selected.title && !window.confirm('Discard the unsaved title?'))) return;
-  const id = state.selected.id;
+  const agent = draftAgent();
+  if (!agent) return;
   void perform(async () => {
-    const row = await api(endpoint(id));
+    const row = await api(chatEndpoint(agent));
     const decisionStatus = reconcileApprovalDecisions(row);
-    showSaved(row, {preservePrompt: true});
-    status(decisionStatus ?? 'Conversation reloaded.');
+    const uncertain = state.writeUnconfirmed;
+    show(row, {preservePrompt: true});
+    status(decisionStatus ?? (uncertain ? 'Chat refreshed. Check the transcript before resending.' : 'Chat refreshed.'));
   });
 });
-
-function save(toggle) {
-  const row = state.selected;
-  if (!row || state.writeUnconfirmed) return;
-  const title = toggle ? row.title : $('title').value;
-  const archived = toggle ? !row.archived : row.archived;
-  void perform(async () => {
-    let saved;
-    try { saved = await api(endpoint(row.id), 'PATCH', {title, archived, revision: row.revision}); }
-    catch (error) {
-      if (!error.httpStatus || error.httpStatus === 409 || error.httpStatus >= 500) state.writeUnconfirmed = true;
-      throw error;
-    }
-    showSaved({...row, ...saved}, {preservePrompt: !toggle});
-    status(toggle ? (archived ? 'Conversation archived.' : 'Conversation restored.') : 'Title saved.');
-  });
-}
-
-function suggestTitle(text) {
-  const first = text.trim().split(/\r?\n/u)[0].replace(/[\p{Cc}\p{Cf}]/gu, ' ').replace(/\s+/gu, ' ').trim();
-  const chars = [...first];
-  return (chars.length > 56 ? `${chars.slice(0, 55).join('').trimEnd()}…` : first) || (text.trim() ? 'New conversation' : 'Image conversation');
-}
-
-async function saveFirstConversation(text) {
-  const body = state.pendingCreate ?? {title: suggestTitle(text), agent: draftAgent(), request: crypto.randomUUID()};
-  try {
-    const saved = await api(sessions, 'POST', body);
-    return await api(endpoint(saved.id));
-  } catch (error) {
-    if (!state.locked && (!error.httpStatus || error.httpStatus >= 500)) {
-      state.pendingCreate = body;
-      throw new Error('The new chat could not be confirmed. Use Send to check the same chat and continue.');
-    }
-    state.pendingCreate = null;
-    throw error;
-  }
-}
 
 $('prompt').addEventListener('submit', event => {
   event.preventDefault();
-  if (state.busy || state.locked || state.selected?.archived) return;
+  if (state.busy || state.locked || !draftAgent()) return;
   const text = $('message').value;
   const command = workspaceCommand(text);
   if (command || text.trim() === '/') {
@@ -657,16 +615,9 @@ $('prompt').addEventListener('submit', event => {
   }
   void perform(async () => {
     const images = await encodeFiles();
-    let row = state.selected;
-    if (!row) {
-      row = await saveFirstConversation(text);
-      showSaved(row, {preservePrompt: true});
-      if (row.archived || row.turns.length || row.revision !== 1) {
-        throw new Error('The recovered chat already has changes. Check its history before sending.');
-      }
-    }
+    const row = state.selected;
     let turn;
-    try { turn = await api(`${endpoint(row.id)}/turns`, 'POST', {revision: row.revision, text, images}); }
+    try { turn = await api(`${chatEndpoint(row.agent)}/turns`, 'POST', {revision: row.revision, text, images}); }
     catch (error) {
       // A transport failure can follow admission; do not allow an automatic resend.
       if (!error.httpStatus || error.httpStatus === 409 || error.httpStatus >= 500) state.writeUnconfirmed = true;
@@ -674,7 +625,7 @@ $('prompt').addEventListener('submit', event => {
     }
     clearDraft();
     drawAttachments();
-    state.selected = {...row, revision: row.revision + 1, turns: [...(row.turns ?? []), turn], progress: null};
+    state.selected = {...row, id: turn.conversation, revision: row.revision + 1, turns: [...row.turns, turn], progress: null};
     state.follow = true;
     drawTranscript(true);
     drawProgress();
@@ -728,13 +679,16 @@ $('reload-settings').addEventListener('click', () => void perform(async () => {
   status('Settings reloaded.');
 }));
 
+let idleTicks = 0;
 setInterval(async () => {
-  if (state.locked || state.busy || state.polling || !state.follow || document.hidden) return;
-  const id = state.selected?.id;
+  const agent = draftAgent();
+  if (state.locked || state.busy || state.polling || !agent || document.hidden) return;
+  if (!state.follow && ++idleTicks < 5) return;
+  idleTicks = 0;
   const selection = state.selection;
   state.polling = true;
   try {
-    const row = await api(endpoint(id));
+    const row = await api(chatEndpoint(agent));
     if (!state.busy && state.selection === selection) {
       if (state.liveUnavailable && $('status').textContent === 'Live updates unavailable. The turn may still be running.') status('Live updates restored.');
       state.liveUnavailable = false;
@@ -742,7 +696,7 @@ setInterval(async () => {
     }
   } catch (error) {
     if (state.locked) status(error.message);
-    else if (state.selection === selection && !state.busy) {
+    else if (state.selection === selection && !state.busy && state.follow) {
       state.liveUnavailable = true;
       status('Live updates unavailable. The turn may still be running.');
     }
@@ -759,16 +713,14 @@ void perform(async () => {
   state.agentOptions = config.agentOptions;
   $('default-agent').add(new Option('No preference', ''));
   for (const agent of state.agents) {
-    $('agent').add(new Option(agent, agent));
+
     $('default-agent').add(new Option(agent, agent));
   }
   loadSettings(await api(settingsPath));
-  await refresh();
-  const recent = state.rows.find(row => row.id === history.state?.conversation);
-  if (recent) {
-    if (recent.archived) $('archived').checked = true;
-    showSaved(await api(endpoint(recent.id)));
-  } else show(null);
+  state.rows = await api(sessions);
+  const previous = history.state?.agent;
+  const agent = state.agents.includes(previous) ? previous : $('default-agent').value || state.agents[0];
+  show(agent ? await api(chatEndpoint(agent)) : null);
   $('workspace').hidden = false;
   status('Connected to your private workspace.');
 });

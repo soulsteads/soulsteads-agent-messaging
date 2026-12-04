@@ -2,6 +2,8 @@ use crate::config::string;
 use serde_json::{Value, json};
 use std::io::{self, Write};
 
+pub(crate) const WORKSPACE_TOOL_LIMIT: usize = 64;
+
 pub struct OutputPresenter {
     options: Value,
     platform: String,
@@ -30,6 +32,10 @@ impl OutputPresenter {
         let call_id = update["toolCallId"]
             .as_str()
             .filter(|id| !id.is_empty() && id.len() <= 1024);
+        if self.platform == "workspace" && call_id.is_none_or(|id| id.chars().any(char::is_control))
+        {
+            return None;
+        }
         let terminal = matches!(update["status"].as_str(), Some("completed" | "failed"));
         // ACP completion updates may omit their title. Retain only bounded
         // connector labels, independently of call/argument visibility. Other
@@ -131,11 +137,19 @@ impl OutputPresenter {
         {
             return None;
         }
-        let text = text.trim();
+        let text = if self.platform == "workspace" {
+            text.as_str()
+        } else {
+            text.trim()
+        };
         if text.is_empty() {
             return None;
         }
-        if self.platform != "web" {
+        if self.platform == "workspace" {
+            Some(
+                json!({"type":kind,"activityId":identity,"tool":bounded_presentation_text(tool),"text":text}),
+            )
+        } else if self.platform != "web" {
             let key = String::from_utf16_lossy(&text.encode_utf16().take(100).collect::<Vec<_>>());
             if self.sent.len() >= 1024 || !self.sent.insert(key) {
                 return None;
@@ -169,6 +183,7 @@ impl TurnPresenter {
             platform == "matrix" && matches!(policy["mode"].as_str(), Some("auto" | "always"));
         let mut calls = Presenter::new(options.clone())
             .with_connector_presentation(connector_presentation(platform));
+        calls.workspace = platform == "workspace";
         calls.matrix_file_paths = (platform == "matrix").then_some(false);
         Self {
             calls,
@@ -267,6 +282,7 @@ pub struct Presenter {
     options: Value,
     matrix_file_paths: Option<bool>,
     connector_presentation: bool,
+    workspace: bool,
     entries: Vec<Value>,
     pages: std::collections::HashMap<usize, String>,
     event_states: std::collections::HashMap<String, String>,
@@ -281,6 +297,7 @@ impl Presenter {
             options,
             matrix_file_paths: None,
             connector_presentation: false,
+            workspace: false,
             entries: vec![],
             pages: Default::default(),
             event_states: Default::default(),
@@ -303,8 +320,13 @@ impl Presenter {
         if mode == "off" {
             return vec![];
         }
-        let id = if let Some(id) = update["toolCallId"].as_str().filter(|id| !id.is_empty()) {
+        let id = if let Some(id) = update["toolCallId"].as_str().filter(|id| {
+            !id.is_empty()
+                && (!self.workspace || (id.len() <= 1024 && !id.chars().any(char::is_control)))
+        }) {
             id.to_owned()
+        } else if self.workspace {
+            return vec![];
         } else {
             let name = update["title"]
                 .as_str()
@@ -333,13 +355,24 @@ impl Presenter {
         let index = if let Some(index) = position {
             index
         } else {
-            if self.entries.len() >= 1024 {
+            if self.entries.len()
+                >= if self.workspace {
+                    WORKSPACE_TOOL_LIMIT
+                } else {
+                    1024
+                }
+            {
                 return vec![];
             }
             self.entries.push(json!({"id":id,"tool":update["title"].as_str().or(update["name"].as_str()).unwrap_or("unknown"),"description":"","status":"pending","details":{}}));
             self.entries.len() - 1
         };
         let entry = &mut self.entries[index];
+        if self.workspace
+            && let Some(kind) = update["kind"].as_str()
+        {
+            entry["operation"] = bounded_presentation_text(kind).into();
+        }
         if entry["tool"] == "unknown"
             && let Some(name) = update["title"].as_str().or(update["name"].as_str())
         {
@@ -446,7 +479,8 @@ impl Presenter {
         .into();
         if mode == "events" {
             if (!self.connector_presentation && self.started.contains(&id))
-                || (entry["description"] == ""
+                || (!self.workspace
+                    && entry["description"] == ""
                     && !matches!(entry["status"].as_str(), Some("completed" | "failed")))
             {
                 return vec![];
@@ -470,8 +504,11 @@ impl Presenter {
             self.last_event = message.clone();
             let mut event = json!({"type":"activity","activityId":id,"message":message});
             if self.connector_presentation {
-                let presentation =
-                    tool_activity_presentation(entry, self.options["showArguments"] == true);
+                let presentation = tool_activity_presentation(
+                    entry,
+                    self.options["showArguments"] == true,
+                    self.workspace,
+                );
                 if self.event_states.get(&id) == Some(&presentation.to_string()) {
                     return vec![];
                 }
@@ -588,6 +625,7 @@ impl Presenter {
                     active,
                     page,
                     page_count,
+                    self.workspace,
                 );
                 // Native rendering consumes status and literal metadata, not
                 // just the legacy message. In particular Hermes messages do
@@ -961,13 +999,49 @@ pub fn rich_tool_header(tool: &str, status: &str) -> String {
     };
     format!("{label} — {status}")
 }
-fn tool_activity_presentation(entry: &Value, arguments_visible: bool) -> Value {
-    json!({
+fn tool_activity_presentation(entry: &Value, arguments_visible: bool, workspace: bool) -> Value {
+    let tool = bounded_presentation_text(entry["tool"].as_str().unwrap_or("unknown"));
+    let details = &entry["details"];
+    let mut presentation = json!({
         "kind":"tool_call",
-        "tool":bounded_presentation_text(entry["tool"].as_str().unwrap_or("unknown")),
+        "tool":tool,
         "status":bounded_presentation_text(entry["status"].as_str().unwrap_or("pending")),
-        "arguments":arguments_visible.then(|| literal_arguments(&entry["details"]))
-    })
+        "arguments":arguments_visible.then(|| literal_arguments(details))
+    });
+    if workspace {
+        let terminal = entry["operation"] == "execute"
+            || matches!(
+                tool.to_ascii_lowercase().as_str(),
+                "bash" | "terminal" | "shell" | "exec" | "execute" | "exec_command"
+            );
+        let skill = matches!(tool.to_ascii_lowercase().as_str(), "skill" | "skill_view");
+        let preview = |keys: &[&str]| {
+            keys.iter()
+                .filter_map(|key| details[*key].as_str())
+                .find(|text| !text.is_empty())
+                .map(bounded_presentation_text)
+        };
+        presentation["id"] = entry["id"].clone();
+        presentation["operation"] = if terminal {
+            "execute"
+        } else if skill {
+            "skill"
+        } else {
+            "tool"
+        }
+        .into();
+        if arguments_visible {
+            if terminal {
+                presentation["command"] = json!(preview(&["command", "cmd", "code"]));
+            } else if skill {
+                presentation["skill"] = json!(preview(&["name", "id"]));
+            }
+            if details.as_object().is_some_and(|args| args.is_empty()) {
+                presentation["arguments"] = Value::Null;
+            }
+        }
+    }
+    presentation
 }
 fn tool_page_presentation(
     mode: &str,
@@ -977,19 +1051,20 @@ fn tool_page_presentation(
     active: Option<&Value>,
     page: usize,
     pages: usize,
+    workspace: bool,
 ) -> Value {
     json!({
         "kind":"tool_page",
         "mode":bounded_presentation_text(mode),
-        "entries":entries.iter().map(|entry| tool_activity_presentation(entry, arguments_visible)).collect::<Vec<_>>(),
+        "entries":entries.iter().map(|entry| tool_activity_presentation(entry, arguments_visible, workspace)).collect::<Vec<_>>(),
         "completed":completed,
-        "active":active.map(|entry| tool_activity_presentation(entry, arguments_visible)),
+        "active":active.map(|entry| tool_activity_presentation(entry, arguments_visible, workspace)),
         "page":page + 1,
         "pages":pages,
     })
 }
 fn connector_presentation(platform: &str) -> bool {
-    platform == "telegram"
+    matches!(platform, "telegram" | "workspace")
 }
 pub fn hermes(entry: &Value, arguments: bool) -> String {
     let first = |keys: &[&str]| {
