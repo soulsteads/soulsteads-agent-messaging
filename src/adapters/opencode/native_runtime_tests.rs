@@ -163,8 +163,11 @@ async fn native_question_cancel_invalidates_late_answer() {
 async fn native_question_wait_does_not_spend_model_timeout() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("release"), "").unwrap();
-    let mut options = options(root.path());
-    options.timeout = Duration::from_millis(400);
+    let options = options(root.path());
+    // Use the normal loopback request budget. A sub-second budget can fail on
+    // runner scheduling or HTTP latency, independently of the human wait.
+    let human_wait = options.timeout + Duration::from_secs(1);
+    let watchdog = options.timeout * 2;
     let client = Client::connect(Transport::OpenCodeNative, options, vec![])
         .await
         .unwrap();
@@ -174,21 +177,22 @@ async fn native_question_wait_does_not_spend_model_timeout() {
         let client = client.clone();
         tokio::spawn(async move { client.prompt("form", vec![]).await })
     };
-    let request = tokio::time::timeout(Duration::from_secs(2), requests.recv())
+    let request = tokio::time::timeout(watchdog, requests.recv())
         .await
-        .unwrap()
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(700)).await;
+        .expect("native question was not delivered before the watchdog")
+        .expect("native question channel closed");
+    tokio::time::sleep(human_wait).await;
     assert!(
         !task.is_finished(),
         "human answer wait must not time out model execution"
     );
     request.reply.send(Some(json!({"answer":"yes"}))).unwrap();
-    tokio::time::timeout(Duration::from_secs(3), task)
+    let response = tokio::time::timeout(watchdog, task)
         .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+        .expect("native prompt did not finish after the human answer")
+        .expect("native prompt task panicked")
+        .expect("native prompt failed after the human answer");
+    assert_eq!(response.text, "reply:form");
     client.shutdown().await.unwrap();
 }
 

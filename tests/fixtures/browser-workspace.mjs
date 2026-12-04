@@ -410,16 +410,25 @@ http {
 
   // The echo fixture returns this text verbatim except for its session suffix.
   // Verify rich output, literal user text, and exact downloaded bytes after reload.
-  await mobile.getByLabel('Message', {exact: true}).fill([
+  const richPrompt = [
     '## Release notes', '**Status:** ready.', '<b data-fixture="literal">Not HTML</b>',
     '[Unsafe link](javascript:void(0))', '', '```file notes.txt', 'First line', '/sample/reports/report.txt', '```', '',
     '```file ../ignored.txt', 'Should stay inert', '```', '', 'End of notes.',
-  ].join('\n'));
+  ].join('\n');
+  await mobileMessage.fill(richPrompt);
   await mobile.getByRole('button', {name: 'Send message'}).click();
-  await says(mobile, '#turn-state', 'Turn completed.');
+  // A previous turn can still say "Turn completed." while this send is in flight.
+  // Wait for the new turn to be saved before reloading.
+  await waitFor(async () => (await context.request.get(path, {timeout: 750})).json(), row => {
+    const turn = row.turns?.at(-1);
+    return row.turns?.length === resumed.turns.length + 1 && turn?.text === richPrompt &&
+      turn.state === 'completed' && Boolean(turn.reply);
+  }, gateway);
   await mobile.reload();
-  await mobile.locator('#transcript .chat-agent').getByRole('heading', {name: 'Release notes'}).waitFor();
-  assert.equal(await mobile.locator('#transcript .chat-agent').getByRole('heading', {name: 'Release notes'}).count(), 1);
+  // The user message also contains the heading text; wait for the rendered agent reply.
+  const releaseHeading = mobile.locator('#transcript .chat-agent').getByRole('heading', {name: 'Release notes', exact: true});
+  await releaseHeading.waitFor({state: 'visible'});
+  assert.equal(await releaseHeading.count(), 1);
   assert.equal(await mobile.locator('#transcript .chat-you').getByRole('heading', {name: 'Release notes'}).count(), 0);
   assert.equal(await mobile.locator('#transcript [data-fixture], #transcript a[href^="javascript:"]').count(), 0);
   const downloadStarted = mobile.waitForEvent('download');
