@@ -61,6 +61,18 @@ async function waitFor(request, check, child) {
 async function says(page, locator, phrase) {
   await page.waitForFunction(([selector, text]) => document.querySelector(selector)?.textContent.includes(text), [locator, phrase]);
 }
+async function assertTurnStatusExposed(page, stage) {
+  const session = await page.context().newCDPSession(page);
+  try {
+    const {root} = await session.send('DOM.getDocument');
+    const {nodeId} = await session.send('DOM.querySelector', {nodeId: root.nodeId, selector: '#turn-state'});
+    const {nodes: [status]} = await session.send('Accessibility.getPartialAXTree', {nodeId, fetchRelatives: false});
+    assert.ok(status && !status.ignored && status.role?.value === 'status',
+      `The turn status must be exposed to assistive technology ${stage}`);
+  } finally {
+    await session.detach();
+  }
+}
 function credential(username) { return {username, password}; }
 
 try {
@@ -171,6 +183,8 @@ http {
   assert.equal(await message.getAttribute('placeholder'), 'Message your agent…');
   assert.equal(await page.getByRole('button', {name: 'Save title'}).isVisible(), false);
   await says(page, '#image-limits', '1 image');
+  assert.equal(await page.locator('#turn-state').textContent(), '');
+  await assertTurnStatusExposed(page, 'before the first send');
   await message.fill('Test newline');
   await message.dispatchEvent('keydown', {key: 'Enter', isComposing: true});
   assert.equal((await (await context.request.get(path)).json()).turns.length, 0);
@@ -214,6 +228,7 @@ http {
   await page.getByLabel('Attach images').setInputFiles(attachment);
   await message.press('Enter');
   await says(page, '#turn-state', 'Turn completed.');
+  await assertTurnStatusExposed(page, 'after the first turn');
   assert.equal(await page.locator('#image-selection').isVisible(), false);
   const transcript = await (await context.request.get(path)).json();
   assert.equal(transcript.turns[0].text, 'First browser message');

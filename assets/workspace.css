@@ -122,7 +122,8 @@ details form { margin-top: .7rem; }
 .empty-thread { padding: 4rem .5rem; text-align: center; color: var(--muted); }
 pre, .message { white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0 0; line-height: 1.55; }
 .turn-tools { display: flex; align-items: center; gap: var(--gap); margin-block: 0 .75rem; }
-.turn-tools:has(#turn-state:empty):not(:has(button:not([hidden]))) { display: none; }
+/* Keep the empty live status exposed so its first update can be announced. */
+.turn-tools:has(#turn-state:empty):not(:has(button:not([hidden]))) { margin-block: 0; }
 #turn-state { min-width: 0; color: var(--muted); font-size: .825rem; }
 #cancel-turn { margin-inline-start: auto; flex-shrink: 0; }
 #turn-activity {
