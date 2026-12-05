@@ -3,6 +3,15 @@ use serde_json::{Value, json};
 use std::io::{self, Write};
 
 pub(crate) const WORKSPACE_TOOL_LIMIT: usize = 64;
+const HIDDEN_COMMAND_LABEL: &str = "Command";
+
+fn is_console_tool(kind: &Value, tool: &str) -> bool {
+    kind == "execute"
+        || matches!(
+            tool.to_ascii_lowercase().as_str(),
+            "bash" | "terminal" | "shell" | "exec" | "execute" | "exec_command"
+        )
+}
 
 pub struct OutputPresenter {
     options: Value,
@@ -10,7 +19,7 @@ pub struct OutputPresenter {
     connector_presentation: bool,
     seen: std::collections::HashMap<String, usize>,
     sent: std::collections::HashSet<String>,
-    connector_tools: std::collections::HashMap<String, String>,
+    connector_tools: std::collections::HashMap<String, (String, bool)>,
 }
 impl OutputPresenter {
     pub fn new(options: Value, platform: &str) -> Self {
@@ -56,7 +65,13 @@ impl OutputPresenter {
                     <= PRESENTATION_UTF16_LIMIT
                 && self.connector_tools.len() < 1024
             {
-                self.connector_tools.insert(id.into(), name.into());
+                self.connector_tools.insert(
+                    id.into(),
+                    (
+                        name.into(),
+                        self.platform == "workspace" && is_console_tool(&update["kind"], name),
+                    ),
+                );
             }
         }
         if self.platform == "cli" || update["sessionUpdate"] != "tool_call_update" {
@@ -66,7 +81,9 @@ impl OutputPresenter {
         if terminal && let Some(id) = call_id {
             self.connector_tools.remove(id);
         }
-        let tool = name.or(remembered.as_deref()).unwrap_or("unknown");
+        let tool = name
+            .or(remembered.as_ref().map(|(name, _)| name.as_str()))
+            .unwrap_or("unknown");
         let identity = update["toolCallId"]
             .as_str()
             .filter(|id| !id.is_empty())
@@ -146,9 +163,17 @@ impl OutputPresenter {
             return None;
         }
         if self.platform == "workspace" {
-            Some(
-                json!({"type":kind,"activityId":identity,"tool":bounded_presentation_text(tool),"text":text}),
-            )
+            // Output selection uses the original title; only the display label
+            // is sanitized, including on output-only and sparse updates.
+            let label = if self.options["showArguments"] != true
+                && (is_console_tool(&update["kind"], tool)
+                    || remembered.as_ref().is_some_and(|(_, console)| *console))
+            {
+                HIDDEN_COMMAND_LABEL.into()
+            } else {
+                bounded_presentation_text(tool)
+            };
+            Some(json!({"type":kind,"activityId":identity,"tool":label,"text":text}))
         } else if self.platform != "web" {
             let key = String::from_utf16_lossy(&text.encode_utf16().take(100).collect::<Vec<_>>());
             if self.sent.len() >= 1024 || !self.sent.insert(key) {
@@ -370,6 +395,7 @@ impl Presenter {
         let entry = &mut self.entries[index];
         if self.workspace
             && let Some(kind) = update["kind"].as_str()
+            && entry["operation"] != "execute"
         {
             entry["operation"] = bounded_presentation_text(kind).into();
         }
@@ -377,6 +403,15 @@ impl Presenter {
             && let Some(name) = update["title"].as_str().or(update["name"].as_str())
         {
             entry["tool"] = name.into();
+        }
+        if self.workspace
+            && self.options["showArguments"] != true
+            && is_console_tool(&entry["operation"], string(entry, "tool"))
+        {
+            // Some adapters use the command itself as the tool title. Replace
+            // it before either the text or structured notice is built.
+            entry["tool"] = HIDDEN_COMMAND_LABEL.into();
+            entry["operation"] = "execute".into();
         }
         if self.matrix_file_paths.is_some() {
             if string(entry, "tool").eq_ignore_ascii_case("subagent") {
@@ -1009,11 +1044,7 @@ fn tool_activity_presentation(entry: &Value, arguments_visible: bool, workspace:
         "arguments":arguments_visible.then(|| literal_arguments(details))
     });
     if workspace {
-        let terminal = entry["operation"] == "execute"
-            || matches!(
-                tool.to_ascii_lowercase().as_str(),
-                "bash" | "terminal" | "shell" | "exec" | "execute" | "exec_command"
-            );
+        let terminal = is_console_tool(&entry["operation"], &tool);
         let skill = matches!(tool.to_ascii_lowercase().as_str(), "skill" | "skill_view");
         let preview = |keys: &[&str]| {
             keys.iter()
