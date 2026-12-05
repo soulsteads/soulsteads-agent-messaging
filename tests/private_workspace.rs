@@ -1314,6 +1314,7 @@ async fn workspace_live_activity_and_opt_in_approval_are_scoped_and_once_only() 
         "env":{"ACP_FIXTURE_PERMISSION_RESPONSE":approval_receipt},
     });
     f.manifest["privateWorkspace"]["toolApprovals"] = json!(true);
+    f.manifest["agents"][0]["config"]["toolMessages"]["showArguments"] = json!(false);
     fs::write(&f.config, f.manifest.to_string()).unwrap();
 
     let (service, client) = f.start().await;
@@ -1341,7 +1342,6 @@ async fn workspace_live_activity_and_opt_in_approval_are_scoped_and_once_only() 
         doc["progress"]["activity"].as_array().is_some_and(|rows| {
             rows.iter().any(|row| {
                 row["id"] == "workspace-tool"
-                    && row["title"] == "Run fixture command"
                     && row["status"] == "running"
                     && row["kind"] == "execute"
             })
@@ -1351,6 +1351,15 @@ async fn workspace_live_activity_and_opt_in_approval_are_scoped_and_once_only() 
     })
     .await;
     assert_eq!(pending["progress"]["status"], "working");
+    let activity = pending["progress"]["activity"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "workspace-tool")
+        .unwrap();
+    assert_eq!(activity["title"], "Command");
+    assert!(activity["command"].is_null());
+    assert!(activity["arguments"].is_null());
     let approval = pending["progress"]["approvals"][0].clone();
     assert_eq!(approval["title"], "Run fixture command");
     assert_eq!(approval["canApprove"], true);

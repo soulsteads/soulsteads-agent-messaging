@@ -84,6 +84,63 @@ fn workspace_presentation_follows_shared_visibility_settings() {
 }
 
 #[test]
+fn workspace_codex_command_title_respects_argument_visibility() {
+    const MARKER: &str = "workspace-command-argument-demo";
+    let command = format!("printf {MARKER}");
+    // Codex puts the command itself in the title, not just in rawInput.
+    let start = json!({"sessionUpdate":"tool_call","toolCallId":"item-1",
+        "kind":"execute","status":"in_progress","title":command,
+        "rawInput":{"type":"commandExecution","command":command}});
+    let stream = json!({"sessionUpdate":"tool_call_update","toolCallId":"item-1",
+        "status":"in_progress","rawOutput":{"output":"fixture stdout\n"}});
+    let finish = json!({"sessionUpdate":"tool_call_update","toolCallId":"item-1",
+        "kind":"execute","title":command,"status":"completed",
+        "rawOutput":{"output":"fixture stdout\n"}});
+
+    for mode in ["events", "status", "trace", "hermes", "off"] {
+        for show_arguments in [false, true] {
+            let mut presenter = TurnPresenter::new(
+                options(mode, true, show_arguments, json!(["printf"]), 20),
+                "workspace",
+                Value::Null,
+            );
+            let notices = presenter.update(&start);
+            if mode == "off" {
+                assert!(notices.is_empty());
+            } else {
+                let presentation = &notices[0]["toolPresentation"];
+                let row = match mode {
+                    "events" => presentation,
+                    "status" => &presentation["active"],
+                    _ => &presentation["entries"][0],
+                };
+                assert_eq!(row["operation"], "execute");
+                assert_eq!(
+                    row["command"].as_str(),
+                    show_arguments.then_some(command.as_str()),
+                );
+                assert_eq!(
+                    json!(notices).to_string().contains(MARKER),
+                    show_arguments,
+                    "workspace {mode} start notices must honor showArguments",
+                );
+            }
+            for (update, kind) in [(&stream, "tool_output"), (&finish, "tool_result")] {
+                let events = presenter.update(update);
+                let output = events.iter().find(|event| event["type"] == kind).unwrap();
+                // Select on the original title, not the redacted display label.
+                assert_eq!(output["text"], "fixture stdout\n");
+                assert_eq!(
+                    json!(events).to_string().contains(MARKER),
+                    show_arguments,
+                    "workspace {mode} {kind} labels must honor showArguments",
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn sparse_output_never_matches_a_synthetic_truncation_label() {
     let mut presenter = OutputPresenter::new(
         options("off", false, false, json!(["truncated"]), 20),
