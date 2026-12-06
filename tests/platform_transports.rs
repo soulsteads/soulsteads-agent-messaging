@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use axum::{
     Router,
     extract::{Request, State},
+    http::{StatusCode, header::RETRY_AFTER},
     response::IntoResponse,
     routing::any,
 };
@@ -11,7 +12,12 @@ use soulsteads_messaging::{
     connectors::http::Platform,
     runtime::{Bridge, Sink},
 };
-use std::{collections::BTreeMap, future::IntoFuture, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    future::IntoFuture,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::sync::Mutex;
 
 #[derive(Clone, Default)]
@@ -76,6 +82,91 @@ impl Sink for PlatformSink {
         Ok(())
     }
 }
+async fn send_telegram_with_plain_text_rejection(
+    status: StatusCode,
+    retry_after: Option<&'static str>,
+    rejection_count: usize,
+) -> (anyhow::Result<String>, Vec<(Instant, Value)>) {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = Router::new().route(
+        "/botfake-token/sendMessage",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            let seen = seen.clone();
+            async move {
+                let mut seen = seen.lock().await;
+                seen.push((Instant::now(), body));
+                if seen.len() <= rejection_count {
+                    let mut response = (status, "Plain-text proxy response").into_response();
+                    if let Some(delay) = retry_after {
+                        response
+                            .headers_mut()
+                            .insert(RETRY_AFTER, delay.parse().unwrap());
+                    }
+                    response
+                } else {
+                    axum::Json(json!({"ok":true,"result":{"message_id":17}})).into_response()
+                }
+            }
+        }),
+    );
+    let task = tokio::spawn(axum::serve(listener, router).into_future());
+    let platform = Platform::new("telegram", &base, "fake-token", "bot", "bridge");
+    let event = platform
+        .map(&json!({"message":{
+            "message_id":1,"chat":{"id":-123,"type":"supergroup"},"from":{"id":7},
+            "is_topic_message":true,"message_thread_id":9,"text":"!oc hello"
+        }}))
+        .unwrap();
+    let result = platform.send(&event, "Answer after the rate limit").await;
+    task.abort();
+    let requests = std::mem::take(&mut *requests.lock().await);
+    (result, requests)
+}
+
+#[tokio::test]
+async fn telegram_retries_same_topic_reply_after_plain_text_rate_limit() {
+    let (result, requests) =
+        send_telegram_with_plain_text_rejection(StatusCode::TOO_MANY_REQUESTS, Some("1"), 1).await;
+    assert_eq!(result.unwrap(), "17");
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].0 - requests[0].0 >= Duration::from_secs(1));
+    assert_eq!(requests[0].1, requests[1].1);
+    assert_eq!(requests[1].1["message_thread_id"], 9);
+    assert_eq!(requests[1].1["text"], "Answer after the rate limit");
+}
+
+#[tokio::test]
+async fn telegram_does_not_retry_plain_text_without_explicit_rate_limit_and_valid_delay() {
+    for (status, delay) in [
+        (StatusCode::OK, Some("0")),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("0")),
+        (StatusCode::TOO_MANY_REQUESTS, None),
+        (StatusCode::TOO_MANY_REQUESTS, Some("invalid")),
+        (StatusCode::TOO_MANY_REQUESTS, Some("-1")),
+        (StatusCode::TOO_MANY_REQUESTS, Some("NaN")),
+    ] {
+        let (result, requests) = send_telegram_with_plain_text_rejection(status, delay, 1).await;
+        assert!(result.is_err(), "case: {status} {delay:?}");
+        assert_eq!(requests.len(), 1, "case: {status} {delay:?}");
+    }
+}
+
+#[tokio::test]
+async fn telegram_plain_text_rate_limit_uses_existing_retry_budget() {
+    let (result, requests) =
+        send_telegram_with_plain_text_rejection(StatusCode::TOO_MANY_REQUESTS, Some("0"), 6).await;
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("retries exhausted (429)")
+    );
+    assert_eq!(requests.len(), 6);
+}
+
 #[tokio::test]
 async fn four_adapters_map_real_wire_events_and_auth_send_edit_upload() {
     let server = Server::default();

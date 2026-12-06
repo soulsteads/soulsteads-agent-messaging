@@ -155,7 +155,19 @@ impl Platform {
                 .get("retry-after")
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| value.parse::<f64>().ok());
-            let value = read_json(response).await?;
+            let value = match read_json(response).await {
+                Ok(value) => value,
+                // A Telegram proxy can explicitly rate-limit the request with
+                // a valid Retry-After but without a Bot API JSON envelope.
+                Err(_)
+                    if self.kind == "telegram"
+                        && status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                        && retry_header.is_some_and(|delay| delay.is_finite() && delay >= 0.0) =>
+                {
+                    Value::Null
+                }
+                Err(error) => return Err(error),
+            };
             if status.as_u16() == 429 || value["error_code"] == 429 {
                 if attempt == 5 {
                     bail!("{} rate-limit retries exhausted (429)", self.kind);
