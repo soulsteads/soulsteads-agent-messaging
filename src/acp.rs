@@ -2,6 +2,45 @@ use agent_client_protocol::{
     Agent, ConnectionTo, JsonRpcMessage, Lines, Responder, UntypedMessage,
 };
 use anyhow::{Context, Result, bail};
+
+#[derive(Debug)]
+pub(crate) struct PromptRateLimited;
+
+impl std::fmt::Display for PromptRateLimited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The model router rate limit was reached. Please try again shortly.")
+    }
+}
+
+impl std::error::Error for PromptRateLimited {}
+
+fn is_prompt_rate_limited(method: &str, data: Option<&Value>) -> bool {
+    method == "session/prompt"
+        && data
+            .and_then(|data| data.pointer("/error/code"))
+            .and_then(Value::as_str)
+            == Some("provider_rate_limited")
+}
+
+#[cfg(test)]
+mod prompt_rate_limit_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_typed_prompt_error_can_select_the_rate_limit_notice() {
+        let limited = json!({"error":{"code":"provider_rate_limited","message":"not trusted"}});
+        assert!(is_prompt_rate_limited("session/prompt", Some(&limited)));
+        assert!(!is_prompt_rate_limited("session/load", Some(&limited)));
+        assert!(!is_prompt_rate_limited("session/prompt", None));
+        let unrelated =
+            json!({"error":{"code":"provider_error","message":"provider_rate_limited"}});
+        assert!(!is_prompt_rate_limited("session/prompt", Some(&unrelated)));
+        assert_eq!(
+            PromptRateLimited.to_string(),
+            "The model router rate limit was reached. Please try again shortly."
+        );
+    }
+}
 use futures::StreamExt;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -879,8 +918,13 @@ impl Client {
         let operation = async {
             tokio::select! {
                 result = response => result.map_err(|error| {
-                    self.inner.closed_reason.lock().unwrap().clone()
-                        .map_or_else(|| anyhow::Error::from(error), anyhow::Error::msg)
+                    if let Some(reason) = self.inner.closed_reason.lock().unwrap().clone() {
+                        anyhow::Error::msg(reason)
+                    } else if is_prompt_rate_limited(method, error.data.as_ref()) {
+                        anyhow::Error::new(PromptRateLimited)
+                    } else {
+                        anyhow::Error::from(error)
+                    }
                 }),
                 _ = stopped.changed() => Err(anyhow::anyhow!(self.inner.closed_reason.lock().unwrap().clone().unwrap_or_else(|| "ACP process closed".into()))),
             }
