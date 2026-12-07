@@ -1984,6 +1984,9 @@ impl Bridge {
                         "Sorry, something went wrong processing your request.",
                         |failure| failure.message.as_str(),
                     );
+                let message = error
+                    .downcast_ref::<crate::acp::PromptRateLimited>()
+                    .map_or_else(|| message.to_string(), ToString::to_string);
                 sink.emit(json!({"type":"error","message":message})).await?;
             }
         }
