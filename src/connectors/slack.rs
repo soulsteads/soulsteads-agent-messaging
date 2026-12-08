@@ -421,6 +421,39 @@ pub(super) fn activity_text(text: &str) -> String {
     end.map_or_else(|| text.to_owned(), |end| format!("{}…", &text[..end]))
 }
 
+pub(super) async fn tool_notice(
+    platform: &Platform,
+    event: &Event,
+    id: Option<&str>,
+    heading: &str,
+    literal: Option<&str>,
+) -> Result<String> {
+    let mut elements = vec![json!({"type":"rich_text_section","elements":[
+        {"type":"text","text":heading,"style":{"bold":true}}
+    ]})];
+    if let Some(text) = literal {
+        elements.push(
+            json!({"type":"rich_text_preformatted","elements":[{"type":"text","text":text}]}),
+        );
+    }
+    let mut body = json!({"channel":event.room,"text":escape(heading),"parse":"none",
+        "blocks":[{"type":"rich_text","elements":elements}]});
+    if let Some(id) = id {
+        body["ts"] = id.into();
+        platform.api("POST", "chat.update", body).await?;
+        Ok(id.to_owned())
+    } else {
+        body["unfurl_links"] = false.into();
+        body["unfurl_media"] = false.into();
+        destination(&mut body, event);
+        let posted = platform.api("POST", "chat.postMessage", body).await?;
+        Ok(field(&posted, "ts")
+            .filter(|ts| timestamp(ts))
+            .context("Slack post timestamp missing")?
+            .into())
+    }
+}
+
 pub(super) async fn edit(platform: &Platform, event: &Event, ts: &str, text: &str) -> Result<()> {
     platform
         .api(

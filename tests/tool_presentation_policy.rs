@@ -755,7 +755,7 @@ fn immutable_base_matrix_web_cli_status_trace_hermes_sparse_pages_and_output() {
 }
 
 #[test]
-fn nontelegram_platforms_match_immutable_head_events_and_outputs_without_presentation_metadata() {
+fn per_platform_events_and_outputs_only_add_metadata_for_native_consumers() {
     let call = json!({
         "sessionUpdate":"tool_call", "toolCallId":"one", "title":"bash",
         "status":"in_progress", "rawInput":{"command":"safe\n```\n**NOT_LITERAL**"}
@@ -779,11 +779,13 @@ fn nontelegram_platforms_match_immutable_head_events_and_outputs_without_present
             json!({"mode":"off"}),
         )
         .update(&call);
-        assert_eq!(
-            event,
-            vec![json!({"type":"activity","activityId":"one","message":"[bash]"})],
-            "{platform}"
-        );
+        let native = matches!(platform, "mattermost" | "slack");
+        let mut expected_call = json!({"type":"activity","activityId":"one","message":"[bash]"});
+        if native {
+            expected_call["toolPresentation"] =
+                json!({"kind":"tool_call","tool":"bash","status":"running","arguments":null});
+        }
+        assert_eq!(event, vec![expected_call], "{platform}");
         let actual =
             OutputPresenter::new(options("events", true, false, json!(["*"]), 1), platform)
                 .update(&output);
@@ -791,6 +793,10 @@ fn nontelegram_platforms_match_immutable_head_events_and_outputs_without_present
             None
         } else if platform == "web" {
             Some(json!({"type":"tool_result","tool":"bash","text":"safe\n```\n**NOT_LITERAL**"}))
+        } else if native {
+            Some(
+                json!({"type":"response","text":"safe\n```\n**NOT_LITERAL**","toolPresentation":{"kind":"tool_output","tool":"bash"}}),
+            )
         } else {
             Some(json!({"type":"response","text":"safe\n```\n**NOT_LITERAL**"}))
         };

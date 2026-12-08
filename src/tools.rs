@@ -18,7 +18,7 @@ pub struct OutputPresenter {
     platform: String,
     connector_presentation: bool,
     seen: std::collections::HashMap<String, usize>,
-    sent: std::collections::HashSet<String>,
+    sent: std::collections::HashSet<(String, String)>,
     connector_tools: std::collections::HashMap<String, (String, bool)>,
 }
 impl OutputPresenter {
@@ -130,7 +130,9 @@ impl OutputPresenter {
                         .to_owned()
                 };
                 let units: Vec<_> = text.encode_utf16().take(2001).collect();
-                let text = if units.len() > 2000 {
+                let text = if chat_tool_presentation(&self.platform) {
+                    bounded_presentation_text(&text)
+                } else if units.len() > 2000 {
                     format!(
                         "{}\n... (truncated)",
                         String::from_utf16_lossy(&units[..2000])
@@ -154,7 +156,7 @@ impl OutputPresenter {
         {
             return None;
         }
-        let text = if self.platform == "workspace" {
+        let text = if self.platform == "workspace" || chat_tool_presentation(&self.platform) {
             text.as_str()
         } else {
             text.trim()
@@ -175,7 +177,18 @@ impl OutputPresenter {
             };
             Some(json!({"type":kind,"activityId":identity,"tool":label,"text":text}))
         } else if self.platform != "web" {
-            let key = String::from_utf16_lossy(&text.encode_utf16().take(100).collect::<Vec<_>>());
+            let chat = chat_tool_presentation(&self.platform);
+            let preview = chat.then(|| bounded_presentation_text(text));
+            let text = preview.as_deref().unwrap_or(text);
+            let key = if chat {
+                // Deduplicate replays, not unrelated calls with similar output.
+                (call_id.unwrap_or_default().to_owned(), text.to_owned())
+            } else {
+                (
+                    String::new(),
+                    String::from_utf16_lossy(&text.encode_utf16().take(100).collect::<Vec<_>>()),
+                )
+            };
             if self.sent.len() >= 1024 || !self.sent.insert(key) {
                 return None;
             }
@@ -206,8 +219,11 @@ impl TurnPresenter {
     pub fn new(options: Value, platform: &str, policy: Value) -> Self {
         let enabled =
             platform == "matrix" && matches!(policy["mode"].as_str(), Some("auto" | "always"));
-        let mut calls = Presenter::new(options.clone())
-            .with_connector_presentation(connector_presentation(platform));
+        let mut calls = Presenter::new(options.clone()).with_connector_presentation(
+            connector_presentation(platform)
+                && (!chat_tool_presentation(platform)
+                    || options["mode"].as_str().unwrap_or("events") == "events"),
+        );
         calls.workspace = platform == "workspace";
         calls.matrix_file_paths = (platform == "matrix").then_some(false);
         Self {
@@ -1095,7 +1111,10 @@ fn tool_page_presentation(
     })
 }
 fn connector_presentation(platform: &str) -> bool {
-    matches!(platform, "telegram" | "workspace")
+    matches!(platform, "telegram" | "workspace") || chat_tool_presentation(platform)
+}
+fn chat_tool_presentation(platform: &str) -> bool {
+    matches!(platform, "slack" | "mattermost")
 }
 pub fn hermes(entry: &Value, arguments: bool) -> String {
     let first = |keys: &[&str]| {

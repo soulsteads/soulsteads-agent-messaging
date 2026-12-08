@@ -690,6 +690,46 @@ enum Activity {
     Telegram(crate::connectors::telegram::outbound::ToolActivity),
 }
 
+fn tool_heading(presentation: &Value) -> String {
+    let label = match presentation["kind"].as_str() {
+        Some("tool_output") => "Output",
+        _ => match presentation["status"].as_str() {
+            Some("completed") => "Completed",
+            Some("failed") => "Failed",
+            Some("running") => "Running",
+            _ => "Pending",
+        },
+    };
+    // A label is not Markdown and may not create a mention or link.
+    let tool: String = presentation["tool"]
+        .as_str()
+        .unwrap_or("tool")
+        .chars()
+        .take(100)
+        .map(|ch| {
+            if ch.is_alphanumeric() || matches!(ch, ' ' | '-') {
+                ch
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    format!("{label} · {}", tool.trim())
+}
+
+fn tool_literal(text: &str) -> String {
+    let mut units = 0;
+    let mut lines = 1;
+    for (offset, ch) in text.char_indices() {
+        units += ch.len_utf16();
+        lines += usize::from(ch == '\n');
+        if units > 2000 || lines > 150 {
+            return format!("{}\n… (truncated)", &text[..offset]);
+        }
+    }
+    text.to_owned()
+}
+
 pub struct PlatformSink {
     pub platform: Platform,
     pub event: Event,
@@ -715,6 +755,40 @@ impl PlatformSink {
             event.thread.clear();
         }
         event
+    }
+
+    async fn structured_tool_notice(
+        &self,
+        event: &Event,
+        id: Option<&str>,
+        presentation: &Value,
+        text: Option<&str>,
+    ) -> Result<String> {
+        let heading = tool_heading(presentation);
+        let literal = text.filter(|s| !s.is_empty()).map(tool_literal);
+        if self.platform.kind == "slack" {
+            return slack::tool_notice(&self.platform, event, id, &heading, literal.as_deref())
+                .await;
+        }
+        let mut body = heading;
+        if let Some(literal) = literal {
+            // Markdown also recognizes CR/CRLF as line breaks. Indent those
+            // lines too, so every line stays in the literal block.
+            let literal = literal.replace("\r\n", "\n").replace('\r', "\n");
+            body.push('\n');
+            for line in literal.split('\n') {
+                body.push_str("\n    ");
+                body.push_str(line);
+            }
+        }
+        if let Some(id) = id {
+            self.platform.edit(event, id, &body).await?;
+            Ok(id.to_owned())
+        } else {
+            self.platform
+                .send_activity(event, &body, self.activity_threaded)
+                .await
+        }
     }
 }
 #[async_trait]
@@ -826,6 +900,17 @@ impl Sink for PlatformSink {
                             text,
                         )
                         .await?;
+                    } else if kind == "response"
+                        && matches!(self.platform.kind.as_str(), "slack" | "mattermost")
+                        && value["toolPresentation"]["kind"] == "tool_output"
+                    {
+                        self.structured_tool_notice(
+                            &self.reply_event(),
+                            None,
+                            &value["toolPresentation"],
+                            Some(text),
+                        )
+                        .await?;
                     } else {
                         self.platform.send(&self.reply_event(), text).await?;
                     }
@@ -848,6 +933,21 @@ impl Sink for PlatformSink {
                         Some("tool_call" | "tool_page")
                     );
                 let mut activities = self.activities.lock().await;
+                if matches!(self.platform.kind.as_str(), "slack" | "mattermost")
+                    && value["toolPresentation"]["kind"] == "tool_call"
+                {
+                    let prior = match activities.get(&key) {
+                        Some(Activity::Single(id)) => Some(id.as_str()),
+                        _ => None,
+                    };
+                    let presentation = &value["toolPresentation"];
+                    let arguments = presentation["arguments"].as_str();
+                    let id = self
+                        .structured_tool_notice(&self.event, prior, presentation, arguments)
+                        .await?;
+                    activities.insert(key, Activity::Single(id));
+                    return Ok(());
+                }
                 if let Some(activity) = activities.get_mut(&key) {
                     match activity {
                         Activity::Telegram(activity) if native => {
