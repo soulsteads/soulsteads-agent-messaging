@@ -645,6 +645,8 @@ Slack uses [Socket Mode](https://docs.slack.dev/apis/events-api/using-socket-mod
 
 If the app can't connect, check the app-level token and that Socket Mode is on. If it can't reply in a channel, check `chat:write`, channel membership, and the bridge's user and channel allowlists. After changing event subscriptions or scopes, test a DM, a channel mention, and each optional path you enabled.
 
+If either Slack token is missing or blank at service startup, the bridge logs the missing variable and skips Slack. Other correctly configured connectors can still start. If Slack is the only enabled connector, startup fails. Set the missing token and restart the bridge to connect Slack.
+
 ---
 
 ## Discord
