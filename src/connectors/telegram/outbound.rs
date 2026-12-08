@@ -469,10 +469,6 @@ async fn edit_tool_chunk(
     Ok(())
 }
 
-pub(crate) async fn typing(platform: &Platform, event: &Event) {
-    let _ = platform.api("POST", "sendChatAction", json!({"chat_id":event.room,"action":"typing","message_thread_id":event.thread.parse::<i64>().ok()})).await;
-}
-
 pub(crate) async fn upload(
     platform: &Platform,
     event: &Event,

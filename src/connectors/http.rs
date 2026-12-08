@@ -695,6 +695,7 @@ pub struct PlatformSink {
     pub event: Event,
     activities: Mutex<std::collections::HashMap<String, Activity>>,
     activity_threaded: bool,
+    typing_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 impl PlatformSink {
     pub fn new(platform: Platform, event: Event) -> Self {
@@ -703,6 +704,7 @@ impl PlatformSink {
             event,
             activities: Mutex::new(std::collections::HashMap::new()),
             activity_threaded: true,
+            typing_task: Mutex::new(None),
         }
     }
     pub fn with_thread_isolation(mut self, enabled: bool) -> Self {
@@ -716,7 +718,66 @@ impl PlatformSink {
         }
         event
     }
+    async fn stop_typing(&self) {
+        if let Some(task) = self.typing_task.lock().await.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+    async fn start_typing(&self) {
+        let mut task = self.typing_task.lock().await;
+        if task.is_some() {
+            return;
+        }
+        let platform = self.platform.clone();
+        let event = self.event.clone();
+        *task = Some(tokio::spawn(async move {
+            let client = match reqwest::Client::builder()
+                .timeout(Duration::from_secs(2))
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .build()
+            {
+                Ok(client) => client,
+                Err(_) => return,
+            };
+            let cadence = if platform.kind == "telegram" {
+                Duration::from_secs(4)
+            } else {
+                Duration::from_secs(8)
+            };
+            let mut ticks = tokio::time::interval(cadence);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticks.tick().await;
+                let (endpoint, body) = match platform.kind.as_str() {
+                    "telegram" => (
+                        "sendChatAction".to_owned(),
+                        json!({"chat_id":event.room,"action":"typing","message_thread_id":event.thread.parse::<i64>().ok()}),
+                    ),
+                    "discord" => (
+                        format!("channels/{}/typing", segment(&event.room)),
+                        json!({}),
+                    ),
+                    _ => return,
+                };
+                let Ok(url) = platform.url(&endpoint) else {
+                    return;
+                };
+                let request = platform.authorize(client.post(url).json(&body));
+                let _ = request.send().await;
+            }
+        }));
+    }
 }
+impl Drop for PlatformSink {
+    fn drop(&mut self) {
+        if let Some(task) = self.typing_task.get_mut().take() {
+            task.abort();
+        }
+    }
+}
+
 #[async_trait]
 impl Sink for PlatformSink {
     fn mattermost_receipt_identity(&self, event: &Event) -> Option<String> {
@@ -803,6 +864,9 @@ impl Sink for PlatformSink {
         self.platform.upload(&self.reply_event(), name, bytes).await
     }
     async fn emit(&self, value: Value) -> Result<()> {
+        if value["type"].as_str() == Some("response") {
+            self.stop_typing().await;
+        }
         match value["type"].as_str().unwrap_or("") {
             kind @ ("response" | "error" | "permission_denied" | "notice")
                 if kind != "notice"
@@ -899,22 +963,11 @@ impl Sink for PlatformSink {
                     activities.insert(key, Activity::Single(id));
                 }
             }
-            "thinking" => match self.platform.kind.as_str() {
-                "telegram" => {
-                    crate::connectors::telegram::outbound::typing(&self.platform, &self.event).await
+            "thinking" => {
+                if matches!(self.platform.kind.as_str(), "telegram" | "discord") {
+                    self.start_typing().await;
                 }
-                "discord" => {
-                    let _ = self
-                        .platform
-                        .api(
-                            "POST",
-                            &format!("channels/{}/typing", segment(&self.event.room)),
-                            json!({}),
-                        )
-                        .await;
-                }
-                _ => {}
-            },
+            }
             _ => {}
         }
         Ok(())
