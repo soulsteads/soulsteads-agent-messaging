@@ -6,6 +6,59 @@ use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 
+fn utf16_boundary(text: &str, offset: u64) -> Option<usize> {
+    let mut position = 0;
+    for (index, character) in text.char_indices() {
+        if position == offset {
+            return Some(index);
+        }
+        position += character.len_utf16() as u64;
+        if position > offset {
+            return None;
+        }
+    }
+    (position == offset).then_some(text.len())
+}
+
+fn mention_end(text: &str, entities: &Value, username: &str) -> (bool, Option<usize>) {
+    if username.is_empty() {
+        return (false, None);
+    }
+    let matches = |start: usize, end: usize| {
+        text.get(start..end)
+            .and_then(|token| token.strip_prefix('@'))
+            .is_some_and(|name| name.eq_ignore_ascii_case(username))
+            && !text
+                .as_bytes()
+                .get(end)
+                .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+    };
+    if let Some(entities) = entities.as_array() {
+        let mut found = false;
+        for entity in entities.iter().filter(|entity| entity["type"] == "mention") {
+            if let Some(offset) = entity["offset"].as_u64()
+                && let Some(length) = entity["length"].as_u64()
+                && let Some(end_offset) = offset.checked_add(length)
+                && let Some(start) = utf16_boundary(text, offset)
+                && let Some(end) = utf16_boundary(text, end_offset)
+                && matches(start, end)
+            {
+                if text[..start].trim().is_empty() {
+                    return (true, Some(end));
+                }
+                found = true;
+            }
+        }
+        (found, None)
+    } else {
+        // Preserve the leading-address fallback for entity-less messages only.
+        let start = text.len() - text.trim_start().len();
+        let end = start + 1 + username.len();
+        let found = entities.is_null() && matches(start, end);
+        (found, found.then_some(end))
+    }
+}
+
 pub(crate) fn map(platform: &Platform, message: &Value) -> Option<Event> {
     let body = if message["message"].is_object() {
         &message["message"]
@@ -26,12 +79,15 @@ pub(crate) fn map(platform: &Platform, message: &Value) -> Option<Event> {
     if body["is_topic_message"] == true && body["message_thread_id"].is_number() {
         event.thread = scalar(&body["message_thread_id"]);
     }
-    event.text = body["text"]
-        .as_str()
-        .or_else(|| body["caption"].as_str())
-        .unwrap_or("")
-        .trim()
-        .into();
+    let (text, entities) = if let Some(text) = body["text"].as_str() {
+        (text, &body["entities"])
+    } else {
+        (
+            body["caption"].as_str().unwrap_or(""),
+            &body["caption_entities"],
+        )
+    };
+    event.text = text.trim().into();
     if let Some(word) = event.text.split_whitespace().next()
         && word.starts_with('/')
         && let Some((command, target)) = word.split_once('@')
@@ -46,16 +102,15 @@ pub(crate) fn map(platform: &Platform, message: &Value) -> Option<Event> {
         let suffix = &event.text[word.len()..];
         event.text = format!("{command}{suffix}");
         event.mentioned = true;
-    }
-    let mention = format!("@{}", platform.username);
-    if !platform.username.is_empty()
-        && event
-            .text
-            .to_lowercase()
-            .starts_with(&mention.to_lowercase())
-    {
-        event.text = event.text[mention.len()..].trim().into();
-        event.mentioned = true;
+    } else {
+        let (mentioned, leading_end) = mention_end(text, entities, &platform.username);
+        // A mention inside command arguments is not a bot command address.
+        // Keep slash controls on the existing /command@bot or leading-address path.
+        event.mentioned = mentioned && (leading_end.is_some() || !event.text.starts_with('/'));
+        // Inline mentions count as addresses without rewriting the sentence.
+        if let Some(end) = leading_end {
+            event.text = text[end..].trim().into();
+        }
     }
     if event.room.is_empty() || event.user.is_empty() || event.id.is_empty() {
         return None;

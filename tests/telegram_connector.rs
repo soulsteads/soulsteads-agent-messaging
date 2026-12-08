@@ -51,6 +51,50 @@ fn telegram_connector_has_local_inbound_and_outbound_delegates() {
     }
 }
 
+#[test]
+fn telegram_mentions_respect_full_username_and_utf16_positions() {
+    let platform = Platform::new("telegram", "http://127.0.0.1", "fixture", "0", "bridge");
+    for (prefix, name, suffix, expected) in [
+        ("", "@BRIDGE", " help", true),
+        ("🙂 please ask ", "@Bridge", " about this", true),
+        ("please help ", "@bridge", "", true),
+        ("/reset ", "@bridge", "", false),
+        ("", "@bridge_other", " help", false),
+        ("", "@other", " help", false),
+    ] {
+        let text = format!("{prefix}{name}{suffix}");
+        let event = platform.map(&json!({"message_id":1,"chat":{"id":7,"type":"group"},"from":{"id":8},"text":text,
+            "entities":[{"type":"mention","offset":prefix.encode_utf16().count(),"length":name.encode_utf16().count()}]})).unwrap();
+        assert_eq!(event.mentioned, expected, "{text}");
+        assert_eq!(
+            event.text,
+            if expected && prefix.is_empty() {
+                suffix.trim()
+            } else {
+                &text
+            }
+        );
+    }
+}
+
+#[test]
+fn telegram_caption_mentions_use_caption_entities_and_ignore_invalid_offsets() {
+    let platform = Platform::new("telegram", "http://127.0.0.1", "fixture", "0", "bridge");
+    for (offset, expected) in [(3, true), (1, false), (100, false)] {
+        let event = platform.map(&json!({"message_id":1,"chat":{"id":7,"type":"group"},"from":{"id":8},"caption":"🙂 @bridge help",
+            "caption_entities":[{"type":"mention","offset":offset,"length":7}]})).unwrap();
+        assert_eq!(event.mentioned, expected, "offset {offset}");
+    }
+    for (text, expected) in [("@bridge help", true), ("@bridge_other help", false)] {
+        let event = platform
+            .map(
+                &json!({"message_id":1,"chat":{"id":7,"type":"group"},"from":{"id":8},"text":text}),
+            )
+            .unwrap();
+        assert_eq!(event.mentioned, expected, "legacy entity-less text: {text}");
+    }
+}
+
 #[derive(Clone)]
 struct RejectedParentFixture {
     requests: Arc<Mutex<Vec<Value>>>,
