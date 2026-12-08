@@ -610,33 +610,40 @@ For restart and reply recovery, see
 
 ## Slack
 
-The Slack connector uses Socket Mode, so it needs two tokens and no public URL.
+Slack uses [Socket Mode](https://docs.slack.dev/apis/events-api/using-socket-mode/). No public endpoint is needed. Use a separate Slack app for each bridge account.
 
-1. Create a Slack app with a bot user and turn on **Socket Mode**.
-2. Install the app to your workspace and copy the **bot token** and an **app-level token**.
-3. Put both in your environment file:
+1. In [Slack's app console](https://api.slack.com/apps), create an app **From a manifest** and paste [the example manifest](examples/slack-app-manifest.json). It enables App Home messages, bot DMs, and channel mentions.
+2. Under **Basic Information → App-Level Tokens**, generate an `xapp-` token with `connections:write`. Install the app into the workspace and copy its `xoxb-` bot token from **OAuth & Permissions**. Add both to the bridge's environment file, not to source control:
 
    ```dotenv
-   SLACK_BOT_TOKEN=your_bot_token
-   SLACK_APP_TOKEN=your_app_level_token
+   SLACK_BOT_TOKEN=xoxb-your-bot-token
+   SLACK_APP_TOKEN=xapp-your-app-token
    ```
 
-4. Enable the connector with your own Slack member ID:
+3. In `soulsteads-messaging.json`, enable Slack and allowlist the people who may run the agent. Use Slack member IDs, not display names. `SLACK_ALLOWED_USERS` can override `allowedUsers` with a comma-separated list.
 
    ```json
    {
      "slack": {
        "enabled": true,
        "allowedUsers": ["REPLACE_WITH_YOUR_MEMBER_ID"],
+       "allowedChannels": ["REPLACE_WITH_YOUR_CHANNEL_ID"],
        "threadIsolation": true,
        "respondToThreadReplies": true
      }
    }
    ```
 
-The bridge refuses to start with Slack enabled if either token is missing. Invite
-the bot to a channel, start a message with the trigger, and check that a reply
-arrives in the thread.
+4. Start the bridge. In the app's **Messages** tab, send `/help` as a message (not as a registered Slack slash command), or send `@YourBot help` in a channel the bot has joined. For a command in a channel, use `@YourBot /help` when composing the message. The channel response should land in the same thread. In a DM, unthreaded messages share one DM session; replies to an existing thread stay in that thread.
+
+### Optional channel traffic and files
+
+- The manifest subscribes only to DMs and mentions. To handle unmentioned thread follow-ups or prefix-triggered channel messages, add the `message.channels` bot event and `channels:history` scope for public channels; add `message.groups` and `groups:history` for private channels. Review these broader history permissions before granting them. Reinstall the app after changing scopes.
+- `allowedChannels` restricts non-DM traffic when nonempty; it does not grant Slack access or bypass `allowedUsers`. Unmentioned follow-ups need a known session in that thread and both `threadIsolation` and `respondToThreadReplies`. Set `respondToAllMessages` to `true` only if you want all messages from allowed users in admitted channels to trigger the bot. `SLACK_TRIGGER` overrides the shared trigger. With `threadIsolation` off, sessions are shared per channel or DM, but replies still follow the Slack thread.
+- To accept private text attachments, add `files:read`. Slack input supports up to four UTF-8 text, JSON, or XML attachments with a combined 256 KiB limit (the bridge's prompt length limit also applies). The files must be hosted by Slack. Slack binary/image input and native Slack slash commands or interactive forms are not supported.
+- To let the agent send files to the same conversation, add `files:write`. Outbound files are limited to 20 MiB each. Slack doesn't require a public upload endpoint.
+
+If the app can't connect, check the app-level token and that Socket Mode is on. If it can't reply in a channel, check `chat:write`, channel membership, and the bridge's user and channel allowlists. After changing event subscriptions or scopes, test a DM, a channel mention, and each optional path you enabled.
 
 ---
 

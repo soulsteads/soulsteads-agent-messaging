@@ -1519,6 +1519,19 @@ impl Bridge {
         self.handle_inner(event, sink, false, Some(loader)).await
     }
 
+    /// Resolve Slack attachment text only after normal trigger, replay, and rate checks.
+    pub(crate) async fn handle_slack_file(
+        &self,
+        event: Event,
+        sink: &dyn Sink,
+        loader: futures_util::future::BoxFuture<'_, Result<String>>,
+    ) -> Result<()> {
+        if event.platform != "slack" {
+            bail!("Slack file ingress requires a Slack event");
+        }
+        self.handle_inner(event, sink, false, Some(loader)).await
+    }
+
     pub async fn handle_web(&self, event: Event, sink: &dyn Sink) -> Result<()> {
         if event.platform != "web" {
             bail!("Web ingress requires a Web event");
@@ -1721,10 +1734,12 @@ impl Bridge {
             || (event.direct && event.platform != "discord")
             || event.platform == "web"
             || event.platform == "cli"
-            || ((event.platform == "matrix" || event.platform == "mattermost")
+            || (matches!(event.platform.as_str(), "matrix" | "mattermost" | "slack")
                 && boolean(config, "respondToAllMessages"))
             || (!event.thread.is_empty()
-                && (event.platform != "matrix" || boolean(config, "threadIsolation"))
+                && (!matches!(event.platform.as_str(), "matrix" | "slack")
+                    || boolean(config, "threadIsolation"))
+                && (event.platform != "slack" || event.reply_to.is_some())
                 && (event.platform != "matrix"
                     || (!trimmed.is_empty()
                         && !trimmed.to_lowercase().starts_with(&trigger.to_lowercase())
@@ -1753,8 +1768,9 @@ impl Bridge {
             return Ok(());
         }
         // Files are ordinary queries, never slash controls, even when captioned /reset.
+        let slack_caption = (file_input && event.platform == "slack").then(|| query.clone());
         event.text = if file_input {
-            "Matrix attachment".into()
+            "Chat attachment".into()
         } else {
             query
         };
@@ -1864,7 +1880,13 @@ impl Bridge {
             matrix_read(sink, &event.id).await;
         }
         if let Some(loader) = file_loader {
-            let loaded = loader.await;
+            let loaded = loader.await.map(|text| {
+                if let Some(caption) = slack_caption {
+                    format!("Slack attachment request\n\nUser caption:\n{caption}{text}")
+                } else {
+                    text
+                }
+            });
             if turn
                 .as_ref()
                 .is_some_and(|turn| turn.cancelled.load(std::sync::atomic::Ordering::SeqCst))
@@ -1878,33 +1900,35 @@ impl Bridge {
                 Ok(_) => return sink.emit(json!({"type":"error","message":"Attachment text plus caption exceeds the message limit."})).await,
                 Err(error) => return sink.emit(json!({"type":"error","message":format!("Attachment rejected: {error}")})).await,
             };
-            // An inherited prompt can finish while media is being read. Renew
-            // ownership before starting a new turn, or join the current owner.
-            let (admitted, own_turn) = {
-                let mut admission = conversation.matrix_admission.lock().unwrap();
-                if admission.control_pending {
-                    (None, false)
-                } else if let Some(active) = &admission.turn {
-                    (Some(active.clone()), false)
-                } else {
-                    let active = Arc::new(MatrixTurn::default());
-                    admission.turn = Some(active.clone());
-                    (Some(active), true)
+            if event.platform == "matrix" {
+                // An inherited prompt can finish while media is being read. Renew
+                // ownership before starting a new turn, or join the current owner.
+                let (admitted, own_turn) = {
+                    let mut admission = conversation.matrix_admission.lock().unwrap();
+                    if admission.control_pending {
+                        (None, false)
+                    } else if let Some(active) = &admission.turn {
+                        (Some(active.clone()), false)
+                    } else {
+                        let active = Arc::new(MatrixTurn::default());
+                        admission.turn = Some(active.clone());
+                        (Some(active), true)
+                    }
+                };
+                let Some(admitted) = admitted else {
+                    return sink.emit(json!({"type":"notice","text":"Session controls are being updated. Please wait for that change to finish."})).await;
+                };
+                if own_turn {
+                    _admission_guard =
+                        Some(MatrixAdmissionGuard(&conversation, Some(admitted.clone())));
+                } else if !turn
+                    .as_ref()
+                    .is_some_and(|previous| Arc::ptr_eq(previous, &admitted))
+                {
+                    _admission_guard = None;
                 }
-            };
-            let Some(admitted) = admitted else {
-                return sink.emit(json!({"type":"notice","text":"Session controls are being updated. Please wait for that change to finish."})).await;
-            };
-            if own_turn {
-                _admission_guard =
-                    Some(MatrixAdmissionGuard(&conversation, Some(admitted.clone())));
-            } else if !turn
-                .as_ref()
-                .is_some_and(|previous| Arc::ptr_eq(previous, &admitted))
-            {
-                _admission_guard = None;
+                turn = Some(admitted);
             }
-            turn = Some(admitted);
         }
         if event.platform == "matrix"
             && self

@@ -366,13 +366,20 @@ async fn prepare_agent_tasks(
                     .to_owned(),
                 string(&configuration[platform], "token").to_owned(),
             ),
-            "slack" => (
-                "https://slack.com".into(),
-                environment
-                    .get("SLACK_BOT_TOKEN")
-                    .cloned()
-                    .unwrap_or_default(),
-            ),
+            "slack" => {
+                for key in ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"] {
+                    if environment
+                        .get(key)
+                        .is_none_or(|token| token.trim().is_empty())
+                    {
+                        bail!("Slack is enabled but {key} is missing");
+                    }
+                }
+                (
+                    "https://slack.com".into(),
+                    environment["SLACK_BOT_TOKEN"].clone(),
+                )
+            }
             _ => (
                 "https://discord.com".into(),
                 environment
