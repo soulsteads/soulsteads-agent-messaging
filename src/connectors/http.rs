@@ -1,3 +1,4 @@
+use super::slack;
 use crate::runtime::{Bridge, Event, Sink};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -13,6 +14,7 @@ pub struct Platform {
     pub token: String,
     pub bot: String,
     pub username: String,
+    pub slack_team: String,
 }
 
 impl Platform {
@@ -23,6 +25,9 @@ impl Platform {
         let Some(mut event) = self.map(message) else {
             return Ok(None);
         };
+        if self.kind == "slack" {
+            return slack::prepare(bridge, event).await;
+        }
         if self.kind == "mattermost" {
             let config = &bridge.config["mattermost"];
             let channels = config.get("allowedChannels");
@@ -90,6 +95,7 @@ impl Platform {
             token: token.into(),
             bot: bot.into(),
             username: username.into(),
+            slack_team: String::new(),
         }
     }
     fn url(&self, endpoint: &str) -> Result<String> {
@@ -141,6 +147,10 @@ impl Platform {
                 } else {
                     request
                 }
+            } else if self.kind == "slack" && endpoint == "files.getUploadURLExternal" {
+                request.form(&body)
+            } else if self.kind == "slack" && body.is_null() {
+                request
             } else {
                 request.json(&body)
             };
@@ -160,7 +170,7 @@ impl Platform {
                 // A Telegram proxy can explicitly rate-limit the request with
                 // a valid Retry-After but without a Bot API JSON envelope.
                 Err(_)
-                    if self.kind == "telegram"
+                    if matches!(self.kind.as_str(), "telegram" | "slack")
                         && status == reqwest::StatusCode::TOO_MANY_REQUESTS
                         && retry_header.is_some_and(|delay| delay.is_finite() && delay >= 0.0) =>
                 {
@@ -176,7 +186,9 @@ impl Platform {
                 tokio::time::sleep(Duration::from_millis(retry_delay(delay))).await;
                 continue;
             }
-            if !status.is_success() || value["ok"] == false {
+            if self.kind == "slack" {
+                slack::check_api_response(endpoint, status, &value)?;
+            } else if !status.is_success() || value["ok"] == false {
                 if self.kind == "telegram"
                     && let Some(error) =
                         crate::connectors::telegram::outbound::classify_api_rejection(
@@ -201,6 +213,9 @@ impl Platform {
     pub fn map(&self, message: &Value) -> Option<Event> {
         if self.kind == "telegram" {
             return crate::connectors::telegram::inbound::map(self, message);
+        }
+        if self.kind == "slack" {
+            return slack::map(self, message);
         }
         let mut event = Event::web("", "");
         event.platform = self.kind.clone();
@@ -236,49 +251,6 @@ impl Platform {
                     event.mentioned = true;
                 }
             }
-            "slack" => {
-                let payload = if message["payload"].is_object() {
-                    &message["payload"]
-                } else {
-                    message
-                };
-                let body = if payload["event"].is_object() {
-                    &payload["event"]
-                } else {
-                    payload
-                };
-                if !["message", "app_mention"].contains(&body["type"].as_str().unwrap_or(""))
-                    || !body["subtype"].is_null()
-                    || !body["bot_id"].is_null()
-                {
-                    return None;
-                }
-                event.user = scalar(&body["user"]);
-                event.room = scalar(&body["channel"]);
-                event.id = format!(
-                    "{}:{}:{}",
-                    scalar(&payload["team_id"]),
-                    event.room,
-                    scalar(&body["ts"])
-                );
-                event.thread = body["thread_ts"]
-                    .as_str()
-                    .filter(|value| !value.is_empty())
-                    .unwrap_or_else(|| body["ts"].as_str().unwrap_or(""))
-                    .into();
-                event.text = body["text"].as_str().unwrap_or("").into();
-                event.bot = event.user == self.bot;
-                event.mentioned = body["type"] == "app_mention"
-                    || (!self.bot.is_empty()
-                        && event.text.starts_with(&format!("<@{}>", self.bot)));
-                if event.mentioned {
-                    event.text = regex::Regex::new(r"<@[A-Z0-9]+>")
-                        .ok()?
-                        .replace_all(&event.text, "")
-                        .trim()
-                        .into();
-                }
-            }
             "discord" => {
                 if message["t"] != "MESSAGE_CREATE" {
                     return None;
@@ -308,6 +280,9 @@ impl Platform {
         if self.kind == "telegram" {
             return crate::connectors::telegram::outbound::send(self, event, text).await;
         }
+        if self.kind == "slack" {
+            return slack::send(self, event, text).await;
+        }
         let limit = match self.kind.as_str() {
             "discord" => 1900,
             _ => 3900,
@@ -320,10 +295,7 @@ impl Platform {
                     "posts".into(),
                     json!({"channel_id":event.room,"root_id":event.thread,"message":text}),
                 ),
-                "slack" => (
-                    "chat.postMessage".into(),
-                    json!({"channel":event.room,"thread_ts":event.thread,"text":text,"unfurl_links":false,"unfurl_media":false}),
-                ),
+
                 "discord" => (
                     format!("channels/{}/messages", segment(&event.room)),
                     json!({"content":text,"message_reference":{"message_id":event.id},"allowed_mentions":{"parse":[]}}),
@@ -331,11 +303,7 @@ impl Platform {
                 _ => bail!("Unknown connector"),
             };
             let response = self.api("POST", &endpoint, body).await?;
-            last = scalar(if self.kind == "slack" {
-                &response["ts"]
-            } else {
-                &response["id"]
-            });
+            last = scalar(&response["id"]);
         }
         Ok(last)
     }
@@ -343,12 +311,10 @@ impl Platform {
         if self.kind == "telegram" {
             return crate::connectors::telegram::outbound::edit(self, event, id, text).await;
         }
+        if self.kind == "slack" {
+            return slack::edit(self, event, id, text).await;
+        }
         let (method, endpoint, body) = match self.kind.as_str() {
-            "slack" => (
-                "POST",
-                "chat.update".into(),
-                json!({"channel":event.room,"ts":id,"text":text}),
-            ),
             "mattermost" => (
                 "PUT",
                 format!("posts/{}/patch", segment(id)),
@@ -368,14 +334,10 @@ impl Platform {
         if self.kind == "telegram" {
             return crate::connectors::telegram::outbound::send_activity(self, event, text).await;
         }
+        if self.kind == "slack" {
+            return slack::send(self, event, &slack::activity_text(text)).await;
+        }
         let (endpoint, body) = match self.kind.as_str() {
-            "slack" => {
-                let mut body = json!({"channel":event.room,"text":text});
-                if threaded {
-                    body["thread_ts"] = event.thread.clone().into();
-                }
-                ("chat.postMessage".to_owned(), body)
-            }
             "mattermost" => {
                 let mut body = json!({"channel_id":event.room,"message":text});
                 if threaded {
@@ -391,11 +353,7 @@ impl Platform {
             _ => bail!("Unknown connector"),
         };
         let result = self.api("POST", &endpoint, body).await?;
-        Ok(scalar(if self.kind == "slack" {
-            &result["ts"]
-        } else {
-            &result["id"]
-        }))
+        Ok(scalar(&result["id"]))
     }
     pub(super) async fn upload_multipart<F>(
         &self,
@@ -441,39 +399,10 @@ impl Platform {
         if self.kind == "telegram" {
             return crate::connectors::telegram::outbound::upload(self, event, name, bytes).await;
         }
-        let client = self.client()?;
         if self.kind == "slack" {
-            let slot = self
-                .api(
-                    "POST",
-                    "files.getUploadURLExternal",
-                    json!({"filename":name,"length":bytes.len()}),
-                )
-                .await?;
-            let url = slot["upload_url"]
-                .as_str()
-                .context("Slack upload URL missing")?;
-            let parsed = url::Url::parse(url)?;
-            if parsed.scheme() != "https"
-                && !(parsed.scheme() == "http"
-                    && parsed
-                        .host_str()
-                        .is_some_and(|host| host == "127.0.0.1" || host == "localhost"))
-            {
-                bail!("Unsafe upload URL");
-            }
-            let response = client
-                .post(url)
-                .body(bytes)
-                .send()
-                .await
-                .map_err(|_| anyhow::anyhow!("Slack upload transport failed"))?;
-            if !response.status().is_success() {
-                bail!("Slack upload rejected");
-            }
-            self.api("POST","files.completeUploadExternal",json!({"files":[{"id":slot["file_id"],"title":name}],"channel_id":event.room,"thread_ts":event.thread})).await?;
-            return Ok(());
+            return slack::upload(self, event, name, bytes).await;
         }
+        let client = self.client()?;
         let endpoint = match self.kind.as_str() {
             "mattermost" => "files".into(),
             "discord" => format!("channels/{}/messages", segment(&event.room)),
@@ -528,6 +457,12 @@ impl Platform {
             &identity["id"]
         });
         self.username = scalar(&identity["username"]);
+        if self.kind == "slack" {
+            self.slack_team = identity["team_id"].as_str().unwrap_or_default().into();
+            if self.bot.is_empty() || self.slack_team.is_empty() {
+                bail!("Slack auth.test missing bot user or workspace ID");
+            }
+        }
         Ok(self)
     }
 
@@ -536,6 +471,9 @@ impl Platform {
         bridge: Arc<Bridge>,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
+        if self.kind == "slack" {
+            return slack::run(self, bridge, shutdown).await;
+        }
         let capacity = Arc::new(Semaphore::new(64));
         let mut tasks = tokio::task::JoinSet::new();
         if self.kind == "telegram" {
@@ -602,18 +540,7 @@ impl Platform {
                 ));
                 url.to_string()
             }
-            "slack" => {
-                let mut app = self.clone();
-                app.token = bridge
-                    .env
-                    .get("SLACK_APP_TOKEN")
-                    .context("SLACK_APP_TOKEN required")?
-                    .clone();
-                app.api("POST", "apps.connections.open", json!({})).await?["url"]
-                    .as_str()
-                    .context("Slack socket URL missing")?
-                    .into()
-            }
+
             "discord" => {
                 let result = self.api("GET", "gateway/bot", json!({})).await?;
                 format!(
@@ -625,24 +552,7 @@ impl Platform {
             }
             _ => bail!("Unknown socket connector"),
         };
-        // Matrix brings AWS-LC and the HTTP client brings ring. Choose the
-        // WebSocket provider locally rather than relying on either connector
-        // to initialize a process-wide provider before another connects.
-        let roots: rustls::RootCertStore = webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect();
-        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        let (mut socket, _) = tokio_tungstenite::connect_async_tls_with_config(
-            address,
-            None,
-            false,
-            Some(tokio_tungstenite::Connector::Rustls(Arc::new(tls))),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("Platform WebSocket connection failed"))?;
+        let mut socket = connect_socket(address, None).await?;
         if self.kind == "mattermost" {
             socket.send(json!({"seq":1,"action":"authentication_challenge","data":{"token":self.token}}).to_string().into()).await?;
         }
@@ -667,7 +577,7 @@ impl Platform {
                     if !message.is_text(){continue;}
                     if message.len()>2*1024*1024{bail!("Platform event too large");}
                     let value:Value=serde_json::from_str(message.to_text()?)?;
-                    if self.kind=="slack"&&let Some(id)=value["envelope_id"].as_str(){socket.send(json!({"envelope_id":id}).to_string().into()).await?;}
+
                     if self.kind=="discord" {
                         match value["op"].as_u64().unwrap_or(0) {
                             10=>{
@@ -695,6 +605,33 @@ impl Platform {
             }
         }
     }
+}
+
+pub(super) async fn connect_socket(
+    address: String,
+    config: Option<tokio_tungstenite::tungstenite::protocol::WebSocketConfig>,
+) -> Result<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+> {
+    // Matrix brings AWS-LC and the HTTP client brings ring. Choose the
+    // WebSocket provider locally rather than relying on either connector
+    // to initialize a process-wide provider before another connects.
+    let roots: rustls::RootCertStore = webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect();
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let (socket, _) = tokio_tungstenite::connect_async_tls_with_config(
+        address,
+        config,
+        false,
+        Some(tokio_tungstenite::Connector::Rustls(Arc::new(tls))),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("Platform WebSocket connection failed"))?;
+    Ok(socket)
 }
 
 #[cfg(all(test, feature = "platform-sdks"))]
@@ -869,7 +806,10 @@ impl Sink for PlatformSink {
         match value["type"].as_str().unwrap_or("") {
             kind @ ("response" | "error" | "permission_denied" | "notice")
                 if kind != "notice"
-                    || matches!(self.platform.kind.as_str(), "mattermost" | "telegram") =>
+                    || matches!(
+                        self.platform.kind.as_str(),
+                        "mattermost" | "telegram" | "slack"
+                    ) =>
             {
                 let text = value["text"]
                     .as_str()
@@ -1018,7 +958,7 @@ pub fn retry_delay(value: Option<f64>) -> u64 {
         .map(|value| (value * 1000.0).clamp(0.0, 300000.0) as u64)
         .unwrap_or(5000)
 }
-fn split(text: &str, limit: usize) -> Vec<String> {
+pub(super) fn split(text: &str, limit: usize) -> Vec<String> {
     let mut output = vec![];
     let mut current = String::new();
     let mut count = 0;

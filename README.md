@@ -94,7 +94,7 @@ Setup for every platform is in the **[setup guide](docs/SETUP.md)**.
 | Telegram | [Guided setup](docs/SETUP.md#telegram) for Claude Code or Codex on Linux |
 | Matrix | [Account, configuration, and user-service walkthrough](docs/MATRIX.md) |
 | Mattermost | [Bot, configuration, and user-service walkthrough](docs/MATTERMOST.md) |
-| Slack | [Manual setup](docs/SETUP.md#slack) |
+| Slack | [Socket Mode setup](docs/SETUP.md#slack); DMs, mentions, and threaded replies |
 | Discord | [Manual setup](docs/SETUP.md#discord) |
 | WhatsApp | [Manual setup](docs/SETUP.md#whatsapp) |
 | Web chat and widget | [Manual setup](docs/SETUP.md#web-interface) |

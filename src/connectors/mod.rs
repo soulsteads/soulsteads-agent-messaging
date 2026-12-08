@@ -4,6 +4,7 @@ pub mod matrix;
 #[cfg(feature = "platform-sdks")]
 #[path = "matrix/attachment.rs"]
 mod matrix_attachment;
+mod slack;
 pub(crate) mod telegram;
 
 // Matrix helpers remain available without the optional platform SDKs because
