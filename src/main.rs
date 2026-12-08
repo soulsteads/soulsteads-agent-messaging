@@ -367,13 +367,18 @@ async fn prepare_agent_tasks(
                 string(&configuration[platform], "token").to_owned(),
             ),
             "slack" => {
-                for key in ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"] {
-                    if environment
-                        .get(key)
-                        .is_none_or(|token| token.trim().is_empty())
-                    {
-                        bail!("Slack is enabled but {key} is missing");
-                    }
+                let missing = ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"]
+                    .into_iter()
+                    .find(|key| {
+                        environment
+                            .get(*key)
+                            .is_none_or(|token| token.trim().is_empty())
+                    });
+                if let Some(key) = missing {
+                    // Skip Slack before any transport setup, without masking
+                    // the no-connector error when nothing else can start.
+                    eprintln!("Slack connector not started: {key} is missing");
+                    continue;
                 }
                 (
                     "https://slack.com".into(),

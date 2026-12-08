@@ -316,15 +316,20 @@ async fn wait_for_sessions(
 
 #[tokio::test]
 async fn serve_runs_matrix_and_mattermost_inbound_outbound_with_separate_persisted_threads() {
-    run_pair(false).await;
+    run_pair(false, false).await;
 }
 
 #[tokio::test]
 async fn serve_routes_two_chat_bindings_to_distinct_agent_homes_and_stores() {
-    run_pair(true).await;
+    run_pair(true, false).await;
 }
 
-async fn run_pair(multi_agent: bool) {
+#[tokio::test]
+async fn serve_keeps_matrix_and_mattermost_running_when_slack_app_token_is_missing() {
+    run_pair(false, true).await;
+}
+
+async fn run_pair(multi_agent: bool, enable_slack: bool) {
     let root = tempfile::tempdir().unwrap();
     let fixture = Fixture::default();
 
@@ -375,6 +380,7 @@ async fn run_pair(multi_agent: bool) {
             "allowedUsers":["@human:local"],
             "threadIsolation":true
         },
+        "slack":{"enabled":enable_slack,"allowedUsers":["U_FIXTURE"]},
         "mattermost":{
             "enabled":true,
             "url":mattermost_base,
@@ -435,6 +441,7 @@ async fn run_pair(multi_agent: bool) {
         assert!(!matrix_store.exists() && !mattermost_store.exists());
     }
 
+    let stderr = root.path().join("service.stderr");
     let mut service = Service(
         Command::new(env!("CARGO_BIN_EXE_soulsteads-messaging"))
             .args(["--serve", "--config", config.to_str().unwrap()])
@@ -443,8 +450,9 @@ async fn run_pair(multi_agent: bool) {
             .env("HOME", root.path().join("home"))
             .env("SESSION_BASE_DIR", root.path().join("acp-sessions"))
             .env("MATRIX_STORAGE_PATH", root.path().join("matrix-store"))
+            .env("SLACK_BOT_TOKEN", "fixture-slack-bot")
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::create(&stderr).unwrap())
             .spawn()
             .unwrap(),
     );
@@ -527,6 +535,11 @@ async fn run_pair(multi_agent: bool) {
 
     let status = service.stop().await;
     assert_eq!(status.code(), Some(0), "--serve did not stop cleanly");
+    if enable_slack {
+        let stderr = std::fs::read_to_string(&stderr).unwrap();
+        assert!(stderr.contains("Slack connector not started: SLACK_APP_TOKEN is missing"));
+        assert!(!stderr.contains("fixture-slack-bot"));
+    }
     matrix_server.abort();
     mattermost_server.abort();
 }

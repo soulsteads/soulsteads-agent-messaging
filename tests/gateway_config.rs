@@ -15,6 +15,46 @@ fn private_directory(path: &Path) {
     fs::DirBuilder::new().mode(0o700).create(path).unwrap();
 }
 
+#[tokio::test]
+async fn serve_fails_with_a_token_diagnostic_when_only_slack_is_enabled() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("bridge.json");
+    fs::write(
+        &path,
+        json!({"slack":{"enabled":true,"allowedUsers":["U_FIXTURE"]}}).to_string(),
+    )
+    .unwrap();
+    for (missing, configured, blank) in [
+        ("SLACK_APP_TOKEN", "SLACK_BOT_TOKEN", false),
+        ("SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", true),
+    ] {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_soulsteads-messaging"));
+        command
+            .current_dir(root.path())
+            .env_clear()
+            .env(configured, "fixture-slack-token")
+            .args(["--serve", "--config"])
+            .arg(&path)
+            .kill_on_drop(true);
+        if blank {
+            command.env(missing, "  ");
+        }
+        let output = tokio::time::timeout(Duration::from_secs(10), command.output())
+            .await
+            .expect("Slack-only startup did not exit")
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains(&format!(
+                "Slack connector not started: {missing} is missing"
+            )),
+            "missing Slack credential diagnostic: {stderr}"
+        );
+        assert!(!stderr.contains("fixture-slack-token"));
+    }
+}
+
 #[test]
 fn check_config_validates_agent_bindings_without_opening_state_or_connecting() {
     let root = tempfile::tempdir().unwrap();
