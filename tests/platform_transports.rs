@@ -55,12 +55,14 @@ async fn endpoint(State(state): State<Server>, request: Request) -> impl IntoRes
     }
     axum::Json(if path.contains("files.getUploadURLExternal") {
         json!({"ok":true,"file_id":"file-1","upload_url":format!("http://{host}/uploads")})
+    } else if path == "/api/files.completeUploadExternal" {
+        json!({"ok":true,"files":[{"id":"file-1"}]})
     } else if path.contains("files") {
         json!({"file_infos":[{"id":"file-1"}]})
     } else if path.contains("send") {
         json!({"ok":true,"result":{"message_id":17}})
     } else if path.contains("chat.") {
-        json!({"ok":true,"ts":"17"})
+        json!({"ok":true,"ts":"1740000002.000001"})
     } else {
         json!({"id":"17"})
     })
@@ -199,12 +201,31 @@ async fn four_adapters_map_real_wire_events_and_auth_send_edit_upload() {
         ),
         (
             "slack",
-            json!({"payload":{"team_id":"team","event":{"type":"message","user":"7","channel":"room","ts":"1.1","thread_ts":"1.0","text":"!oc hello"}}}),
+            json!({
+                "type":"events_api",
+                "envelope_id":"fixture-envelope",
+                "payload":{
+                    "type":"event_callback",
+                    "team_id":"T123",
+                    "event_id":"Ev123",
+                    "event":{
+                        "type":"message",
+                        "channel_type":"channel",
+                        "user":"U123",
+                        "channel":"C123",
+                        "ts":"1740000001.000001",
+                        "thread_ts":"1740000000.000001",
+                        "text":"!oc hello"
+                    }
+                }
+            }),
         ),
     ];
     for (kind, message) in cases {
         let platform = Platform::new(kind, &base, "fake-token", "bot", "bridge");
-        let event = platform.map(&message).unwrap();
+        let event = platform
+            .map(&message)
+            .unwrap_or_else(|| panic!("{kind} wire event should map"));
         if kind != "discord" {
             assert!(!event.thread.is_empty());
         }
@@ -218,7 +239,12 @@ async fn four_adapters_map_real_wire_events_and_auth_send_edit_upload() {
             )
             .await
             .unwrap();
-        platform.edit(&event, "17", "updated").await.unwrap();
+        let post_id = if kind == "slack" {
+            "1740000002.000001"
+        } else {
+            "17"
+        };
+        platform.edit(&event, post_id, "updated").await.unwrap();
         platform
             .upload(&event, "document.txt", b"safe document".to_vec())
             .await
@@ -243,12 +269,25 @@ async fn four_adapters_map_real_wire_events_and_auth_send_edit_upload() {
     assert!(requests.iter().any(
         |(path, token, _)| path.contains("channels/room/messages") && token == "Bot fake-token"
     ));
-    assert!(
-        requests
+    let slack_request = |endpoint| {
+        let (_, token, body) = requests
             .iter()
-            .any(|(path, token, _)| path.contains("chat.postMessage")
-                && token == "Bearer fake-token")
-    );
+            .find(|(path, _, _)| path == endpoint)
+            .unwrap();
+        assert_eq!(token, "Bearer fake-token");
+        serde_json::from_str::<Value>(body).unwrap()
+    };
+    let slack_post = slack_request("/api/chat.postMessage");
+    assert_eq!(slack_post["channel"], "C123");
+    assert_eq!(slack_post["thread_ts"], "1740000000.000001");
+    assert_eq!(slack_post["text"], "hello world");
+    let slack_edit = slack_request("/api/chat.update");
+    assert_eq!(slack_edit["ts"], "1740000002.000001");
+    assert_eq!(slack_edit["text"], "updated");
+    let slack_upload = slack_request("/api/files.completeUploadExternal");
+    assert_eq!(slack_upload["channel_id"], "C123");
+    assert_eq!(slack_upload["thread_ts"], "1740000000.000001");
+    assert_eq!(slack_upload["files"][0]["id"], "file-1");
     assert!(
         requests
             .iter()
