@@ -21,6 +21,9 @@ use std::{
 };
 use tokio::sync::{Mutex, watch};
 
+const SLACK_TEAM: &str = "TTEAM";
+const SLACK_THREAD: &str = "1740000000.000001";
+
 #[derive(Clone)]
 struct Fixture {
     kind: String,
@@ -44,7 +47,9 @@ async fn http(State(state): State<Fixture>, request: Request) -> Json<Value> {
     } else if path.ends_with("apps.connections.open") {
         json!({"ok":true,"url":state.base.replace("http:","ws:")+"/socket"})
     } else if path.ends_with("auth.test") {
-        json!({"ok":true,"user_id":"BOT"})
+        json!({"ok":true,"user_id":"UBOT","team_id":SLACK_TEAM})
+    } else if path.ends_with("chat.postMessage") {
+        json!({"ok":true,"ts":"1740000002.000001"})
     } else {
         json!({"id":"BOT","username":"bridge","ok":true,"ts":"42"})
     })
@@ -94,7 +99,19 @@ async fn conversation(mut socket: WebSocket, state: Fixture) {
             json!({"event":"posted","data":{"post":json!({"id":format!("m-{connection}"),"channel_id":"ROOM","user_id":"human","message":"!oc hello","root_id":"ROOT"}).to_string(),"channel_type":"O"}})
         }
         "slack" => {
-            json!({"envelope_id":format!("e-{connection}"),"payload":{"team_id":"TEAM","event":{"type":"message","channel":"ROOM","user":"human","text":"!oc hello","ts":format!("{connection}.1"),"thread_ts":"ROOT"}}})
+            json!({
+                "type":"events_api",
+                "envelope_id":format!("e-{connection}"),
+                "payload":{
+                    "type":"event_callback",
+                    "team_id":SLACK_TEAM,
+                    "event":{
+                        "type":"message","channel_type":"channel","channel":"CROOM",
+                        "user":"UHUMAN","text":"!oc hello",
+                        "ts":format!("1740000001.{connection:06}"),"thread_ts":SLACK_THREAD
+                    }
+                }
+            })
         }
         _ => {
             json!({"op":0,"t":"MESSAGE_CREATE","s":8,"d":{"id":format!("m-{connection}"),"channel_id":"ROOM","author":{"id":"human"},"content":"!oc hello","guild_id":"GUILD"}})
@@ -169,14 +186,15 @@ async fn gateways_auth_ack_reconnect_resume_dispatch_acp_and_shutdown() {
         let (sender, receiver) = watch::channel(false);
         let platform = Platform::new(kind, &base, "fixture-token", "", "");
         let runtime_bridge = bridge.clone();
-        let task = tokio::spawn(async move { platform.run(runtime_bridge, receiver).await });
-        tokio::time::timeout(Duration::from_secs(12), async {
-            while state.outputs.lock().await.len() < 2 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        let mut task = tokio::spawn(async move { platform.run(runtime_bridge, receiver).await });
+        tokio::select! {
+            result = &mut task => panic!("{kind} connector exited before both replies: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(12), async {
+                while state.outputs.lock().await.len() < 2 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }) => result.unwrap_or_else(|_| panic!("{kind} timed out waiting for both replies")),
+        }
         sender.send(true).unwrap();
         tokio::time::timeout(Duration::from_secs(2), task)
             .await
@@ -200,8 +218,14 @@ async fn gateways_auth_ack_reconnect_resume_dispatch_acp_and_shutdown() {
                 assert_eq!(outputs[0]["root_id"], "ROOT");
             }
             "slack" => {
-                assert_eq!(inputs[0]["envelope_id"], "e-0");
-                assert_eq!(outputs[0]["thread_ts"], "ROOT");
+                assert_eq!(
+                    *inputs,
+                    [json!({"envelope_id":"e-0"}), json!({"envelope_id":"e-1"})]
+                );
+                for output in outputs.iter() {
+                    assert_eq!(output["channel"], "CROOM");
+                    assert_eq!(output["thread_ts"], SLACK_THREAD);
+                }
             }
             _ => {
                 assert_eq!(

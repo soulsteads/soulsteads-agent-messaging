@@ -29,6 +29,8 @@ use tokio::{
 
 const ROOM: &str = "ROOM";
 const ROOT: &str = "ROOT";
+const SLACK_TEAM: &str = "TTEAM";
+const SLACK_THREAD: &str = "1740000000.000001";
 const TELEGRAM_CHAT: &str = "-100";
 const TELEGRAM_TOPIC: i64 = 77;
 const HELD_TEXT: &str = "wire replay terminal";
@@ -215,13 +217,13 @@ async fn endpoint(State(fixture): State<WireReplayFixture>, request: Request) ->
     } else if path.ends_with("users/me") || path.ends_with("users/@me") {
         json!({"id": "BOT", "username": "bridge"})
     } else if path.ends_with("auth.test") {
-        json!({"ok": true, "user_id": "BOT"})
+        json!({"ok": true, "user_id": "UBOT", "team_id": SLACK_TEAM})
     } else if path.ends_with("apps.connections.open") {
         json!({"ok": true, "url": fixture.base.replacen("http:", "ws:", 1) + "/socket"})
     } else if path.ends_with("gateway/bot") {
         json!({"url": fixture.base.replacen("http:", "ws:", 1) + "/socket"})
     } else if path.contains("chat.") {
-        json!({"ok": true, "ts": "17"})
+        json!({"ok": true, "ts": "1740000002.000001"})
     } else {
         json!({"id": "17", "message_id": 17, "ok": true})
     };
@@ -364,16 +366,18 @@ fn mattermost_wire(command: &str, id: u64) -> Value {
 
 fn slack_wire(command: &str, id: u64) -> Value {
     json!({
+        "type": "events_api",
         "envelope_id": format!("slack-envelope-{id}"),
         "payload": {
-            "team_id": "TEAM",
+            "type": "event_callback",
+            "team_id": SLACK_TEAM,
             "event": {
                 "type": "app_mention",
                 "channel": ROOM,
                 "user": "human",
-                "text": format!("<@BOT> {command}"),
-                "ts": format!("{id}.1"),
-                "thread_ts": ROOT,
+                "text": format!("<@UBOT> {command}"),
+                "ts": format!("1740000001.{id:06}"),
+                "thread_ts": SLACK_THREAD,
             }
         }
     })
@@ -447,7 +451,7 @@ fn assert_routing(case: &ProtocolCase, request: &RecordedRequest, id: u64) -> Re
         "slack" => {
             ensure!(request.path.ends_with("chat.postMessage"), "{request:?}");
             ensure!(request.body["channel"] == ROOM, "{request:?}");
-            ensure!(request.body["thread_ts"] == ROOT, "{request:?}");
+            ensure!(request.body["thread_ts"] == SLACK_THREAD, "{request:?}");
         }
         "discord" => {
             ensure!(request.path.ends_with("/messages"), "{request:?}");
@@ -470,7 +474,13 @@ fn is_tool_activity(case: &ProtocolCase, request: &RecordedRequest) -> bool {
                 .as_array()
                 .is_some_and(|entities| entities.iter().any(|entity| entity["type"] == "bold"));
     }
-    request.path.ends_with(case.activity_path) && output_text(case, request) == Some("> [read]")
+    // Slack escapes the leading '>' on the wire; the other sinks send it literally.
+    let expected = if case.kind == "slack" {
+        "&gt; [read]"
+    } else {
+        "> [read]"
+    };
+    request.path.ends_with(case.activity_path) && output_text(case, request) == Some(expected)
 }
 
 fn assert_activity_routing(case: &ProtocolCase, request: &RecordedRequest) -> Result<()> {
@@ -498,7 +508,7 @@ fn assert_activity_routing(case: &ProtocolCase, request: &RecordedRequest) -> Re
         "slack" => {
             ensure!(request.path.ends_with("chat.postMessage"), "{request:?}");
             ensure!(
-                request.body["channel"] == ROOM && request.body["thread_ts"] == ROOT,
+                request.body["channel"] == ROOM && request.body["thread_ts"] == SLACK_THREAD,
                 "{request:?}"
             );
         }
