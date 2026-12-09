@@ -1,4 +1,4 @@
-use axum::{Json, Router, extract::State};
+use axum::{Json, Router, extract::State, http::Uri};
 use serde_json::{Value, json};
 use soulsteads_messaging::{
     connectors::http::{Platform, PlatformSink},
@@ -12,10 +12,14 @@ const ATTACK_LIKE_LITERAL: &str = "<@U123> ``` *literal* & value";
 
 async fn receive(
     State(bodies): State<Arc<Mutex<Vec<Value>>>>,
-    Json(body): Json<Value>,
+    uri: Uri,
+    Json(mut body): Json<Value>,
 ) -> Json<Value> {
-    bodies.lock().await.push(body);
-    Json(json!({"ok":true,"id":"post1","ts":"1700000000.000001"}))
+    let mut bodies = bodies.lock().await;
+    let seq = bodies.len() + 1;
+    body["fixture_path"] = json!(uri.path());
+    bodies.push(body);
+    Json(json!({"ok":true,"id":format!("post{seq}"),"ts":format!("1700000000.{seq:06}")}))
 }
 
 async fn replay(platform: &str, options: Value, updates: &[Value]) -> Vec<Value> {
@@ -101,6 +105,132 @@ async fn mattermost_tool_activity_preserves_literal_output_and_updates_the_origi
     );
     assert_eq!(bodies[2]["root_id"], "1700000000.000000");
     assert_eq!(bodies[3]["message"], "agent reply");
+}
+
+#[tokio::test]
+async fn aggregate_pages_render_natively_and_retain_terminal_status() {
+    let updates = [
+        json!({"sessionUpdate":"tool_call","toolCallId":"a","title":"shell","status":"in_progress","rawInput":{"command":"secret arg"}}),
+        json!({"sessionUpdate":"tool_call","toolCallId":"b","title":"read_file","status":"in_progress","rawInput":{"path":"README.md"}}),
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"a","status":"failed"}),
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"b","status":"completed"}),
+    ];
+    for (mode, expected) in [
+        ("status", "Working"),
+        ("trace", "Tool trace"),
+        ("hermes", "Tool activity"),
+    ] {
+        for platform in ["slack", "mattermost"] {
+            let bodies = replay(
+                platform,
+                json!({"mode":mode,"showArguments":false,"showOutputFor":[]}),
+                &updates,
+            )
+            .await;
+            assert_eq!(bodies.len(), 5, "{platform} {mode}");
+            let text = |index: usize| {
+                let body = &bodies[index];
+                if platform == "slack" {
+                    let elements = &body["blocks"][0]["elements"];
+                    format!(
+                        "{}\n{}",
+                        elements[0]["elements"][0]["text"].as_str().unwrap(),
+                        elements[1]["elements"][0]["text"]
+                            .as_str()
+                            .unwrap_or_default()
+                    )
+                } else {
+                    body["message"].as_str().unwrap().to_owned()
+                }
+            };
+            assert!(
+                text(0).starts_with(expected),
+                "{platform} {mode}: {}",
+                text(0)
+            );
+            assert!(
+                !serde_json::to_string(&bodies)
+                    .unwrap()
+                    .contains("secret arg")
+            );
+            let final_view = text(3);
+            if mode == "status" {
+                assert!(final_view.starts_with("Completed: 2 tools"), "{final_view}");
+                assert!(!final_view.contains("Current:"), "{final_view}");
+            } else {
+                assert!(final_view.contains("(completed)"), "{final_view}");
+                assert!(
+                    final_view.contains("Failed") && final_view.contains("Completed"),
+                    "{final_view}"
+                );
+            }
+            if platform == "slack" {
+                assert_eq!(bodies[0]["thread_ts"], "1700000000.000000");
+                assert_eq!(bodies[3]["ts"], "1700000000.000001");
+            } else {
+                assert_eq!(bodies[0]["root_id"], "1700000000.000000");
+                assert!(bodies[3].get("root_id").is_none());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn trace_pages_update_their_own_posts_and_keep_visible_arguments_literal() {
+    let updates = [
+        json!({"sessionUpdate":"tool_call","toolCallId":"a","title":"shell","status":"completed","rawInput":{"command":ATTACK_LIKE_LITERAL}}),
+        json!({"sessionUpdate":"tool_call","toolCallId":"b","title":"read","status":"in_progress","rawInput":{"path":"README.md"}}),
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"b","status":"completed"}),
+    ];
+    for platform in ["slack", "mattermost"] {
+        let bodies = replay(
+            platform,
+            json!({"mode":"trace","maxTraceEntries":1,"showArguments":true,"showOutputFor":[]}),
+            &updates,
+        )
+        .await;
+        assert_eq!(bodies.len(), 6, "{platform}");
+        let heading = |i: usize| {
+            let body = &bodies[i];
+            body["text"]
+                .as_str()
+                .or_else(|| body["message"].as_str())
+                .unwrap()
+        };
+        assert!(heading(1).starts_with("Tool trace (part 1/2, continued)"));
+        assert!(heading(2).starts_with("Tool trace (part 2/2, working)"));
+        assert!(heading(3).starts_with("Tool trace (part 1/2, continued)"));
+        assert!(heading(4).starts_with("Tool trace (part 2/2, completed)"));
+        if platform == "slack" {
+            assert_eq!(bodies[1]["ts"], "1700000000.000001");
+            assert_eq!(bodies[3]["ts"], "1700000000.000001");
+            assert_eq!(bodies[4]["ts"], "1700000000.000003");
+            let code = &bodies[1]["blocks"][0]["elements"][1];
+            assert_eq!(code["type"], "rich_text_preformatted");
+            assert!(
+                code["elements"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains(ATTACK_LIKE_LITERAL)
+            );
+        } else {
+            assert!(
+                bodies[1]["fixture_path"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("/posts/post1/patch")
+            );
+            assert!(
+                bodies[4]["fixture_path"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("/posts/post3/patch")
+            );
+            assert!(heading(1).contains(&format!(
+                "\n    Completed · shell  {{\"command\":\"{ATTACK_LIKE_LITERAL}\"}}"
+            )));
+        }
+    }
 }
 
 #[tokio::test]

@@ -219,11 +219,8 @@ impl TurnPresenter {
     pub fn new(options: Value, platform: &str, policy: Value) -> Self {
         let enabled =
             platform == "matrix" && matches!(policy["mode"].as_str(), Some("auto" | "always"));
-        let mut calls = Presenter::new(options.clone()).with_connector_presentation(
-            connector_presentation(platform)
-                && (!chat_tool_presentation(platform)
-                    || options["mode"].as_str().unwrap_or("events") == "events"),
-        );
+        let mut calls = Presenter::new(options.clone())
+            .with_connector_presentation(connector_presentation(platform));
         calls.workspace = platform == "workspace";
         calls.matrix_file_paths = (platform == "matrix").then_some(false);
         Self {

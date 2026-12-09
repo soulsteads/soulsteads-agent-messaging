@@ -340,8 +340,8 @@ async fn native_adapter_edits_one_cumulative_tool_trace_preserving_initial_names
         messages.iter().any(|body| body["message"]
             .as_str()
             .is_some_and(|text| text.contains("Tool trace (completed)")
-                && text.contains("[completed] filePath=notes.txt [read]")
-                && text.contains("[completed] pattern=test [grep]")))
+                && text.contains("\n    Completed · read  {\"filePath\":\"notes.txt\"}")
+                && text.contains("\n    Completed · grep  {\"pattern\":\"test\"}")))
     );
     assert_eq!(
         messages

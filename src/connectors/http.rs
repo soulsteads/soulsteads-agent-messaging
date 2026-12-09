@@ -691,14 +691,10 @@ enum Activity {
 }
 
 fn tool_heading(presentation: &Value) -> String {
-    let label = match presentation["kind"].as_str() {
-        Some("tool_output") => "Output",
-        _ => match presentation["status"].as_str() {
-            Some("completed") => "Completed",
-            Some("failed") => "Failed",
-            Some("running") => "Running",
-            _ => "Pending",
-        },
+    let label = if presentation["kind"] == "tool_output" {
+        "Output"
+    } else {
+        tool_status(presentation)
     };
     // A label is not Markdown and may not create a mention or link.
     let tool: String = presentation["tool"]
@@ -717,6 +713,15 @@ fn tool_heading(presentation: &Value) -> String {
     format!("{label} · {}", tool.trim())
 }
 
+fn tool_status(presentation: &Value) -> &'static str {
+    match presentation["status"].as_str() {
+        Some("completed") => "Completed",
+        Some("failed") => "Failed",
+        Some("running") => "Running",
+        _ => "Pending",
+    }
+}
+
 fn tool_literal(text: &str) -> String {
     let mut units = 0;
     let mut lines = 1;
@@ -728,6 +733,111 @@ fn tool_literal(text: &str) -> String {
         }
     }
     text.to_owned()
+}
+
+fn tool_page(presentation: &Value) -> (String, Option<String>) {
+    let mode = presentation["mode"].as_str().unwrap_or("trace");
+    let active = &presentation["active"];
+    let arguments = |entry: &Value| {
+        entry["arguments"].as_str().map(|text| {
+            let mut chars = text.chars();
+            let preview: String = chars.by_ref().take(160).collect();
+            if chars.next().is_some() {
+                format!("{preview}…")
+            } else {
+                preview
+            }
+        })
+    };
+    if mode == "status" {
+        let completed = presentation["completed"].as_u64().unwrap_or(0);
+        let count = format!(
+            "Completed: {completed} {}",
+            if completed == 1 { "tool" } else { "tools" }
+        );
+        if active.is_null() {
+            return (count, None);
+        }
+        let mut literal = format!("Current: {}\n{count}", tool_heading(active));
+        if let Some(args) = arguments(active) {
+            literal.push('\n');
+            literal.push_str(&args);
+        }
+        return ("Working…".into(), Some(literal));
+    }
+
+    let entries = presentation["entries"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let page = presentation["page"].as_u64().unwrap_or(1);
+    let pages = presentation["pages"].as_u64().unwrap_or(1);
+    let phase = if entries
+        .iter()
+        .any(|entry| matches!(entry["status"].as_str(), Some("pending" | "running")))
+    {
+        "working"
+    } else if page == pages && active.is_null() {
+        "completed"
+    } else {
+        "continued"
+    };
+    let label = if mode == "hermes" {
+        "Tool activity"
+    } else {
+        "Tool trace"
+    };
+    let heading = if pages > 1 {
+        format!("{label} (part {page}/{pages}, {phase})")
+    } else {
+        format!("{label} ({phase})")
+    };
+    let mut rows: Vec<(String, usize)> = Vec::new();
+    for entry in entries {
+        let args = arguments(entry);
+        let mut row = if mode == "hermes" {
+            crate::tools::rich_tool_header(
+                entry["tool"].as_str().unwrap_or("tool"),
+                tool_status(entry),
+            )
+        } else {
+            tool_heading(entry)
+        };
+        if mode == "hermes"
+            && args.is_none()
+            && let Some((previous, count)) = rows.last_mut()
+            && *previous == row
+        {
+            *count += 1;
+            continue;
+        }
+        if let Some(args) = args {
+            row.push_str("  ");
+            row.push_str(&args);
+        }
+        rows.push((row, 1));
+    }
+    let mut lines = String::new();
+    let mut units = 0;
+    let mut rendered = 0;
+    for (mut row, count) in rows {
+        if count > 1 {
+            row.push_str(&format!(" (×{count})"));
+        }
+        units += row.encode_utf16().count() + 1;
+        if units > 1900 {
+            break;
+        }
+        lines.push_str(&row);
+        lines.push('\n');
+        rendered += count;
+    }
+    if rendered < entries.len() {
+        lines.push_str(&format!(
+            "… {} more tool calls omitted",
+            entries.len() - rendered
+        ));
+    }
+    (heading, Some(lines.trim_end_matches('\n').to_owned()))
 }
 
 pub struct PlatformSink {
@@ -764,7 +874,12 @@ impl PlatformSink {
         presentation: &Value,
         text: Option<&str>,
     ) -> Result<String> {
-        let heading = tool_heading(presentation);
+        let (heading, page_literal) = if presentation["kind"] == "tool_page" {
+            tool_page(presentation)
+        } else {
+            (tool_heading(presentation), None)
+        };
+        let text = page_literal.as_deref().or(text);
         let literal = text.filter(|s| !s.is_empty()).map(tool_literal);
         if self.platform.kind == "slack" {
             return slack::tool_notice(&self.platform, event, id, &heading, literal.as_deref())
@@ -934,7 +1049,10 @@ impl Sink for PlatformSink {
                     );
                 let mut activities = self.activities.lock().await;
                 if matches!(self.platform.kind.as_str(), "slack" | "mattermost")
-                    && value["toolPresentation"]["kind"] == "tool_call"
+                    && matches!(
+                        value["toolPresentation"]["kind"].as_str(),
+                        Some("tool_call" | "tool_page")
+                    )
                 {
                     let prior = match activities.get(&key) {
                         Some(Activity::Single(id)) => Some(id.as_str()),
