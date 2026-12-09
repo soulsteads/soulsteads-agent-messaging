@@ -1110,8 +1110,8 @@ fn tool_page_presentation(
 fn connector_presentation(platform: &str) -> bool {
     matches!(platform, "telegram" | "workspace") || chat_tool_presentation(platform)
 }
-fn chat_tool_presentation(platform: &str) -> bool {
-    matches!(platform, "slack" | "mattermost")
+pub(crate) fn chat_tool_presentation(platform: &str) -> bool {
+    matches!(platform, "slack" | "mattermost" | "discord")
 }
 pub fn hermes(entry: &Value, arguments: bool) -> String {
     let first = |keys: &[&str]| {

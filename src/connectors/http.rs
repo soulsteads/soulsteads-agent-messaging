@@ -886,7 +886,30 @@ impl PlatformSink {
                 .await;
         }
         let mut body = heading;
-        if let Some(literal) = literal {
+        if let Some(literal) = literal
+            .as_deref()
+            .filter(|_| self.platform.kind == "discord")
+        {
+            body.push_str("\n```\n");
+            let mut units = body.encode_utf16().count();
+            let mut ticks = 0;
+            for ch in literal.chars() {
+                ticks = if ch == '`' { ticks + 1 } else { 0 };
+                let separator = ticks == 3;
+                units += ch.len_utf16() + usize::from(separator);
+                if units > 1950 {
+                    body.push_str("\n… (truncated)");
+                    break;
+                }
+                // An embedded fence must not end the literal block.
+                if separator {
+                    body.push('\u{200b}');
+                    ticks = 1;
+                }
+                body.push(ch);
+            }
+            body.push_str("\n```");
+        } else if let Some(literal) = literal {
             // Markdown also recognizes CR/CRLF as line breaks. Indent those
             // lines too, so every line stays in the literal block.
             let literal = literal.replace("\r\n", "\n").replace('\r', "\n");
@@ -1016,7 +1039,7 @@ impl Sink for PlatformSink {
                         )
                         .await?;
                     } else if kind == "response"
-                        && matches!(self.platform.kind.as_str(), "slack" | "mattermost")
+                        && crate::tools::chat_tool_presentation(&self.platform.kind)
                         && value["toolPresentation"]["kind"] == "tool_output"
                     {
                         self.structured_tool_notice(
@@ -1048,7 +1071,7 @@ impl Sink for PlatformSink {
                         Some("tool_call" | "tool_page")
                     );
                 let mut activities = self.activities.lock().await;
-                if matches!(self.platform.kind.as_str(), "slack" | "mattermost")
+                if crate::tools::chat_tool_presentation(&self.platform.kind)
                     && matches!(
                         value["toolPresentation"]["kind"].as_str(),
                         Some("tool_call" | "tool_page")

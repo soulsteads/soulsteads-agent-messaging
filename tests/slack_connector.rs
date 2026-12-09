@@ -83,6 +83,35 @@ async fn routes_dms_mentions_and_only_admitted_channel_traffic() {
     );
 }
 
+#[tokio::test]
+async fn preserves_human_mentions_after_bot_mention_in_all_slack_event_forms() {
+    let (dir, mut config) = fixture();
+    config["slack"]["allowedChannels"] = json!(["CALLOWED"]);
+    config["trigger"] = json!("!ask");
+    let bridge = Bridge::new(config, BTreeMap::new(), dir.path().join("sessions")).unwrap();
+    let platform = Platform::new("slack", "https://slack.com", "unused", "UBOT", "");
+
+    for (kind, text) in [
+        ("app_mention", "<@UBOT> !ask <@UONE> and <@UTWO>"),
+        ("message", "<@UBOT> !ask <@UONE> and <@UTWO>"),
+        ("message", "!ask <@UBOT> <@UONE> and <@UTWO>"),
+    ] {
+        let event = platform
+            .prepare(
+                &bridge,
+                &envelope(json!({
+                    "type":kind,"channel_type":"channel","channel":"CALLOWED",
+                    "user":"UOWNER","text":text,"ts":"1234567890.000001"
+                })),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.text, "!ask <@UONE> and <@UTWO>", "{kind}: {text}");
+        assert!(event.text.contains("<@UONE>") && event.text.contains("<@UTWO>"));
+    }
+}
+
 #[derive(Debug)]
 struct Call {
     path: String,

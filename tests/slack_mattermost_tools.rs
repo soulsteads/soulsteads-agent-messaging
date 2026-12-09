@@ -84,6 +84,36 @@ async fn slack_tool_activity_uses_literal_blocks_and_updates_the_original_thread
 }
 
 #[tokio::test]
+async fn discord_tool_notices_update_in_place_and_suppress_mentions() {
+    let bodies = normal_call("discord").await;
+    assert_eq!(bodies.len(), 4);
+    assert!(
+        bodies[0]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("Running · shell\n")
+    );
+    assert!(
+        bodies[1]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("Completed · shell\n")
+    );
+    assert!(
+        bodies[1]["fixture_path"]
+            .as_str()
+            .unwrap()
+            .ends_with("/channels/channel/messages/post1")
+    );
+    let output = bodies[2]["content"].as_str().unwrap();
+    assert!(output.starts_with("Output · shell\n```\n"));
+    assert_eq!(output.matches("```").count(), 2);
+    assert!(output.contains("<@U123>") && output.contains("*literal*"));
+    assert_eq!(bodies[2]["allowed_mentions"], json!({"parse":[]}));
+    assert_eq!(bodies[3]["content"], "agent reply");
+}
+
+#[tokio::test]
 async fn mattermost_tool_activity_preserves_literal_output_and_updates_the_original_post() {
     let bodies = normal_call("mattermost").await;
     assert_eq!(bodies[0]["root_id"], "1700000000.000000");

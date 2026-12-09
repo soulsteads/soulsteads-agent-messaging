@@ -779,7 +779,7 @@ fn per_platform_events_and_outputs_only_add_metadata_for_native_consumers() {
             json!({"mode":"off"}),
         )
         .update(&call);
-        let native = matches!(platform, "mattermost" | "slack");
+        let native = matches!(platform, "mattermost" | "slack" | "discord");
         let mut expected_call = json!({"type":"activity","activityId":"one","message":"[bash]"});
         if native {
             expected_call["toolPresentation"] =
