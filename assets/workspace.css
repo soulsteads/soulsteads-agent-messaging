@@ -226,3 +226,25 @@ pre, .message { white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0
   .attachment-button { grid-column: 1; grid-row: 2; min-width: var(--control-size); }
   #send { grid-column: 3; grid-row: 2; }
 }
+
+/* Gateway-aligned workspace surfaces and keyboard focus. */
+:root {
+  color-scheme: light;
+  --canvas: #f3f5f7; --surface: #fff; --text: #152333;
+  --secondary: #526274; --border: #d8e0e8; --accent: #146254;
+  --accent-hover: #0d5146; --soft: #e8f3ef; --focus: #1261c1;
+  --rail: #132131; --radius-card: .75rem;
+}
+body { background: var(--canvas); color: var(--text); font-family: system-ui, sans-serif; }
+.panel, .sidebar-shell, .thread, .topbar, .command-palette {
+  background-color: var(--surface); border-color: var(--border); border-radius: var(--radius-card);
+}
+.sidebar { background: var(--rail); }
+a, .primary { color: var(--accent); }
+a:hover, .primary:hover { color: var(--accent-hover); }
+:where(a, button, input, textarea, select, [tabindex]):focus-visible {
+  outline: 3px solid var(--focus); outline-offset: 2px;
+}
+.docs-link { margin: .5rem auto; max-width: 76rem; padding: 0 1rem; text-align: right; color: var(--secondary); }
+.docs-link a { font-weight: 600; }
+@media (max-width: 40rem) { .docs-link { padding-inline: .75rem; } }

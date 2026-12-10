@@ -20,7 +20,7 @@ use cli_images::Console;
 #[derive(Parser)]
 #[command(
     version,
-    about = "Native ACP chat bridge",
+    about = "Chat and bridge layer for an existing agent runtime—not a runtime or workflow engine.",
     after_help = "Read-only settings: soulsteads-messaging --settings <list|validate|get> --help"
 )]
 struct Arguments {
