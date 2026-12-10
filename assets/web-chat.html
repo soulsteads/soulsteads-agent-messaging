@@ -35,7 +35,24 @@
     @media (forced-colors: active) {
       #ss-chat-controls button:focus-visible, dialog button:focus-visible { outline-color: Highlight; }
     }
-  </style>
+
+:root {
+  color-scheme: light;
+  --canvas: #f3f5f7; --surface: #fff; --text: #152333;
+  --secondary: #526274; --border: #d8e0e8; --accent: #146254;
+  --accent-hover: #0d5146; --soft: #e8f3ef; --focus: #1261c1;
+  --radius-card: .75rem;
+}
+body { background: var(--canvas); color: var(--text); font-family: system-ui, sans-serif; }
+main { background: var(--surface); border-color: var(--border); border-radius: var(--radius-card); }
+a { color: var(--accent); }
+a:hover { color: var(--accent-hover); }
+:where(a, button, input, textarea, select):focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+.docs-link { margin: .75rem auto; max-width: 56rem; padding: 0 1rem; text-align: right; color: var(--secondary); }
+.docs-link a { font-weight: 600; }
+@media (max-width: 40rem) { .docs-link { padding-inline: .75rem; } }
+
+</style>
 </head>
 <body>
   <main class="ss-chat-page" aria-label="Soulsteads Messaging chat">
@@ -60,5 +77,6 @@
   </main>
   <script>window.OpenCodeWidget = {mode:'embedded', container:'#chat', standaloneControls:true};</script>
   <script src="/widget.js"></script>
+<p class="docs-link"><a href="https://github.com/soulsteads/soulsteads-agent-messaging/blob/main/docs/SETUP.md" rel="noreferrer" referrerpolicy="no-referrer">Docs</a></p>
 </body>
 </html>

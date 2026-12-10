@@ -9,12 +9,39 @@
 
 <p align="center">
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License: Apache 2.0" /></a>
-  <img src="https://img.shields.io/badge/version-0.4.0-orange" alt="Version 0.4.0" />
+  <a href="https://github.com/soulsteads/soulsteads-agent-messaging/actions/workflows/rust.yml"><img src="https://github.com/soulsteads/soulsteads-agent-messaging/actions/workflows/rust.yml/badge.svg?branch=main" alt="GitHub Actions checks" /></a>
+  <a href="https://github.com/soulsteads/soulsteads-agent-messaging/releases/latest"><img src="https://img.shields.io/github/v/release/soulsteads/soulsteads-agent-messaging" alt="Latest GitHub release" /></a>
   <img src="https://img.shields.io/badge/rust-2024-informational?logo=rust" alt="Rust 2024" />
   <img src="https://img.shields.io/badge/status-early%20release-yellow" alt="Status: early release" />
 </p>
 
 ---
+
+# Soulsteads Agent Messaging
+
+Connect Claude Code, Codex, OpenCode, Pi, or GitHub Copilot to the messaging app you already use.
+
+Soulsteads Agent Messaging is the chat and bridge layer for an **existing agent runtime**. It is not a new runtime or a workflow engine; it connects chat to the agent you already run.
+
+## What you can do
+
+- Send requests to supported coding agents from your messaging app.
+- Keep conversation and agent access under your control with a self-hosted bridge.
+- Use the private web workspace when you want a browser-based chat interface.
+
+**Messaging connects chat to an agent you already run.** It does not replace your coding agent or run scheduled workflows. Choose the guide for your chat platform, or start with the private web workspace.
+
+## Try it
+
+- **Connect an existing agent runtime to a chat platform:** follow the [setup guide](docs/SETUP.md).
+- **Use the browser-based private workspace:** follow the [private workspace guide](docs/PRIVATE-WORKSPACE.md).
+
+## Guides
+
+- [Setup and platform guides](docs/SETUP.md)
+- [Private workspace](docs/PRIVATE-WORKSPACE.md)
+- [Architecture](docs/ARCHITECTURE.md)
+- [Agent tools and API](docs/AGENT-TOOLS.md)
 
 ## Why this bridge?
 
