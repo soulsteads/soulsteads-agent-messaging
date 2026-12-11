@@ -148,7 +148,7 @@ download generated text files, and follow tool activity. Type `/` for chat
 shortcuts, use **Stop** to request cancellation, or respond to supported one-time
 approvals when your host enables them. The screenshot uses a scripted demo agent.
 
-![Soulsteads Messaging showing the agent sidebar, the research direct chat, and tool activity with a skill load, a console command, and its expanded output](assets/private-workspace-demo.png)
+![Soulsteads Messaging showing the agent sidebar, the operations direct chat, and tool activity with a skill load, a console command, and its expanded output](assets/private-workspace-demo.png)
 
 ### Use a preconfigured agent directory
 
