@@ -4,8 +4,12 @@ use axum::{
     response::{IntoResponse, Response},
     routing::any,
 };
-use serde_json::json;
-use soulsteads_messaging::{config, connectors::http::Platform, runtime::Bridge};
+use serde_json::{Value, json};
+use soulsteads_messaging::{
+    config,
+    connectors::http::{Platform, PlatformSink},
+    runtime::Bridge,
+};
 use std::{collections::BTreeMap, future::IntoFuture, sync::Arc};
 use tokio::sync::Mutex;
 #[derive(Clone, Default)]
@@ -163,26 +167,44 @@ async fn telegram_animation_compatibility_alias_downloads_once() {
 
 #[tokio::test]
 async fn telegram_failed_attachment_download_warns_sender_and_skips_caption_turn() {
+    check_unavailable_attachment(Some("documents/file.txt"), false).await;
+}
+
+#[tokio::test]
+async fn telegram_missing_file_path_warns_sender_and_skips_caption_turn() {
+    check_unavailable_attachment(None, false).await;
+}
+
+#[tokio::test]
+async fn telegram_cancel_caption_dispatches_without_attachment_requests() {
+    check_unavailable_attachment(Some("documents/file.txt"), true).await;
+}
+
+async fn check_unavailable_attachment(file_path: Option<&'static str>, cancel: bool) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let state = Fixture::default();
-    let notice = Arc::new(Mutex::new(String::new()));
+    let replies = Arc::new(Mutex::new(Vec::<Value>::new()));
     let router = Router::new().fallback(any({
         let state = state.clone();
-        let notice = notice.clone();
+        let replies = replies.clone();
         move |request: Request| {
             let state = state.clone();
-            let notice = notice.clone();
+            let replies = replies.clone();
             async move {
                 let path = request.uri().path().to_owned();
                 state.0.lock().await.push(path.clone());
                 if path.ends_with("sendMessage") {
                     let bytes = axum::body::to_bytes(request.into_body(), 4096).await.unwrap();
-                    *notice.lock().await = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["text"].as_str().unwrap().to_owned();
+                    replies.lock().await.push(serde_json::from_slice(&bytes).unwrap());
                     return Json(json!({"ok":true,"result":{"message_id":99}})).into_response();
                 }
                 if path.ends_with("getFile") {
-                    return Json(json!({"ok":true,"result":{"file_size":16,"file_path":"documents/file.txt"}})).into_response();
+                    let mut file = json!({"file_id":"fixture-file","file_unique_id":"fixture-unique","file_size":16});
+                    if let Some(path) = file_path {
+                        file["file_path"] = json!(path);
+                    }
+                    return Json(json!({"ok":true,"result":file})).into_response();
                 }
                 if path.contains("/file/") {
                     return (axum::http::StatusCode::BAD_GATEWAY, "offline").into_response();
@@ -204,15 +226,46 @@ async fn telegram_failed_attachment_download_warns_sender_and_skips_caption_turn
     )
     .unwrap();
     let platform = Platform::new("telegram", &base, "fixture-token", "BOT", "bridge");
-    let message = json!({"message":{"message_id":3,"chat":{"id":123,"type":"private"},"from":{"id":7},"caption":"Summarize the attached CSV","document":{"file_id":"fixture-file","file_name":"inventory.csv","file_size":16}}});
-    assert!(platform.prepare(&bridge, &message).await.unwrap().is_none());
-    let paths = state.0.lock().await;
-    assert!(paths.iter().any(|path| path.ends_with("sendMessage")));
-    assert!(notice.lock().await.contains("wasn't provided to the agent"));
-    assert_eq!(
-        paths.iter().filter(|path| path.contains("/file/")).count(),
-        1
-    );
-    assert!(!directory.path().join("sessions").exists());
+    let caption = if cancel {
+        "/cancel"
+    } else {
+        "Summarize the attached CSV"
+    };
+    let mut message = json!({"message":{"message_id":3,"chat":{"id":123,"type":"private"},"from":{"id":7},"caption":caption,"document":{"file_id":"fixture-file","file_name":"inventory.csv","file_size":16}}});
+    let mut expected_paths = Vec::new();
+    if cancel {
+        message["message"]["from"]["id"] = json!(8);
+        assert!(platform.prepare(&bridge, &message).await.unwrap().is_none());
+        assert!(state.0.lock().await.is_empty());
+        message["message"]["from"]["id"] = json!(7);
+        let event =
+            platform.prepare(&bridge, &message).await.unwrap().expect(
+                "admitted /cancel must reach dispatch even if its attachment is unavailable",
+            );
+        assert_eq!(event.text, "/cancel");
+        let sink = PlatformSink::new(platform.clone(), event.clone());
+        bridge.handle(event, &sink).await.unwrap();
+    } else {
+        assert!(
+            platform.prepare(&bridge, &message).await.unwrap().is_none(),
+            "unavailable attachment must not admit the caption alone"
+        );
+        expected_paths.push("/botfixture-token/getFile");
+        if file_path.is_some() {
+            expected_paths.push("/file/botfixture-token/documents/file.txt");
+        }
+        assert!(!directory.path().join("sessions").exists());
+    }
+    expected_paths.push("/botfixture-token/sendMessage");
+    assert_eq!(*state.0.lock().await, expected_paths);
+    let replies = replies.lock().await;
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["chat_id"], "123");
+    let text = replies[0]["text"].as_str().unwrap();
+    if cancel {
+        assert_eq!(text, "Cancellation requested.");
+    } else {
+        assert!(text.contains("wasn't provided to the agent"));
+    }
     server.abort();
 }
