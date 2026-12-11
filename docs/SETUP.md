@@ -282,6 +282,19 @@ them. Already submitted prompts are never retried automatically. Image follow-up
 are rejected without submission. Other ACP backends keep their existing steering
 behavior.
 
+To correct the active run instead, send `/steer <correction text>` as a plain
+message in its isolated Matrix thread. This is available only for the
+`soulsteads` backend when Harness advertises steering (enable `[acp]` with
+`steering = true` in its configuration). A queued notice includes the correction
+ID and confirms admission, not that the active run incorporated the correction.
+Harness's ACP status lookup is limited to the original connection. Matrix does
+not report the final status or look it up after a restart. A Harness operator
+can use `soulsteads-harness steer-status <session-id> <correction-id>` with the
+original Harness configuration and data home to read the journal and inbox even
+after disconnect. The bridge does not retry after an uncertain response or
+convert an unsuccessful correction into a new prompt. Ordinary follow-up
+messages keep their FIFO behavior.
+
 Native capabilities and limits apply: unsupported controls fail rather than
 being emulated by another harness. Separate conversation bindings do not provide
 filesystem isolation when they share one configured workspace. This integration
