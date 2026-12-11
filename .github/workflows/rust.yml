@@ -18,6 +18,20 @@ env:
   RUST_TEST_THREADS: "1"
 
 jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 50
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Build native bridge and test local transports
+      run: |
+        export TMPDIR="$(cd "$RUNNER_TEMP" && pwd -P)"
+        python3 -B -m unittest discover -s tests -p test_setup_gateway.py -v
+        cargo test --locked --no-fail-fast
+        cargo build --locked --bin soulsteads-messaging
+
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 60

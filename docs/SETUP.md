@@ -379,13 +379,13 @@ of `cargo test --locked`.
 
 For optional Skillstore approval messages, see the [Telegram review inbox](SKILL-REVIEWS.md).
 
-The guided setup builds a new bridge on Linux using Claude Code or Codex and runs
-it as a systemd user service.
+The guided setup prepares a new bridge on Linux or macOS using Claude Code or
+Codex and configures the local user service.
 
 **You need:**
 
-- Python 3.11+, Git, Rust/Cargo, and a systemd user session
-- Claude Code or Codex installed and signed in as the Linux user running the bridge
+- Python 3.11+, Git, Rust/Cargo, and a Linux systemd user session or macOS login session
+- Claude Code or Codex installed and signed in as the user running the bridge
 - A **dedicated Telegram bot** and its token. Do not share the bot with another app.
 - Your numeric Telegram user ID. Only the account you allow can use this setup.
 - A private file containing `TELEGRAM_BOT_TOKEN`, stored outside this repository with permissions `0600`
@@ -435,9 +435,12 @@ python3 scripts/setup_gateway.py install-service --start
 1. **`prepare`** creates the private files and checks the local configuration. It
    does not start the bridge or verify your Telegram token or agent login. Review
    its output before continuing.
-2. **`install-service --start`** installs a systemd user service, enables it,
-   starts it, and checks that it is active. Omit `--start` to install it without
-   starting.
+2. **`install-service --start`** enables and starts the systemd user service on
+   Linux. On macOS it installs and loads
+   `~/Library/LaunchAgents/org.soulsteads.telegram-gateway.plist`.
+   Omit `--start` to write the service definition without loading it now.
+   Use `launchctl print "gui/$(id -u)/org.soulsteads.telegram-gateway"` to
+   inspect the macOS job and `launchctl bootout` with the same target to stop it.
 
 > [!IMPORTANT]
 > Starting switches the bot to long polling and removes its webhook, so **do not
@@ -776,7 +779,7 @@ starting a service do not prove the chat app or the agent is connected.
 
 ## What can the agent do?
 
-The agent runs with its Linux account's permissions. Choosing a working folder
+The agent runs with its local account's permissions. Choosing a working folder
 does **not** sandbox it.
 
 Telegram's `telegram.interactivePermissions` option can ask you to approve

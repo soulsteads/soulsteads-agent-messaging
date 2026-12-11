@@ -7,6 +7,7 @@ use std::{
 
 pub const UNIT_NAME: &str = "soulsteads-messaging.service";
 const SYSTEM_UNIT_DIRECTORY: &str = "/etc/systemd/system";
+const LAUNCHD_UNIT_NAME: &str = "org.soulsteads.messaging.plist";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Scope {
@@ -39,13 +40,17 @@ pub fn install(request: InstallRequest) -> Result<String> {
                 .context("--system requires --run-as USER")?,
         )?),
     };
-    let unit = unit_text(
-        request.scope,
-        run_as.as_deref(),
-        &current_directory,
-        &executable,
-        &config,
-    )?;
+    let unit = if cfg!(target_os = "macos") {
+        launchd_plist(run_as.as_deref(), &current_directory, &executable, &config)?
+    } else {
+        unit_text(
+            request.scope,
+            run_as.as_deref(),
+            &current_directory,
+            &executable,
+            &config,
+        )?
+    };
     if request.dry_run {
         return Ok(unit);
     }
@@ -55,22 +60,33 @@ pub fn install(request: InstallRequest) -> Result<String> {
         let parent = destination
             .parent()
             .context("unit destination has no parent")?;
-        fs::create_dir_all(parent).context("could not create user systemd unit directory")?;
+        fs::create_dir_all(parent).context("could not create user service directory")?;
     }
     let parent = destination
         .parent()
         .context("unit destination has no parent")?;
     if !parent.is_dir() {
-        bail!("systemd unit directory is unavailable");
+        bail!("service directory is unavailable");
     }
     write_new(&destination, unit.as_bytes())?;
     Ok(format!(
-        "Installed {UNIT_NAME} at {}. It has not been reloaded, enabled, or started.",
+        "Installed {}. It has not been loaded or started.",
         destination.display()
     ))
 }
 
 fn destination(scope: Scope) -> Result<PathBuf> {
+    if cfg!(target_os = "macos") {
+        let directory = match scope {
+            Scope::User => env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .context("HOME must be an absolute path")?
+                .join("Library/LaunchAgents"),
+            Scope::System => PathBuf::from("/Library/LaunchDaemons"),
+        };
+        return Ok(directory.join(LAUNCHD_UNIT_NAME));
+    }
     match scope {
         Scope::User => {
             let config_home = match env::var_os("XDG_CONFIG_HOME") {
@@ -176,12 +192,86 @@ fn write_new_with(
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn write_new_with(
+    destination: &Path,
+    write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
+) -> Result<()> {
+    use std::{
+        ffi::CString,
+        os::{
+            fd::AsRawFd,
+            unix::{
+                ffi::OsStrExt,
+                fs::{MetadataExt, OpenOptionsExt},
+            },
+        },
+    };
+    let parent = destination
+        .parent()
+        .context("unit destination has no parent")?;
+    let directory = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(parent)?;
+    let info = directory.metadata()?;
+    if info.uid() != unsafe { libc::geteuid() } || info.mode() & 0o022 != 0 {
+        bail!(
+            "launchd service directory must be owned by this user and protected from other writers"
+        );
+    }
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    write(staged.as_file_mut())?;
+    staged.as_file().sync_all()?;
+    let stage_path = staged.path();
+    let name = CString::new(
+        destination
+            .file_name()
+            .context("unit destination has no name")?
+            .as_bytes(),
+    )?;
+    let stage = CString::new(
+        stage_path
+            .file_name()
+            .context("staged unit has no name")?
+            .as_bytes(),
+    )?;
+    let binding = fs::symlink_metadata(parent)?;
+    let expected = staged.as_file().metadata()?;
+    let actual = fs::symlink_metadata(stage_path)?;
+    if (binding.dev(), binding.ino()) != (info.dev(), info.ino())
+        || (actual.dev(), actual.ino()) != (expected.dev(), expected.ino())
+        || actual.nlink() != 1
+    {
+        bail!("launchd service staging binding changed");
+    }
+    let fd = directory.as_raw_fd();
+    if unsafe { libc::renameatx_np(fd, stage.as_ptr(), fd, name.as_ptr(), libc::RENAME_EXCL) } != 0
+    {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            bail!(
+                "refusing to overwrite existing unit at {}",
+                destination.display()
+            );
+        }
+        return Err(error).context("could not publish launchd service");
+    }
+    directory.sync_all()?;
+    let installed = fs::symlink_metadata(destination)?;
+    if (installed.dev(), installed.ino(), installed.nlink()) != (expected.dev(), expected.ino(), 1)
+    {
+        bail!("published launchd service changed during installation");
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn write_new_with(
     _destination: &Path,
     _write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
 ) -> Result<()> {
-    bail!("systemd unit installation is supported only on Linux")
+    bail!("service installation is supported on Linux and macOS")
 }
 
 fn absolute_from(base: &Path, path: &Path) -> Result<PathBuf> {
@@ -212,6 +302,50 @@ fn validate_run_as(value: &str) -> Result<String> {
         bail!("--run-as must be a plain Unix user name");
     }
     Ok(value.to_owned())
+}
+
+fn launchd_plist(
+    run_as: Option<&str>,
+    cwd: &Path,
+    executable: &Path,
+    config: &Path,
+) -> Result<String> {
+    fn xml_path(path: &Path) -> Result<String> {
+        let path = path.to_str().context("service paths must be valid UTF-8")?;
+        if path
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '\u{fffe}' | '\u{ffff}'))
+        {
+            bail!("service paths must be representable in a launchd plist");
+        }
+        Ok(path
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;"))
+    }
+    let cwd = xml_path(cwd)?;
+    let executable = xml_path(executable)?;
+    let config = xml_path(config)?;
+    let user = run_as
+        .map(|name| format!("<key>UserName</key><string>{name}</string>"))
+        .unwrap_or_default();
+    Ok(format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>org.soulsteads.messaging</string>
+  {user}
+  <key>ProgramArguments</key>
+  <array><string>{executable}</string><string>--serve</string><string>--config</string><string>{config}</string></array>
+  <key>WorkingDirectory</key><string>{cwd}</string>
+  <key>Umask</key><integer>63</integer>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+</dict>
+</plist>
+"#
+    ))
 }
 
 fn unit_text(

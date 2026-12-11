@@ -300,6 +300,24 @@ fn terminate_owned_group(child: &mut Child) -> std::io::Result<()> {
         })?;
         if unsafe { libc::kill(-(pid as i32), libc::SIGKILL) } == -1 {
             let error = std::io::Error::last_os_error();
+            #[cfg(target_os = "macos")]
+            if error.raw_os_error() == Some(libc::EPERM)
+                && owned_child_exited_without_reaping(child)?
+            {
+                // Darwin refuses to signal a group whose only member is the
+                // unreaped leader. Keep the leader pinned while checking.
+                let mut members = [0u32; 2];
+                let count = unsafe {
+                    libc::proc_listpgrppids(
+                        pid as i32,
+                        members.as_mut_ptr().cast(),
+                        size_of_val(&members) as libc::c_int,
+                    )
+                };
+                if count == 1 && members[0] == pid {
+                    return Ok(());
+                }
+            }
             if error.raw_os_error() != Some(libc::ESRCH) {
                 return Err(error);
             }

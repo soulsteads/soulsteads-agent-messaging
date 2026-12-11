@@ -7,6 +7,7 @@ import argparse
 import importlib.util
 import json
 import os
+import plistlib
 import shlex
 import stat
 import subprocess
@@ -22,10 +23,11 @@ REPO = Path(__file__).resolve().parents[1]
 HELPER = REPO / "scripts" / "setup_gateway.py"
 
 
+@unittest.skipUnless(sys.platform == "linux", "systemd-specific setup fixtures")
 class GatewaySetupTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
-        self.work = Path(self.temporary.name)
+        self.work = Path(self.temporary.name).resolve()
         self.root = self.work / "gateway"
         self.source_env = self.work / "caller.env"
         self.source_env.write_text("TELEGRAM_BOT_TOKEN=fixture-secret-token\n")
@@ -351,6 +353,32 @@ class GatewaySetupTests(unittest.TestCase):
                 "--user is-active --quiet soulsteads-telegram-gateway.service",
             ],
         )
+
+
+@unittest.skipUnless(sys.platform == "darwin", "launchd setup fixtures")
+class LaunchdSetupTests(unittest.TestCase):
+    setUp = GatewaySetupTests.setUp
+    tearDown = GatewaySetupTests.tearDown
+    prepare = GatewaySetupTests.prepare
+    run_helper = GatewaySetupTests.run_helper
+
+    def test_prepare_and_install_token_free_launch_agent(self) -> None:
+        self.root = self.work / "gateway & spaces"
+        result = self.prepare()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("fixture-secret-token", result.stdout + result.stderr)
+        name = "org.soulsteads.telegram-gateway.plist"
+        source = self.root / "launchd" / name
+        plist = plistlib.loads(source.read_bytes())
+        self.assertEqual(plist["ProgramArguments"], [str(self.root / "run-gateway")])
+        self.assertEqual(plist["WorkingDirectory"], str(self.root / "runtime"))
+        self.assertNotIn("EnvironmentVariables", plist)
+        home = self.work / "home"
+        home.mkdir()
+        result = self.run_helper("install-service", "--root", str(self.root),
+                                 environment={"HOME": str(home)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((home / "Library/LaunchAgents" / name).read_bytes(), source.read_bytes())
 
 
 if __name__ == "__main__":
