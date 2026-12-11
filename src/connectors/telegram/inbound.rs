@@ -208,8 +208,18 @@ pub(crate) async fn prepare(
         {
             continue;
         }
-        if let Ok(header) = download(platform, bridge, &event, attachment, maximum).await {
-            headers.push(header);
+        match download(platform, bridge, &event, attachment, maximum).await {
+            Ok(header) => headers.push(header),
+            Err(error) if is_attachment_policy_error(&error) => {}
+            Err(_) => {
+                platform
+                    .send(
+                        &event,
+                        "I couldn't download your attachment, so it wasn't provided to the agent. Please try sending it again.",
+                    )
+                    .await?;
+                return Ok(None);
+            }
         }
     }
     if !headers.is_empty() {
@@ -229,6 +239,16 @@ pub(crate) async fn prepare(
         }
     }
     Ok(Some(event))
+}
+
+fn is_attachment_policy_error(error: &anyhow::Error) -> bool {
+    matches!(
+        error.to_string().as_str(),
+        "Telegram attachment exceeds size limit"
+            | "Telegram file exceeds size limit"
+            | "Unsafe Telegram attachment path"
+            | "Telegram file path missing"
+    )
 }
 
 async fn download(

@@ -5,6 +5,20 @@ use std::io::{self, Write};
 pub(crate) const WORKSPACE_TOOL_LIMIT: usize = 64;
 const HIDDEN_COMMAND_LABEL: &str = "Command";
 
+fn utf16_prefix(text: &str, limit: usize) -> &str {
+    let mut used = 0;
+    let mut end = 0;
+    for (index, character) in text.char_indices() {
+        let width = character.len_utf16();
+        if used + width > limit {
+            break;
+        }
+        used += width;
+        end = index + character.len_utf8();
+    }
+    &text[..end]
+}
+
 fn is_console_tool(kind: &Value, tool: &str) -> bool {
     kind == "execute"
         || matches!(
@@ -18,7 +32,7 @@ pub struct OutputPresenter {
     platform: String,
     connector_presentation: bool,
     seen: std::collections::HashMap<String, usize>,
-    sent: std::collections::HashSet<String>,
+    sent: std::collections::HashSet<(String, String)>,
     connector_tools: std::collections::HashMap<String, (String, bool)>,
 }
 impl OutputPresenter {
@@ -129,12 +143,9 @@ impl OutputPresenter {
                         .unwrap_or("")
                         .to_owned()
                 };
-                let units: Vec<_> = text.encode_utf16().take(2001).collect();
-                let text = if units.len() > 2000 {
-                    format!(
-                        "{}\n... (truncated)",
-                        String::from_utf16_lossy(&units[..2000])
-                    )
+                let prefix = utf16_prefix(&text, 2000);
+                let text = if prefix.len() < text.len() {
+                    format!("{prefix}\n... (truncated)")
                 } else {
                     text
                 };
@@ -176,7 +187,9 @@ impl OutputPresenter {
             Some(json!({"type":kind,"activityId":identity,"tool":label,"text":text}))
         } else if self.platform != "web" {
             let key = String::from_utf16_lossy(&text.encode_utf16().take(100).collect::<Vec<_>>());
-            if self.sent.len() >= 1024 || !self.sent.insert(key) {
+            if identity.len() <= 1024
+                && (self.sent.len() >= 1024 || !self.sent.insert((identity.into(), key)))
+            {
                 return None;
             }
             let mut event = json!({"type":"response","text":text});

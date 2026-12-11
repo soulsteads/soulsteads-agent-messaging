@@ -48,6 +48,34 @@ fn audit(directory: &Path) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn matrix_intentional_mention_routes_the_original_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = configuration(dir.path(), json!([{"text":"fixture reply"}]), json!({}));
+    config["matrix"]["respondToAllMessages"] = json!(false);
+    let bridge = Bridge::new(config, BTreeMap::new(), dir.path().join("sessions")).unwrap();
+    let sink = Recorder::default();
+    let mut message = event("QA Helper: check the inventory");
+    bridge.handle(message.clone(), &sink).await.unwrap();
+    assert!(sink.0.lock().await.is_empty());
+    message.id = uuid::Uuid::new_v4().to_string();
+    message.mentioned = true;
+    bridge.handle(message, &sink).await.unwrap();
+    assert!(
+        sink.0
+            .lock()
+            .await
+            .iter()
+            .any(|value| value["text"] == "fixture reply")
+    );
+    assert!(
+        audit(dir.path())
+            .iter()
+            .any(|row| row.to_string().contains("QA Helper: check the inventory"))
+    );
+    bridge.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn failed_cancel_write_preserves_active_result_and_reports_failure() {
     let directory = tempfile::tempdir().unwrap();
     let started = directory.path().join("started");
