@@ -5,14 +5,18 @@ const state = {
   rows: [], selected: null, settings: null, agents: [], agentOptions: {},
   busy: false, locked: false, polling: false, follow: false,
   selection: 0, writeUnconfirmed: false,
-  activityKey: '', approvalKey: '', submittedApprovals: new Map(), liveUnavailable: false, streamText: '',
+  activityKey: '', activityTurn: '', approvalKey: '', submittedApprovals: new Map(), liveUnavailable: false, streamText: '',
   commandsDismissed: false,
 };
 const sessions = '/api/conversations';
 const settingsPath = '/api/settings';
 const endpoint = id => `${sessions}/${encodeURIComponent(id)}`;
 const chatEndpoint = agent => `/api/agents/${encodeURIComponent(agent)}/chat`;
-const status = text => { $('status').textContent = text; };
+const status = (text, {quiet = false} = {}) => {
+  const notice = $('status');
+  notice.classList.toggle('sr-only', !text || quiet);
+  notice.textContent = text;
+};
 const narrowScreen = matchMedia('(max-width: 45rem)');
 const sidebarOpen = {desktop: true, mobile: false};
 const sidebarMode = () => narrowScreen.matches ? 'mobile' : 'desktop';
@@ -191,12 +195,24 @@ function drawActivity(view, live, turnId) {
   const activity = view?.activity ?? [];
   const output = view?.toolOutput ?? [];
   const completed = view?.completedTools;
-  const key = JSON.stringify([turnId, live, activity, output, completed, view?.activityIncomplete]);
+  const turnKey = JSON.stringify([state.selected?.agent, turnId]);
+  const key = JSON.stringify([turnKey, live, activity, output, completed, view?.activityIncomplete]);
   if (key === state.activityKey) return;
   state.activityKey = key;
+  const section = $('activity');
+  const drawer = $('activity-drawer');
   const list = $('activity-items');
-  const position = list.scrollTop;
-  const open = new Set([...list.querySelectorAll('details[open]')].map(el => el.dataset.key));
+  const focusedSummary = list.contains(document.activeElement) ? document.activeElement : null;
+  const focusKey = focusedSummary?.parentElement?.dataset.key;
+  const sameTurn = state.activityTurn === turnKey;
+  state.activityTurn = turnKey;
+  if (!sameTurn) {
+    if (drawer.open && focusedSummary) drawer.querySelector('summary').focus({preventScroll: true});
+    drawer.open = false;
+  }
+  const open = sameTurn
+    ? new Set([...list.querySelectorAll('details[open]')].map(el => el.dataset.key))
+    : new Set();
   const byId = new Map(output.map(item => [item.id, item]));
   const rows = [...activity, ...output.filter(item => !activity.some(tool => tool.id === item.id))];
   list.replaceChildren(...rows.map(tool => {
@@ -226,10 +242,19 @@ function drawActivity(view, live, turnId) {
   const notes = [];
   if (completed !== null && completed !== undefined) notes.push(`${completed} finished`);
   if (view?.activityIncomplete) notes.push('Some activity could not be shown.');
+  const failed = rows.filter(tool => tool.status === 'failed').length;
+  $('activity-count').textContent = rows.length ? `${rows.length} ${rows.length === 1 ? 'action' : 'actions'}` : '';
+  $('activity-warning').textContent = failed ? `${failed} failed` : view?.activityIncomplete ? 'Incomplete' : '';
+  $('activity-warning').hidden = !failed && !view?.activityIncomplete;
   $('activity-summary').textContent = notes.join(' · ');
   $('activity-summary').hidden = !notes.length;
-  $('activity').hidden = !rows.length && !notes.length;
-  list.scrollTop = position;
+  const hidden = !rows.length && !notes.length;
+  if (hidden && section.contains(document.activeElement)) $('detail-heading').focus({preventScroll: true});
+  section.hidden = hidden;
+  if (!hidden && sameTurn && focusKey && drawer.open) {
+    const replacement = [...list.querySelectorAll('details')].find(el => el.dataset.key === focusKey);
+    (replacement ?? drawer).querySelector('summary').focus({preventScroll: true});
+  }
 }
 
 function drawApprovals(turn, approvals) {
@@ -276,6 +301,7 @@ function drawProgress() {
   else if (activity.some(tool => tool.status === 'running' && tool.kind === 'execute')) label = 'Agent is running a command…';
   else if (activity.some(tool => tool.status === 'running')) label = 'Agent is using tools…';
   else if (live && state.settings?.showLiveProgress && progress?.status === 'typing') label = 'Agent is typing…';
+  $('turn-state').classList.toggle('sr-only', !label || (!live && last?.state === 'completed'));
   if ($('turn-state').textContent !== label) $('turn-state').textContent = label;
   $('turn-activity').hidden = !live || Boolean(cancellation || approvals.length);
   const scroller = $('transcript').parentElement;
@@ -310,12 +336,16 @@ function show(row, {focus, preservePrompt = false, remember = true} = {}) {
     sidebarOpen.mobile = false;
     drawSidebar();
   }
-  $('reload').hidden = !row || row.readOnly;
+  $('agent-mark').hidden = !row;
+  $('agent-mark').textContent = row ? Array.from(row.agent)[0]?.toUpperCase() ?? '' : '';
+  const options = $('thread-options');
+  options.hidden = !row || row.readOnly;
+  if (changedConversation) options.open = false;
   $('conversation').hidden = !row;
   $('prompt').hidden = !row || row.readOnly;
   if (!preservePrompt) clearDraft();
   drawAttachments();
-  $('recipient').textContent = row?.agent ?? '';
+  $('recipient').textContent = row ? `Message to ${row.agent}.` : '';
   drawAttachmentLimits();
   drawList();
   drawTranscript(changedConversation);
@@ -425,7 +455,7 @@ function updateTurn(row) {
   if (row.revision !== previous.revision && hasPromptDraft() && !state.writeUnconfirmed) {
     const message = 'Chat changed on another device. Refresh before sending.';
     revealDraftConflict = guardDraft(message);
-    status(message);
+    status(message, {quiet: true});
   }
   const changed = JSON.stringify(previous.turns ?? []) !== JSON.stringify(row.turns ?? []);
   const decisionStatus = reconcileApprovalDecisions(row);
@@ -602,13 +632,39 @@ function drawSidebar() {
   sidebar.hidden = !open;
 }
 narrowScreen.addEventListener('change', drawSidebar);
+function fitVisualViewport() {
+  const viewport = window.visualViewport;
+  const height = narrowScreen.matches && viewport?.scale === 1 ? Math.floor(viewport.height) : 0;
+  if (height > 0) document.documentElement.style.setProperty('--workspace-height', `${height}px`);
+  else document.documentElement.style.removeProperty('--workspace-height');
+}
+narrowScreen.addEventListener('change', fitVisualViewport);
+window.visualViewport?.addEventListener('resize', fitVisualViewport);
+fitVisualViewport();
 $('toggle-conversations').addEventListener('click', () => {
   const mode = sidebarMode();
   sidebarOpen[mode] = !sidebarOpen[mode];
   drawSidebar();
 });
-$('draft-refresh').addEventListener('click', () => $('reload').click());
+const threadOptions = $('thread-options');
+const optionsToggle = threadOptions.querySelector('summary');
+document.addEventListener('click', event => {
+  if (threadOptions.open && !threadOptions.contains(event.target)) threadOptions.open = false;
+});
+threadOptions.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && threadOptions.open) {
+    event.preventDefault();
+    threadOptions.open = false;
+    optionsToggle.focus();
+  }
+});
+$('draft-refresh').addEventListener('click', refreshChat);
 $('reload').addEventListener('click', () => {
+  threadOptions.open = false;
+  optionsToggle.focus();
+  refreshChat();
+});
+function refreshChat() {
   const agent = draftAgent();
   if (!agent) return;
   void perform(async () => {
@@ -616,9 +672,10 @@ $('reload').addEventListener('click', () => {
     const decisionStatus = reconcileApprovalDecisions(row);
     const uncertain = state.writeUnconfirmed;
     show(row, {preservePrompt: true});
-    status(decisionStatus ?? (uncertain ? 'Chat refreshed. Check the transcript before resending.' : 'Chat refreshed.'));
+    status(decisionStatus ?? (uncertain ? 'Chat refreshed. Check the transcript before resending.' : 'Chat refreshed.'),
+      {quiet: !uncertain && !decisionStatus});
   });
-});
+}
 
 $('prompt').addEventListener('submit', event => {
   event.preventDefault();
@@ -659,7 +716,7 @@ $('prompt').addEventListener('submit', event => {
     state.follow = true;
     drawTranscript(true);
     drawProgress();
-    status('Message sent.');
+    status('Message sent.', {quiet: true});
   });
 });
 
@@ -750,7 +807,8 @@ void perform(async () => {
   state.rows = await api(sessions);
   const previous = history.state?.agent;
   const agent = state.agents.includes(previous) ? previous : $('default-agent').value || state.agents[0];
-  show(agent ? await api(chatEndpoint(agent)) : null);
+  const row = agent ? await api(chatEndpoint(agent)) : null;
+  status('Connected to your private workspace.', {quiet: true});
   $('workspace').hidden = false;
-  status('Connected to your private workspace.');
+  show(row);
 });

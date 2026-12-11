@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
   <title>Messaging · Soulsteads</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="stylesheet" href="/workspace.css">
@@ -17,7 +17,7 @@
     </div>
   </header>
   <main class="wrap dashboard">
-    <p id="status" role="status">Loading your workspace…</p>
+    <p id="status" class="workspace-status" role="status">Loading your workspace…</p>
     <div class="layout" id="workspace" hidden>
       <div class="panel sidebar-shell">
         <button id="toggle-conversations" type="button" aria-label="Agents" aria-controls="conversation-sidebar" aria-expanded="true" title="Hide agents">
@@ -50,15 +50,24 @@
             </form>
             <p>These preferences apply to this workspace. Connector permissions, credentials, and agent profiles are managed on the host.</p>
           </details>
+          <a class="sidebar-docs" href="https://github.com/soulsteads/soulsteads-agent-messaging/blob/main/docs/PRIVATE-WORKSPACE.md" rel="noreferrer" referrerpolicy="no-referrer">Workspace help <span aria-hidden="true">↗</span></a>
         </aside>
       </div>
       <section class="panel thread" aria-labelledby="detail-heading">
         <header class="thread-header">
-          <div>
-            <h2 id="detail-heading" tabindex="-1">Direct chats</h2>
-            <p id="detail-hint">Choose an agent to start.</p>
+          <div class="thread-identity">
+            <span class="agent-mark" id="agent-mark" aria-hidden="true" hidden></span>
+            <div>
+              <h2 id="detail-heading" tabindex="-1">Direct chats</h2>
+              <p id="detail-hint">Choose an agent to start.</p>
+            </div>
           </div>
-          <button id="reload" type="button" hidden>Refresh chat</button>
+          <details id="thread-options" class="thread-options" hidden>
+            <summary class="icon-button" aria-label="Chat options" title="Chat options">
+              <svg aria-hidden="true" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg>
+            </summary>
+            <button id="reload" type="button">Refresh chat</button>
+          </details>
         </header>
         <div id="conversation" hidden>
           <div class="transcript-scroll" role="region" aria-label="Conversation history" tabindex="0">
@@ -73,61 +82,69 @@
               </div>
             </div>
             <ol id="transcript" aria-label="Conversation transcript"></ol>
-            <section id="activity" aria-labelledby="activity-heading" hidden>
-              <h3 id="activity-heading">Tool activity</h3>
-              <p id="activity-summary" hidden></p>
-              <ul id="activity-items"></ul>
-            </section>
             <div id="streaming-reply" class="chat-line chat-agent" hidden>
               <strong>Agent</strong>
               <div id="progress" class="message"></div>
             </div>
+            <section id="activity" aria-label="Tool activity" hidden>
+              <details id="activity-drawer">
+                <summary>
+                  <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 5 7 7-7 7"/></svg>
+                  <span>Tool activity</span>
+                  <span id="activity-count"></span>
+                  <span id="activity-warning" hidden></span>
+                </summary>
+                <p id="activity-summary" hidden></p>
+                <ul id="activity-items"></ul>
+              </details>
+            </section>
           </div>
-          <section id="approval-panel" aria-labelledby="approval-heading" hidden>
-            <h3 id="approval-heading">Approval required</h3>
-            <div id="approval-items"></div>
-          </section>
-          <div class="turn-tools">
-            <span id="turn-activity" aria-hidden="true" hidden><span>.</span><span>.</span><span>.</span></span>
-            <p id="turn-state" role="status"></p>
-            <button id="cancel-turn" type="button" aria-label="Stop generation" hidden><span aria-hidden="true">■</span> Stop</button>
-          </div>
-          <form id="prompt">
-            <div class="composer-recipient">
-              <p>Message to <strong id="recipient"></strong></p>
+          <footer class="thread-footer">
+            <section id="approval-panel" aria-labelledby="approval-heading" hidden>
+              <h3 id="approval-heading">Approval required</h3>
+              <div id="approval-items"></div>
+            </section>
+            <div class="turn-tools">
+              <span id="turn-activity" aria-hidden="true" hidden><span>.</span><span>.</span><span>.</span></span>
+              <p id="turn-state" role="status"></p>
+              <button id="cancel-turn" type="button" aria-label="Stop generation" hidden><span aria-hidden="true">■</span> Stop</button>
             </div>
-            <div id="draft-conflict" class="draft-conflict" hidden>
-              <p id="draft-conflict-message" role="status">Chat changed on another device. Refresh before sending.</p>
-              <button id="draft-refresh" type="button">Refresh chat before sending</button>
-            </div>
-            <div class="compose-row">
-              <div id="workspace-commands" class="command-palette" role="group" aria-label="Workspace commands" hidden>
-                <div class="command-heading"><strong>Workspace commands</strong><span>↑ ↓ to browse · Esc to close</span></div>
-                <div id="command-options"></div>
+            <form id="prompt">
+              <div class="sr-only">
+                <p id="recipient"></p>
               </div>
-              <label id="attachments" class="attachment-button" hidden>
-                <span class="sr-only">Attach images</span>
-                <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m20 11-7.7 7.7a4 4 0 0 1-5.7-5.7l8.4-8.4a2.8 2.8 0 0 1 4 4l-8.5 8.5a1.4 1.4 0 0 1-2-2l7.2-7.2"/></svg>
-                <input id="images" type="file" multiple aria-describedby="image-limits">
-              </label>
-              <label class="sr-only" for="message">Message</label>
-              <textarea id="message" rows="2" maxlength="24576" placeholder="Message your agent…" aria-describedby="composer-help" aria-controls="workspace-commands"></textarea>
-              <button id="send" type="submit" class="primary" aria-label="Send message">Send <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5m-6 6 6-6 6 6"/></svg></button>
-            </div>
-            <div id="image-selection" hidden>
-              <p id="image-names" role="status"></p>
-              <button id="clear-images" type="button">Clear attachments</button>
-            </div>
-            <div class="composer-notes">
-              <p id="composer-help">Type <kbd>/</kbd> for commands · Shift+Enter for a new line</p>
-              <p id="image-limits" hidden></p>
-            </div>
+              <div id="draft-conflict" class="draft-conflict" hidden>
+                <p id="draft-conflict-message" role="status">Chat changed on another device. Refresh before sending.</p>
+                <button id="draft-refresh" type="button">Refresh chat before sending</button>
+              </div>
+              <div class="compose-row">
+                <div id="workspace-commands" class="command-palette" role="group" aria-label="Workspace commands" hidden>
+                  <div class="command-heading"><strong>Workspace commands</strong><span>↑ ↓ to browse · Esc to close</span></div>
+                  <div id="command-options"></div>
+                </div>
+                <label id="attachments" class="attachment-button" hidden>
+                  <span class="sr-only">Attach images</span>
+                  <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m20 11-7.7 7.7a4 4 0 0 1-5.7-5.7l8.4-8.4a2.8 2.8 0 0 1 4 4l-8.5 8.5a1.4 1.4 0 0 1-2-2l7.2-7.2"/></svg>
+                  <input id="images" type="file" multiple aria-describedby="image-limits">
+                </label>
+                <label class="sr-only" for="message">Message</label>
+                <textarea id="message" rows="2" maxlength="24576" placeholder="Message your agent…" aria-describedby="composer-help recipient" aria-controls="workspace-commands"></textarea>
+                <button id="send" type="submit" class="primary" aria-label="Send message">Send <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5m-6 6 6-6 6 6"/></svg></button>
+              </div>
+              <div id="image-selection" hidden>
+                <p id="image-names" role="status"></p>
+                <button id="clear-images" type="button">Clear attachments</button>
+              </div>
+              <div class="composer-notes">
+                <p id="composer-help">Type <kbd>/</kbd> for commands · Shift+Enter for a new line</p>
+                <p id="image-limits" hidden></p>
+              </div>
 
-          </form>
+            </form>
+          </footer>
         </div>
       </section>
     </div>
   </main>
-<p class="docs-link"><a href="https://github.com/soulsteads/soulsteads-agent-messaging/blob/main/docs/SETUP.md" rel="noreferrer" referrerpolicy="no-referrer">Docs</a></p>
 </body>
 </html>
