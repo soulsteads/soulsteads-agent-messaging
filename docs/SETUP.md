@@ -5,7 +5,7 @@ platform:
 
 | Platform | Setup | Needs |
 |---|---|---|
-| [Telegram](#telegram) | **Guided helper** (Linux) | Claude Code or Codex |
+| [Telegram](#telegram) | **Guided helper** (Linux and macOS) | Claude Code or Codex |
 | [Matrix](#matrix) | Manual | Default-feature build |
 | [Mattermost](#mattermost) | Manual | |
 | [Slack](#slack) | Manual | Bot and app tokens |
@@ -24,7 +24,8 @@ Claude Code, Codex, OpenCode or Pi, and it follows this guide for you.
 ## Before you start
 
 You need Rust/Cargo and Git to build the bridge from source. The Telegram helper
-also needs Python 3.11+ and a systemd user session.
+also needs Python 3.11+ and a systemd user session on Linux or a logged-in GUI
+session on macOS.
 
 **Build it** from this repository's directory:
 
@@ -146,7 +147,7 @@ soulsteads-messaging --serve --config gateway.json
 ```
 
 `--check-config` checks local configuration without starting connectors. The
-same manifest can be passed to the [systemd service installer](MANUAL-SERVICE.md).
+same manifest can be passed to the [service installer](MANUAL-SERVICE.md).
 Use `--check-config`, not `--settings`, for a gateway manifest. CLI prompts and
 the interactive console still require a single-agent configuration.
 

@@ -1,13 +1,12 @@
-# Run Matrix or Mattermost as a Linux user service
+# Run Matrix or Mattermost as a user service
 
 This guide installs a **new, manually configured** bridge. It does not use the
 Telegram-only `setup_gateway.py` helper. Follow the [Matrix](MATRIX.md) or
 [Mattermost](MATTERMOST.md) guide alongside this page.
 
-These instructions target Linux with a systemd user manager. Other operating
-systems need an equivalent process manager. No administrator privileges or public
-inbound bridge endpoint are required by this procedure. Your host must be able to
-reach the messaging server and the services used by your harness.
+Use a systemd user session on Linux or a logged-in GUI session on macOS. Your
+host must be able to reach the messaging server and the services used by your
+harness.
 
 ## Multiple connectors, one agent
 
@@ -151,13 +150,16 @@ INSTANCE=matrix
 ROOT="$HOME/.local/share/soulsteads-agent-messaging/$INSTANCE"
 CONFIG_DIR="$HOME/.config/soulsteads-agent-messaging/$INSTANCE"
 UNIT="soulsteads-messaging.service"
+UNIT_PATH="$HOME/.config/systemd/user/$UNIT"
+if [ "$(uname -s)" = Darwin ]; then
+  UNIT_PATH="$HOME/Library/LaunchAgents/org.soulsteads.messaging.plist"
+fi
 
 umask 077
 # Refuse an existing installation rather than overwrite it.
 if [ -e "$ROOT" ] || [ -L "$ROOT" ] || \
    [ -e "$CONFIG_DIR" ] || [ -L "$CONFIG_DIR" ] || \
-   [ -e "$HOME/.config/systemd/user/$UNIT" ] || \
-   [ -L "$HOME/.config/systemd/user/$UNIT" ]; then
+   [ -e "$UNIT_PATH" ] || [ -L "$UNIT_PATH" ]; then
   printf 'Installation paths already exist; inspect them before continuing.\n' >&2
   exit 1
 fi
@@ -225,6 +227,10 @@ service directly from a disposable Cargo output directory. Separate binaries and
 state let you operate Matrix and Mattermost independently.
 
 ## 5. Install the unit without starting it
+
+On macOS, follow [Load a macOS LaunchAgent](#load-a-macos-launchagent) after
+building and installing the binary in step 4. The remainder of the numbered
+steps uses systemd on Linux.
 
 The built-in installer creates a unit for the exact binary, explicit config, and
 current working directory. It does not read the config or `.env` file while
@@ -367,6 +373,46 @@ its exact unit file, and run `systemctl --user daemon-reload`. Keep the private
 installation and credential directories until you deliberately decide what to
 retain. Do not delete shared harness credentials, other Homes, native history, or
 another connector's data. Revoke the dedicated bot token when retiring the account.
+
+## Load a macOS LaunchAgent
+
+Configure the harness executable with an absolute path if it lives outside
+launchd's default PATH. For OpenCode, set `acp.command` to the absolute path to
+`opencode` and keep `acp.args` as `["acp"]`. For the built-in Codex and Claude
+adapters, set `CODEX_PATH` or `CLAUDE_CODE_EXECUTABLE` in that backend's
+`acp.backends.<name>.env` map.
+
+After steps 1–4, check the configuration and preview the LaunchAgent from the
+directory containing the private `.env` file. Then install the definition:
+
+```sh
+(
+  cd "$ROOT/work"
+  "$ROOT/bin/soulsteads-messaging" --config "$CONFIG_DIR/bridge.json" --check-config &&
+  "$ROOT/bin/soulsteads-messaging" --config "$CONFIG_DIR/bridge.json" service install --user --dry-run
+)
+# Run after checking the preview.
+(
+  cd "$ROOT/work"
+  "$ROOT/bin/soulsteads-messaging" --config "$CONFIG_DIR/bridge.json" service install --user
+)
+```
+
+Load and inspect the service from your logged-in session:
+
+```sh
+plist="$HOME/Library/LaunchAgents/org.soulsteads.messaging.plist"
+domain="gui/$(id -u)"
+plutil -lint "$plist" &&
+  launchctl bootstrap "$domain" "$plist"
+launchctl print "$domain/org.soulsteads.messaging"
+```
+
+Verify a connection to the intended platform, then send a nonsensitive test
+message from an allowed account. Use
+`launchctl bootout "$domain/org.soulsteads.messaging"` to stop the service.
+For an uninstall, unload it before removing that plist. Keep the private
+configuration and session state for a later reinstall.
 
 ## Troubleshooting
 
