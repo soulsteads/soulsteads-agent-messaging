@@ -273,7 +273,12 @@ try {
   assert(!JSON.stringify(persisted).includes(png),'image bytes must not enter durable browser history')
   outcomes.push('real file selection/bitmap preview/native ACP image; no persisted image bytes')
   const tooWide=Buffer.from(png,'base64');tooWide.writeUInt32BE(50000,16)
+  const imageError = page.locator('.oc-img-error')
+  assert.equal(await imageError.getAttribute('role'), 'alert')
+  assert.equal(await imageError.evaluate(el=>getComputedStyle(el).display !== 'none'), true,
+    'keep the empty live alert mounted so subsequent errors can be announced')
   await page.locator('input[type=file]').setInputFiles({name:'oversize.png',mimeType:'image/png',buffer:tooWide})
+  await page.getByRole('alert').filter({hasText:'Image dimensions are too large.'}).waitFor()
   await page.waitForFunction(()=>document.querySelector('.oc-img-error')?.textContent.length>0)
   assert.equal(await page.locator('.oc-img-preview img').count(),0)
   outcomes.push('header dimensions rejected before browser bitmap decoding')
