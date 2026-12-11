@@ -368,6 +368,15 @@
     panel = document.createElement("div")
     panel.className = MODE === "embedded" ? "oc-panel--embedded" : "oc-panel--widget"
     if (MODE === "embedded") panel.classList.add("oc-open")
+    else {
+      panel.id = "oc-chat-panel-" + uid()
+      root.addEventListener("keydown", function (event) {
+        if (!isOpen || event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.key !== "Escape") return
+        event.preventDefault()
+        event.stopPropagation()
+        togglePanel()
+      })
+    }
 
     // Header
     var hdr = document.createElement("div")
@@ -493,6 +502,8 @@
       bubble = document.createElement("button")
       bubble.className = "oc-bubble"
       bubble.setAttribute("aria-label", "Open chat")
+      bubble.setAttribute("aria-expanded", "false")
+      bubble.setAttribute("aria-controls", panel.id)
       bubble.innerHTML = ICON_CHAT + '<span class="oc-badge"></span>'
       bubble.onclick = togglePanel
       root.appendChild(bubble)
@@ -681,6 +692,8 @@
     panel.classList.toggle("oc-open", isOpen)
 
     if (bubble) {
+      bubble.setAttribute("aria-expanded", String(isOpen))
+      bubble.setAttribute("aria-label", isOpen ? "Close chat" : "Open chat")
       bubble.innerHTML = isOpen
         ? ICON_DOWN + '<span class="oc-badge"></span>'
         : ICON_CHAT + '<span class="oc-badge"></span>'
@@ -691,6 +704,8 @@
       inputEl.focus()
       scrollDown()
       ensureConnected()
+    } else if (bubble) {
+      bubble.focus()
     }
   }
 
