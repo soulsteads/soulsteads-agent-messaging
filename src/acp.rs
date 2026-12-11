@@ -1725,7 +1725,7 @@ mod permission_tests {
         params: Value,
     ) -> Client {
         Client::connect(Options {
-            command: "/usr/bin/python3".into(),
+            command: "python3".into(),
             args: vec![
                 concat!(
                     env!("CARGO_MANIFEST_DIR"),
