@@ -26,7 +26,7 @@ for line in sys.stdin:
                 "sessionUpdate": "agent_message_chunk",
                 "content": {"type": "text", "text": "clear fixture answer"}}}})
         result = {"stopReason": "end_turn"}
-    elif method == "session/delete":
+    elif method == "session/delete" and os.environ.get("CLEAR_DELETE_OK") != "1":
         send({"jsonrpc": "2.0", "id": request["id"], "error": {
             "code": -32000, "message": "injected deletion failure"}})
         continue

@@ -6,6 +6,9 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{Mutex, Semaphore, watch};
+use unicode_segmentation::UnicodeSegmentation;
+
+const MATTERMOST_REPLY_LIMIT: usize = 3900;
 
 #[derive(Clone)]
 pub struct Platform {
@@ -288,7 +291,11 @@ impl Platform {
             _ => 3900,
         };
         let mut last = String::new();
-        let chunks = split(text, limit);
+        let chunks = if self.kind == "mattermost" {
+            split_mattermost_reply(text)
+        } else {
+            split(text, limit)
+        };
         for text in chunks {
             let (endpoint, body) = match self.kind.as_str() {
                 "mattermost" => (
@@ -821,7 +828,7 @@ impl Sink for PlatformSink {
             .timeout(Duration::from_secs(40))
             .build()?;
         let mut ids = Vec::new();
-        for text in split(text, 3900) {
+        for text in split_mattermost_reply(text) {
             let request = self
                 .platform
                 .authorize(client.post(&url).json(&json!({
@@ -1034,6 +1041,50 @@ pub(super) fn split(text: &str, limit: usize) -> Vec<String> {
     }
     output
 }
+
+fn split_mattermost_reply(mut text: &str) -> Vec<String> {
+    let mut chunks = Vec::new();
+    while !text.is_empty() {
+        let boundary = grapheme_boundary(text, MATTERMOST_REPLY_LIMIT);
+        let (chunk, rest) = text.split_at(boundary);
+        chunks.push(chunk.to_owned());
+        text = rest;
+    }
+    chunks
+}
+
+/// Find the longest prefix that fits in a post without splitting a grapheme.
+/// The caller's limit must be at least two UTF-16 units.
+pub(crate) fn grapheme_boundary(text: &str, limit: usize) -> usize {
+    let mut units = 0;
+    let mut boundary = 0;
+    for (offset, grapheme) in text.grapheme_indices(true) {
+        let next = units + grapheme.encode_utf16().count();
+        if next > limit {
+            break;
+        }
+        units = next;
+        boundary = offset + grapheme.len();
+    }
+    if boundary > 0 || text.is_empty() {
+        return boundary;
+    }
+    // A single cluster can exceed the entire limit. Fall back to a scalar
+    // boundary so the sender can make progress without losing any text.
+    let mut units = 0;
+    text.char_indices()
+        .find_map(|(offset, character)| {
+            let next = units + character.len_utf16();
+            if next > limit {
+                Some(offset)
+            } else {
+                units = next;
+                None
+            }
+        })
+        .unwrap_or(text.len())
+}
+
 pub(super) async fn read_json(response: reqwest::Response) -> Result<Value> {
     if response.status().as_u16() == 204 {
         return Ok(Value::Null);

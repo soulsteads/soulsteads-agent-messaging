@@ -3138,7 +3138,11 @@ impl Bridge {
             }
             let text = if event.platform != "matrix" && !had_session {
                 "No active session."
-            } else if event.platform == "telegram" && !backend_delete_confirmed {
+            } else if !backend_delete_confirmed
+                && (event.platform == "telegram"
+                    || (event.platform == "mattermost"
+                        && matches!(command.as_str(), "/clear" | "/reset")))
+            {
                 "Local session reset. The backend did not confirm deletion of previous history, which may remain; the next message will start a fresh session."
             } else {
                 "Session cleared. Next message will start a fresh session."
@@ -3550,7 +3554,8 @@ impl Bridge {
                 "The AI returned no text response."
             })
             .to_owned()
-        } else if event.platform == "telegram" && result.stop_reason.as_deref() == Some("cancelled")
+        } else if matches!(event.platform.as_str(), "telegram" | "mattermost")
+            && result.stop_reason.as_deref() == Some("cancelled")
         {
             format!("Partial response (cancelled): {clean}\nRequest cancelled.")
         } else {
