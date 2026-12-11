@@ -76,7 +76,16 @@ impl NativeServer {
             .take()
             .context("Missing OpenCode readiness stream")?;
         let mut stdout = BufReader::new(stdout);
-        let readiness = tokio::time::timeout(options.timeout, async {
+        let readiness_timeout = options.timeout;
+        // Cold startup of the Python fixture can outlast the short RPC budgets
+        // these tests exercise after the readiness line arrives.
+        #[cfg(test)]
+        let readiness_timeout = if test_stdio {
+            readiness_timeout.max(Duration::from_secs(15))
+        } else {
+            readiness_timeout
+        };
+        let readiness = tokio::time::timeout(readiness_timeout, async {
             let mut line = Vec::new();
             loop {
                 let byte = stdout
