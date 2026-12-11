@@ -29,7 +29,9 @@ fn output_text(output: &Output) -> String {
 
 fn unit_path(home: &Path, xdg_config_home: &Path) -> PathBuf {
     if cfg!(target_os = "macos") {
-        return home.join("Library/LaunchAgents/org.soulsteads.messaging.plist");
+        return home.join(
+            "Library/Application Support/Soulsteads Messaging/org.soulsteads.messaging.plist",
+        );
     }
     xdg_config_home
         .join("systemd")
@@ -60,6 +62,7 @@ fn user_dry_run_previews_explicit_gateway_unit_without_writing() {
 
     assert!(output.status.success(), "{}", output_text(&output));
     assert!(!xdg_config_home.exists());
+    assert!(!home.exists());
     let rendered = String::from_utf8(output.stdout).unwrap();
     if cfg!(target_os = "macos") {
         let work = work.canonicalize().unwrap();
@@ -103,6 +106,12 @@ fn user_install_creates_private_unit_once_and_refuses_conflicts() {
     );
 
     assert!(first.status.success(), "{}", output_text(&first));
+    if cfg!(target_os = "macos") {
+        assert!(
+            !home.join("Library/LaunchAgents").exists(),
+            "install must not register an automatic login job"
+        );
+    }
     let unit = unit_path(&home, &xdg_config_home);
     let installed = fs::read_to_string(&unit).unwrap();
     if cfg!(target_os = "macos") {

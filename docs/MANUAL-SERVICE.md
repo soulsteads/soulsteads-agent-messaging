@@ -152,14 +152,18 @@ CONFIG_DIR="$HOME/.config/soulsteads-agent-messaging/$INSTANCE"
 UNIT="soulsteads-messaging.service"
 UNIT_PATH="$HOME/.config/systemd/user/$UNIT"
 if [ "$(uname -s)" = Darwin ]; then
-  UNIT_PATH="$HOME/Library/LaunchAgents/org.soulsteads.messaging.plist"
+  UNIT_PATH="$HOME/Library/Application Support/Soulsteads Messaging/org.soulsteads.messaging.plist"
+  LOGIN_UNIT_PATH="$HOME/Library/LaunchAgents/org.soulsteads.messaging.plist"
+else
+  LOGIN_UNIT_PATH="$UNIT_PATH"
 fi
 
 umask 077
 # Refuse an existing installation rather than overwrite it.
 if [ -e "$ROOT" ] || [ -L "$ROOT" ] || \
    [ -e "$CONFIG_DIR" ] || [ -L "$CONFIG_DIR" ] || \
-   [ -e "$UNIT_PATH" ] || [ -L "$UNIT_PATH" ]; then
+   [ -e "$UNIT_PATH" ] || [ -L "$UNIT_PATH" ] || \
+   [ -e "$LOGIN_UNIT_PATH" ] || [ -L "$LOGIN_UNIT_PATH" ]; then
   printf 'Installation paths already exist; inspect them before continuing.\n' >&2
   exit 1
 fi
@@ -398,10 +402,13 @@ directory containing the private `.env` file. Then install the definition:
 )
 ```
 
-Load and inspect the service from your logged-in session:
+`service install` stages the plist outside launchd's automatic-load
+directories. It cannot start the service on a later login by itself. When you
+are ready to start the bridge, load and inspect the staged job from your
+logged-in session:
 
 ```sh
-plist="$HOME/Library/LaunchAgents/org.soulsteads.messaging.plist"
+plist="$HOME/Library/Application Support/Soulsteads Messaging/org.soulsteads.messaging.plist"
 domain="gui/$(id -u)"
 plutil -lint "$plist" &&
   launchctl bootstrap "$domain" "$plist"
@@ -409,7 +416,8 @@ launchctl print "$domain/org.soulsteads.messaging"
 ```
 
 Verify a connection to the intended platform, then send a nonsensitive test
-message from an allowed account. Use
+message from an allowed account. This loads the job for the current login
+session only; it does not register an automatic start at future logins. Use
 `launchctl bootout "$domain/org.soulsteads.messaging"` to stop the service.
 For an uninstall, unload it before removing that plist. Keep the private
 configuration and session state for a later reinstall.

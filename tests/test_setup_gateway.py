@@ -362,7 +362,7 @@ class LaunchdSetupTests(unittest.TestCase):
     prepare = GatewaySetupTests.prepare
     run_helper = GatewaySetupTests.run_helper
 
-    def test_prepare_and_install_token_free_launch_agent(self) -> None:
+    def test_prepare_stages_token_free_launch_agent(self) -> None:
         self.root = self.work / "gateway & spaces"
         result = self.prepare()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -378,7 +378,50 @@ class LaunchdSetupTests(unittest.TestCase):
         result = self.run_helper("install-service", "--root", str(self.root),
                                  environment={"HOME": str(home)})
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual((home / "Library/LaunchAgents" / name).read_bytes(), source.read_bytes())
+        self.assertFalse((home / "Library/LaunchAgents").exists())
+        self.assertEqual(plistlib.loads(source.read_bytes()), plist)
+
+
+class LaunchdActivationTests(unittest.TestCase):
+    def test_only_explicit_start_publishes_launch_agent(self) -> None:
+        specification = importlib.util.spec_from_file_location("setup_gateway_launchd", HELPER)
+        module = importlib.util.module_from_spec(specification)
+        specification.loader.exec_module(module)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "gateway"
+            home = Path(temporary) / "home"
+            home.mkdir()
+            name = "org.soulsteads.telegram-gateway.plist"
+            source = root / "launchd" / name
+            source.parent.mkdir(parents=True)
+            source.write_text(module.launch_agent(root))
+            destination = home / "Library/LaunchAgents" / name
+            arguments = ["install-service", "--root", str(root)]
+            with mock.patch.object(module.sys, "platform", "darwin"), \
+                 mock.patch.dict(os.environ, {"HOME": str(home)}), \
+                 mock.patch.object(module.subprocess, "run") as manager:
+                self.assertEqual(module.main(arguments), 0)
+                manager.assert_not_called()
+                self.assertFalse(destination.parent.exists(), "install-only must not register a login job")
+                self.assertTrue(plistlib.loads(source.read_bytes())["RunAtLoad"])
+
+                manager.side_effect = [
+                    subprocess.CompletedProcess([], 1),
+                    subprocess.CompletedProcess([], 0),
+                ]
+                self.assertEqual(module.main([*arguments, "--start"]), 0)
+                self.assertEqual(destination.read_bytes(), source.read_bytes())
+                domain = f"gui/{os.getuid()}"
+                self.assertEqual([call.args[0] for call in manager.call_args_list], [
+                    ["/bin/launchctl", "print", f"{domain}/{module.LAUNCHD_LABEL}"],
+                    ["/bin/launchctl", "bootstrap", domain, str(destination)],
+                ])
+
+                destination.write_text("unrelated service")
+                manager.reset_mock()
+                self.assertEqual(module.main([*arguments, "--start"]), 1)
+                manager.assert_not_called()
+                self.assertEqual(destination.read_text(), "unrelated service")
 
 
 if __name__ == "__main__":

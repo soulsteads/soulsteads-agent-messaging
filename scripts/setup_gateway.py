@@ -272,6 +272,10 @@ def install_service(arguments: argparse.Namespace) -> None:
     source = unit_dir / name
     if not source.is_file() or source.is_symlink():
         raise SetupError("prepared managed service unit is missing")
+    if sys.platform == "darwin" and not arguments.start:
+        # Publishing a RunAtLoad plist in LaunchAgents would enable it at next login.
+        print(f"LaunchAgent remains staged at {source}. Use install-service --start to install and load it.")
+        return
     config_home = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))).expanduser().absolute()
     destination_dir = (Path.home() / "Library/LaunchAgents" if sys.platform == "darwin"
                        else config_home / "systemd" / "user")
@@ -322,7 +326,7 @@ def install_service(arguments: argparse.Namespace) -> None:
 
 
 def parser() -> argparse.ArgumentParser:
-    result = argparse.ArgumentParser(description="Prepare an isolated Telegram gateway on Linux or macOS.")
+    result = argparse.ArgumentParser(description="Prepare an isolated Telegram gateway on Linux or macOS; no Home integration.")
     commands = result.add_subparsers(dest="command", required=True, title="commands")
     prepare_parser = commands.add_parser("prepare", help="stage private config, runner, and user unit without installing it")
     prepare_parser.add_argument("--backend", choices=("claude", "codex"), required=True)
@@ -331,9 +335,9 @@ def parser() -> argparse.ArgumentParser:
     prepare_parser.add_argument("--binary", required=True, help="absolute or relative soulsteads-messaging executable")
     prepare_parser.add_argument("--harness-binary", help="optional executable for the selected Claude or Codex backend")
     prepare_parser.add_argument("--root", default=os.path.join(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share")), "soulsteads-agent-messaging"))
-    install_parser = commands.add_parser("install-service", help="copy only this staged service into the user service directory")
+    install_parser = commands.add_parser("install-service", help="install the staged service on Linux; on macOS, requires --start to install")
     install_parser.add_argument("--root", default=os.path.join(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share")), "soulsteads-agent-messaging"))
-    install_parser.add_argument("--start", action="store_true", help="after installing, enable --now and verify the service is active")
+    install_parser.add_argument("--start", action="store_true", help="enable and start on Linux, or install and load the LaunchAgent on macOS")
     return result
 
 
