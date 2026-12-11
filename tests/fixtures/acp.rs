@@ -307,6 +307,11 @@ fn main() {
                         .unwrap();
                     std::fs::write(counter, (index + 1).to_string()).unwrap();
                     let action = &script[index];
+                    if let Some(gate) = action["beforeUpdatesFile"].as_str() {
+                        while !std::path::Path::new(gate).exists() {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                    }
                     for entry in action["updates"].as_array().into_iter().flatten() {
                         let mut params = entry.clone();
                         params["sessionId"] =

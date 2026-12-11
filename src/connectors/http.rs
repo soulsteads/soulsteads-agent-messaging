@@ -765,7 +765,12 @@ impl PlatformSink {
                     return;
                 };
                 let request = platform.authorize(client.post(url).json(&body));
-                let _ = request.send().await;
+                if let Ok(response) = request.send().await
+                    && response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+                {
+                    // Typing is optional. Skip the rest of this turn on throttle.
+                    break;
+                }
             }
         }));
     }
@@ -780,6 +785,10 @@ impl Drop for PlatformSink {
 
 #[async_trait]
 impl Sink for PlatformSink {
+    async fn finish_typing(&self) {
+        self.stop_typing().await;
+    }
+
     fn mattermost_receipt_identity(&self, event: &Event) -> Option<String> {
         if self.platform.kind != "mattermost"
             || !self.activity_threaded
@@ -864,9 +873,6 @@ impl Sink for PlatformSink {
         self.platform.upload(&self.reply_event(), name, bytes).await
     }
     async fn emit(&self, value: Value) -> Result<()> {
-        if value["type"].as_str() == Some("response") {
-            self.stop_typing().await;
-        }
         match value["type"].as_str().unwrap_or("") {
             kind @ ("response" | "error" | "permission_denied" | "notice")
                 if kind != "notice"

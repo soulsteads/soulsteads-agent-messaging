@@ -282,6 +282,8 @@ impl<'a> ResolvedPrompt<'a> {
 }
 #[async_trait]
 pub trait Sink: Send + Sync {
+    async fn finish_typing(&self) {}
+
     async fn emit(&self, event: Value) -> Result<()>;
     /// Trusted in-process identity of the Mattermost server and authenticated bot.
     fn mattermost_receipt_identity(&self, _event: &Event) -> Option<String> {
@@ -385,6 +387,7 @@ async fn finish_response(
     observation: Value,
     uploaded: usize,
 ) -> Result<()> {
+    sink.finish_typing().await;
     let result = sink.emit(json!({"type":"response","text":text})).await;
     observe_response(sink, text, observation, uploaded, result).await
 }
@@ -1966,6 +1969,8 @@ impl Bridge {
                 source_web_commands,
             )
             .await;
+        // Dispatch may end without finish_response (for example on ACP failure).
+        sink.finish_typing().await;
         if let Err(error) = &result
             && !error.is::<crate::mattermost_receipts::ReplyDeliveryError>()
         {
