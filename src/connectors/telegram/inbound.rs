@@ -187,7 +187,22 @@ pub(crate) async fn prepare(
         .env
         .get("TELEGRAM_TRIGGER")
         .map(String::as_str)
+        .filter(|value| !value.is_empty())
         .unwrap_or_else(|| crate::config::string(&bridge.config, "trigger"));
+    let query = event
+        .text
+        .strip_prefix(trigger)
+        .map(str::trim)
+        .unwrap_or(event.text.trim());
+    // Cancellation is independent of media. Leave other captions (including
+    // backend slash commands) subject to the normal download-failure policy.
+    if query
+        .split_whitespace()
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case("/cancel"))
+    {
+        return Ok(Some(event));
+    }
     if config["attachments"]["enabled"] == false {
         return Ok(Some(event));
     }
@@ -222,21 +237,14 @@ pub(crate) async fn prepare(
             }
         }
     }
-    if !headers.is_empty() {
-        let query = event
-            .text
-            .strip_prefix(trigger)
-            .map(str::trim)
-            .unwrap_or(event.text.trim());
-        if !query.starts_with('/') {
-            let query = if query.is_empty() {
-                "(User sent a file attachment with no message text. Use the attached tool(s) to examine it.)"
-            } else {
-                query
-            };
-            event.text = format!("{}\n\n{query}", headers.join("\n"));
-            event.mentioned = true;
-        }
+    if !headers.is_empty() && !query.starts_with('/') {
+        let query = if query.is_empty() {
+            "(User sent a file attachment with no message text. Use the attached tool(s) to examine it.)"
+        } else {
+            query
+        };
+        event.text = format!("{}\n\n{query}", headers.join("\n"));
+        event.mentioned = true;
     }
     Ok(Some(event))
 }
@@ -247,7 +255,6 @@ fn is_attachment_policy_error(error: &anyhow::Error) -> bool {
         "Telegram attachment exceeds size limit"
             | "Telegram file exceeds size limit"
             | "Unsafe Telegram attachment path"
-            | "Telegram file path missing"
     )
 }
 
