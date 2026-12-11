@@ -1,10 +1,9 @@
 use crate::{
-    connectors::http::{Platform, scalar},
+    connectors::http::{Platform, grapheme_boundary, scalar},
     runtime::Event,
 };
 use anyhow::{Error, Result};
 use serde_json::{Value, json};
-use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TelegramApiRejectionKind {
@@ -571,34 +570,4 @@ fn split_rendered(rendered: &Rendered, limit: usize) -> Vec<Rendered> {
         start = end;
     }
     chunks
-}
-
-fn grapheme_boundary(text: &str, limit: usize) -> usize {
-    let mut units = 0;
-    let mut boundary = 0;
-    for (offset, grapheme) in text.grapheme_indices(true) {
-        let next = units + grapheme.encode_utf16().count();
-        if next > limit {
-            break;
-        }
-        units = next;
-        boundary = offset + grapheme.len();
-    }
-    if boundary > 0 || text.is_empty() {
-        return boundary;
-    }
-    // One pathological cluster can exceed Telegram's whole message limit.
-    // Fall back to a scalar boundary rather than looping forever.
-    let mut units = 0;
-    text.char_indices()
-        .find_map(|(offset, character)| {
-            let next = units + character.len_utf16();
-            if next > limit {
-                Some(offset)
-            } else {
-                units = next;
-                None
-            }
-        })
-        .unwrap_or(text.len())
 }
