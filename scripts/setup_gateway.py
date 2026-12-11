@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Prepare one isolated Linux systemd-user Telegram gateway instance."""
+"""Prepare one isolated per-user Telegram gateway instance."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import plistlib
 import re
 import shutil
 import stat
@@ -15,6 +16,7 @@ from pathlib import Path
 from shlex import quote
 
 SERVICE_NAME = "soulsteads-telegram-gateway.service"
+LAUNCHD_LABEL = "org.soulsteads.telegram-gateway"
 TOKEN_NAME = "TELEGRAM_BOT_TOKEN"
 USER_ID = re.compile(r"[1-9][0-9]{0,19}\Z")
 SAFE_SYSTEMD_PATH = re.compile(r"/[A-Za-z0-9_./+\-]*\Z")
@@ -160,6 +162,23 @@ def unit_text(root: Path) -> str:
     )
 
 
+def service_location(root: Path) -> tuple[Path, str]:
+    if sys.platform == "darwin":
+        return root / "launchd", f"{LAUNCHD_LABEL}.plist"
+    return root / "systemd" / "user", SERVICE_NAME
+
+
+def launch_agent(root: Path) -> str:
+    return plistlib.dumps({
+        "Label": LAUNCHD_LABEL,
+        "ProgramArguments": [str(root / "run-gateway")],
+        "WorkingDirectory": str(root / "runtime"),
+        "Umask": 0o077,
+        "RunAtLoad": True,
+        "KeepAlive": {"SuccessfulExit": False},
+    }).decode()
+
+
 def checked_environment(runtime: Path, harness: Path | None, backend: str) -> dict[str, str]:
     environment = os.environ.copy()
     environment.pop(TOKEN_NAME, None)
@@ -194,7 +213,8 @@ def prepare(arguments: argparse.Namespace) -> None:
     if not USER_ID.fullmatch(arguments.telegram_user):
         raise SetupError("telegram user must be a non-empty numeric ID")
     root = absolute_path(arguments.root, "root")
-    systemd_safe_path(root, "root")
+    if sys.platform != "darwin":
+        systemd_safe_path(root, "root")
     if os.path.lexists(root):
         raise SetupError("root already exists; refusing to overwrite existing evidence")
     binary = require_executable(arguments.binary, "binary")
@@ -208,10 +228,12 @@ def prepare(arguments: argparse.Namespace) -> None:
     private_mode(root, 0o700)
     config_dir = root / "config"
     runtime = root / "runtime"
-    unit_dir = root / "systemd" / "user"
-    for directory in (config_dir, runtime, runtime / "sessions", root / "systemd", unit_dir):
-        directory.mkdir(mode=0o700)
+    unit_dir, name = service_location(root)
+    for directory in (config_dir, runtime, runtime / "sessions", unit_dir):
+        directory.mkdir(mode=0o700, parents=True)
         private_mode(directory, 0o700)
+    if sys.platform != "darwin":
+        private_mode(root / "systemd", 0o700)
     config = config_dir / "soulsteads-messaging.json"
     write_private(config, json.dumps(runtime_config(root, arguments.backend, arguments.telegram_user), separators=(",", ":")) + "\n", 0o600)
     write_private(runtime / ".env", f"{TOKEN_NAME}={token}\n", 0o600)
@@ -220,7 +242,8 @@ def prepare(arguments: argparse.Namespace) -> None:
         check_config(binary, root, harness, arguments.backend)
     except SetupError as error:
         raise SetupError(f"{error}; partial private root retained; correct inputs and use a fresh --root") from None
-    write_private(unit_dir / SERVICE_NAME, unit_text(root), 0o600)
+    text = launch_agent(root) if sys.platform == "darwin" else unit_text(root)
+    write_private(unit_dir / name, text, 0o600)
     print(f"Prepared isolated gateway at {root}; service is staged but not installed or started.")
 
 
@@ -243,13 +266,16 @@ def systemctl(command: list[str]) -> subprocess.CompletedProcess[bytes]:
 
 def install_service(arguments: argparse.Namespace) -> None:
     root = absolute_path(arguments.root, "root")
-    systemd_safe_path(root, "root")
-    source = root / "systemd" / "user" / SERVICE_NAME
+    if sys.platform != "darwin":
+        systemd_safe_path(root, "root")
+    unit_dir, name = service_location(root)
+    source = unit_dir / name
     if not source.is_file() or source.is_symlink():
         raise SetupError("prepared managed service unit is missing")
     config_home = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))).expanduser().absolute()
-    destination_dir = config_home / "systemd" / "user"
-    destination = destination_dir / SERVICE_NAME
+    destination_dir = (Path.home() / "Library/LaunchAgents" if sys.platform == "darwin"
+                       else config_home / "systemd" / "user")
+    destination = destination_dir / name
     if os.path.lexists(destination):
         try:
             identical_managed_unit = (
@@ -270,7 +296,19 @@ def install_service(arguments: argparse.Namespace) -> None:
         with os.fdopen(descriptor, "wb") as output:
             output.write(source.read_bytes())
     if not arguments.start:
-        print(f"Installed {SERVICE_NAME}; it is not enabled or started.")
+        print(f"Installed {name}. Start the service from your user session.")
+        return
+    if sys.platform == "darwin":
+        domain = f"gui/{os.getuid()}"
+        target = f"{domain}/{LAUNCHD_LABEL}"
+        def launchctl(*args):
+            return subprocess.run(
+                ["/bin/launchctl", *args], stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20,
+            ).returncode
+        if launchctl("print", target) and launchctl("bootstrap", domain, str(destination)):
+            raise SetupError("launchctl could not load the LaunchAgent from this user session")
+        print(f"Installed and loaded {name}.")
         return
     if systemctl(["show-environment"]).returncode:
         raise SetupError("systemd user manager is unavailable; service was not started")
@@ -284,7 +322,7 @@ def install_service(arguments: argparse.Namespace) -> None:
 
 
 def parser() -> argparse.ArgumentParser:
-    result = argparse.ArgumentParser(description="Prepare an isolated Linux Telegram gateway; no Home integration.")
+    result = argparse.ArgumentParser(description="Prepare an isolated Telegram gateway on Linux or macOS.")
     commands = result.add_subparsers(dest="command", required=True, title="commands")
     prepare_parser = commands.add_parser("prepare", help="stage private config, runner, and user unit without installing it")
     prepare_parser.add_argument("--backend", choices=("claude", "codex"), required=True)
@@ -293,7 +331,7 @@ def parser() -> argparse.ArgumentParser:
     prepare_parser.add_argument("--binary", required=True, help="absolute or relative soulsteads-messaging executable")
     prepare_parser.add_argument("--harness-binary", help="optional executable for the selected Claude or Codex backend")
     prepare_parser.add_argument("--root", default=os.path.join(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share")), "soulsteads-agent-messaging"))
-    install_parser = commands.add_parser("install-service", help="copy only this staged unit into the user systemd directory")
+    install_parser = commands.add_parser("install-service", help="copy only this staged service into the user service directory")
     install_parser.add_argument("--root", default=os.path.join(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share")), "soulsteads-agent-messaging"))
     install_parser.add_argument("--start", action="store_true", help="after installing, enable --now and verify the service is active")
     return result

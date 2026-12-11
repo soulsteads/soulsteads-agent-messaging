@@ -47,8 +47,8 @@ Soulsteads Agent Messaging is the chat and bridge layer for an **existing agent 
 
 The bridge runs on your machine and connects your messages to the agent you
 choose, using your own chat account and the agent you already have signed in.
-For a first setup, use Telegram with Claude Code or Codex on Linux. You need Git,
-Rust/Cargo, Python 3.11+, a systemd user session, and a dedicated Telegram bot.
+For a first setup, use Telegram with Claude Code or Codex on Linux or macOS. You
+need Git, Rust/Cargo, Python 3.11+, a user login session, and a dedicated Telegram bot.
 
 <p align="center">
   <img src="assets/diagram.svg" alt="A chat app and a coding agent exchange messages through soulsteads-messaging, which runs on your machine" />
@@ -65,7 +65,7 @@ Rust/Cargo, Python 3.11+, a systemd user session, and a dedicated Telegram bot.
 | 🔌 **Other agents** | Any compatible [Agent Client Protocol](https://agentclientprotocol.com) (ACP) server, via a custom command |
 
 > [!NOTE]
-> **Only Telegram has a guided setup, for Claude Code or Codex on Linux.**
+> **Only Telegram has a guided setup, for Claude Code or Codex on Linux and macOS.**
 > Other platforms and agents need manual configuration. Connectors are included,
 > not preconfigured; each needs its own credentials. This is an early `0.4.0`
 > release, not a promise that every combination has been tested live.
@@ -118,7 +118,7 @@ Setup for every platform is in the **[setup guide](docs/SETUP.md)**.
 
 | Platform | How to set it up |
 |---|---|
-| Telegram | [Guided setup](docs/SETUP.md#telegram) for Claude Code or Codex on Linux |
+| Telegram | [Guided setup](docs/SETUP.md#telegram) for Claude Code or Codex on Linux and macOS |
 | Matrix | [Account, configuration, and user-service walkthrough](docs/MATRIX.md) |
 | Mattermost | [Bot, configuration, and user-service walkthrough](docs/MATTERMOST.md) |
 | Slack | [Socket Mode setup](docs/SETUP.md#slack); DMs, mentions, and threaded replies |

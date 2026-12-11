@@ -36,7 +36,7 @@ fn profile(root: &Path) -> std::path::PathBuf {
     source
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn profile_bytes_are_present_before_actual_session_new() {
     let root = tempfile::tempdir().unwrap();
@@ -75,7 +75,7 @@ fn admitted(root: &Path, context: &str, backend: &str) -> bool {
         .is_some()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn profile_effective_backend_override_and_non_opencode_gate() {
     for backend in ["opencode", "codex"] {
@@ -151,7 +151,7 @@ async fn profile_failed_backend_switch_preserves_selection_and_previous_active_s
     bridge.shutdown().await.unwrap();
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn profile_reconnect_load_overwrites_but_active_reuse_and_leftovers_are_retained() {
     let root = tempfile::tempdir().unwrap();
@@ -222,7 +222,7 @@ async fn profile_reconnect_load_overwrites_but_active_reuse_and_leftovers_are_re
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn profile_relative_path_is_process_cwd_relative() {
     let cwd = std::env::current_dir().unwrap();
@@ -243,7 +243,7 @@ async fn profile_relative_path_is_process_cwd_relative() {
     bridge.shutdown().await.unwrap();
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn profile_absent_empty_and_empty_tree_are_valid_but_invalid_paths_fail_before_launch() {
     for case in ["absent", "empty-option", "empty-tree", "missing", "file"] {
@@ -282,7 +282,7 @@ async fn profile_absent_empty_and_empty_tree_are_valid_but_invalid_paths_fail_be
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn profile_invalid_load_preserves_store_and_persisted_only_clear_does_not_open() {
     let root = tempfile::tempdir().unwrap();
@@ -435,7 +435,7 @@ fn fifo(path: &Path) {
     assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[tokio::test]
 async fn profile_publication_is_rejected_before_native_launch_on_unsupported_platforms() {
     let root = tempfile::tempdir().unwrap();
