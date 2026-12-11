@@ -322,8 +322,7 @@
       ".oc-img-item{position:relative;width:64px;height:64px;border:1px solid var(--ss-border);border-radius:8px;overflow:hidden;background:var(--ss-canvas);}",
       ".oc-img-item img{width:100%;height:100%;object-fit:cover;display:block;}",
       ".oc-img-remove{position:absolute;top:2px;right:2px;width:20px;height:20px;border:0;border-radius:50%;background:rgba(15,23,42,.8);color:#fff;cursor:pointer;font-size:15px;line-height:18px;}",
-      ".oc-img-error{font-size:12px;color:#b91c1c;display:none;}",
-      ".oc-img-error--on{display:block;}",
+      ".oc-img-error{font-size:12px;color:#b91c1c;}",
 
       // --- Welcome ---
       ".oc-welcome{text-align:center;color:var(--ss-muted);padding:24px;font-size:14px;}",
@@ -432,6 +431,7 @@
     imagePreviewEl.className = "oc-img-preview"
     imageErrorEl = document.createElement("div")
     imageErrorEl.className = "oc-img-error"
+    imageErrorEl.setAttribute("role", "alert")
 
     var inpRow = document.createElement("div")
     inpRow.className = "oc-inp-row"
@@ -709,7 +709,6 @@
   function showImageError(message) {
     if (!imageErrorEl) return
     imageErrorEl.textContent = message || ""
-    imageErrorEl.classList.toggle("oc-img-error--on", Boolean(message))
   }
 
   function onPaste(e) {
