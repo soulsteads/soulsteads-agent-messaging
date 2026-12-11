@@ -257,6 +257,29 @@ function drawActivity(view, live, turnId) {
   }
 }
 
+// Opening the disclosure is a user action. Polling updates its contents but
+// must not move the scroll position of someone reading the conversation.
+const activityDrawer = $('activity-drawer');
+activityDrawer.addEventListener('toggle', () => {
+  if (!activityDrawer.open || $('activity').hidden) return;
+  const first = $('activity-items').firstElementChild;
+  if (!first) return;
+  const transcript = activityDrawer.closest('.transcript-scroll');
+  const port = transcript.getBoundingClientRect();
+  const viewport = window.visualViewport;
+  const viewTop = viewport?.offsetTop ?? 0;
+  const top = Math.max(port.top + transcript.clientTop, viewTop);
+  const bottom = Math.min(port.top + transcript.clientTop + transcript.clientHeight,
+    viewTop + (viewport?.height ?? window.innerHeight));
+  if (bottom <= top) return;
+  const row = first.getBoundingClientRect();
+  // Reveal the leading part of very tall rows, rather than scrolling past
+  // their heading to show the rest of a command or output excerpt.
+  const end = Math.min(row.bottom, row.top + (bottom - top) / 2);
+  if (row.top < top) transcript.scrollTop += row.top - top;
+  else if (end > bottom) transcript.scrollTop += end - bottom + 4;
+});
+
 function drawApprovals(turn, approvals) {
   const key = JSON.stringify([turn?.id, approvals]);
   if (key === state.approvalKey) return;

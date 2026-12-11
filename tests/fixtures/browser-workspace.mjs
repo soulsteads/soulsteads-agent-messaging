@@ -581,6 +581,38 @@ http {
   await says(mobile, '#approval-panel', 'Run fixture command');
   await says(mobile, '#approval-panel', 'printf workspace-approval');
   assert.equal(await mobile.locator('#activity').isVisible(), false, 'Disabling live progress does not hide approvals');
+
+  // A keyboard-height viewport must leave a readable history and let normal
+  // focus scrolling reach the decisions, Stop, and composer with either rail state.
+  await mobile.setViewportSize({width: 390, height: 430});
+  const shortHistory = mobile.locator('.transcript-scroll');
+  const shortStop = mobile.getByRole('button', {name: 'Stop generation'});
+  const shortMessage = mobile.getByRole('textbox', {name: 'Message', exact: true});
+  const shortSend = mobile.getByRole('button', {name: 'Send message'});
+  const controlInView = locator => locator.evaluate(element => {
+    const box = element.getBoundingClientRect();
+    return box.top >= -1 && box.bottom <= innerHeight + 1;
+  });
+  for (const railOpen of [false, true]) {
+    await mobile.evaluate(() => window.scrollTo(0, 0));
+    if (railOpen) await conversationsButton.click();
+    assert.equal(await conversationsButton.getAttribute('aria-expanded'), String(railOpen));
+    assert.ok((await shortHistory.boundingBox()).height >= 96, 'Pending approval leaves a readable history');
+    for (const label of ['Deny: Run fixture command', 'Approve once: Run fixture command']) {
+      const decision = mobile.getByRole('button', {name: label, exact: true});
+      await decision.focus();
+      assert.equal(await controlInView(decision), true, `${label} scrolls into view on focus`);
+    }
+    await mobile.keyboard.press('Tab');
+    assert.equal(await shortStop.evaluate(element => document.activeElement === element), true);
+    assert.equal(await controlInView(shortStop), true, 'Tab brings Stop into view');
+    await mobile.keyboard.press('Tab');
+    assert.equal(await shortMessage.evaluate(element => document.activeElement === element), true);
+    assert.equal(await controlInView(shortMessage), true, 'Tab brings the composer into view');
+    assert.equal(await controlInView(shortSend), true, 'The disabled Send stays beside the input');
+  }
+  await conversationsButton.click();
+  await mobile.setViewportSize({width: 375, height: 812});
   const approvalDetail = `${origin}/api/agents/operations/chat`;
   const getApprovalDetail = async () => (await narrow.request.get(approvalDetail)).json();
   const approvalControls = `${origin}/api/conversations/${(await getApprovalDetail()).id}`;
@@ -673,8 +705,24 @@ http {
   assert.equal(await disclosure.evaluate(el => el.open), false, 'Tool output does not compete with a completed reply');
   assert.equal(await summary.innerText().then(text => /\b4 actions\b/.test(text)), true);
   assert.equal(await activityPanel.getByText(/Loading skill/).isVisible(), false);
+  await mobile.setViewportSize({width: 390, height: 430});
+  await shortHistory.evaluate(element => {
+    if (element.scrollHeight <= element.clientHeight) throw new Error('The history fixture must overflow');
+    element.scrollTop = element.scrollHeight;
+  });
   await summary.focus();
   await mobile.keyboard.press('Enter');
+  const firstTool = activityPanel.locator('#activity-items > li').first();
+  await firstTool.waitFor();
+  await mobile.waitForFunction(() => {
+    const item = document.querySelector('#activity-items > li').getBoundingClientRect();
+    const transcript = document.querySelector('.transcript-scroll');
+    const top = transcript.getBoundingClientRect().top + transcript.clientTop;
+    const visible = Math.min(item.bottom, top + transcript.clientHeight, innerHeight) - Math.max(item.top, top, 0);
+    return visible >= Math.min(24, item.height);
+  });
+  assert.equal(await summary.evaluate(element => document.activeElement === element), true,
+    'Revealing tool rows keeps keyboard focus on the disclosure');
   assert.equal(await activityPanel.getByText(/Loading skill/).isVisible(), true);
   assert.equal(await activityPanel.getByText(/Loading skill/).count(), 1);
   await assertSharedActivityLabels();

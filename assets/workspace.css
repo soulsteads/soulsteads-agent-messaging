@@ -328,7 +328,20 @@ pre, .message { white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0
   :root { --panel-inset: clamp(.75rem, 3.5vw, 1rem); }
   .wrap { padding-inline: .55rem; }
   .topbar .wrap { min-height: 3.25rem; padding-inline: .75rem; }
-  .layout, .layout:has(#toggle-conversations[aria-expanded=false]) { grid-template: auto minmax(0, 1fr) / minmax(0, 1fr); gap: .4rem; }
+  /* Keep a readable history when the picker or approval footer needs space.
+     If the content no longer fits, the document can scroll to every control. */
+  .layout, .layout:has(#toggle-conversations[aria-expanded=false]) {
+    grid-template: auto minmax(min-content, 1fr) / minmax(0, 1fr);
+    gap: .4rem;
+  }
+  .layout, .thread, #conversation { min-block-size: min-content; }
+  .transcript-scroll {
+    --history-min: 7rem;
+    flex: 1 1 var(--history-min);
+    block-size: var(--history-min);
+    min-block-size: var(--history-min);
+    overscroll-behavior-y: auto;
+  }
   #toggle-conversations, #toggle-conversations[aria-expanded=true] { padding: .45rem .7rem; }
   .sidebar { max-height: min(17rem, calc(var(--workspace-height, 100dvh) / 3)); }
   .chat-list { max-height: none; }
@@ -348,9 +361,7 @@ pre, .message { white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0
   .welcome-icon { display: none; }
   .starter-actions { justify-content: start; margin-top: .6rem; }
 }
-/* On very short viewports, fall back to natural document scrolling so that
-   banners, approvals and the composer cannot compress the history to zero. */
-@media (max-height: 19rem) {
+@media (width > 45rem) and (max-height: 19rem) {
   .layout { min-block-size: 18rem; }
 }
 
