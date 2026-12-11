@@ -28,6 +28,7 @@ await writeFile(script, JSON.stringify([
   {error:true},
   {text:'recovered after cancellation and error',stopReason:'end_turn'},
   {text:'same relay conversation after browser clear',stopReason:'end_turn'},
+  {text:'reply to the deliberately sent draft',stopReason:'end_turn'},
 ]))
 const configuration = {
   rateLimitSeconds:0, sessionStorePath:path.join(directory,'store.json'),
@@ -427,6 +428,47 @@ try {
   }
   const clearedStore=JSON.parse(await readFile(storeFile,'utf8'))
   assert.equal(clearedStore.sessions.length,0)
+  const firstChat = await browser.newPage()
+  let allowConnection = false
+  const draftPrompts = []
+  await firstChat.routeWebSocket('**/ws?*', client => {
+    if (!allowConnection) {
+      client.close({code: 1013, reason: 'fixture relay offline'})
+      return
+    }
+    const relay = client.connectToServer()
+    client.onMessage(message => {
+      const event = JSON.parse(String(message))
+      if (event.type === 'message') draftPrompts.push(event.text)
+      relay.send(message)
+    })
+  })
+  await firstChat.goto(`${origin}/chat`)
+  await firstChat.waitForFunction(() => document.getElementById('ss-chat-connection-status').textContent.startsWith('Reconnecting in'))
+  const firstDraft = firstChat.getByRole('textbox', {name:'Message'})
+  const firstSend = firstChat.getByRole('button', {name:'Send message'})
+  const firstReconnect = firstChat.getByRole('button', {name:'Reconnect', exact:true})
+  const sendDisabled = await firstSend.isDisabled()
+  await firstDraft.fill('keep this offline draft')
+  await firstDraft.press('Enter')
+  assert.deepEqual({
+    sendDisabled,
+    draft: await firstDraft.inputValue(),
+    userMessages: await firstChat.locator('.oc-msg--user').count(),
+    canReconnect: await firstReconnect.isEnabled(),
+  }, {sendDisabled:true, draft:'keep this offline draft', userMessages:0, canReconnect:true})
+  allowConnection = true
+  await firstReconnect.press('Enter')
+  assert.equal(await firstDraft.evaluate(element => element === document.activeElement), true)
+  await firstChat.waitForFunction(() => document.getElementById('ss-chat-connection-status').textContent === 'Online')
+  assert.equal(await firstSend.isEnabled(), true)
+  assert.equal(await firstDraft.inputValue(), 'keep this offline draft')
+  assert.deepEqual(draftPrompts, [])
+  await firstDraft.press('Enter')
+  await firstChat.getByText('reply to the deliberately sent draft', {exact:true}).waitFor()
+  assert.deepEqual(draftPrompts, ['keep this offline draft'])
+  await firstChat.close()
+  outcomes.push('offline drafts survive manual reconnect and send only on explicit submission')
   await context.close()
   console.log(JSON.stringify({directory,binary,outcomes,passed:outcomes.length}))
 } finally {
