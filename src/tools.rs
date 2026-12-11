@@ -543,11 +543,18 @@ impl Presenter {
         let text_arguments_visible =
             entry_arguments_visible(entry, arguments_visible, self.matrix_file_paths.is_some());
         if mode == "events" {
+            let terminal = matches!(entry["status"].as_str(), Some("completed" | "failed"));
+            // Matrix emits one notice per call. Wait for the filename instead
+            // of letting an input-start update consume that notice.
+            let waiting_for_matrix_read = self.matrix_file_paths.is_some()
+                && entry["action"] == "read"
+                && first_text_argument(&entry["details"], &FILE_ARGUMENTS).is_none();
             if (!self.connector_presentation && self.started.contains(&id))
-                || (!self.workspace
-                    && entry["action"].is_null()
-                    && entry["description"] == ""
-                    && !matches!(entry["status"].as_str(), Some("completed" | "failed")))
+                || (!terminal
+                    && (waiting_for_matrix_read
+                        || (!self.workspace
+                            && entry["action"].is_null()
+                            && entry["description"] == "")))
             {
                 return vec![];
             }
@@ -1098,19 +1105,19 @@ fn action_label(action: &str) -> Option<(&'static str, &'static str)> {
     })
 }
 
+fn first_text_argument<'a>(details: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|key| {
+        details[key]
+            .as_str()
+            .filter(|value| !value.trim().is_empty())
+    })
+}
+
 fn action_text(entry: &Value, arguments: bool) -> Option<String> {
     let action = entry["action"]
         .as_str()
         .or_else(|| tool_action(string(entry, "tool")))?;
     let (icon, label) = action_label(action)?;
-    let first = |keys: &[&str]| {
-        keys.iter().find_map(|key| {
-            arguments
-                .then(|| entry["details"][key].as_str())
-                .flatten()
-                .filter(|value| !value.trim().is_empty())
-        })
-    };
     let (keys, separator): (&[&str], _) = match action {
         "skill" => (&["name", "id"], " "),
         "read" => (&FILE_ARGUMENTS, " "),
@@ -1118,7 +1125,7 @@ fn action_text(entry: &Value, arguments: bool) -> Option<String> {
         _ => (&["query", "url"], " — "),
     };
     let mut text = format!("{icon} {label}");
-    if let Some(value) = first(keys) {
+    if arguments && let Some(value) = first_text_argument(&entry["details"], keys) {
         text.push_str(separator);
         text.push_str(&compact(value, action == "read"));
     }

@@ -22,7 +22,19 @@ impl Config {
     }
 
     fn validate_directory(&self) -> Result<()> {
-        validate_private_directory(&self.directory)
+        validate_private_directory(&self.directory)?;
+        #[cfg(unix)]
+        std::os::unix::net::SocketAddr::from_pathname(self.socket_path()).map_err(|_| {
+            anyhow::anyhow!(
+                "Workspace socket path is too long; use a shorter privateWorkspace.directory"
+            )
+        })?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn socket_path(&self) -> PathBuf {
+        self.directory.join("workspace.sock")
     }
 
     pub(crate) fn validate(&self, state_dir: &Path, agents: &[Agent]) -> Result<()> {

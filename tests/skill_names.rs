@@ -65,6 +65,59 @@ fn matrix_rich_notices_distinguish_native_skill_activation_from_reads() {
 }
 
 #[test]
+fn matrix_events_waits_for_read_path_and_range() {
+    for (full_paths, expected_path) in [(false, "config.rs"), (true, "docs/config.rs")] {
+        let mut tools = TurnPresenter::new(
+            json!({"mode":"events","showArguments":false}),
+            "matrix",
+            Value::Null,
+        )
+        .with_matrix_full_paths(full_paths);
+        let start = json!({"sessionUpdate":"tool_call","toolCallId":"read-1","title":"read","kind":"other","status":"pending"});
+        assert!(
+            tools.update(&start).is_empty(),
+            "wait for the late read input"
+        );
+        let incomplete = json!({"sessionUpdate":"tool_call_update","toolCallId":"read-1","status":"in_progress","rawInput":{"offset":20,"limit":10,"filePath":" "}});
+        assert!(
+            tools.update(&incomplete).is_empty(),
+            "an empty path is not a filename"
+        );
+        let input = json!({"sessionUpdate":"tool_call_update","toolCallId":"read-1","rawInput":{"filePath":"docs/config.rs","offset":20,"limit":10}});
+        assert_eq!(
+            tools.update(&input),
+            vec![
+                json!({"type":"activity","activityId":"read-1","message":format!("📖 Reading {expected_path} (requested lines 20–29)")})
+            ]
+        );
+        assert!(
+            tools.update(&input).is_empty(),
+            "duplicate input must not emit another notice"
+        );
+        let finish =
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"read-1","status":"completed"});
+        assert!(
+            tools.update(&finish).is_empty(),
+            "completion must not repeat the labeled notice"
+        );
+    }
+}
+
+#[test]
+fn matrix_events_emits_generic_read_at_completion_without_input() {
+    let mut tools = TurnPresenter::new(json!({"mode":"events"}), "matrix", Value::Null);
+    let start = json!({"sessionUpdate":"tool_call","toolCallId":"read-1","kind":"read"});
+    assert!(tools.update(&start).is_empty());
+    let finish =
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"read-1","status":"completed"});
+    assert_eq!(
+        tools.update(&finish),
+        vec![json!({"type":"activity","activityId":"read-1","message":"📖 Reading"})]
+    );
+    assert!(tools.update(&finish).is_empty());
+}
+
+#[test]
 fn same_tool_actions_across_harnesses_and_surfaces() {
     for (name, title, kind, icon, label) in [
         (
@@ -105,7 +158,7 @@ fn same_tool_actions_across_harnesses_and_surfaces() {
                     platform,
                     Value::Null,
                 );
-                let initial = tools.update(&json!({"sessionUpdate":"tool_call","toolCallId":"a","name":name,"title":title,"kind":kind,"status":"running","rawInput":{"query":"private-needle","name":"private-needle"}}));
+                let initial = tools.update(&json!({"sessionUpdate":"tool_call","toolCallId":"a","name":name,"title":title,"kind":kind,"status":"running","rawInput":{"query":"private-needle","name":"private-needle","path":"docs/fixture.txt"}}));
                 let message = initial[0]["message"].as_str().unwrap();
                 assert!(
                     message.contains(&format!("{icon} {label}")),

@@ -216,6 +216,10 @@ pre, .message { white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0
 #image-selection { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .6rem; color: var(--muted); font-size: .8rem; }
 #image-names { min-width: 0; }
 #clear-images { color: var(--brand-strong); }
+.draft-conflict { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem 1rem; padding: .65rem .75rem; border: 1px solid var(--warning, #a65b00); border-radius: .65rem; color: var(--text); background: var(--surface); font-size: .85rem; }
+.draft-conflict[hidden] { display: none; }
+.draft-conflict p { margin: 0; }
+.draft-conflict button { flex: 0 0 auto; }
 
 @media (width > 45rem) {
   #toggle-conversations[aria-expanded=false] { justify-content: center; padding: 0; }
