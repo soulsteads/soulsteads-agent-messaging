@@ -189,6 +189,17 @@ http {
   await page.keyboard.press('Tab');
   assert.equal(await page.getByRole('searchbox', {name: 'Find agents'}).evaluate(el => el === document.activeElement && getComputedStyle(el).outlineStyle !== 'none'), true);
 
+  const options = page.locator('#thread-options > summary');
+  const refresh = page.getByRole('button', {name: 'Refresh chat', exact: true});
+  assert.equal(await refresh.isVisible(), false, 'Routine refresh belongs in a secondary menu');
+  await options.focus();
+  await page.keyboard.press('Enter');
+  assert.equal(await refresh.isVisible(), true);
+  await refresh.focus();
+  await page.keyboard.press('Escape');
+  assert.equal(await refresh.isVisible(), false);
+  assert.equal(await options.evaluate(el => document.activeElement === el), true);
+
   const title = 'research';
   const path = '/api/agents/research/chat';
   const readChat = async (ctx = context) => (await ctx.request.get(path)).json();
@@ -373,8 +384,11 @@ http {
     const [draft, attach, send] = await Promise.all(['#message', '#attachments', '#send'].map(sel => mobile.locator(sel).boundingBox()));
     assert.ok(Math.abs(attach.y - send.y) < 1 && Math.abs(attach.height - send.height) < 1,
       'Mobile attachment and send controls should share a row and height');
-    assert.ok(Math.abs(draft.x - attach.x) < 1 && Math.abs(draft.x + draft.width - send.x - send.width) < 1,
-      'Mobile composer actions should line up with the draft edges');
+    assert.ok(attach.width >= 44 && attach.height >= 44, 'Image attachment stays easy to tap');
+    assert.ok(attach.x + attach.width <= draft.x && draft.x + draft.width <= send.x,
+      'Compact composer should place the input between its actions');
+    assert.ok(draft.y + draft.height <= viewport.height && send.y + send.height <= viewport.height,
+      `The complete composer must be in view at ${viewport.width}px`);
   }
   await conversationsButton.click();
   assert.equal(await conversationsButton.getAttribute('aria-expanded'), 'true');
@@ -504,7 +518,11 @@ http {
   await page.setViewportSize({width: 390, height: 430});
   const guardedDraft = page.getByLabel('Message', {exact: true});
   await guardedDraft.fill('Keep this draft until I refresh');
-  await page.getByRole('button', {name: 'Send message'}).evaluate(el => el.scrollIntoView({block: 'end'}));
+  const beforeGuardComposer = await guardedDraft.boundingBox();
+  assert.ok(beforeGuardComposer.y >= 0 && beforeGuardComposer.y + beforeGuardComposer.height <= 430,
+    'After several turns, the composer remains in view with a keyboard-sized viewport');
+  assert.equal(await page.locator('.transcript-scroll').evaluate(el => el.scrollHeight > el.clientHeight), true,
+    'The long chat now scrolls within its own history');
   await mobile.getByLabel('Message', {exact: true}).fill('Competing device update for draft guard');
   await mobile.getByRole('button', {name: 'Send message'}).click();
   const guardUpdate = await waitFor(async () => (await narrow.request.get(path)).json(), row =>
@@ -519,11 +537,8 @@ http {
     return r.top >= 0 && r.bottom <= innerHeight;
   });
   assert.equal(visibleGuide, true, 'The conflict explanation must be in view beside the composer');
-  const statusOffscreen = await page.locator('#status').evaluate(el => {
-    const r = el.getBoundingClientRect();
-    return r.bottom < 0 || r.top > innerHeight;
-  });
-  assert.equal(statusOffscreen, true, 'The regression requires the top status to be outside the viewport');
+  assert.equal(await page.locator('#status').evaluate(el => getComputedStyle(el).clipPath), 'inset(50%)',
+    'Do not add a second visible banner for the prompt’s existing recovery guidance');
   const refreshDraft = page.getByRole('button', {name: 'Refresh chat before sending'});
   assert.equal(await refreshDraft.isVisible(), true);
   await refreshDraft.click();
@@ -653,6 +668,15 @@ http {
       assert.equal(await row.locator('.tool-icon').textContent(), icon);
     }
   }
+  const disclosure = activityPanel.locator('details').first();
+  const summary = disclosure.locator(':scope > summary');
+  assert.equal(await disclosure.evaluate(el => el.open), false, 'Tool output does not compete with a completed reply');
+  assert.equal(await summary.innerText().then(text => /\b4 actions\b/.test(text)), true);
+  assert.equal(await activityPanel.getByText(/Loading skill/).isVisible(), false);
+  await summary.focus();
+  await mobile.keyboard.press('Enter');
+  assert.equal(await activityPanel.getByText(/Loading skill/).isVisible(), true);
+  assert.equal(await activityPanel.getByText(/Loading skill/).count(), 1);
   await assertSharedActivityLabels();
   assert.equal(await activityPanel.getByText("printf 'workspace demo'", {exact: true}).count(), 1);
   await activityPanel.getByText('Show output', {exact: true}).click();
@@ -663,6 +687,9 @@ http {
   assert.equal((await getApprovalDetail()).turns.at(-1).reply, 'Activity demo done.');
   await mobile.reload();
   await says(mobile, '#activity', 'release-checklist');
+  assert.equal(await disclosure.evaluate(el => el.open), false);
+  await summary.focus();
+  await mobile.keyboard.press('Enter');
   await assertSharedActivityLabels();
   assert.equal(await mobile.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   assert.equal((await (await narrow.request.get(path)).json()).recentActivity, undefined,
