@@ -23,7 +23,9 @@ async fn send(
     if reject {
         (
             axum::http::StatusCode::BAD_REQUEST,
-            Json(json!({"ok":false,"error_code":400,"description":"reply rejected"})),
+            Json(
+                json!({"ok":false,"error_code":400,"description":"Bad Request: message to be replied not found"}),
+            ),
         )
     } else {
         (
@@ -128,5 +130,108 @@ async fn telegram_split_preserves_valid_unicode_when_source_would_bisect_a_surro
     assert_eq!(bodies.len(), 2);
     assert_eq!(bodies[0]["text"], prefix);
     assert_eq!(bodies[1]["text"], "😀tail");
+    task.abort();
+}
+
+#[tokio::test]
+async fn telegram_long_replies_preserve_indentation_and_extended_graphemes() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(
+        axum::serve(
+            listener,
+            Router::new().fallback(post(send)).with_state(Fixture {
+                requests: requests.clone(),
+                reject_reply: false,
+            }),
+        )
+        .into_future(),
+    );
+    let platform = Platform::new("telegram", &base, "fixture", "0", "bridge");
+    let event = platform.map(&json!({"message_id":20,"chat":{"id":7,"type":"private"},"from":{"id":8},"text":"hello"})).unwrap();
+    let cases = [
+        (format!("{}\n    next", "x".repeat(4094)), "    next"),
+        (format!("{}👩‍💻|End", "x".repeat(4094)), "👩‍💻|End"),
+        (format!("{}e\u{301}|End", "x".repeat(4095)), "e\u{301}|End"),
+    ];
+    for (text, expected_suffix) in cases {
+        platform.send(&event, &text).await.unwrap();
+        let bodies = requests.lock().await;
+        let pair = &bodies[bodies.len() - 2..];
+        assert!(pair[0]["text"].as_str().unwrap().encode_utf16().count() <= 4096);
+        assert_eq!(pair[1]["text"], expected_suffix);
+        assert_eq!(
+            format!(
+                "{}{}",
+                pair[0]["text"].as_str().unwrap(),
+                pair[1]["text"].as_str().unwrap()
+            ),
+            text
+        );
+    }
+    task.abort();
+}
+
+#[tokio::test]
+async fn telegram_reply_falls_back_only_for_explicit_missing_parent_rejection() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(
+        axum::serve(
+            listener,
+            Router::new().fallback(post(send)).with_state(Fixture {
+                requests: requests.clone(),
+                reject_reply: true,
+            }),
+        )
+        .into_future(),
+    );
+    let platform = Platform::new("telegram", &base, "fixture", "0", "bridge");
+    let event = platform
+        .map(&json!({"message_id":20,"chat":{"id":-7,"type":"supergroup"},"from":{"id":8},"reply_to_message":{"message_id":411},"text":"hello"}))
+        .unwrap();
+    platform.send(&event, "answer").await.unwrap();
+    let calls = requests.lock().await;
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["reply_to_message_id"], 411);
+    assert!(calls[1].get("reply_to_message_id").is_none());
+    task.abort();
+}
+
+#[tokio::test]
+async fn telegram_split_falls_back_to_scalar_boundaries_for_over_limit_graphemes() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(
+        axum::serve(
+            listener,
+            Router::new().fallback(post(send)).with_state(Fixture {
+                requests: requests.clone(),
+                reject_reply: false,
+            }),
+        )
+        .into_future(),
+    );
+    let platform = Platform::new("telegram", &base, "fixture", "0", "bridge");
+    let event = platform
+        .map(&json!({"message_id":20,"chat":{"id":7,"type":"private"},"from":{"id":8},"text":"hello"}))
+        .unwrap();
+    let text = format!("a{}|end", "\u{301}".repeat(4100));
+    platform.send(&event, &text).await.unwrap();
+    let calls = requests.lock().await;
+    assert!(calls.len() >= 2);
+    let chunks: Vec<&str> = calls
+        .iter()
+        .map(|call| call["text"].as_str().unwrap())
+        .collect();
+    assert!(
+        chunks
+            .iter()
+            .all(|chunk| chunk.encode_utf16().count() <= 4096)
+    );
+    assert_eq!(chunks.concat(), text);
     task.abort();
 }

@@ -676,8 +676,8 @@ const MATRIX_COMMAND_MENU: &str = "Matrix commands:
 - /cancel - Request cancellation in this thread
 - /compact - Compact the current backend conversation
 - /commands - Show this menu; add all [page] to browse backend commands
-- /clear - Delete current session history; next message starts fresh
-- /reset - Alias of clear; also deletes current session history
+- /clear - Reset this binding and request deletion of current session history
+- /reset - Alias of clear; starts a fresh session
 - /restart - Restart the configured service when idle (if enabled)";
 fn matrix_config_choices(options: &Value) -> Vec<&Value> {
     fn collect<'a>(options: &'a Value, choices: &mut Vec<&'a Value>, depth: usize) {
@@ -1733,7 +1733,7 @@ impl Bridge {
             && let Some(query) = crate::core::name_query(trimmed, string(&self.config, "botName"))
         {
             Some(query)
-        } else if (event.mentioned && event.platform != "matrix")
+        } else if event.mentioned
             || (event.direct && event.platform != "discord")
             || event.platform == "web"
             || event.platform == "cli"
@@ -2300,7 +2300,7 @@ impl Bridge {
                 );
             }
         }
-        text.push_str("- /clear or /reset - Delete current session history\n");
+        text.push_str("- /clear or /reset - Reset this binding and request deletion of current session history\n");
         if matches!(event.platform.as_str(), "web" | "telegram" | "mattermost")
             && let Some(client) = &state.client
         {
@@ -2343,16 +2343,16 @@ impl Bridge {
             .map(|home| format!("{base};agent-home:{}", home.display()))
             .unwrap_or(base))
     }
-    async fn clear_stored(&self, platform: &str, context: &str, backend: &str) -> Result<()> {
+    async fn clear_stored(&self, platform: &str, context: &str, backend: &str) -> Result<bool> {
         let Some(entry) = self.store.get(platform, context, backend)? else {
-            return Ok(());
+            return Ok(false);
         };
         // Never delete a session through a changed backend or a picked/foreign cwd.
         let directory = self.expected_directory(platform, context, backend)?;
         if entry.cwd != directory.to_string_lossy()
             || entry.backend_id != self.backend_identity(backend)?
         {
-            return Ok(());
+            return Ok(false);
         }
         let config = self.backend_config(backend)?;
         let profile = if self.agent_home(backend)?.is_none() && backend == "opencode" {
@@ -2369,20 +2369,23 @@ impl Bridge {
             Ok(applied) => applied,
             // Unsafe or unavailable profile preparation must not authorize an
             // ACP launch, but must not prevent forgetting the local binding.
-            Err(_) => return Ok(()),
+            Err(_) => return Ok(false),
         };
         if let Some(applied) = &applied
             && applied.verify().is_err()
         {
-            return Ok(());
+            return Ok(false);
         }
         if let Ok((client, _)) = self.launch(backend, &directory).await {
-            if client.load_session(&entry.session_id, true).await.is_ok() {
-                let _ = client.delete_session().await;
-            }
+            let deleted = if client.load_session(&entry.session_id, true).await.is_ok() {
+                client.delete_session().await.is_ok()
+            } else {
+                false
+            };
             let _ = client.shutdown().await;
+            return Ok(deleted);
         }
-        Ok(())
+        Ok(false)
     }
     async fn launch(&self, backend: &str, directory: &Path) -> Result<(Client, String)> {
         self.launch_with_extra(backend, directory, None).await
@@ -3103,10 +3106,12 @@ impl Bridge {
                     .get(&event.platform, context, &backend)?
                     .is_some();
             self.revoke_local_client(&event.platform, context);
+            let mut backend_delete_confirmed = false;
             if let Some(client) = state.client.take() {
                 let deletion = async {
                     if matches!(command.as_str(), "/clear" | "/reset") {
                         client.delete_session().await?;
+                        backend_delete_confirmed = true;
                     } else {
                         client.close_session().await?;
                     }
@@ -3120,7 +3125,8 @@ impl Bridge {
                     deletion?;
                 }
             } else if matches!(command.as_str(), "/clear" | "/reset") {
-                self.clear_stored(&event.platform, context, &backend)
+                backend_delete_confirmed = self
+                    .clear_stored(&event.platform, context, &backend)
                     .await?;
             }
             self.store
@@ -3132,6 +3138,8 @@ impl Bridge {
             }
             let text = if event.platform != "matrix" && !had_session {
                 "No active session."
+            } else if event.platform == "telegram" && !backend_delete_confirmed {
+                "Local session reset. The backend did not confirm deletion of previous history, which may remain; the next message will start a fresh session."
             } else {
                 "Session cleared. Next message will start a fresh session."
             };
@@ -3529,7 +3537,7 @@ impl Bridge {
         let text = if (event.platform == "matrix" && clean.is_empty())
             || (event.platform != "matrix" && clean.trim().is_empty())
         {
-            if result.stop_reason.as_deref() == Some("cancelled") {
+            (if result.stop_reason.as_deref() == Some("cancelled") {
                 "Request cancelled."
             } else if successful_uploads > 0 {
                 ""
@@ -3540,9 +3548,13 @@ impl Bridge {
                 "Sorry, the ACP backend completed without returning a usable response. Please try again."
             } else {
                 "The AI returned no text response."
-            }
+            })
+            .to_owned()
+        } else if event.platform == "telegram" && result.stop_reason.as_deref() == Some("cancelled")
+        {
+            format!("Partial response (cancelled): {clean}\nRequest cancelled.")
         } else {
-            &clean
+            clean
         };
         let mut observation = observation;
         observation["uploadedMedia"] = successful_uploads.into();
@@ -3554,10 +3566,10 @@ impl Bridge {
                 Some("end_turn") => crate::mattermost_receipts::Outcome::Completed,
                 _ => crate::mattermost_receipts::Outcome::Stopped,
             };
-            let result = turn.finish(outcome, text, sink).await;
-            return observe_response(sink, text, observation, successful_images, result).await;
+            let result = turn.finish(outcome, &text, sink).await;
+            return observe_response(sink, &text, observation, successful_images, result).await;
         }
-        finish_response(sink, text, observation, successful_images).await
+        finish_response(sink, &text, observation, successful_images).await
     }
     async fn resolve_human_prompt<'a>(
         &'a self,

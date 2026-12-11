@@ -4,9 +4,11 @@ use crate::{
 };
 use anyhow::{Error, Result};
 use serde_json::{Value, json};
+use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TelegramApiRejectionKind {
+    ReplyTargetMissing,
     EditTargetMissing,
     Unchanged,
     DeleteTargetMissing,
@@ -40,6 +42,9 @@ pub(crate) fn classify_api_rejection(
     }
     let description = body["description"].as_str()?;
     let kind = match (endpoint, description) {
+        ("sendMessage", "Bad Request: message to be replied not found") => {
+            TelegramApiRejectionKind::ReplyTargetMissing
+        }
         ("editMessageText", "Bad Request: message to edit not found") => {
             TelegramApiRejectionKind::EditTargetMissing
         }
@@ -119,7 +124,14 @@ pub(crate) async fn send(platform: &Platform, event: &Event, text: &str) -> Resu
             body["reply_to_message_id"] = parent.into();
         }
         let response = match platform.api("POST", "sendMessage", body.clone()).await {
-            Err(_) if body.get("reply_to_message_id").is_some() => {
+            Err(error)
+                if body.get("reply_to_message_id").is_some()
+                    && error
+                        .downcast_ref::<TelegramApiRejection>()
+                        .is_some_and(|rejection| {
+                            rejection.kind == TelegramApiRejectionKind::ReplyTargetMissing
+                        }) =>
+            {
                 let mut retry = body;
                 retry.as_object_mut().unwrap().remove("reply_to_message_id");
                 platform.api("POST", "sendMessage", retry).await?
@@ -160,7 +172,14 @@ async fn send_rendered(
             body["reply_to_message_id"] = parent.into();
         }
         let response = match platform.api("POST", "sendMessage", body.clone()).await {
-            Err(_) if body.get("reply_to_message_id").is_some() => {
+            Err(error)
+                if body.get("reply_to_message_id").is_some()
+                    && error
+                        .downcast_ref::<TelegramApiRejection>()
+                        .is_some_and(|rejection| {
+                            rejection.kind == TelegramApiRejectionKind::ReplyTargetMissing
+                        }) =>
+            {
                 let mut retry = body;
                 retry.as_object_mut().unwrap().remove("reply_to_message_id");
                 platform.api("POST", "sendMessage", retry).await?
@@ -495,29 +514,17 @@ fn split_lines(text: &str, limit: usize) -> Vec<String> {
     let mut output = Vec::new();
     let mut remaining = text;
     while remaining.encode_utf16().count() > limit {
-        let mut units = 0;
-        let boundary = remaining
-            .char_indices()
-            .find_map(|(offset, character)| {
-                units += character.len_utf16();
-                (units > limit).then_some(offset)
-            })
-            .unwrap_or(remaining.len());
+        let boundary = grapheme_boundary(remaining, limit);
         let split_at = remaining
             .char_indices()
-            .take_while(|(offset, _)| *offset <= boundary)
+            .take_while(|(offset, _)| *offset < boundary)
             .filter(|(_, character)| *character == '\n')
             .map(|(offset, _)| offset)
             .last()
             .filter(|offset| *offset > 0)
-            .unwrap_or(boundary);
+            .map_or(boundary, |offset| offset + 1);
         output.push(remaining[..split_at].to_owned());
-        remaining = remaining[split_at..].trim_start_matches(|character| {
-            matches!(character,
-            '\u{0009}'..='\u{000d}' | '\u{0020}' | '\u{00a0}' | '\u{1680}' |
-            '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' |
-            '\u{205f}' | '\u{3000}' | '\u{feff}')
-        });
+        remaining = &remaining[split_at..];
     }
     if !remaining.is_empty() {
         output.push(remaining.to_owned());
@@ -533,15 +540,7 @@ fn split_rendered(rendered: &Rendered, limit: usize) -> Vec<Rendered> {
     let mut start = 0;
     while start < rendered.text.len() {
         let remaining = &rendered.text[start..];
-        let mut units = 0;
-        let mut boundary = remaining.len();
-        for (offset, character) in remaining.char_indices() {
-            if units + character.len_utf16() > limit {
-                boundary = offset;
-                break;
-            }
-            units += character.len_utf16();
-        }
+        let boundary = grapheme_boundary(remaining, limit);
         let mut end = start + boundary;
         if end < rendered.text.len()
             && let Some(newline) = rendered.text[start..end].rfind('\n')
@@ -572,4 +571,34 @@ fn split_rendered(rendered: &Rendered, limit: usize) -> Vec<Rendered> {
         start = end;
     }
     chunks
+}
+
+fn grapheme_boundary(text: &str, limit: usize) -> usize {
+    let mut units = 0;
+    let mut boundary = 0;
+    for (offset, grapheme) in text.grapheme_indices(true) {
+        let next = units + grapheme.encode_utf16().count();
+        if next > limit {
+            break;
+        }
+        units = next;
+        boundary = offset + grapheme.len();
+    }
+    if boundary > 0 || text.is_empty() {
+        return boundary;
+    }
+    // One pathological cluster can exceed Telegram's whole message limit.
+    // Fall back to a scalar boundary rather than looping forever.
+    let mut units = 0;
+    text.char_indices()
+        .find_map(|(offset, character)| {
+            let next = units + character.len_utf16();
+            if next > limit {
+                Some(offset)
+            } else {
+                units = next;
+                None
+            }
+        })
+        .unwrap_or(text.len())
 }

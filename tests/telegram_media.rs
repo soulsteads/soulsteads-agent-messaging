@@ -112,3 +112,107 @@ async fn telegram_rejects_encoded_traversal_before_file_download() {
     assert_eq!(file_requests.load(std::sync::atomic::Ordering::SeqCst), 0);
     server.abort();
 }
+
+#[tokio::test]
+async fn telegram_animation_compatibility_alias_downloads_once() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let state = Fixture::default();
+    let server = tokio::spawn(
+        axum::serve(
+            listener,
+            Router::new()
+                .fallback(any(handler))
+                .with_state(state.clone()),
+        )
+        .into_future(),
+    );
+    let directory = tempfile::tempdir().unwrap();
+    let configuration = config::load(
+        &json!({"rateLimitSeconds":0,"sessionStorePath":directory.path().join("store.json"),"telegram":{"allowedUsers":["7"]}}).to_string(),
+        &BTreeMap::new(),
+    ).unwrap();
+    let bridge = Bridge::new(
+        configuration,
+        BTreeMap::new(),
+        directory.path().join("sessions"),
+    )
+    .unwrap();
+    let platform = Platform::new("telegram", &base, "fixture-token", "BOT", "bridge");
+    let message = json!({"message":{"message_id":2,"chat":{"id":123,"type":"private"},"from":{"id":7},"caption":"Review this GIF","animation":{"file_id":"same-file","file_unique_id":"same-unique","file_name":"clip.gif","mime_type":"video/mp4","file_size":16,"duration":2,"width":10,"height":10},"document":{"file_id":"same-file","file_unique_id":"same-unique","file_name":"clip.gif","mime_type":"video/mp4","file_size":16}}});
+    let event = platform.prepare(&bridge, &message).await.unwrap().unwrap();
+    assert_eq!(
+        state
+            .0
+            .lock()
+            .await
+            .iter()
+            .filter(|path| path.ends_with("getFile"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        std::fs::read_dir(bridge.working_directory(&event).join("uploads"))
+            .unwrap()
+            .count(),
+        1
+    );
+    assert_eq!(event.text.matches("[Attached file:").count(), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn telegram_failed_attachment_download_warns_sender_and_skips_caption_turn() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let state = Fixture::default();
+    let notice = Arc::new(Mutex::new(String::new()));
+    let router = Router::new().fallback(any({
+        let state = state.clone();
+        let notice = notice.clone();
+        move |request: Request| {
+            let state = state.clone();
+            let notice = notice.clone();
+            async move {
+                let path = request.uri().path().to_owned();
+                state.0.lock().await.push(path.clone());
+                if path.ends_with("sendMessage") {
+                    let bytes = axum::body::to_bytes(request.into_body(), 4096).await.unwrap();
+                    *notice.lock().await = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["text"].as_str().unwrap().to_owned();
+                    return Json(json!({"ok":true,"result":{"message_id":99}})).into_response();
+                }
+                if path.ends_with("getFile") {
+                    return Json(json!({"ok":true,"result":{"file_size":16,"file_path":"documents/file.txt"}})).into_response();
+                }
+                if path.contains("/file/") {
+                    return (axum::http::StatusCode::BAD_GATEWAY, "offline").into_response();
+                }
+                Json(json!({"ok":true,"result":{"message_id":99}})).into_response()
+            }
+        }
+    }));
+    let server = tokio::spawn(axum::serve(listener, router).into_future());
+    let directory = tempfile::tempdir().unwrap();
+    let configuration = config::load(
+        &json!({"rateLimitSeconds":0,"sessionStorePath":directory.path().join("store.json"),"telegram":{"allowedUsers":["7"]}}).to_string(),
+        &BTreeMap::new(),
+    ).unwrap();
+    let bridge = Bridge::new(
+        configuration,
+        BTreeMap::new(),
+        directory.path().join("sessions"),
+    )
+    .unwrap();
+    let platform = Platform::new("telegram", &base, "fixture-token", "BOT", "bridge");
+    let message = json!({"message":{"message_id":3,"chat":{"id":123,"type":"private"},"from":{"id":7},"caption":"Summarize the attached CSV","document":{"file_id":"fixture-file","file_name":"inventory.csv","file_size":16}}});
+    assert!(platform.prepare(&bridge, &message).await.unwrap().is_none());
+    let paths = state.0.lock().await;
+    assert!(paths.iter().any(|path| path.ends_with("sendMessage")));
+    assert!(notice.lock().await.contains("wasn't provided to the agent"));
+    assert_eq!(
+        paths.iter().filter(|path| path.contains("/file/")).count(),
+        1
+    );
+    assert!(!directory.path().join("sessions").exists());
+    server.abort();
+}

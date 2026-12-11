@@ -47,6 +47,32 @@ fn normalize_matrix_message(
     serde_json::from_value(event).context("invalid Matrix room message")
 }
 
+fn is_replacement_content(content: &RoomMessageEventContent) -> bool {
+    matches!(content.relates_to.as_ref(), Some(Relation::Replacement(_)))
+}
+
+fn prompt_body(body: &str, rich_fallback: bool, explicit_reply: bool) -> &str {
+    if !rich_fallback || !explicit_reply {
+        return body;
+    }
+    let mut lines = body.split_inclusive('\n');
+    let mut offset = 0;
+    let mut saw_quote = false;
+    for line in lines.by_ref() {
+        let content = line.strip_suffix('\n').unwrap_or(line);
+        if content.starts_with("> ") {
+            saw_quote = true;
+            offset += line.len();
+        } else if saw_quote && content.is_empty() {
+            offset += line.len();
+            return &body[offset..];
+        } else {
+            return body;
+        }
+    }
+    body
+}
+
 struct NativeTyping(Client);
 #[async_trait]
 impl TypingClient for NativeTyping {
@@ -720,6 +746,9 @@ pub async fn run(
                 let Ok(message) = normalize_matrix_message(raw) else {
                     return;
                 };
+                if is_replacement_content(&message.content) {
+                    return;
+                }
                 if !accepting.load(std::sync::atomic::Ordering::Acquire) {
                     return;
                 }
@@ -743,6 +772,19 @@ pub async fn run(
                 let mentioned = message.content.mentions.as_ref().is_some_and(|mentions| {
                     mentions.user_ids.iter().any(|user| user.as_str() == bot)
                 });
+                let explicit_reply = match message.content.relates_to.as_ref() {
+                    Some(Relation::Thread(thread)) => !thread.is_falling_back,
+                    Some(Relation::Reply { .. }) => true,
+                    _ => false,
+                };
+                let rich_fallback = match &message.content.msgtype {
+                    matrix_sdk::ruma::events::room::message::MessageType::Text(text) => text
+                        .formatted
+                        .as_ref()
+                        .is_some_and(|formatted| formatted.body.starts_with("<mx-reply>")),
+                    _ => false,
+                };
+                let body = prompt_body(&body, rich_fallback, explicit_reply);
                 let thread = match &message.content.relates_to {
                     Some(Relation::Thread(thread)) => Some(thread.event_id.clone()),
                     _ => Some(message.event_id.clone()),
@@ -770,7 +812,7 @@ pub async fn run(
                     thread: thread.map(|id| id.to_string()).unwrap_or_default(),
                     id: message.event_id.to_string(),
                     user: message.sender.to_string(),
-                    text: body,
+                    text: body.to_owned(),
                     direct: false,
                     mentioned,
                     bot: false,

@@ -108,14 +108,13 @@ async fn failed_backend_delete_still_clears_local_mapping_and_next_prompt_is_fre
     .unwrap();
     let sink = Recorder::default();
     let store = Store::new(rust_root.join("store.json"));
-    bridge
-        .handle_web(Event::web("clear", "before"), &sink)
-        .await
-        .unwrap();
+    let mut before = Event::web("clear", "before");
+    before.platform = "telegram".into();
+    bridge.handle(before, &sink).await.unwrap();
     store
         .set(
             Entry {
-                connector: "web".into(),
+                connector: "telegram".into(),
                 thread_id: "clear".into(),
                 session_id: "independent".into(),
                 cwd: rust_root.to_string_lossy().into(),
@@ -126,33 +125,37 @@ async fn failed_backend_delete_still_clears_local_mapping_and_next_prompt_is_fre
             false,
         )
         .unwrap();
-    let result = bridge
-        .handle_web(Event::web("clear", "/clear"), &sink)
-        .await;
+    let mut reset = Event::web("clear", "/clear");
+    reset.platform = "telegram".into();
+    let result = bridge.handle(reset, &sink).await;
     assert!(
         result.is_ok(),
         "clear must continue local cleanup after backend deletion error: {result:?}"
     );
-    assert!(store.get("web", "clear", "opencode").unwrap().is_none());
+    assert!(
+        store
+            .get("telegram", "clear", "opencode")
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
         store
-            .get("web", "clear", "codex")
+            .get("telegram", "clear", "codex")
             .unwrap()
             .unwrap()
             .session_id,
         "independent"
     );
+    let output = sink.0.lock().await;
     assert!(
-        sink.0
-            .lock()
-            .await
-            .iter()
-            .any(|r| r["text"] == "Session cleared. Next message will start a fresh session.")
+        output.iter().any(|r| r["text"] == "Local session reset. The backend did not confirm deletion of previous history, which may remain; the next message will start a fresh session."),
+        "events: {output:#?}; requests: {:#?}",
+        requests(&rust_root)
     );
-    bridge
-        .handle_web(Event::web("clear", "after"), &sink)
-        .await
-        .unwrap();
+    drop(output);
+    let mut after = Event::web("clear", "after");
+    after.platform = "telegram".into();
+    bridge.handle(after, &sink).await.unwrap();
     let audit = requests(&rust_root);
     assert_eq!(
         audit

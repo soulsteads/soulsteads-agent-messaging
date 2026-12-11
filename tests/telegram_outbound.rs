@@ -857,3 +857,31 @@ async fn telegram_tool_output_and_ordinary_response_remain_distinct() {
     drop(bodies);
     server.abort();
 }
+
+#[tokio::test]
+async fn telegram_ambiguous_reply_ack_is_not_retried_for_plain_or_rendered_sends() {
+    for rendered in [false, true] {
+        let (platform, mut event, fixture, server) = fixture().await;
+        event.thread.clear();
+        event.reply_to = Some("411".into());
+        event.direct = false;
+        fixture.lost_responses.lock().await.insert(1);
+        let sink = PlatformSink::new(platform, event);
+        let result = if rendered {
+            sink.emit(json!({
+                "type":"response", "text":"answer",
+                "toolPresentation":{"kind":"tool_output","tool":"bash"}
+            }))
+            .await
+        } else {
+            sink.emit(json!({"type":"response","text":"answer"})).await
+        };
+        assert!(result.is_err());
+        let requests = fixture.requests.lock().await;
+        assert_eq!(requests.len(), 1, "rendered={rendered}: {requests:?}");
+        assert_eq!(requests[0].1["reply_to_message_id"], 411);
+        assert_eq!(fixture.messages.lock().await.len(), 1);
+        drop(requests);
+        server.abort();
+    }
+}
