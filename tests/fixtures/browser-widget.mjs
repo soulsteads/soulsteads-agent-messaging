@@ -239,9 +239,9 @@ try {
   assert(await themedPage.getByRole('textbox',{name:'Message'}).evaluate(element=>element===document.activeElement))
   await themedPage.keyboard.press('Shift+Tab') // Attach image
   await themedPage.keyboard.press('Shift+Tab') // Close chat
-  await assertHeaderFocus(themedPage.getByRole('button',{name:'Close chat'}))
+  await assertHeaderFocus(themedPage.locator('.oc-hdr-actions').getByRole('button',{name:'Close chat'}))
   await themedPage.emulateMedia({forcedColors:'active'})
-  await assertHeaderFocus(themedPage.getByRole('button',{name:'Close chat'}))
+  await assertHeaderFocus(themedPage.locator('.oc-hdr-actions').getByRole('button',{name:'Close chat'}))
   await themedPage.keyboard.press('Shift+Tab')
   await assertHeaderFocus(themedPage.getByRole('button',{name:'Clear chat'}))
   await themedPage.emulateMedia({forcedColors:'none'})
