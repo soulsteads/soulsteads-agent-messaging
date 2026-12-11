@@ -145,9 +145,11 @@ http {
   const guestPage = await guest.newPage();
   assert.equal((await guestPage.goto('/')).status(), 401);
   assert.equal((await guest.request.get('/workspace.js')).status(), 401);
+  assert.equal((await guest.request.get('/config')).status(), 401);
   const readerPage = await reader.newPage();
   assert.equal((await readerPage.goto('/')).status(), 403);
   assert.equal((await reader.request.get('/api/settings')).status(), 403);
+  assert.equal((await reader.request.get('/api/config')).status(), 403);
   assert.equal((await context.request.patch('/api/settings', {data: {revision: 1, defaultAgent: 'build', showLiveProgress: false}})).status(), 403);
   const page = await context.newPage();
   const errors = [];
@@ -156,6 +158,17 @@ http {
   const response = await page.goto('/');
   assert.equal(response.status(), 200);
   assert.equal(response.headers()['cache-control'], 'no-store');
+  await says(page, '#status', 'Connected');
+  const configComposer = page.getByRole('textbox', {name: 'Message', exact: true});
+  await configComposer.fill('/config fixture-private-argument');
+  await page.getByRole('button', {name: 'Send message', exact: true}).click();
+  await page.waitForURL('**/config');
+  assert.equal(new URL(page.url()).search, '');
+  await page.getByRole('heading', {name: 'Connectors', exact: true}).waitFor();
+  await page.getByRole('heading', {name: 'Telegram', exact: true}).waitFor();
+  assert.equal(await page.locator('.connector-card').count(), 7);
+  assert.equal(await page.getByText('fixture-private-argument').count(), 0);
+  await page.getByRole('link', {name: 'Private chat', exact: true}).click();
   await says(page, '#status', 'Connected');
   // Keep the navigation and primary action aligned with the Gateway console.
   assert.equal(await page.locator('.sidebar-shell').evaluate(el => getComputedStyle(el).backgroundColor), 'rgb(19, 33, 49)');
@@ -183,6 +196,10 @@ http {
   assert.equal(await page.getByRole('button', {name: 'New chat', exact: true}).count(), 0);
   const desktopToggle = page.getByRole('button', {name: 'Agents', exact: true});
   assert.equal(await desktopToggle.isVisible(), true, 'Desktop must have a sidebar toggle');
+  await page.keyboard.press('Tab');
+  await page.getByRole('link', {name: 'Gateway settings', exact: true}).evaluate(el => {
+    if (el !== document.activeElement) throw new Error('Tab must reach Gateway settings before the agent sidebar');
+  });
   await page.keyboard.press('Tab');
   assert.equal(await desktopToggle.evaluate(el => el === document.activeElement && getComputedStyle(el).outlineStyle !== 'none'), true);
   await page.keyboard.press('Tab');

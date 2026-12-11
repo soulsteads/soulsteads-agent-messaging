@@ -263,3 +263,14 @@ pre, .message { white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0
 .docs-link { margin: .5rem auto; max-width: 76rem; padding: 0 1rem; text-align: right; color: var(--muted); }
 .docs-link a { font-weight: 600; }
 @media (max-width: 40rem) { .docs-link { padding-inline: .75rem; } }
+
+.gateway-nav { color: var(--brand-strong); font-size: .875rem; font-weight: 650; }
+.connector-heading { display: flex; flex-wrap: wrap; align-items: start; justify-content: space-between; gap: .75rem; margin-block: .5rem 1rem; }
+.connector-heading p { color: var(--muted); margin-block-start: .2rem; max-width: 65ch; }
+.connector-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr)); gap: 1rem; }
+.connector-card { padding: var(--panel-inset); overflow-wrap: anywhere; }
+.connector-card h3 { font-size: 1rem; }
+.connector-card p, .connector-card dl { margin-block: .6rem 0; color: var(--muted); font-size: .875rem; }
+.connector-card dl + dl { border-top: 1px solid var(--line); padding-block-start: .6rem; }
+.connector-card dl { display: grid; grid-template-columns: 1fr 1fr; gap: .25rem .75rem; }
+.connector-card dd { margin: 0; color: inherit; font-weight: 650; }

@@ -118,6 +118,20 @@ pub(crate) fn map(platform: &Platform, message: &Value) -> Option<Event> {
     Some(event)
 }
 
+pub(crate) fn private_config_dm(update: &Value) -> bool {
+    let body = &update["message"];
+    let user = body["from"]["id"].as_u64().filter(|id| *id > 0);
+    body["chat"]["type"] == "private"
+        && body["from"]["is_bot"] == false
+        && user.is_some()
+        && body["chat"]["id"].as_u64() == user
+        && body["sender_chat"].is_null()
+        && body["business_connection_id"].is_null()
+        && body["sender_business_bot"].is_null()
+        && body["via_bot"].is_null()
+        && body["forward_origin"].is_null()
+}
+
 pub(crate) async fn admit(
     platform: &Platform,
     bridge: &Bridge,
@@ -126,6 +140,9 @@ pub(crate) async fn admit(
     let Some(mut event) = map(platform, message) else {
         return Ok(None);
     };
+    if bridge.reserved_config(&event) {
+        return Ok(Some(event));
+    }
     if !bridge.transport_admissible(&event).await {
         return Ok(None);
     }
@@ -174,7 +191,7 @@ pub(crate) async fn prepare(
     };
     // Literal approval controls have already passed every transport and
     // Telegram admission gate; never make their broker delivery wait on media.
-    if crate::runtime::telegram_approval_control(&event) {
+    if bridge.reserved_config(&event) || crate::runtime::telegram_approval_control(&event) {
         return Ok(Some(event));
     }
     let body = if message["message"].is_object() {
@@ -331,4 +348,33 @@ async fn download(
         bytes.len(),
         attachment["kind"].as_str().unwrap_or("document")
     ))
+}
+
+#[cfg(test)]
+mod gateway_config_tests {
+    use super::*;
+
+    #[test]
+    fn telegram_config_proof_requires_an_unambiguous_private_sender() {
+        let dm = serde_json::json!({
+            "message": {
+                "chat": {"id": 11, "type": "private"},
+                "from": {"id": 11, "is_bot": false}
+            }
+        });
+        assert!(private_config_dm(&dm));
+        for (pointer, value) in [
+            ("/message/chat/type", serde_json::json!("group")),
+            ("/message/chat/id", serde_json::json!(12)),
+            ("/message/from/is_bot", serde_json::json!(null)),
+            ("/message/from/is_bot", serde_json::json!(true)),
+        ] {
+            let mut unsafe_dm = dm.clone();
+            *unsafe_dm.pointer_mut(pointer).unwrap() = value;
+            assert!(!private_config_dm(&unsafe_dm), "{pointer}");
+        }
+        let mut forwarded = dm;
+        forwarded["message"]["forward_origin"] = serde_json::json!({"type": "user"});
+        assert!(!private_config_dm(&forwarded));
+    }
 }

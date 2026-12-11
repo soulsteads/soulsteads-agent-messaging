@@ -72,7 +72,7 @@ async fn routes_dms_mentions_and_only_admitted_channel_traffic() {
             "{field}"
         );
     }
-    let mut unsupported = envelope(message);
+    let mut unsupported = envelope(message.clone());
     unsupported["type"] = json!("interactive");
     assert!(
         platform
@@ -81,6 +81,25 @@ async fn routes_dms_mentions_and_only_admitted_channel_traffic() {
             .unwrap()
             .is_none()
     );
+
+    message["type"] = json!("message");
+    message["text"] = json!("/config");
+    for (channel, kind, admitted) in [
+        ("DDM", "im", true),
+        ("CALLOWED", "channel", true),
+        ("CBLOCKED", "channel", false),
+    ] {
+        message["channel"] = json!(channel);
+        message["channel_type"] = json!(kind);
+        let event = platform
+            .prepare(&bridge, &envelope(message.clone()))
+            .await
+            .unwrap();
+        assert_eq!(event.is_some(), admitted, "{channel}");
+        if let Some(event) = event {
+            assert!(bridge.reserved_config(&event));
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -210,6 +229,7 @@ async fn socket_mode_acks_and_reconnects_then_shuts_down() {
     use tokio_tungstenite::tungstenite::Message;
     let (dir, mut config) = fixture();
     config["rateLimitSeconds"] = 0.into();
+    config["slack"]["allowedChannels"] = json!(["CALLOWED"]);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (base, mut calls, server) =
         http_fixture(Some(format!("ws://{}", listener.local_addr().unwrap()))).await;
@@ -259,6 +279,29 @@ async fn socket_mode_acks_and_reconnects_then_shuts_down() {
         assert_eq!(serde_json::from_str::<Value>(ack.to_text().unwrap()).unwrap(), json!({"envelope_id":"unsafe_file"}));
         let reply: Value = serde_json::from_slice(&next(&mut calls, "/api/chat.postMessage").await.body).unwrap();
         assert_eq!(reply["text"], "Attachment rejected: Unsafe Slack transport URL");
+
+        for (channel, kind, ts) in [
+            ("CBLOCKED", "channel", "1234567890.000004"),
+            ("DDM", "im", "1234567890.000005"),
+            ("CALLOWED", "channel", "1234567890.000006"),
+        ] {
+            let mut command = unsafe_file.clone();
+            command["envelope_id"] = json!(channel);
+            let event = &mut command["payload"]["event"];
+            event["channel"] = json!(channel);
+            event["channel_type"] = json!(kind);
+            event["ts"] = json!(ts);
+            event["text"] = json!("/config");
+            socket.send(Message::Text(command.to_string().into())).await.unwrap();
+            let ack = socket.next().await.unwrap().unwrap();
+            assert_eq!(serde_json::from_str::<Value>(ack.to_text().unwrap()).unwrap(), json!({"envelope_id":channel}));
+            if channel != "CBLOCKED" {
+                let reply: Value = serde_json::from_slice(&next(&mut calls, "/api/chat.postMessage").await.body).unwrap();
+                assert_eq!(reply["channel"], channel);
+                assert_eq!(reply["text"], "Gateway settings are unavailable from this chat.");
+            }
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(150), calls.recv()).await.is_err());
 
         socket.send(Message::Text(json!({"type":"disconnect","reason":"refresh_requested"}).to_string().into())).await.unwrap();
         next(&mut calls, "/api/apps.connections.open").await;

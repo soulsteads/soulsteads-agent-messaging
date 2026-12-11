@@ -1,6 +1,7 @@
 use super::matrix_indicators::{TypingClient, TypingGuard, TypingManager};
 use crate::{
     config::{boolean, string},
+    gateway::ConnectorHealth,
     runtime::{Bridge, Event, Sink},
 };
 use anyhow::{Context, Result, bail};
@@ -676,6 +677,39 @@ impl Sink for MatrixSink {
     }
 }
 
+async fn private_config_dm(room: &Room, sender: &str, bot: &str) -> bool {
+    use matrix_sdk::ruma::{
+        api::client::membership::{get_member_events, joined_members},
+        events::room::{
+            guest_access::GuestAccess, history_visibility::HistoryVisibility, join_rules::JoinRule,
+            member::MembershipState,
+        },
+    };
+    let targets = room.direct_targets();
+    if targets.len() != 1
+        || !targets.iter().any(|target| target.as_str() == sender)
+        || room.join_rule() != Some(JoinRule::Invite)
+        || room.history_visibility() != Some(HistoryVisibility::Joined)
+        || room.guest_access() != GuestAccess::Forbidden
+    {
+        return false;
+    }
+    let mut invites = get_member_events::v3::Request::new(room.room_id().to_owned());
+    invites.membership = Some(MembershipState::Invite);
+    let client = room.client();
+    let members = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(
+            client.send(joined_members::v3::Request::new(room.room_id().to_owned())),
+            client.send(invites),
+        )
+    })
+    .await;
+    matches!(members, Ok(Ok((joined, invited))) if invited.chunk.is_empty()
+        && joined.joined.len() == 2
+        && joined.joined.keys().any(|user| user.as_str() == bot)
+        && joined.joined.keys().any(|user| user.as_str() == sender))
+}
+
 pub async fn run(
     client: Client,
     bridge: Arc<Bridge>,
@@ -700,6 +734,9 @@ pub async fn run(
             _ = shutdown.changed() => return Ok(()),
             result = client.sync_once(SyncSettings::default()) => result?,
         };
+        bridge
+            .connector_observations
+            .report("matrix", ConnectorHealth::Receiving);
         let mut joined = false;
         if boolean(&policy, "autoJoin") {
             for room_id in response.rooms.invited.keys() {
@@ -733,9 +770,10 @@ pub async fn run(
     let accepting = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let incoming_queries = queries.clone();
     let incoming_accepting = accepting.clone();
+    let incoming_bridge = bridge.clone();
     let handler = client.add_event_handler(
         move |raw: matrix_sdk::ruma::serde::Raw<OriginalSyncRoomMessageEvent>, room: Room| {
-            let bridge = bridge.clone();
+            let bridge = incoming_bridge.clone();
             let bot = bot.clone();
             let permits = permits.clone();
             let indicators = indicators.clone();
@@ -755,14 +793,10 @@ pub async fn run(
                 if room.state() != RoomState::Joined || message.sender.as_str() == bot {
                     return;
                 }
-                let file_content = match &message.content.msgtype {
-                    matrix_sdk::ruma::events::room::message::MessageType::Text(_) => None,
-                    matrix_sdk::ruma::events::room::message::MessageType::File(_) => {
-                        let Ok(content) = serde_json::to_value(&message.content) else {
-                            return;
-                        };
-                        Some(content)
-                    }
+                use matrix_sdk::ruma::events::room::message::MessageType;
+                let text_message = match &message.content.msgtype {
+                    MessageType::Text(_) => true,
+                    MessageType::File(_) => false,
                     _ => return,
                 };
                 let Ok(_permit) = permits.try_acquire_owned() else {
@@ -790,7 +824,7 @@ pub async fn run(
                     _ => Some(message.event_id.clone()),
                 };
                 let raw_thread = raw_permission_thread(&message.content);
-                let sink = MatrixSink {
+                let mut sink = MatrixSink {
                     room: room.clone(),
                     raw_thread,
                     thread: if boolean(&bridge.config["matrix"], "threadIsolation") {
@@ -831,6 +865,31 @@ pub async fn run(
                     );
                     return;
                 }
+                if bridge.reserved_config(&event) {
+                    sink.thread = None;
+                    let mut queries = queries.lock().await;
+                    if !accepting.load(std::sync::atomic::Ordering::Acquire) {
+                        return;
+                    }
+                    while queries.try_join_next().is_some() {}
+                    queries.spawn(async move {
+                        let _permit = _permit;
+                        let proven = text_message
+                            && crate::config::strings(&bridge.config["matrix"], "configAdmins")
+                                .contains(&event.user)
+                            && private_config_dm(&sink.room, &event.user, &bot).await;
+                        let _ = bridge.config_command(&event, proven, &sink).await;
+                    });
+                    return;
+                }
+                let file_content = if text_message {
+                    None
+                } else {
+                    let Ok(content) = serde_json::to_value(&message.content) else {
+                        return;
+                    };
+                    Some(content)
+                };
                 let request =
                     matrix_sdk::ruma::api::client::membership::joined_members::v3::Request::new(
                         room.room_id().to_owned(),
@@ -867,6 +926,7 @@ pub async fn run(
                 _=shutdown.changed()=>return Ok(()),
                 result=client.sync_once(SyncSettings::default())=>{
                     let response=result?;
+                    bridge.connector_observations.report("matrix", ConnectorHealth::Receiving);
                     if boolean(&policy,"autoJoin"){
                         for room_id in response.rooms.invited.keys(){
                             if crate::core::room_allowed(&policy,room_id.as_str()) {

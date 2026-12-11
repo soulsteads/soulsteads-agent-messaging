@@ -961,6 +961,8 @@ pub struct Bridge {
     pub config: Value,
     pub env: BTreeMap<String, String>,
     inherit_opencode_env: bool,
+    gateway_config_url: Option<String>,
+    pub connector_observations: crate::gateway::ConnectorObservations,
     workspace: PathBuf,
     store: Store,
     mattermost_receipts: Option<crate::mattermost_receipts::Store>,
@@ -1087,6 +1089,54 @@ impl Bridge {
         bridge.inherit_opencode_env = false;
         Ok(bridge)
     }
+    pub fn bind_gateway_config(&mut self, workspace: &crate::workspace::Config) {
+        self.gateway_config_url = workspace.config_url();
+    }
+
+    // Only transport adapters can supply private-chat proof. Event.direct is
+    // also used for conversational routing and is not an authority signal.
+    pub(crate) async fn config_command(
+        &self,
+        event: &Event,
+        proven_private: bool,
+        sink: &dyn Sink,
+    ) -> Result<()> {
+        if event.bot || !self.user_allowed(event) {
+            return Ok(());
+        }
+        let url = self.gateway_config_url.as_deref().filter(|_| {
+            proven_private
+                && self.config[&event.platform]["enabled"] == true
+                && strings(&self.config[&event.platform], "configAdmins").contains(&event.user)
+        });
+        let reply = match url {
+            Some(url) => format!(
+                "Open the private gateway settings at {url}. Sign in as the workspace owner. Keep credentials out of chat."
+            ),
+            None => "Gateway settings are unavailable from this chat.".to_owned(),
+        };
+        sink.emit(json!({"type":"notice", "text":reply})).await
+    }
+
+    pub fn reserved_config(&self, event: &Event) -> bool {
+        let trigger = self
+            .env
+            .get(&format!("{}_TRIGGER", event.platform.to_uppercase()))
+            .map(String::as_str)
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| string(&self.config, "trigger"));
+        let text = event.text.trim();
+        crate::gateway::is_config_command(text)
+            || text
+                .strip_prefix(trigger)
+                .is_some_and(crate::gateway::is_config_command)
+            || event.platform == "matrix"
+                && (crate::gateway::is_config_command(text.trim_start_matches(':'))
+                    || crate::core::name_query(text, string(&self.config, "botName")).is_some_and(
+                        |query| crate::gateway::is_config_command(query.trim_start_matches(':')),
+                    ))
+    }
+
     /// Pin the private agent state directory before admitting workspace traffic.
     #[cfg(unix)]
     pub fn bind_workspace_state(&mut self, state: &Path) -> Result<()> {
@@ -1148,6 +1198,8 @@ impl Bridge {
             config,
             env,
             inherit_opencode_env: true,
+            gateway_config_url: None,
+            connector_observations: Default::default(),
             workspace,
             store,
             mattermost_receipts,
@@ -1672,6 +1724,9 @@ impl Bridge {
         {
             return Ok(());
         }
+        if self.reserved_config(&event) {
+            return self.config_command(&event, false, sink).await;
+        }
         if event.text.encode_utf16().count() > 100_000 {
             return sink
                 .emit(json!({"type":"error","message":"Message text is too long."}))
@@ -1767,6 +1822,9 @@ impl Bridge {
         } else {
             query
         };
+        if crate::gateway::is_config_command(&query) {
+            return self.config_command(&event, false, sink).await;
+        }
         if query.is_empty() && event.images.is_empty() && !file_input {
             return Ok(());
         }
@@ -4180,5 +4238,75 @@ mod resolved_prompt_tests {
         assert_eq!(submission.presentation.tool_messages, Value::Null);
         assert_eq!(submission.presentation.terminal_thread, Value::Null);
         assert!(!submission.presentation.matrix_full_paths);
+    }
+}
+
+#[cfg(test)]
+mod gateway_config_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Replies(Mutex<Vec<Value>>);
+
+    #[async_trait::async_trait]
+    impl Sink for Replies {
+        async fn emit(&self, event: Value) -> Result<()> {
+            self.0.lock().await.push(event);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn reserved_config_requires_scoped_admin_and_adapter_private_proof() {
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path().join("store.json");
+        let configuration = crate::config::load(
+            &json!({
+                "sessionStorePath": store,
+                "acp": {"command": root.path().join("backend-must-not-start")},
+                "telegram": {"enabled": true, "allowedUsers": ["11", "12"], "configAdmins": ["11"]},
+                "slack": {"allowedUsers": ["11"]}
+            })
+            .to_string(),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let mut bridge =
+            Bridge::new(configuration, BTreeMap::new(), root.path().join("sessions")).unwrap();
+        let workspace = serde_json::from_value(json!({
+            "owner": "fixture",
+            "directory": root.path(),
+            "origin": "https://private.example.org",
+            "agents": []
+        }))
+        .unwrap();
+        bridge.bind_gateway_config(&workspace);
+
+        let sink = Replies::default();
+        let mut event = Event::web("11", "  /CoNfIg fixture-secret");
+        event.platform = "telegram".into();
+        assert!(bridge.reserved_config(&event));
+        bridge.handle(event.clone(), &sink).await.unwrap();
+        bridge.config_command(&event, true, &sink).await.unwrap();
+        event.direct = false;
+        bridge.config_command(&event, false, &sink).await.unwrap();
+        event.user = "12".into();
+        bridge.config_command(&event, true, &sink).await.unwrap();
+        event.platform = "slack".into();
+        event.user = "11".into();
+        bridge.config_command(&event, true, &sink).await.unwrap();
+
+        let replies = sink.0.lock().await;
+        assert_eq!(replies.len(), 5);
+        for (index, reply) in replies.iter().enumerate() {
+            let text = reply["text"].as_str().unwrap();
+            assert_eq!(
+                text.contains("https://private.example.org/config"),
+                index == 1
+            );
+            assert!(!text.contains("fixture-secret"));
+        }
+        assert!(!store.exists());
+        assert!(!root.path().join("sessions").exists());
     }
 }

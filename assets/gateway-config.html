@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gateway settings · Messaging</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="stylesheet" href="/workspace.css">
+  <script type="module" src="/gateway-config.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="wrap">
+      <div class="brand"><span>Soulsteads</span><h1>Gateway settings</h1></div>
+      <span class="badge">Private workspace</span>
+      <a class="gateway-nav" href="/">Private chat</a>
+    </div>
+  </header>
+  <main class="wrap dashboard">
+    <div class="connector-heading">
+      <div>
+        <h2>Connectors</h2>
+        <p>Setup, credentials, routing, and access are managed on the host. This view shows the configuration loaded at startup and current transport observations.</p>
+      </div>
+      <button id="refresh" type="button">Refresh status</button>
+    </div>
+    <p id="status" role="status">Loading connectors…</p>
+    <ul id="connectors" class="connector-grid" aria-label="Connector status"></ul>
+  </main>
+</body>
+</html>

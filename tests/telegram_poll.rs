@@ -369,3 +369,115 @@ async fn telegram_poll_refuses_authorized_overload_before_a_next_poll_approval()
 async fn telegram_poll_does_not_notify_or_download_for_unauthorized_overload() {
     run_saturated_poll(false, 9).await;
 }
+
+#[tokio::test]
+async fn telegram_config_handoff_requires_a_private_admin_and_skips_media_and_backend() {
+    let requests = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(axum::serve(listener, Router::new().fallback(any({
+        let requests = requests.clone();
+        move |request: Request| {
+            let requests = requests.clone();
+            async move {
+                let path = request.uri().path().to_owned();
+                let bytes = axum::body::to_bytes(request.into_body(), 1024 * 1024).await.unwrap();
+                let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                let result = if path.ends_with("getMe") {
+                    json!({"id":99,"username":"bridge"})
+                } else if path.ends_with("getUpdates") {
+                    let step = body["offset"].as_u64().unwrap_or(0);
+                    if step > 0 {
+                        loop {
+                            let handled = requests.lock().await.iter()
+                                .filter(|(path, _)| path.ends_with("sendMessage")).count();
+                            if handled >= step.saturating_sub(1) as usize { break; }
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    }
+                    let (id, user, chat, kind) = match step {
+                        0 => (1, 11, 11, "private"),
+                        2 => (2, 12, 12, "private"),
+                        3 => (3, 11, -22, "group"),
+                        _ => {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                            return Json(json!({"ok":true,"result":[]}));
+                        }
+                    };
+                    json!([{"update_id":id,"message":{"message_id":id,
+                        "chat":{"id":chat,"type":kind},"from":{"id":user,"is_bot":false},
+                        "caption":"/config@bridge fixture-chat-secret","document":{"file_id":"must-not-fetch","file_name":"fixture.txt"}
+                    }}])
+                } else {
+                    json!({"message_id":17})
+                };
+                requests.lock().await.push((path, body));
+                Json(json!({"ok":true,"result":result}))
+            }
+        }
+    }))).into_future());
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("store.json");
+    let configuration = config::load(
+        &json!({
+            "sessionStorePath":store,
+            "acp":{"command":root.path().join("backend-must-not-start")},
+            "telegram":{"enabled":true,"allowedUsers":["11","12"],"configAdmins":["11"]},
+        })
+        .to_string(),
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    let mut bridge =
+        Bridge::new(configuration, BTreeMap::new(), root.path().join("sessions")).unwrap();
+    let workspace = serde_json::from_value(json!({
+        "owner":"fixture-owner", "origin":"https://workspace.example.org",
+        "directory":root.path(), "agents":[],
+    }))
+    .unwrap();
+    bridge.bind_gateway_config(&workspace);
+    let bridge = Arc::new(bridge);
+    let (shutdown, receiver) = watch::channel(false);
+    let running = tokio::spawn(
+        Platform::new("telegram", &base, "fixture-bot-token", "", "").run(bridge.clone(), receiver),
+    );
+    let responses = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let sent: Vec<_> = requests
+                .lock()
+                .await
+                .iter()
+                .filter(|(path, _)| path.ends_with("sendMessage"))
+                .map(|(_, body)| body.clone())
+                .collect();
+            if sent.len() == 3 {
+                break sent;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    shutdown.send(true).unwrap();
+    running.await.unwrap().unwrap();
+    for (index, reply) in responses.iter().enumerate() {
+        let text = reply["text"].as_str().unwrap();
+        assert!(reply["reply_to_message_id"].is_null());
+        assert_eq!(
+            text.contains("https://workspace.example.org/config"),
+            index == 0
+        );
+        assert!(!text.contains("fixture-chat-secret") && !text.contains("fixture-bot-token"));
+    }
+    assert!(
+        !requests
+            .lock()
+            .await
+            .iter()
+            .any(|(path, _)| path.ends_with("getFile"))
+    );
+    assert!(!store.exists());
+    assert!(!root.path().join("sessions").exists());
+    bridge.shutdown().await.unwrap();
+    server.abort();
+}

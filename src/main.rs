@@ -3,6 +3,7 @@ use clap::{ArgGroup, Parser, Subcommand};
 use soulsteads_messaging::{
     config::{self, boolean, string},
     connectors::http::Platform,
+    gateway::ConnectorHealth,
     runtime::{Bridge, Event, SessionRetentionPolicy},
 };
 use std::{
@@ -283,6 +284,7 @@ struct ServiceAgent {
 type WorkspaceBinding = (
     soulsteads_messaging::workspace::Config,
     BTreeMap<String, Arc<Bridge>>,
+    BTreeMap<String, Arc<Bridge>>,
 );
 
 async fn start_gateway(
@@ -298,11 +300,15 @@ async fn start_gateway(
     let env = agent_environment(environment);
     let mut agents = Vec::new();
     let mut workspace_agents = BTreeMap::new();
+    let mut gateway_agents = BTreeMap::new();
     for agent in gateway.agents {
         #[allow(unused_mut)]
         let mut bridge =
             Bridge::new_for_gateway(agent.config, env.clone(), agent.state.join("sessions"))
                 .with_context(|| format!("Invalid bridge configuration for agent {}", agent.id))?;
+        if let Some(workspace) = &gateway.workspace {
+            bridge.bind_gateway_config(workspace);
+        }
         let private = gateway
             .workspace
             .as_ref()
@@ -313,8 +319,9 @@ async fn start_gateway(
         }
         let bridge = Arc::new(bridge);
         if private {
-            workspace_agents.insert(agent.id, bridge.clone());
+            workspace_agents.insert(agent.id.clone(), bridge.clone());
         }
+        gateway_agents.insert(agent.id, bridge.clone());
         agents.push(ServiceAgent {
             bridge,
             #[cfg(feature = "platform-sdks")]
@@ -331,7 +338,9 @@ async fn start_gateway(
     serve_agents(
         &agents,
         true,
-        gateway.workspace.map(|config| (config, workspace_agents)),
+        gateway
+            .workspace
+            .map(|config| (config, workspace_agents, gateway_agents)),
     )
     .await
 }
@@ -407,6 +416,9 @@ async fn prepare_agent_tasks(
             {
                 bail!("Gateway connector account is missing or assigned more than once");
             }
+            bridge
+                .connector_observations
+                .account(platform, &connector.bot);
             tasks.push(Box::pin(connector.run_identified(bridge, receiver)));
         } else {
             tasks.push(Box::pin(connector.run(bridge, receiver)));
@@ -418,7 +430,11 @@ async fn prepare_agent_tasks(
         let router =
             soulsteads_messaging::web::router(bridge.clone(), configuration["web"].clone());
         let mut receiver = receiver.clone();
+        let bridge = bridge.clone();
         tasks.push(Box::pin(async move {
+            bridge
+                .connector_observations
+                .report("web", ConnectorHealth::Listening);
             axum::serve(listener, router)
                 .with_graceful_shutdown(async move {
                     let _ = receiver.changed().await;
@@ -444,6 +460,9 @@ async fn prepare_agent_tasks(
                 let user = client
                     .user_id()
                     .context("Gateway Matrix account is missing")?;
+                bridge
+                    .connector_observations
+                    .account(platform, user.as_str());
                 if !identities.insert((platform.into(), String::new(), user.to_string())) {
                     bail!("Gateway Matrix account assigned more than once");
                 }
@@ -505,12 +524,33 @@ async fn serve_agents(
     workspace: Option<WorkspaceBinding>,
 ) -> Result<()> {
     let (shutdown, receiver) = tokio::sync::watch::channel(false);
+    let (workspace_shutdown, workspace_receiver) = tokio::sync::watch::channel(false);
     let mut stop = std::pin::pin!(shutdown_signal());
+    let mut workspace_task = if let Some((config, bindings, gateway_agents)) = &workspace {
+        #[cfg(unix)]
+        {
+            let workspace = soulsteads_messaging::workspace::Workspace::bind_gateway(
+                config.clone(),
+                bindings.clone(),
+                gateway_agents.clone(),
+            )?;
+            Some(tokio::spawn(workspace.serve(workspace_receiver)))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (config, bindings, gateway_agents, workspace_receiver);
+            bail!("The private workspace requires Unix sockets");
+        }
+    } else {
+        None
+    };
+    let workspace_available = workspace_task.is_some();
+    let mut tasks = tokio::task::JoinSet::new();
     let prepare = async {
         let mut pending = Vec::new();
         let mut identities = std::collections::BTreeSet::new();
         for agent in agents {
-            let has_workspace = workspace.as_ref().is_some_and(|(_, bindings)| {
+            let has_workspace = workspace.as_ref().is_some_and(|(_, bindings, _)| {
                 bindings
                     .values()
                     .any(|bridge| Arc::ptr_eq(bridge, &agent.bridge))
@@ -526,59 +566,34 @@ async fn serve_agents(
                 .await?,
             );
         }
-        let mut workspace_task: Option<ServiceTask> = None;
-        if let Some((config, bindings)) = workspace {
-            #[cfg(unix)]
-            {
-                let workspace = soulsteads_messaging::workspace::Workspace::bind(config, bindings)?;
-                workspace_task = Some(Box::pin(workspace.serve(receiver.clone())));
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = (config, bindings);
-                bail!("The private workspace requires Unix sockets");
-            }
-        }
-        Ok::<_, anyhow::Error>((pending, workspace_task))
+        Ok(pending)
     };
-    // Register signal handlers before transport startup, and do not dispatch
-    // any prompts until all bindings have been prepared successfully.
-    let (pending, mut workspace_task) = tokio::select! {
-        biased;
-        result = &mut stop => return result.map_err(Into::into),
-        result = prepare => result?,
-    };
-    let mut tasks = tokio::task::JoinSet::new();
-    for task in pending {
-        tasks.spawn(task);
-    }
-    let connectors = supervise(
-        agents.iter().map(|agent| agent.bridge.as_ref()),
-        &mut tasks,
-        stop,
-        Instant::now,
-        workspace_task.is_some(),
-    );
+    let connectors = run_connector_group(agents, &mut tasks, workspace_available, prepare);
+    let mut workspace_finished = false;
     let result = tokio::select! {
-        result = connectors => result,
+        biased;
+        result = &mut stop => result.map_err(Into::into),
         result = async {
             match workspace_task.as_mut() {
-                Some(task) => task.await,
+                Some(task) => task.await?,
                 None => std::future::pending().await,
             }
         } => {
-            workspace_task = None;
+            workspace_finished = true;
             result
         }
+        result = connectors => result,
     };
+    stop_connector_observations(agents);
     let _ = shutdown.send(true);
+    let _ = workspace_shutdown.send(true);
     let (drained, settled) = tokio::join!(
         tokio::time::timeout(Duration::from_secs(5), async {
             while tasks.join_next().await.is_some() {}
         }),
         async {
-            match workspace_task {
-                Some(task) => task.await,
+            match workspace_task.take().filter(|_| !workspace_finished) {
+                Some(task) => task.await?,
                 None => Ok(()),
             }
         },
@@ -592,6 +607,46 @@ async fn serve_agents(
     result
         .and(settled)
         .and(cleanup.into_iter().collect::<Result<()>>())
+}
+
+fn stop_connector_observations(agents: &[ServiceAgent]) {
+    for agent in agents {
+        agent.bridge.connector_observations.stop();
+    }
+}
+
+async fn run_connector_group(
+    agents: &[ServiceAgent],
+    tasks: &mut tokio::task::JoinSet<Result<()>>,
+    workspace_available: bool,
+    prepare: impl std::future::Future<Output = Result<Vec<ServiceTask>>>,
+) -> Result<()> {
+    let pending = match prepare.await {
+        Ok(pending) => pending,
+        Err(_) if workspace_available => {
+            stop_connector_observations(agents);
+            eprintln!("Gateway connector preparation failed. Private workspace remains available.");
+            // Leave the workspace and shutdown signal under the service loop's supervision.
+            return std::future::pending().await;
+        }
+        Err(error) => return Err(error),
+    };
+    // Keep the existing all-or-nothing start for connector bindings.
+    for task in pending {
+        tasks.spawn(task);
+    }
+    supervise(
+        agents.iter().map(|agent| agent.bridge.as_ref()),
+        tasks,
+        std::future::pending(),
+        Instant::now,
+        workspace_available,
+    )
+    .await
+    .map_err(|_| {
+        eprintln!("Gateway connector supervision failed during service operation.");
+        anyhow::anyhow!("Gateway connector supervision failed during service operation")
+    })
 }
 
 fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
@@ -660,7 +715,13 @@ async fn supervise<'a>(
                     bridge.expire_with_policy(policy, now).await?;
                 }
             },
-            result=tasks.join_next(), if !has_workspace || !tasks.is_empty()=>break match result{Some(Ok(result))=>result,Some(Err(error))=>Err(error.into()),None=>Ok(())},
+            result = tasks.join_next(), if !has_workspace || !tasks.is_empty() => break match result {
+                // A configured connector must not silently take down the private workspace.
+                Some(Ok(Ok(()))) if has_workspace => Err(anyhow::anyhow!("Connector stopped unexpectedly")),
+                Some(Ok(result)) => result,
+                Some(Err(error)) => Err(error.into()),
+                None => Ok(()),
+            },
         }
     }
 }
@@ -684,6 +745,54 @@ async fn shutdown_signal() -> std::io::Result<()> {
 #[cfg(test)]
 #[path = "../tests/support/acp_fixture_path.rs"]
 mod fixture_path;
+
+#[cfg(test)]
+mod connector_supervision_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn gateway_config_keeps_workspace_available_on_preparation_failure() {
+        let mut tasks = tokio::task::JoinSet::new();
+        let connectors = run_connector_group(&[], &mut tasks, true, async {
+            bail!("fixture preparation error")
+        });
+        tokio::pin!(connectors);
+        assert!(futures_util::poll!(&mut connectors).is_pending());
+    }
+
+    #[tokio::test]
+    async fn gateway_config_treats_unexpected_clean_connector_exit_as_failure() {
+        let mut tasks = tokio::task::JoinSet::new();
+        let connector: ServiceTask = Box::pin(async { Ok(()) });
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            run_connector_group(&[], &mut tasks, true, async { Ok(vec![connector]) }),
+        )
+        .await
+        .expect("connector completion must reach the service loop");
+        assert_eq!(
+            format!("{:#}", result.unwrap_err()),
+            "Gateway connector supervision failed during service operation"
+        );
+    }
+
+    #[tokio::test]
+    async fn gateway_config_propagates_a_supervised_failure_even_with_a_workspace() {
+        let mut tasks = tokio::task::JoinSet::new();
+        let connector: ServiceTask = Box::pin(async { bail!("fixture connector secret") });
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            run_connector_group(&[], &mut tasks, true, async { Ok(vec![connector]) }),
+        )
+        .await
+        .expect("connector failure must reach the service loop");
+        let error = result.unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "Gateway connector supervision failed during service operation"
+        );
+    }
+}
 
 #[cfg(test)]
 mod retention_startup_tests {

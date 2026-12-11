@@ -150,13 +150,55 @@ class GatewaySetupTests(unittest.TestCase):
         self.assertIn("CODEX_PATH", runner)
         self.assertNotIn("CLAUDE_CODE_EXECUTABLE", runner)
 
-    def test_help_exposes_only_the_two_supported_commands(self) -> None:
+    def test_help_exposes_supported_commands(self) -> None:
         result = self.run_helper("--help")
 
         self.assertEqual(result.returncode, 0)
         self.assertIn("prepare", result.stdout)
         self.assertIn("install-service", result.stdout)
+        self.assertIn("prepare-workspace", result.stdout)
         self.assertIn("no Home integration", result.stdout)
+
+    def test_prepare_workspace_creates_private_empty_manifest_and_refuses_overwrite(self) -> None:
+        self.binary.write_text("#!/bin/sh\ntest \"$1\" = --config && test \"$3\" = --check-config\n")
+        arguments = (
+            "prepare-workspace", "--root", str(self.root), "--binary", str(self.binary),
+            "--owner", "fixture-owner", "--origin", "https://workspace.example.org",
+        )
+        result = self.run_helper(*arguments)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("gateway is staged", result.stdout)
+        config = self.root / "config" / "soulsteads-messaging.json"
+        original = config.read_bytes()
+        self.assertEqual(json.loads(original), {
+            "stateDir": str(self.root / "state"),
+            "agents": [],
+            "privateWorkspace": {
+                "directory": str(self.root / "workspace"),
+                "owner": "fixture-owner",
+                "origin": "https://workspace.example.org",
+                "agents": [],
+            },
+        })
+        self.assertFalse((self.root / "runtime" / ".env").exists())
+        self.assertFalse((self.root / "systemd").exists())
+        self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o600)
+        for directory in (self.root, self.root / "state", self.root / "workspace"):
+            self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((self.root / "run-gateway").stat().st_mode), 0o700)
+        refused = self.run_helper(*arguments)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(config.read_bytes(), original)
+
+    def test_prepare_workspace_rejection_keeps_diagnostics_private_and_withholds_runner(self) -> None:
+        self.binary.write_text("#!/bin/sh\necho fixture-private-value >&2\nexit 1\n")
+        result = self.run_helper(
+            "prepare-workspace", "--root", str(self.root), "--binary", str(self.binary),
+            "--owner", "fixture-owner", "--origin", "https://workspace.example.org",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("fixture-private-value", result.stdout + result.stderr)
+        self.assertFalse((self.root / "run-gateway").exists())
 
     def test_failed_config_check_preserves_private_root_but_no_installable_unit(self) -> None:
         self.binary.write_text("#!/bin/sh\necho fixture-secret-token >&2\nexit 1\n")

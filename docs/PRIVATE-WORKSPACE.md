@@ -22,6 +22,7 @@ Agent Home profiles, connector credentials, backend configuration, and tool-appr
 
 Type `/` in the message box to browse workspace commands. Use the arrow keys and Enter or select a command with the pointer. Esc closes the menu without discarding the draft.
 
+- `/config` opens owner-only gateway settings. Arguments are discarded before sending.
 - `/search` focuses the agent filter.
 - `/file` drafts a request for a downloadable text file without sending it.
 - `/status` shows the current turn status. `/stop` (also `/cancel`) requests cancellation in the current chat, just like the **Stop** button.
@@ -29,10 +30,30 @@ Type `/` in the message box to browse workspace commands. Use the arrow keys and
 
 The workspace handles these exact command names locally. Other slash-prefixed messages are sent to your selected agent like ordinary messages; agent-native command support depends on the backend. Matrix and Mattermost connector commands are not available in this workspace unless documented above.
 
+## Gateway settings
+
+Open **Gateway settings** or visit `/config` on the private workspace origin. Connector cards show the loaded bindings across the whole gateway, their target agent IDs, any verified account ID, and the latest transport observation. Receiving indicates a successful poll, sync, or Mattermost connection signal. Listening indicates the widget bound its socket. Unknown indicates that the running gateway has no recent, reliable observation. The inventory does not reread host edits. A failed connector startup leaves the private workspace available and the connector group stopped.
+If connector supervision fails after preparation succeeds, the gateway logs a generic error and exits with status 1 so a supervisor configured to restart on failure can recover it.
+
+For chat access, set a connector's `configAdmins` array in the host manifest alongside its existing access policy. Use exact Telegram numeric user IDs (as strings), Mattermost user IDs, or full Matrix user IDs. Conversation admission alone grants no admin role. For example:
+
+```json
+"telegram": {
+  "enabled": true,
+  "token": "{env:RESEARCH_BOT}",
+  "allowedUsers": ["12345"],
+  "configAdmins": ["12345"]
+}
+```
+
+Send `/config` in a verified direct conversation. Telegram uses native private-chat and sender metadata. Mattermost uses server direct-channel metadata and excludes webhook posts. Matrix requires a direct target matching the sender, invite-only membership, joined-only history, guest access disabled, and fresh membership responses showing no invitations and exactly the sender and bot. The reply contains the fixed private URL. Sign in through the normal owner proxy to view it. Keep credentials out of chat.
+
+Connector creation, credentials, access, disablement, and routing are still applied by the host. The web view is read-only. Legacy single-agent services and their Slack, Discord, and WhatsApp bindings have no private gateway settings link. A gateway with no agents can serve owner settings and inventory immediately. Chat prompts become available when the host registers an agent and adds it to the workspace.
+
 ## Configure a private HTTPS ingress
 
 1. Use a dedicated HTTPS virtual host on a private network. Do not mount the workspace alongside unrelated apps on the same origin. Authenticate the owner at the reverse proxy. The workspace trusts that proxy to replace `X-Workspace-User` with the authenticated username and strip `Authorization`, as in [the Nginx example](examples/private-workspace-location.nginx). Do not forward a caller-supplied identity. Keep the password verifier outside Git.
-2. In your [gateway manifest](SETUP.md#run-multiple-agents-in-one-gateway), add a top-level `privateWorkspace` object. Its directory must be separate from `stateDir` and any other service's state. Both directories and the selected agents' state directories must already exist as absolute canonical paths with mode `0700`, owned by Messaging's service user. Their ancestors must be controlled by root or the service user and must not be writable by other users, except for root-owned sticky directories. The service UID and root are trusted; this does not isolate other processes running under the service UID. The origin must be an exact HTTPS origin without a trailing slash. The `agents` array must contain configured gateway agent IDs. An agent in this list can run without enabling the legacy Web connector.
+2. In your [gateway manifest](SETUP.md#run-multiple-agents-in-one-gateway), add a top-level `privateWorkspace` object. Its directory must be separate from `stateDir` and any other service's state. Both directories and the selected agents' state directories must already exist as absolute canonical paths with mode `0700`, owned by Messaging's service user. Their ancestors must be controlled by root or the service user and must not be writable by other users, except for root-owned sticky directories. The service UID and root are trusted; this does not isolate other processes running under the service UID. The origin must be an exact HTTPS origin without a trailing slash. The `agents` array may be empty. Any entries must be configured gateway agent IDs. The top-level gateway `agents` array may also be empty when a private workspace is configured. An agent in this list can run without enabling the legacy Web connector.
 
    ```json
    {

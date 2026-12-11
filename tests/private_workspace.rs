@@ -25,23 +25,41 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_agents(true)
+    }
+
+    fn with_agents(enabled: bool) -> Self {
         let root = tempfile::tempdir().unwrap();
         let canonical = root.path().canonicalize().unwrap();
         let state = canonical.join("agents");
         let dir = canonical.join("workspace");
-        for path in [&state, &state.join("research"), &state.join("build"), &dir] {
+        for path in [&state, &dir] {
             fs::DirBuilder::new().mode(0o700).create(path).unwrap();
         }
-        let agent = json!({
-            "rateLimitSeconds":0,
-            "acp":{"command":env!("CARGO_BIN_EXE_acp-fixture"),"args":["--echo-prompt"]},
-        });
-        let legacy = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = legacy.local_addr().unwrap().port();
+        let (agents, workspace_agents) = if enabled {
+            for id in ["research", "build"] {
+                fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(state.join(id))
+                    .unwrap();
+            }
+            let agent = json!({
+                "rateLimitSeconds":0,
+                "acp":{"command":env!("CARGO_BIN_EXE_acp-fixture"),"args":["--echo-prompt"]},
+            });
+            let legacy = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = legacy.local_addr().unwrap().port();
+            (
+                json!([{"id":"research","config":agent}, {"id":"build","config":{"web":{"enabled":true,"host":"127.0.0.1","port":port,"allowedOrigins":[ORIGIN]}}}]),
+                json!(["research"]),
+            )
+        } else {
+            (json!([]), json!([]))
+        };
         let manifest = json!({
             "stateDir":state,
-            "agents":[{"id":"research","config":agent}, {"id":"build","config":{"web":{"enabled":true,"host":"127.0.0.1","port":port,"allowedOrigins":[ORIGIN]}}}],
-            "privateWorkspace":{"directory":dir,"owner":OWNER,"origin":ORIGIN,"agents":["research"]},
+            "agents":agents,
+            "privateWorkspace":{"directory":dir,"owner":OWNER,"origin":ORIGIN,"agents":workspace_agents},
         });
         let config = canonical.join("gateway.json");
         fs::write(&config, manifest.to_string()).unwrap();
@@ -1553,6 +1571,180 @@ async fn workspace_script_loads_the_shared_message_renderer_first() {
             include_str!("../assets/web-message-renderer.js"),
             include_str!("../assets/workspace.js"),
         )
+    );
+    service.stop().await;
+}
+
+#[tokio::test]
+async fn gateway_config_owner_only_and_available_with_zero_agents() {
+    let fixture = Fixture::with_agents(false);
+    let checked = fixture.check();
+    assert!(
+        checked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    let (service, client) = fixture.start().await;
+    for path in ["/config", "/api/config", "/gateway-config.js"] {
+        for (owner, expected) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some("other-owner"), StatusCode::FORBIDDEN),
+            (Some(OWNER), StatusCode::OK),
+        ] {
+            let response = call(&client, Method::GET, path, owner, None, None)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{path}");
+            assert_eq!(response.headers()["cache-control"], "no-store");
+        }
+    }
+    let inventory = call(&client, Method::GET, "/api/config", Some(OWNER), None, None)
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let apps = inventory["connectors"].as_array().unwrap();
+    assert_eq!(apps.len(), 7);
+    assert!(apps.iter().all(|app| app["bindings"] == json!([])));
+    let workspace = call(
+        &client,
+        Method::GET,
+        "/api/workspace",
+        Some(OWNER),
+        None,
+        None,
+    )
+    .await
+    .unwrap()
+    .json::<Value>()
+    .await
+    .unwrap();
+    assert_eq!(workspace["agents"], json!([]));
+    assert_eq!(
+        call(
+            &client,
+            Method::PATCH,
+            "/api/config",
+            Some(OWNER),
+            Some(ORIGIN),
+            Some(json!({}))
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::METHOD_NOT_ALLOWED,
+    );
+    service.stop().await;
+}
+
+#[tokio::test]
+async fn gateway_config_command_stays_out_of_workspace_transcript_and_reports_bound_listener() {
+    let fixture = Fixture::new();
+    let (service, client) = fixture.start().await;
+    let journal = fs::read(fixture.dir.join("workspace.json")).unwrap();
+    let response = call(
+        &client,
+        Method::POST,
+        RESEARCH_TURNS,
+        Some(OWNER),
+        Some(ORIGIN),
+        Some(json!({"revision":0,"text":" /CoNfIg fixture-secret","images":"invalid image data"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(!response.text().await.unwrap().contains("fixture-secret"));
+    assert_eq!(
+        fs::read(fixture.dir.join("workspace.json")).unwrap(),
+        journal
+    );
+    assert!(
+        !fixture
+            .root
+            .path()
+            .join("agents/research/sessions.json")
+            .exists()
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let inventory = call(&client, Method::GET, "/api/config", Some(OWNER), None, None)
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap();
+            let web = inventory["connectors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|app| app["platform"] == "web")
+                .unwrap();
+            if web["bindings"][0]["health"] == "listening" {
+                assert_eq!(web["bindings"][0]["agent"], "build");
+                assert!(web["bindings"][0]["account"].is_null());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    service.stop().await;
+}
+
+#[tokio::test]
+async fn gateway_config_stays_available_after_connector_startup_failure() {
+    let fixture = Fixture::new();
+    let port = fixture.manifest["agents"][1]["config"]["web"]["port"]
+        .as_u64()
+        .unwrap() as u16;
+    let _blocked = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let (service, client) = fixture.start().await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let inventory = call(&client, Method::GET, "/api/config", Some(OWNER), None, None)
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap();
+            let web = inventory["connectors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|app| app["platform"] == "web")
+                .unwrap();
+            if web["bindings"][0]["health"] == "stopped" {
+                assert_eq!(web["bindings"][0]["agent"], "build");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let response = call(
+        &client,
+        Method::POST,
+        RESEARCH_TURNS,
+        Some(OWNER),
+        Some(ORIGIN),
+        Some(json!({"revision":0,"text":"fallback chat"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let saved = wait_for_detail(&client, RESEARCH_CHAT, |row| {
+        row["turns"][0]["state"] == "completed"
+    })
+    .await;
+    assert!(
+        saved["turns"][0]["reply"]
+            .as_str()
+            .unwrap()
+            .starts_with("fallback chat via ")
     );
     service.stop().await;
 }

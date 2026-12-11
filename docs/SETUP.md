@@ -13,9 +13,8 @@ platform:
 | [WhatsApp](#whatsapp) | Manual | Default-feature build, QR pairing |
 | [Web interface](#web-interface) | Manual | |
 
-Only Telegram has a setup helper. The other platforms are configured by hand, as
-described below. Install your chosen agent and sign in first; nothing here does
-that for you.
+The Telegram helper prepares an app connector. The private workspace helper
+can start from an empty gateway. The other app bindings are configured by hand.
 
 **Prefer to let your agent do it?** Paste the
 [setup prompt from the README](../README.md#the-easy-way-ask-your-agent) into
@@ -40,6 +39,20 @@ cargo build --release --locked --bin soulsteads-messaging
 ```
 
 The first build downloads dependencies and can take a while.
+
+### Set up a private workspace first
+
+With a built Messaging executable and Python 3.11+, stage an empty workspace in one command:
+
+```sh
+python3 scripts/setup_gateway.py prepare-workspace \
+  --binary ./target/release/soulsteads-messaging \
+  --root "$HOME/.local/share/messaging" \
+  --owner workspace-owner \
+  --origin https://messaging.example.org
+```
+
+Choose a fresh root with a short path to fit the Unix socket limit. The helper validates the manifest and writes a private runner and state directories. It stages setup only. Run the printed runner and configure your existing [private HTTPS ingress](PRIVATE-WORKSPACE.md#configure-a-private-https-ingress) to use the printed socket. Visit `/config` after signing in. The resulting workspace needs no app credentials or agent for gateway settings. The chat composer becomes available when a host operator adds an agent.
 
 ### How manual configuration works
 
