@@ -157,6 +157,25 @@ http {
   assert.equal(response.status(), 200);
   assert.equal(response.headers()['cache-control'], 'no-store');
   await says(page, '#status', 'Connected');
+  // Keep the navigation and primary action aligned with the Gateway console.
+  assert.equal(await page.locator('.sidebar-shell').evaluate(el => getComputedStyle(el).backgroundColor), 'rgb(19, 33, 49)');
+  await page.waitForFunction(() => !document.querySelector('#prompt').hidden && !document.querySelector('#conversation').hidden);
+  assert.equal(await page.locator('#send').evaluate(el => getComputedStyle(el).backgroundColor), 'rgb(20, 98, 84)');
+
+  for (const label of ['Earlier chats', 'Settings']) {
+    const summary = page.getByText(label, {exact: true});
+    assert.equal(await summary.evaluate(element => {
+      const color = value => value.match(/\d+(?:\.\d+)?/g).map(Number);
+      const luminance = value => color(value).slice(0, 3).map(channel => channel / 255)
+        .map(channel => channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4)
+        .reduce((total, channel, index) => total + channel * [0.2126, 0.7152, 0.0722][index], 0);
+      let parent = element;
+      while (getComputedStyle(parent).backgroundColor === 'rgba(0, 0, 0, 0)') parent = parent.parentElement;
+      const levels = [luminance(getComputedStyle(element).color), luminance(getComputedStyle(parent).backgroundColor)].sort((a, b) => b - a);
+      return (levels[0] + 0.05) / (levels[1] + 0.05) >= 4.5;
+    }), true, `${label} meets WCAG AA text contrast`);
+  }
+
   assert.equal(await page.getByRole('textbox', {name: 'Message', exact: true}).isVisible(), true,
     'A fresh workspace must have a message composer before any conversation exists');
   assert.equal((await (await context.request.get('/api/agents/research/chat')).json()).id, null);
@@ -291,6 +310,15 @@ http {
     'Outgoing bubble and composer should share a right edge when the history does not scroll');
   const replyBox = await page.locator('#transcript .chat-agent').boundingBox();
   assert.ok(Math.abs(replyBox.x - promptBox.x) < 1, 'Agent reply and composer should share a left edge');
+  assert.ok(replyBox.width > sentBox.width, 'Agent replies get more reading room than outgoing messages');
+  assert.notEqual(await page.locator('.chat-you').evaluate(node => getComputedStyle(node).backgroundColor),
+    await page.locator('#transcript .chat-agent').evaluate(node => getComputedStyle(node).backgroundColor),
+    'The two message roles have distinct surfaces');
+  const composerBorder = () => page.locator('#prompt').evaluate(node => getComputedStyle(node).borderTopColor);
+  await page.locator('#detail-heading').focus();
+  const restingBorder = await composerBorder();
+  await message.focus();
+  assert.notEqual(await composerBorder(), restingBorder, 'Focusing the message field highlights its composer');
   // A second device opens the same agent chat without choosing a session.
   const narrow = await browser.newContext({baseURL: origin, ignoreHTTPSErrors: true,
     httpCredentials: {...credential(owner), origin, send: 'always'}, viewport: {width: 375, height: 812}});
