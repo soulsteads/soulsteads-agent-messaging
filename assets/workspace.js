@@ -34,7 +34,9 @@ async function api(url, method = 'GET', body) {
   });
   if (response.status === 401 || response.status === 403) {
     clearWorkspace();
-    throw new Error('Workspace access denied. Sign in through the private proxy and reload.');
+    throw new Error(document.querySelector('.sign-out')
+      ? 'Workspace access denied. Reload this page to sign in again.'
+      : 'Workspace access denied. Sign in through the private proxy and reload.');
   }
   if (!response.ok) {
     const message = response.status === 409

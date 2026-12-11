@@ -90,10 +90,17 @@ mod platform {
         }
 
         pub(crate) fn read(&self) -> Result<Option<Vec<u8>>> {
+            self.read_private(self.filename, self.limit)
+        }
+
+        pub(crate) fn read_private(&self, filename: &str, limit: usize) -> Result<Option<Vec<u8>>> {
             self.rebind()?;
-            let path = self.path.join(self.filename);
-            let name = CString::new(self.filename)?;
-            ensure!(!self.filename.contains('/'), "Invalid journal filename");
+            let path = self.path.join(filename);
+            let name = CString::new(filename)?;
+            ensure!(
+                !filename.is_empty() && !filename.contains('/') && !matches!(filename, "." | ".."),
+                "Invalid private filename"
+            );
             // SAFETY: the directory and NUL-terminated name remain live for openat.
             let fd = unsafe {
                 libc::openat(
@@ -118,13 +125,11 @@ mod platform {
                     && before.nlink() == 1
                     && before.mode() & 0o777 == 0o600
                     && before.uid() == self.directory.metadata()?.uid()
-                    && before.len() <= self.limit as u64,
+                    && before.len() <= limit as u64,
                 "Unsafe or oversized journal"
             );
             let mut bytes = Vec::new();
-            (&file)
-                .take(self.limit as u64 + 1)
-                .read_to_end(&mut bytes)?;
+            (&file).take(limit as u64 + 1).read_to_end(&mut bytes)?;
             let identity = |m: fs::Metadata| {
                 (
                     m.dev(),

@@ -68,6 +68,7 @@ matrix-sdk = { version = "0.19.1", optional = true, default-features = false, fe
 whatsapp-rust = { version = "0.7.0", optional = true, default-features = false, features = ["tokio-transport", "tokio-runtime", "ureq-client", "tokio-native"] }
 whatsapp-rust-sqlite-storage = { version = "0.7.0", optional = true, default-features = false }
 sha2 = "0.10"
+ring = "0.17"
 libc = "0.2"
 qrcode = { version = "0.14", default-features = false, features = ["svg"], optional = true }
 agent-client-protocol = { version = "3.3.0", features = ["stdio"] }

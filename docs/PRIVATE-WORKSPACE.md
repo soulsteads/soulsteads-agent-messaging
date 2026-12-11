@@ -31,7 +31,7 @@ The workspace handles these exact command names locally. Other slash-prefixed me
 
 ## Configure a private HTTPS ingress
 
-1. Use a dedicated HTTPS virtual host on a private network. Do not mount the workspace alongside unrelated apps on the same origin. Authenticate the owner at the reverse proxy. The workspace trusts that proxy to replace `X-Workspace-User` with the authenticated username and strip `Authorization`, as in [the Nginx example](examples/private-workspace-location.nginx). Do not forward a caller-supplied identity. Keep the password verifier outside Git.
+1. Use a dedicated HTTPS virtual host on a private network. For the built-in sign-in page, follow [Browser sign-in](#browser-sign-in). For existing proxy-authenticated installations: Do not mount the workspace alongside unrelated apps on the same origin. Authenticate the owner at the reverse proxy. The workspace trusts that proxy to replace `X-Workspace-User` with the authenticated username and strip `Authorization`, as in [the Nginx example](examples/private-workspace-location.nginx). Do not forward a caller-supplied identity. Keep the password verifier outside Git.
 2. In your [gateway manifest](SETUP.md#run-multiple-agents-in-one-gateway), add a top-level `privateWorkspace` object. Its directory must be separate from `stateDir` and any other service's state. Both directories and the selected agents' state directories must already exist as absolute canonical paths with mode `0700`, owned by Messaging's service user. Their ancestors must be controlled by root or the service user and must not be writable by other users, except for root-owned sticky directories. The service UID and root are trusted; this does not isolate other processes running under the service UID. The origin must be an exact HTTPS origin without a trailing slash. The `agents` array must contain configured gateway agent IDs. An agent in this list can run without enabling the legacy Web connector.
 
    ```json
@@ -48,6 +48,20 @@ The workspace handles these exact command names locally. Other slash-prefixed me
 3. Validate the complete manifest with `soulsteads-messaging --check-config --config "$CONFIG"`. Start it with `soulsteads-messaging --serve --config "$CONFIG"`. The service binds `workspace.sock` inside the configured directory and sets mode `0600`. Configure `workspace_backend` to use that socket. Run the dedicated proxy under the same service UID, or use a reviewed host-specific ACL arrangement that preserves the socket boundary. Do not loosen permissions to make a shared proxy work or forward the app through a TCP relay. Ensure no untrusted local account or other app can reach the socket. The Nginx location belongs in the virtual host's `server` block; define `$workspace_connection` in `http` scope as described in the example.
 4. From a browser on the private network, open the dedicated origin. Confirm that no credentials and an unrecognized account both fail; confirm that a permitted account can create and reopen a disposable conversation. A direct connection to the legacy Web listener must not reach the workspace API. Every private page, asset, conversation, and settings request requires the configured identity, and every write requires the configured `Origin`.
 
+## Browser sign-in
+
+To use the Messaging sign-in page instead of the browser’s HTTP Basic popup, set `"browserLogin": true` inside `privateWorkspace`. Keep the existing `owner` (the sign-in username), `origin`, and Unix socket. While the gateway is stopped, run this command as the Messaging service user against the existing mode-`0700` workspace directory:
+
+```sh
+python3 scripts/setup_workspace_password.py /var/lib/messaging-workspace
+```
+
+The script prompts without echo and creates a mode-`0600` salted password verifier; no password goes into the manifest, arguments, or shell history. Store the verifier outside Git. To rotate it, stop the gateway, move the old verifier to an owner-only backup, run the same command, then start the gateway. The gateway refuses to start in this mode if the verifier is missing or invalid.
+
+Use [the browser-login Nginx example](examples/private-workspace-login.nginx) **instead of** the Basic-auth location. Keep the dedicated private HTTPS virtual host and its protected Unix socket; don’t run the two locations together. The proxy strips identity and Authorization headers, and Messaging ignores them in this mode. Without `browserLogin`, the existing proxy-authenticated mode is unchanged.
+
+Open the workspace origin to reach **Sign in**. Sessions last up to eight hours, are revoked on gateway restart, and can be ended per browser with **Sign out**. Wrong credentials receive one generic error; attempts are throttled across the single-owner workspace. This is for the private workspace only, not the legacy `/chat` page or widget.
+
 ## Data and recovery
 
 - The workspace stores titles, conversation-to-agent bindings, preferences, and bounded text transcripts in `workspace.json` with mode `0600`. The selected agent's `sessions.json` keeps workspace and widget bindings in separate namespaces. If that file exists, it must be a regular, single-linked file owned by the service user with mode `0600`. Keep both files in private backups. Back up or restore while Messaging is stopped. An agent removed from the allowlist becomes inaccessible; adding it back does not transfer its history to a different owner. Do not reuse an agent ID for a different trust boundary.
@@ -61,4 +75,4 @@ The workspace handles these exact command names locally. Other slash-prefixed me
 
 Run `cargo test --locked --test private_workspace` on Unix. This exercises the real socket and local agent fixture. Run `python3 tests/private_workspace_ingress.py` with `nginx` and `htpasswd` installed to separately check the example proxy's authentication and header forwarding against a disposable upstream. That test does not qualify any actual deployment.
 
-CI also runs `node tests/fixtures/browser-workspace.mjs` with Playwright, Chromium, Nginx, `htpasswd`, and OpenSSL. The test starts the built gateway behind a temporary HTTPS origin and opens the real workspace at desktop and narrow widths. It uses only temporary state and a local test agent.
+CI also runs `node tests/fixtures/browser-workspace.mjs` with Playwright, Chromium, Nginx, and OpenSSL. The test starts the built gateway behind a temporary HTTPS origin and opens the real workspace at desktop and narrow widths. It uses only temporary state and a local test agent.

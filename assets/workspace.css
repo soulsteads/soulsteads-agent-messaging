@@ -43,6 +43,8 @@ h2 { font-size: 1.125rem; letter-spacing: -.025em; overflow-wrap: anywhere; }
 h3 { font-size: .875rem; }
 p { line-height: 1.55; overflow-wrap: anywhere; }
 .badge { display: flex; align-items: center; gap: .4rem; margin-inline-start: auto; padding: .35rem .65rem; background: var(--tint); border: 1px solid var(--line); border-radius: 2rem; color: var(--muted); font-size: .75rem; font-weight: 650; }
+.sign-out { margin: 0; }
+.sign-out button { white-space: nowrap; }
 .badge::before { content: ''; width: .45rem; height: .45rem; flex: none; border-radius: 50%; background: #25816b; }
 .dashboard {
   display: flex;

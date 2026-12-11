@@ -14,6 +14,8 @@ pub struct Config {
     agents: Vec<String>,
     #[serde(default, rename = "toolApprovals")]
     pub(crate) tool_approvals: bool,
+    #[serde(default, rename = "browserLogin")]
+    browser_login: bool,
 }
 
 impl Config {
@@ -50,7 +52,7 @@ impl Config {
                     .owner
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"_.@-".contains(&b)),
-            "privateWorkspace.owner must be an exact, nonempty proxy username"
+            "privateWorkspace.owner must be an exact, nonempty username"
         );
         ensure!(
             !self.origin.contains('*')
@@ -106,6 +108,8 @@ pub(crate) fn validate_private_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+mod login;
 #[cfg(unix)]
 mod server;
 #[cfg(unix)]
