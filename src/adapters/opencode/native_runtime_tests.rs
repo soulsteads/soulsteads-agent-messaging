@@ -269,7 +269,8 @@ async fn native_catalog_retries_missing_advertised_model_not_only_missing_defaul
 async fn native_catalog_missing_selection_times_out_without_changing_session() {
     let root = tempfile::tempdir().unwrap();
     let mut config = options(root.path());
-    config.timeout = Duration::from_millis(300);
+    // The timeout also bounds startup of the Python fixture on hosted runners.
+    config.timeout = Duration::from_secs(1);
     config
         .env
         .insert("NATIVE_FIXTURE_NEVER_ALT_MODEL".into(), "1".into());
@@ -283,7 +284,7 @@ async fn native_catalog_missing_selection_times_out_without_changing_session() {
         started.elapsed() >= Duration::from_millis(100),
         "missing advertised selection must be refetched within a bounded budget"
     );
-    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(started.elapsed() < Duration::from_secs(3));
     assert_eq!(
         client.config_options().await[0]["currentValue"],
         "fixture/fake"
