@@ -48,6 +48,11 @@ jobs:
         free -h
     - name: Build
       run: cargo build --locked --verbose
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - name: Test Linux Telegram setup helper
+      run: python3 -B -m unittest discover -s tests -p test_setup_gateway.py -v
     - uses: actions/setup-node@v4
       with:
         node-version: '22'

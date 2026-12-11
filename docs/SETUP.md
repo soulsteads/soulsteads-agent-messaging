@@ -439,7 +439,9 @@ python3 scripts/setup_gateway.py install-service --start
 2. **`install-service --start`** enables and starts the systemd user service on
    Linux. On macOS it installs and loads
    `~/Library/LaunchAgents/org.soulsteads.telegram-gateway.plist`.
-   Omit `--start` to write the service definition without loading it now.
+   Omit `--start` to install without enabling on Linux. On macOS, without
+   `--start` the plist stays in the private setup directory; it is not
+   registered to start at login.
    Use `launchctl print "gui/$(id -u)/org.soulsteads.telegram-gateway"` to
    inspect the macOS job and `launchctl bootout` with the same target to stop it.
 

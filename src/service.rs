@@ -55,20 +55,27 @@ pub fn install(request: InstallRequest) -> Result<String> {
         return Ok(unit);
     }
 
-    let destination = destination(request.scope)?;
-    if request.scope == Scope::User {
-        let parent = destination
-            .parent()
-            .context("unit destination has no parent")?;
-        fs::create_dir_all(parent).context("could not create user service directory")?;
+    #[cfg(target_os = "macos")]
+    if request.scope == Scope::System && unsafe { libc::geteuid() } != 0 {
+        bail!("staging a system launchd service requires root");
     }
+    let destination = destination(request.scope)?;
     let parent = destination
         .parent()
         .context("unit destination has no parent")?;
+    if request.scope == Scope::User || cfg!(target_os = "macos") {
+        fs::create_dir_all(parent).context("could not create service directory")?;
+    }
     if !parent.is_dir() {
         bail!("service directory is unavailable");
     }
     write_new(&destination, unit.as_bytes())?;
+    if cfg!(target_os = "macos") {
+        return Ok(format!(
+            "Staged {} outside launchd's automatic load directories. Load it explicitly to start the service.",
+            destination.display()
+        ));
+    }
     Ok(format!(
         "Installed {}. It has not been loaded or started.",
         destination.display()
@@ -82,8 +89,8 @@ fn destination(scope: Scope) -> Result<PathBuf> {
                 .map(PathBuf::from)
                 .filter(|path| path.is_absolute())
                 .context("HOME must be an absolute path")?
-                .join("Library/LaunchAgents"),
-            Scope::System => PathBuf::from("/Library/LaunchDaemons"),
+                .join("Library/Application Support/Soulsteads Messaging"),
+            Scope::System => PathBuf::from("/Library/Application Support/Soulsteads Messaging"),
         };
         return Ok(directory.join(LAUNCHD_UNIT_NAME));
     }
