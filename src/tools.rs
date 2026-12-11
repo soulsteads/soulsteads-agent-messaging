@@ -406,6 +406,20 @@ impl Presenter {
             self.entries.len() - 1
         };
         let entry = &mut self.entries[index];
+        // Structured operation names outrank display titles and coarse ACP
+        // kinds. Sparse status updates keep the previously resolved action.
+        if let Some(action) = update["name"].as_str().and_then(tool_action).or_else(|| {
+            if entry["action"].is_null() {
+                update["title"]
+                    .as_str()
+                    .and_then(tool_action)
+                    .or_else(|| update["kind"].as_str().and_then(tool_action))
+            } else {
+                None
+            }
+        }) {
+            entry["action"] = action.into();
+        }
         if self.workspace
             && let Some(kind) = update["kind"].as_str()
             && entry["operation"] != "execute"
@@ -525,19 +539,22 @@ impl Presenter {
             _ => entry["status"].as_str().unwrap_or("pending"),
         }
         .into();
+        let arguments_visible = self.options["showArguments"] == true;
+        let text_arguments_visible =
+            entry_arguments_visible(entry, arguments_visible, self.matrix_file_paths.is_some());
         if mode == "events" {
             if (!self.connector_presentation && self.started.contains(&id))
                 || (!self.workspace
+                    && entry["action"].is_null()
                     && entry["description"] == ""
                     && !matches!(entry["status"].as_str(), Some("completed" | "failed")))
             {
                 return vec![];
             }
             self.started.insert(id.clone());
-            let message = if (self.options["showArguments"] == true
-                || (self.matrix_file_paths.is_some() && file_tool(string(entry, "tool"))))
-                && entry["description"] != ""
-            {
+            let message = if !entry["action"].is_null() {
+                hermes(entry, text_arguments_visible)
+            } else if text_arguments_visible && entry["description"] != "" {
                 format!(
                     "{} [{}]",
                     string(entry, "description"),
@@ -596,9 +613,11 @@ impl Presenter {
                         "Working...\nCurrent: {}\nCompleted: {completed} tool{plural}",
                         format_entry(
                             entry,
-                            self.options["showArguments"] == true
-                                || (self.matrix_file_paths.is_some()
-                                    && file_tool(string(entry, "tool")))
+                            entry_arguments_visible(
+                                entry,
+                                arguments_visible,
+                                self.matrix_file_paths.is_some()
+                            )
                         )
                     ),
                     None => format!("Completed {completed} tool{plural}."),
@@ -608,9 +627,11 @@ impl Presenter {
                 for entry in entries {
                     let message = hermes(
                         entry,
-                        self.options["showArguments"] == true
-                            || (self.matrix_file_paths.is_some()
-                                && file_tool(string(entry, "tool"))),
+                        entry_arguments_visible(
+                            entry,
+                            arguments_visible,
+                            self.matrix_file_paths.is_some(),
+                        ),
                     );
                     if let Some((previous, count)) = groups.last_mut()
                         && previous == &message
@@ -654,9 +675,11 @@ impl Presenter {
                         .iter()
                         .map(|entry| format_entry(
                             entry,
-                            self.options["showArguments"] == true
-                                || (self.matrix_file_paths.is_some()
-                                    && file_tool(string(entry, "tool")))
+                            entry_arguments_visible(
+                                entry,
+                                arguments_visible,
+                                self.matrix_file_paths.is_some()
+                            )
                         ))
                         .collect::<Vec<_>>()
                         .join("\n")
@@ -803,8 +826,16 @@ fn filename(path: &str) -> String {
         .unwrap_or(path)
         .to_owned()
 }
+fn entry_arguments_visible(entry: &Value, configured: bool, matrix: bool) -> bool {
+    configured
+        || (matrix
+            && file_tool(string(entry, "tool"))
+            && matches!(entry["action"].as_str(), None | Some("read")))
+}
 fn format_entry(entry: &Value, arguments: bool) -> String {
-    let detail = if arguments && entry["description"] != "" {
+    let detail = if let Some(text) = action_text(entry, arguments) {
+        text
+    } else if arguments && entry["description"] != "" {
         format!(
             "{} [{}]",
             string(entry, "description"),
@@ -1047,6 +1078,58 @@ pub fn rich_tool_header(tool: &str, status: &str) -> String {
     };
     format!("{label} — {status}")
 }
+fn tool_action(name: &str) -> Option<&'static str> {
+    match name.to_ascii_lowercase().as_str() {
+        "skill" | "skill_view" | "skill_activate" => Some("skill"),
+        "read" | "read_file" | "readfile" | "skill_read" => Some("read"),
+        "grep" | "glob" | "search_files" => Some("file_search"),
+        "websearch" | "web_search" | "webfetch" | "web_fetch" => Some("web_search"),
+        _ => None,
+    }
+}
+
+fn action_label(action: &str) -> Option<(&'static str, &'static str)> {
+    Some(match action {
+        "skill" => ("📚", "Loading skill"),
+        "read" => ("📖", "Reading"),
+        "file_search" => ("🔎", "Searching files"),
+        "web_search" => ("🌐", "Searching the web"),
+        _ => return None,
+    })
+}
+
+fn action_text(entry: &Value, arguments: bool) -> Option<String> {
+    let action = entry["action"]
+        .as_str()
+        .or_else(|| tool_action(string(entry, "tool")))?;
+    let (icon, label) = action_label(action)?;
+    let first = |keys: &[&str]| {
+        keys.iter().find_map(|key| {
+            arguments
+                .then(|| entry["details"][key].as_str())
+                .flatten()
+                .filter(|value| !value.trim().is_empty())
+        })
+    };
+    let (keys, separator): (&[&str], _) = match action {
+        "skill" => (&["name", "id"], " "),
+        "read" => (&FILE_ARGUMENTS, " "),
+        "file_search" => (&["pattern", "query"], " for "),
+        _ => (&["query", "url"], " — "),
+    };
+    let mut text = format!("{icon} {label}");
+    if let Some(value) = first(keys) {
+        text.push_str(separator);
+        text.push_str(&compact(value, action == "read"));
+    }
+    if action == "read"
+        && let Some(range) = entry["read_range"].as_str().filter(|s| !s.is_empty())
+    {
+        text.push_str(&format!(" ({range})"));
+    }
+    Some(text)
+}
+
 fn tool_activity_presentation(entry: &Value, arguments_visible: bool, workspace: bool) -> Value {
     let tool = bounded_presentation_text(entry["tool"].as_str().unwrap_or("unknown"));
     let details = &entry["details"];
@@ -1056,9 +1139,13 @@ fn tool_activity_presentation(entry: &Value, arguments_visible: bool, workspace:
         "status":bounded_presentation_text(entry["status"].as_str().unwrap_or("pending")),
         "arguments":arguments_visible.then(|| literal_arguments(details))
     });
+    if let Some((icon, label)) = entry["action"].as_str().and_then(action_label) {
+        presentation["icon"] = icon.into();
+        presentation["label"] = label.into();
+    }
     if workspace {
         let terminal = is_console_tool(&entry["operation"], &tool);
-        let skill = matches!(tool.to_ascii_lowercase().as_str(), "skill" | "skill_view");
+        let skill = entry["action"] == "skill";
         let preview = |keys: &[&str]| {
             keys.iter()
                 .filter_map(|key| details[*key].as_str())
@@ -1124,44 +1211,16 @@ pub fn hermes(entry: &Value, arguments: bool) -> String {
     };
     let file = first(&FILE_ARGUMENTS);
     let tool = string(entry, "tool").to_lowercase();
-    let mut result = match tool.as_str() {
+    let mut result = action_text(entry, arguments).unwrap_or_else(|| match tool.as_str() {
         "bash" | "terminal" | "shell" | "exec" => format!(
             "💻 terminal{}",
             first(&["command", "cmd"])
                 .map(|command| format!("\n```\n{}\n```", compact(command, false)))
                 .unwrap_or_default()
         ),
-        "read" | "read_file" | "readfile" => format!(
-            "📖 Reading{}{}",
-            file.map(|file| format!(" {}", compact(file, true)))
-                .unwrap_or_default(),
-            entry["read_range"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(|range| format!(" ({range})"))
-                .unwrap_or_default()
-        ),
         "edit" | "write" | "write_file" | "apply_patch" | "patch" | "multiedit" => format!(
             "🔧 Editing{}",
             file.map(|file| format!(" {}", compact(file, true)))
-                .unwrap_or_default()
-        ),
-        "grep" | "glob" | "search_files" => format!(
-            "🔎 Searching files{}",
-            first(&["pattern", "query"])
-                .map(|query| format!(" for {}", compact(query, false)))
-                .unwrap_or_default()
-        ),
-        "websearch" | "web_search" | "webfetch" | "web_fetch" => format!(
-            "🌐 Searching the web{}",
-            first(&["query", "url"])
-                .map(|query| format!(" — {}", compact(query, false)))
-                .unwrap_or_default()
-        ),
-        "skill" | "skill_view" => format!(
-            "📚 Loading skill{}",
-            first(&["name", "id"])
-                .map(|name| format!(" {}", compact(name, false)))
                 .unwrap_or_default()
         ),
         "subagent" if entry["matrix_subagent"] == true => {
@@ -1184,7 +1243,7 @@ pub fn hermes(entry: &Value, arguments: bool) -> String {
         }
         "todowrite" | "todo" => "📝 Updating task list".into(),
         _ => format!("⚙️ {}", compact(string(entry, "tool"), false)),
-    };
+    });
     if entry["status"] == "failed" {
         result.push_str("\n⚠️ failed");
     }

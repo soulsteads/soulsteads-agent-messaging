@@ -20,6 +20,11 @@ const audit = path.join(directory, 'audit.jsonl')
 const text = '## Browser answer\nhttps://maps.google.com/?q=1,2\n\n| Name | Value |\n| --- | --- |\n| safe | **bold** |\n\n<script>window.injected=true</script>'
 await writeFile(script, JSON.stringify([
   { updates: [
+    ...[
+      {name:'skill_activate',title:'Load instructions',kind:'read',rawInput:{name:'hidden-skill'}},
+      {title:'Read',kind:'read',rawInput:{path:'hidden-path'}},
+      {title:'grep',kind:'search',rawInput:{pattern:'hidden-pattern'}},
+    ].map((tool, i) => ({update:{sessionUpdate:'tool_call',toolCallId:`browser-${i}`,status:'in_progress',...tool}})),
     { update:{sessionUpdate:'agent_message_chunk', content:{type:'text',text:text.slice(0,40)}} },
     { update:{sessionUpdate:'agent_message_chunk', content:{type:'text',text:text.slice(40)}} },
   ], stopReason:'end_turn' },
@@ -274,7 +279,11 @@ try {
   assert.equal(await page.locator('.oc-msg--bot a').getAttribute('href'),'https://maps.google.com/?q=1,2')
   assert.equal(await page.locator('.oc-msg--bot td strong').textContent(),'bold')
   assert.equal(await page.evaluate(()=>window.injected),undefined)
-  outcomes.push('typed input, streamed split URL, Markdown/table DOM, inert HTML')
+  for (const text of ['📚 Loading skill', '📖 Reading', '🔎 Searching files']) {
+    assert.equal(await page.locator('.oc-activity').getByText(`> ${text}`, {exact:true}).count(), 1)
+  }
+  assert.doesNotMatch((await page.locator('.oc-activity').allTextContents()).join(' '), /hidden-(skill|path|pattern)/)
+  outcomes.push('typed input, shared tool labels, streamed split URL, Markdown/table DOM, inert HTML')
   await page.reload()
   await page.waitForFunction(()=>document.querySelector('#oc-status')?.textContent==='Online')
   assert.equal(await page.locator('.oc-msg--bot h2').textContent(),'Browser answer')

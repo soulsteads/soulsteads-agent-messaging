@@ -230,11 +230,18 @@ pub(crate) async fn send_activity(
     Ok(scalar(&result["message_id"]))
 }
 
+fn tool_activity_header(tool: &Value) -> String {
+    let status = tool["status"].as_str().unwrap_or("running");
+    match (tool["icon"].as_str(), tool["label"].as_str()) {
+        (Some(icon), Some(label)) => format!("{icon} {label} — {status}"),
+        _ => crate::tools::rich_tool_header(tool["tool"].as_str().unwrap_or("unknown"), status),
+    }
+}
+
 fn rendered_tool_activity(presentation: &Value) -> Option<Rendered> {
     match presentation["kind"].as_str()? {
         "tool_call" => Some(rendered_tool_literal(
-            presentation["tool"].as_str().unwrap_or("unknown"),
-            presentation["status"].as_str().unwrap_or("running"),
+            tool_activity_header(presentation),
             presentation["arguments"]
                 .as_str()
                 .or_else(|| presentation["command"].as_str()),
@@ -248,10 +255,7 @@ fn append_tool_line(rendered: &mut Rendered, tool: &Value, include_literal: bool
     if !rendered.text.is_empty() {
         rendered.text.push('\n');
     }
-    let header = crate::tools::rich_tool_header(
-        tool["tool"].as_str().unwrap_or("unknown"),
-        tool["status"].as_str().unwrap_or("running"),
-    );
+    let header = tool_activity_header(tool);
     let start = rendered.text.len();
     rendered.text.push_str(&header);
     rendered.entities.push(Entity {
@@ -357,15 +361,16 @@ fn rendered_tool_page(presentation: &Value) -> Rendered {
 fn rendered_tool_output(presentation: &Value, output: &str) -> Option<Rendered> {
     (presentation["kind"] == "tool_output").then(|| {
         rendered_tool_literal(
-            presentation["tool"].as_str().unwrap_or("unknown"),
-            "output",
+            crate::tools::rich_tool_header(
+                presentation["tool"].as_str().unwrap_or("unknown"),
+                "output",
+            ),
             Some(output),
         )
     })
 }
 
-fn rendered_tool_literal(tool: &str, status: &str, literal: Option<&str>) -> Rendered {
-    let header = crate::tools::rich_tool_header(tool, status);
+fn rendered_tool_literal(header: String, literal: Option<&str>) -> Rendered {
     let literal = literal.filter(|value| !value.is_empty());
     let text = literal
         .map(|value| format!("{header}\n{value}"))

@@ -195,8 +195,8 @@ function drawActivity(view, live, turnId) {
     const row = node('li', 'tool-row');
     const label = !live && ['running', 'pending'].includes(tool.status) ? 'Unfinished'
       : Object.hasOwn(toolLabels, tool.status) ? toolLabels[tool.status] : '';
-    const title = tool.kind === 'skill' ? ['Loading skill', tool.skill].filter(Boolean).join(' ') : tool.title;
-    row.append(node('span', 'tool-icon', tool.kind === 'execute' ? '>_' : tool.kind === 'skill' ? '📚' : '◇'),
+    const title = tool.skill ? [tool.label ?? tool.title, tool.skill].join(' ') : tool.label ?? tool.title;
+    row.append(node('span', 'tool-icon', tool.icon ?? (tool.kind === 'execute' ? '>_' : '◇')),
       node('span', 'tool-title', title));
     if (label) row.append(node('span', 'tool-state', label));
     row.firstElementChild.setAttribute('aria-hidden', 'true');
