@@ -380,6 +380,33 @@ fn workspace_manifest_validates_before_binding_or_creating_state() {
 }
 
 #[test]
+fn workspace_rejects_a_socket_path_that_cannot_be_bound() {
+    let f = Fixture::new();
+    assert!(f.check().status.success());
+    let too_long = f.dir.join("a".repeat(128));
+    fs::DirBuilder::new().mode(0o700).create(&too_long).unwrap();
+    let socket = too_long.join("workspace.sock");
+    assert!(std::os::unix::net::SocketAddr::from_pathname(&socket).is_err());
+    let mut manifest = f.manifest.clone();
+    manifest["privateWorkspace"]["directory"] = json!(too_long);
+    fs::write(&f.config, manifest.to_string()).unwrap();
+    for mode in ["--check-config", "--serve"] {
+        let output = f.command(mode).output().unwrap();
+        assert!(
+            !output.status.success(),
+            "{mode} accepted an unbindable socket"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("use a shorter privateWorkspace.directory"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains(too_long.to_str().unwrap()));
+        assert_eq!(fs::read_dir(&too_long).unwrap().count(), 0);
+    }
+}
+
+#[test]
 fn workspace_rejects_an_unsafe_parent_before_binding() {
     let f = Fixture::new();
     let parent = f.root.path().join("shared");

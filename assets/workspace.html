@@ -96,6 +96,10 @@
             <div class="composer-recipient">
               <p>Message to <strong id="recipient"></strong></p>
             </div>
+            <div id="draft-conflict" class="draft-conflict" hidden>
+              <p id="draft-conflict-message" role="status">Chat changed on another device. Refresh before sending.</p>
+              <button id="draft-refresh" type="button">Refresh chat before sending</button>
+            </div>
             <div class="compose-row">
               <div id="workspace-commands" class="command-palette" role="group" aria-label="Workspace commands" hidden>
                 <div class="command-heading"><strong>Workspace commands</strong><span>↑ ↓ to browse · Esc to close</span></div>
@@ -118,6 +122,7 @@
               <p id="composer-help">Type <kbd>/</kbd> for commands · Shift+Enter for a new line</p>
               <p id="image-limits" hidden></p>
             </div>
+
           </form>
         </div>
       </section>

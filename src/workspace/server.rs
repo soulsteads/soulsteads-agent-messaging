@@ -396,7 +396,7 @@ impl Workspace {
         // Acquire the listener before initializing or recovering the journal.
         // A failed bind must not change conversation state. The guard removes
         // our socket if the journal cannot be admitted.
-        let path = config.directory.join("workspace.sock");
+        let path = config.socket_path();
         let listener = UnixListener::bind(&path).context("Cannot bind private workspace socket; check the configured directory and existing listener")?;
         let metadata = fs::symlink_metadata(&path)?;
         ensure!(
