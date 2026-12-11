@@ -364,13 +364,16 @@ For an upgrade:
    configuration as appropriate. Review any state-format changes before restoring
    state; do not blindly rewind Matrix sync or conversation state after new work.
 
-Do not use `/clear` or `/reset` to troubleshoot continuity: they delete current
-session history. A changed backend identity or working directory can prevent
-resume; investigate rather than deleting the saved binding. For a binary-only
-upgrade, keep the configured backend and any explicit `backendId` unchanged.
-If the working-directory override `agentHome` was unset, leave it unset: setting
-it changes the identity used to match saved bindings even with the same
-`backendId`.
+Do not use `/clear` or `/reset` to troubleshoot continuity: these commands reset
+Messaging's local binding and request deletion of the current backend session
+history. Backend deletion can fail or remain unverified; Telegram reports when it
+cannot confirm deletion, while the local reset still takes effect. A new prompt
+then starts a fresh session, but the previous backend history may remain. A changed
+backend identity or working directory can also prevent resume; investigate rather
+than resetting the saved binding. For a binary-only upgrade, keep the configured
+backend and any explicit `backendId` unchanged. If the working-directory override
+`agentHome` was unset, leave it unset: setting it changes the identity used to
+match saved bindings even with the same `backendId`.
 
 To uninstall, stop and disable only this unit, check remaining processes, remove
 its exact unit file, and run `systemctl --user daemon-reload`. Keep the private

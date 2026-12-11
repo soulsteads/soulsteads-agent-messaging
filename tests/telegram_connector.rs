@@ -109,7 +109,9 @@ async fn reject_parent(
     if rejected {
         (
             axum::http::StatusCode::BAD_REQUEST,
-            Json(json!({"ok":false,"error_code":400,"description":"reply rejected"})),
+            Json(
+                json!({"ok":false,"error_code":400,"description":"Bad Request: message to be replied not found"}),
+            ),
         )
     } else {
         (

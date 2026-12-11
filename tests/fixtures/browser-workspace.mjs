@@ -249,6 +249,12 @@ http {
   assert.equal(await message.inputValue(), firstMessage);
   await page.getByLabel('Attach images').setInputFiles(attachment);
   // Lose the response after the first send is durably admitted. Do not replay it.
+  await page.setViewportSize({width: 390, height: 430});
+  let sendRequests = 0;
+  const countSend = request => {
+    if (request.method() === 'POST' && new URL(request.url()).pathname === `${path}/turns`) sendRequests++;
+  };
+  page.on('request', countSend);
   await page.route(`**${path}/turns`, async route => {
     assert.equal(route.request().method(), 'POST');
     assert.equal((await route.fetch()).status(), 202);
@@ -260,8 +266,23 @@ http {
   assert.equal(await send.isDisabled(), true);
   const first = await waitFor(readChat, row => row.turns[0]?.state === 'completed', gateway);
   assert.equal(first.turns.length, 1);
-  await page.getByRole('button', {name: 'Refresh chat'}).click();
+  const recovery = page.getByRole('button', {name: 'Refresh chat before sending'});
+  assert.equal(await recovery.isVisible(), true, 'An unconfirmed send must show the composer recovery action');
+  assert.match(await page.locator('#draft-conflict-message').textContent(), /could not confirm/i);
+  assert.equal(await page.locator('#draft-conflict').evaluate(el => {
+    const box = el.getBoundingClientRect();
+    return box.top >= 0 && box.bottom <= innerHeight;
+  }), true, 'Recovery must be in view without scrolling to the top status');
+  await recovery.click();
   await says(page, '#status', 'Check the transcript before resending.');
+  assert.equal(await recovery.isVisible(), false);
+  assert.equal(await message.inputValue(), firstMessage);
+  await says(page, '#image-selection', 'pixel.png');
+  assert.equal(await send.isEnabled(), true);
+  assert.equal(sendRequests, 1, 'Refreshing an unconfirmed send must not POST the retained draft');
+  assert.deepEqual((await readChat()).turns.map(turn => turn.id), [first.turns[0].id]);
+  page.off('request', countSend);
+  await page.setViewportSize({width: 1280, height: 800});
   await says(page, '#detail-heading', title);
   await page.locator('#transcript .chat-agent').getByText(first.turns[0].reply, {exact: true}).waitFor();
   await assertTurnStatusExposed(page, 'after the first turn');
@@ -510,6 +531,31 @@ http {
   assert.equal(await page.getByRole('button', {name: 'Send message'}).isDisabled(), false);
   assert.equal((await narrow.request.get(path).then(response => response.json())).turns.at(-1).text,
     guardUpdate.turns.at(-1).text, 'Refresh must not send or duplicate the retained draft');
+
+  // Exercise the gateway's actual stale-revision refusal through the submit handler.
+  const conflictDraft = 'Keep this draft after a rejected send';
+  await guardedDraft.fill(conflictDraft);
+  const requestsBeforeConflict = sendRequests;
+  page.on('request', countSend);
+  await page.route(`**${path}/turns`, async route => {
+    const body = route.request().postDataJSON();
+    assert.equal(body.text, conflictDraft);
+    const response = await route.fetch({postData: {...body, revision: guardUpdate.revision - 1}});
+    assert.equal(response.status(), 409);
+    await route.fulfill({response});
+  }, {times: 1});
+  await send.click();
+  await says(page, '#status', 'The workspace changed or a limit was reached.');
+  assert.equal(await send.isDisabled(), true);
+  assert.match(await page.locator('#draft-conflict-message').textContent(), /could not confirm/i);
+  assert.equal(await refreshDraft.isVisible(), true);
+  await refreshDraft.click();
+  await says(page, '#status', 'Chat refreshed. Check the transcript before resending.');
+  assert.equal(await guardedDraft.inputValue(), conflictDraft);
+  assert.equal(await send.isEnabled(), true);
+  assert.equal(sendRequests - requestsBeforeConflict, 1);
+  assert.deepEqual((await readChat()).turns.map(turn => turn.id), guardUpdate.turns.map(turn => turn.id));
+  page.off('request', countSend);
 
   await conversationsButton.click();
   await mobile.getByRole('button', {name: 'operations', exact: true}).click();

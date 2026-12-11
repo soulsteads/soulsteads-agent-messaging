@@ -404,17 +404,28 @@ function reconcileApprovalDecisions(row) {
   if (unavailable) return 'Decision could not be confirmed. The approval is no longer pending.';
 }
 
+function guardDraft(message) {
+  const composer = $('message').getBoundingClientRect();
+  const reveal = composer.top < window.innerHeight && composer.bottom > 0;
+  state.writeUnconfirmed = true;
+  $('draft-conflict-message').textContent = message;
+  $('draft-conflict').hidden = false;
+  return reveal;
+}
+
+function revealDraftRecovery() {
+  $('prompt').scrollIntoView({block: 'nearest', inline: 'nearest'});
+}
+
 function updateTurn(row) {
   const previous = state.selected;
   if (!previous || previous.readOnly || row.agent !== previous.agent || state.locked) return;
   let revealDraftConflict = false;
   // Another device can advance the chat, but never silently rebase a draft.
   if (row.revision !== previous.revision && hasPromptDraft() && !state.writeUnconfirmed) {
-    state.writeUnconfirmed = true;
-    const composer = $('message').getBoundingClientRect();
-    revealDraftConflict = composer.top < window.innerHeight && composer.bottom > 0;
-    $('draft-conflict').hidden = false;
-    status('Chat changed on another device. Refresh before sending.');
+    const message = 'Chat changed on another device. Refresh before sending.';
+    revealDraftConflict = guardDraft(message);
+    status(message);
   }
   const changed = JSON.stringify(previous.turns ?? []) !== JSON.stringify(row.turns ?? []);
   const decisionStatus = reconcileApprovalDecisions(row);
@@ -422,7 +433,7 @@ function updateTurn(row) {
   if (changed) drawTranscript();
   state.follow = Boolean(activeTurn());
   drawProgress();
-  if (revealDraftConflict) $('prompt').scrollIntoView({block: 'nearest', inline: 'nearest'});
+  if (revealDraftConflict) revealDraftRecovery();
   if (decisionStatus && row.revision === previous.revision) status(decisionStatus);
 }
 
@@ -635,7 +646,11 @@ $('prompt').addEventListener('submit', event => {
     try { turn = await api(`${chatEndpoint(row.agent)}/turns`, 'POST', {revision: row.revision, text, images}); }
     catch (error) {
       // A transport failure can follow admission; do not allow an automatic resend.
-      if (!error.httpStatus || error.httpStatus === 409 || error.httpStatus >= 500) state.writeUnconfirmed = true;
+      if (!state.locked && (!error.httpStatus || error.httpStatus === 409 || error.httpStatus >= 500)) {
+        if (guardDraft('Could not confirm the send. Refresh and check the transcript before trying again.')) {
+          revealDraftRecovery();
+        }
+      }
       throw error;
     }
     clearDraft();

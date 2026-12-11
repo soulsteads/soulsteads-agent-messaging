@@ -1,5 +1,39 @@
 use super::*;
 use axum::{Json, Router, extract::Request, routing::any};
+
+#[test]
+fn explicit_rich_reply_removes_only_matrix_fallback_and_preserves_user_quotes() {
+    let body = "> <@agent:local> Earlier shelf label: Café 🗃️.\n> Check the next shelf separately.\n\nUse the revised shelf label only.\n\n> Keep this user quote.";
+    assert_eq!(
+        super::prompt_body(body, true, true),
+        "Use the revised shelf label only.\n\n> Keep this user quote."
+    );
+    assert_eq!(super::prompt_body(body, true, false), body);
+    assert_eq!(super::prompt_body(body, false, true), body);
+    assert_eq!(
+        super::prompt_body("> user quote\n\nreply", true, true),
+        "reply"
+    );
+}
+
+#[test]
+fn replacement_events_are_recognized_without_interpreting_fallback_text() {
+    for value in [
+        json!({"msgtype":"m.text","body":"* Correct the root label","m.new_content":{"msgtype":"m.text","body":"Correct the root label"},"m.relates_to":{"rel_type":"m.replace","event_id":"$root"}}),
+        json!({"msgtype":"m.text","body":"* Correct the threaded label","m.new_content":{"msgtype":"m.text","body":"Correct the threaded label"},"m.relates_to":{"rel_type":"m.replace","event_id":"$followup"}}),
+    ] {
+        let content: RoomMessageEventContent = serde_json::from_value(value).unwrap();
+        assert!(super::is_replacement_content(&content));
+    }
+    for value in [
+        json!({"msgtype":"m.text","body":"* ordinary text"}),
+        json!({"msgtype":"m.text","body":"ordinary","m.relates_to":{"rel_type":"m.thread","event_id":"$root"}}),
+    ] {
+        let content: RoomMessageEventContent = serde_json::from_value(value).unwrap();
+        assert!(!super::is_replacement_content(&content));
+    }
+}
+
 #[test]
 fn malformed_optional_mention_metadata_does_not_reject_valid_message() {
     let raw = matrix_sdk::ruma::serde::Raw::<OriginalSyncRoomMessageEvent>::from_json_string(
