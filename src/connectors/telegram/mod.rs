@@ -9,6 +9,7 @@ pub(crate) mod skill_reviews;
 
 use crate::{
     connectors::http::{Platform, PlatformSink},
+    gateway::ConnectorHealth,
     runtime::{Bridge, Sink},
 };
 use anyhow::{Result, bail};
@@ -53,6 +54,7 @@ async fn poll_updates(
     // Keep one bounded lane for approvals so 64 permission-waiting
     // prompts cannot prevent their own approval or denial.
     let controls = Arc::new(Semaphore::new(1));
+    let config_controls = Arc::new(Semaphore::new(8));
     let drop_pending = bridge
         .env
         .get("TELEGRAM_DROP_PENDING")
@@ -85,9 +87,29 @@ async fn poll_updates(
         }
         let updates = tokio::select! { _=shutdown.changed()=>break, updates=platform.api("POST","getUpdates",json!({"offset":offset,"timeout":30,"allowed_updates":["message"]}))=>updates };
         match updates {
-            Ok(updates) => {
+            Ok(updates) if updates.is_array() => {
+                bridge
+                    .connector_observations
+                    .report("telegram", ConnectorHealth::Receiving);
                 failures = 0;
                 for update in updates.as_array().into_iter().flatten() {
+                    if let Some(event) = inbound::map(&platform, update)
+                        .filter(|event| bridge.reserved_config(event))
+                    {
+                        if let Some(id) = update["update_id"].as_i64() {
+                            offset = offset.max(id.saturating_add(1));
+                        }
+                        if let Ok(permit) = config_controls.clone().try_acquire_owned() {
+                            let proven = inbound::private_config_dm(update);
+                            let sink = PlatformSink::config_notice(platform.clone(), &event);
+                            let bridge = bridge.clone();
+                            tasks.spawn(async move {
+                                let _permit = permit;
+                                let _ = bridge.config_command(&event, proven, &sink).await;
+                            });
+                        }
+                        continue;
+                    }
                     if let Some(reviews) = &reviews
                         && let Some(event) = inbound::map(&platform, update)
                         && skill_reviews::is_control(&event)
@@ -172,7 +194,10 @@ async fn poll_updates(
                     });
                 }
             }
-            Err(_) => {
+            _ => {
+                bridge
+                    .connector_observations
+                    .report("telegram", ConnectorHealth::Retrying);
                 failures += 1;
                 if failures >= 10 {
                     bail!("Telegram polling retry limit reached");

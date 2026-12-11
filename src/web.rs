@@ -283,6 +283,12 @@ async fn session(socket: WebSocket, state: WebState, client: String) {
         if value["type"] != "message" || !value["text"].is_string() {
             continue;
         }
+        let text = value["text"].as_str().unwrap_or_default();
+        let mut event = Event::web(&client, text);
+        if state.bridge.reserved_config(&event) {
+            let _ = state.bridge.handle_web(event, sink.as_ref()).await;
+            continue;
+        }
         let images = match validate_images(&value["images"], &state.config["attachments"]) {
             Ok(images) => images,
             Err(error) => {
@@ -291,9 +297,6 @@ async fn session(socket: WebSocket, state: WebState, client: String) {
                     .await;
                 continue;
             }
-        };
-        let Some(text) = value["text"].as_str() else {
-            continue;
         };
         if text.trim().starts_with('/') && !images.is_empty() {
             let _ = sink.emit(json!({"type":"error","message":"Image attachments cannot be sent with commands."})).await;
@@ -310,7 +313,6 @@ async fn session(socket: WebSocket, state: WebState, client: String) {
         };
         let bridge = state.bridge.clone();
         let sink = WebSink::new(state.clone(), client.clone());
-        let mut event = Event::web(&client, text);
         event.images = images;
         tasks.spawn(async move {
             let _permit = permit;

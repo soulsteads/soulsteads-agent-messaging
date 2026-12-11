@@ -21,6 +21,18 @@ impl Config {
         self.agents.iter().any(|agent| agent == id)
     }
 
+    pub(crate) fn config_url(&self) -> Option<String> {
+        self.valid_origin()
+            .then(|| format!("{}/config", self.origin))
+    }
+
+    fn valid_origin(&self) -> bool {
+        !self.origin.contains('*')
+            && url::Url::parse(&self.origin).is_ok_and(|url| {
+                url.scheme() == "https" && url.origin().ascii_serialization() == self.origin
+            })
+    }
+
     fn validate_directory(&self) -> Result<()> {
         validate_private_directory(&self.directory)?;
         #[cfg(unix)]
@@ -53,15 +65,11 @@ impl Config {
             "privateWorkspace.owner must be an exact, nonempty proxy username"
         );
         ensure!(
-            !self.origin.contains('*')
-                && url::Url::parse(&self.origin).is_ok_and(|url| {
-                    url.scheme() == "https" && url.origin().ascii_serialization() == self.origin
-                }),
+            self.valid_origin(),
             "privateWorkspace.origin must be an exact HTTPS origin"
         );
         ensure!(
-            !self.agents.is_empty()
-                && self.agents.len() <= 32
+            self.agents.len() <= 32
                 && self
                     .agents
                     .iter()

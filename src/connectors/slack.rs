@@ -94,21 +94,24 @@ pub(super) fn map(platform: &Platform, envelope: &Value) -> Option<Event> {
     Some(event)
 }
 
+pub(super) fn channel_allowed(config: &Value, event: &Event) -> bool {
+    // Omitted or explicitly empty permits all channels the app was invited
+    // to. Malformed explicit configuration does not widen that policy.
+    event.direct
+        || config.get("allowedChannels").is_none_or(|channels| {
+            channels.as_array().is_some_and(|channels| {
+                channels
+                    .iter()
+                    .all(|id| id.as_str().is_some_and(|id| !id.is_empty()))
+                    && (channels.is_empty() || channels.iter().any(|id| id == &event.room))
+            })
+        })
+}
+
 pub(super) async fn prepare(bridge: &Bridge, event: Event) -> Result<Option<Event>> {
     let config = &bridge.config["slack"];
-    if !event.direct
-        && let Some(channels) = config.get("allowedChannels")
-    {
-        // Omitted or explicitly empty permits all channels the app was invited
-        // to. Malformed explicit configuration does not widen that policy.
-        if !channels.as_array().is_some_and(|channels| {
-            channels
-                .iter()
-                .all(|id| id.as_str().is_some_and(|id| !id.is_empty()))
-                && (channels.is_empty() || channels.iter().any(|id| id == &event.room))
-        }) {
-            return Ok(None);
-        }
+    if !channel_allowed(config, &event) {
+        return Ok(None);
     }
     if !bridge.transport_admissible(&event).await {
         return Ok(None);
@@ -143,6 +146,13 @@ pub(super) fn dispatch(
 ) {
     tasks.spawn(async move {
         let _permit = permit;
+        if bridge.reserved_config(&event) {
+            if channel_allowed(&bridge.config["slack"], &event) {
+                let sink = super::http::PlatformSink::config_notice(platform, &event);
+                let _ = bridge.config_command(&event, false, &sink).await;
+            }
+            return;
+        }
         let Ok(Some(event)) = prepare(&bridge, event).await else {
             return;
         };

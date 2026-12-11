@@ -1,5 +1,8 @@
 use super::slack;
-use crate::runtime::{Bridge, Event, Sink};
+use crate::{
+    gateway::ConnectorHealth,
+    runtime::{Bridge, Event, Sink},
+};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
@@ -28,24 +31,22 @@ impl Platform {
         let Some(mut event) = self.map(message) else {
             return Ok(None);
         };
+        if bridge.reserved_config(&event) {
+            let allowed = match self.kind.as_str() {
+                "mattermost" => {
+                    mattermost_channel_allowed(&bridge.config["mattermost"], &event.room)
+                }
+                "slack" => slack::channel_allowed(&bridge.config["slack"], &event),
+                _ => true,
+            };
+            return Ok(allowed.then_some(event));
+        }
         if self.kind == "slack" {
             return slack::prepare(bridge, event).await;
         }
         if self.kind == "mattermost" {
             let config = &bridge.config["mattermost"];
-            let channels = config.get("allowedChannels");
-            let permitted = channels.is_some_and(|channels| {
-                channels.as_array().is_some_and(|channels| {
-                    !channels.is_empty()
-                        && channels
-                            .iter()
-                            .all(|channel| channel.as_str().is_some_and(|id| !id.is_empty()))
-                        && channels
-                            .iter()
-                            .any(|channel| channel.as_str() == Some(event.room.as_str()))
-                })
-            });
-            if !permitted {
+            if !mattermost_channel_allowed(config, &event.room) {
                 return Ok(None);
             }
             let body: Value = match message["data"]["post"].as_str() {
@@ -516,6 +517,11 @@ impl Platform {
                 if *shutdown.borrow() {
                     break;
                 }
+                if self.kind == "mattermost" {
+                    bridge
+                        .connector_observations
+                        .report("mattermost", ConnectorHealth::Retrying);
+                }
                 failures = if result.is_ok() {
                     0
                 } else {
@@ -567,11 +573,13 @@ impl Platform {
             tokio::time::Instant::now() + Duration::from_secs(30),
             Duration::from_secs(30),
         );
+        let config_controls = Arc::new(Semaphore::new(1));
         let mut awaiting_ack = false;
         let mut hello_received = self.kind != "discord";
         loop {
             tokio::select! {
                 _=shutdown.changed()=>{let _=socket.close(None).await;return Ok(());},
+                _ = tasks.join_next(), if !tasks.is_empty() => {},
                 _=heartbeat.tick(),if hello_received=>{
                     if self.kind=="discord" {
                         if awaiting_ack {bail!("Discord heartbeat not acknowledged");}
@@ -601,17 +609,80 @@ impl Platform {
                         if !value["s"].is_null(){*sequence=value["s"].clone();}
                         if value["t"]=="READY"{*session_id=scalar(&value["d"]["session_id"]);}
                     }
+                    if self.kind == "mattermost" {
+                        if matches!(value["event"].as_str(), Some("hello" | "posted")) {
+                            bridge.connector_observations.report("mattermost", ConnectorHealth::Receiving);
+                        }
+                        if self.dispatch_mattermost_config(&bridge, &value, &config_controls, tasks) {
+                            continue;
+                        }
+                    }
                     let event = if self.kind == "mattermost" {
                         self.prepare(&bridge, &value).await?
                     } else {
                         self.map(&value)
                     };
                     if let Some(event)=event{spawn_event(self.clone(),bridge.clone(),event,capacity,tasks)?;}
-                    while tasks.try_join_next().is_some(){}
                 }
             }
         }
     }
+
+    fn dispatch_mattermost_config(
+        &self,
+        bridge: &Arc<Bridge>,
+        message: &Value,
+        capacity: &Arc<Semaphore>,
+        tasks: &mut tokio::task::JoinSet<()>,
+    ) -> bool {
+        let Some(event) = self
+            .map(message)
+            .filter(|event| bridge.reserved_config(event))
+        else {
+            return false;
+        };
+        if mattermost_channel_allowed(&bridge.config["mattermost"], &event.room)
+            && let Ok(permit) = capacity.clone().try_acquire_owned()
+        {
+            let proven = mattermost_private_config_dm(message, &event);
+            let sink = PlatformSink::config_notice(self.clone(), &event);
+            let bridge = bridge.clone();
+            tasks.spawn(async move {
+                let _permit = permit;
+                let _ = bridge.config_command(&event, proven, &sink).await;
+            });
+        }
+        true
+    }
+}
+
+fn mattermost_channel_allowed(config: &Value, channel: &str) -> bool {
+    config["allowedChannels"]
+        .as_array()
+        .is_some_and(|channels| {
+            channels
+                .iter()
+                .all(|id| id.as_str().is_some_and(|id| !id.is_empty()))
+                && channels.iter().any(|id| id == channel)
+        })
+}
+
+fn mattermost_private_config_dm(message: &Value, event: &Event) -> bool {
+    let post = &message["data"]["post"];
+    let parsed;
+    let post = if let Some(text) = post.as_str() {
+        let Ok(value) = serde_json::from_str::<Value>(text) else {
+            return false;
+        };
+        parsed = value;
+        &parsed
+    } else {
+        post
+    };
+    event.direct
+        && message["broadcast"]["channel_id"] == event.room
+        && (post["props"].is_null()
+            || post["props"].is_object() && post["props"]["from_webhook"].is_null())
 }
 
 pub(super) async fn connect_socket(
@@ -714,6 +785,17 @@ impl PlatformSink {
             typing_task: Mutex::new(None),
         }
     }
+    pub(super) fn config_notice(platform: Platform, event: &Event) -> Self {
+        let mut destination = event.clone();
+        destination.text.clear();
+        destination.id.clear();
+        destination.reply_to = None;
+        if platform.kind != "telegram" {
+            destination.thread.clear();
+        }
+        Self::new(platform, destination)
+    }
+
     pub fn with_thread_isolation(mut self, enabled: bool) -> Self {
         self.activity_threaded = enabled;
         self
@@ -1102,4 +1184,70 @@ pub(super) async fn read_json(response: reqwest::Response) -> Result<Value> {
         return Ok(Value::Null);
     }
     serde_json::from_slice(&bytes).context("Platform returned invalid JSON")
+}
+
+#[cfg(test)]
+mod gateway_config_tests {
+    use super::*;
+
+    fn direct_config_post() -> Value {
+        json!({
+            "event":"posted",
+            "broadcast":{"channel_id":"fixture-channel"},
+            "data":{"channel_type":"D","post":{
+                "id":"fixture-post", "channel_id":"fixture-channel", "user_id":"fixture-user",
+                "message":"/config", "props":{}
+            }}
+        })
+    }
+
+    #[test]
+    fn mattermost_config_proof_requires_direct_channel_metadata_and_a_native_post() {
+        let connector = Platform::new("mattermost", "http://127.0.0.1", "fixture", "bot", "");
+        let post = direct_config_post();
+        let check = |post: &Value| {
+            let event = connector.map(post).unwrap();
+            mattermost_private_config_dm(post, &event)
+        };
+        assert!(check(&post));
+        for (pointer, replacement) in [
+            ("/data/channel_type", json!("G")),
+            ("/broadcast/channel_id", json!("other-channel")),
+            ("/data/post/props", json!({"from_webhook": "true"})),
+        ] {
+            let mut unsafe_post = post.clone();
+            *unsafe_post.pointer_mut(pointer).unwrap() = replacement;
+            assert!(!check(&unsafe_post), "{pointer}");
+        }
+    }
+
+    #[tokio::test]
+    async fn mattermost_config_consumes_excluded_direct_posts_without_scheduling_a_notice() {
+        let directory = tempfile::tempdir().unwrap();
+        let connector = Platform::new("mattermost", "http://127.0.0.1", "fixture", "bot", "");
+        let capacity = Arc::new(Semaphore::new(1));
+        let mut tasks = tokio::task::JoinSet::new();
+        let post = direct_config_post();
+        for (channel, admitted) in [("other-channel", false), ("fixture-channel", true)] {
+            let mut config = crate::config::defaults();
+            config["sessionStorePath"] = json!(directory.path().join("store.json"));
+            config["mattermost"]["allowedChannels"] = json!([channel]);
+            config["mattermost"]["allowedUsers"] = json!(["fixture-user"]);
+            let bridge = Arc::new(
+                Bridge::new(
+                    config,
+                    Default::default(),
+                    directory.path().join("sessions"),
+                )
+                .unwrap(),
+            );
+            assert_eq!(
+                connector.prepare(&bridge, &post).await.unwrap().is_some(),
+                admitted
+            );
+            assert!(connector.dispatch_mattermost_config(&bridge, &post, &capacity, &mut tasks));
+            assert_eq!(tasks.len(), usize::from(admitted));
+        }
+        tasks.shutdown().await;
+    }
 }

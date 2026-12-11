@@ -305,7 +305,7 @@ function show(row, {focus, preservePrompt = false, remember = true} = {}) {
   if (changedConversation) state.submittedApprovals.clear();
   if (remember) history.replaceState({agent: row?.agent ?? null}, '');
   $('detail-heading').textContent = row ? (row.readOnly ? row.title : row.agent) : 'Direct chats';
-  $('detail-hint').textContent = row ? (row.readOnly ? `${row.agent} · Read-only history` : 'Direct chat') : 'Choose an agent to start.';
+  $('detail-hint').textContent = row ? (row.readOnly ? `${row.agent} · Read-only history` : 'Direct chat') : state.agents.length ? 'Choose an agent to start.' : 'No chat agents are configured.';
   if (!row || changedConversation) {
     sidebarOpen.mobile = false;
     drawSidebar();
@@ -492,6 +492,7 @@ $('clear-images').addEventListener('click', () => {
   $('images').focus();
 });
 const workspaceCommands = [
+  {name: '/config', detail: 'Open gateway settings'},
   {name: '/search', detail: 'Find an agent'},
   {name: '/file', detail: 'Draft a request for a downloadable file'},
   {name: '/status', detail: 'Show the current turn status'},
@@ -501,6 +502,7 @@ const workspaceCommands = [
 
 function workspaceCommand(text) {
   const value = text.trim().toLowerCase();
+  if (/^\/config(?:[@\s]|$)/.test(value)) return workspaceCommands[0];
   return workspaceCommands.find(command => command.name === value || command.alias === value);
 }
 
@@ -525,6 +527,7 @@ function runWorkspaceCommand(command) {
   if (state.busy || state.locked || !draftAgent()) return;
   const input = $('message');
 
+  if (command.name === '/config') { location.assign('/config'); return; }
   if (command.name === '/file') { useStarter($('file-starter'), true); return; }
   input.value = command.name === '/help' ? '/' : '';
   updateCommandInput();

@@ -7,6 +7,11 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 pub const PLATFORMS: [&str; 7] = [
@@ -51,7 +56,10 @@ impl Gateway {
         let Manifest { state_dir, agents, private_workspace } = serde_json::from_value(value).map_err(|_| {
             anyhow::anyhow!("Expected stateDir, an agents list of {{id, config}} entries, and optional privateWorkspace")
         })?;
-        ensure!(!agents.is_empty(), "agents must not be empty");
+        ensure!(
+            private_workspace.is_some() || !agents.is_empty(),
+            "agents must not be empty without a privateWorkspace"
+        );
         if private_workspace.is_some() {
             crate::workspace::validate_private_directory(&state_dir)?;
         } else {
@@ -231,6 +239,21 @@ fn prepare_agent(
         private_workspace || PLATFORMS.iter().any(|p| config[*p]["enabled"] == true),
         "No connectors enabled for agent"
     );
+    for platform in PLATFORMS {
+        if let Some(admins) = config[platform].get("configAdmins") {
+            ensure!(
+                matches!(platform, "telegram" | "matrix" | "mattermost")
+                    && admins.as_array().is_some_and(|ids| {
+                        ids.len() <= 32
+                            && ids.iter().enumerate().all(|(index, id)| {
+                                !ids[..index].contains(id)
+                                    && id.as_str().is_some_and(|id| valid_admin(platform, id))
+                            })
+                    }),
+                "{platform}.configAdmins must contain distinct platform user IDs"
+            );
+        }
+    }
     config::validate_platform_sdk_support(&config)?;
     config::validate_connector_access(&config, &BTreeMap::new())?;
     crate::runtime::normalize_agent_homes(&mut config, environment)
@@ -286,4 +309,157 @@ pub fn agent_environment(environment: &BTreeMap<String, String>) -> BTreeMap<Str
         .into_iter()
         .filter_map(|key| Some((key.to_owned(), environment.get(key)?.clone())))
         .collect()
+}
+
+fn valid_admin(platform: &str, id: &str) -> bool {
+    match platform {
+        "telegram" => id
+            .parse::<u64>()
+            .is_ok_and(|n| n > 0 && n.to_string() == id),
+        "mattermost" => {
+            id.len() == 26
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        }
+        "matrix" => {
+            id.len() <= 255
+                && id
+                    .strip_prefix('@')
+                    .and_then(|id| id.split_once(':'))
+                    .is_some_and(|(name, server)| {
+                        !name.is_empty()
+                            && !server.is_empty()
+                            && id.bytes().all(|b| b.is_ascii_graphic())
+                    })
+        }
+        _ => false,
+    }
+}
+
+/// The reserved command name, including the platform-addressed spelling.
+/// Treat trailing arguments as opaque and never include them in a reply.
+pub fn is_config_command(text: &str) -> bool {
+    text.split_whitespace().next().is_some_and(|word| {
+        word.split('@')
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case("/config"))
+    })
+}
+
+#[derive(Clone, Copy, Default, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectorHealth {
+    #[default]
+    Unknown,
+    Receiving,
+    Retrying,
+    Listening,
+    Stopped,
+}
+
+#[derive(Default)]
+struct Observation {
+    account: Option<String>,
+    sample: Option<(ConnectorHealth, Instant)>,
+}
+
+/// Runtime observations; only typed health and verified platform account IDs
+/// cross from transport state into the private inventory.
+#[derive(Default)]
+pub struct ConnectorObservations {
+    stopped: AtomicBool,
+    entries: Mutex<BTreeMap<String, Observation>>,
+}
+
+impl ConnectorObservations {
+    pub fn account(&self, platform: &str, id: &str) {
+        if valid_admin(platform, id) {
+            self.entries
+                .lock()
+                .unwrap()
+                .entry(platform.into())
+                .or_default()
+                .account = Some(id.into());
+        }
+    }
+
+    pub fn report(&self, platform: &str, health: ConnectorHealth) {
+        self.entries
+            .lock()
+            .unwrap()
+            .entry(platform.into())
+            .or_default()
+            .sample = Some((health, Instant::now()));
+    }
+
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn binding(&self, agent: &str, platform: &str) -> Value {
+        let entries = self.entries.lock().unwrap();
+        let observed = entries.get(platform);
+        serde_json::json!({
+            "agent": agent,
+            "account": observed.and_then(|entry| entry.account.as_deref()),
+            "health": if self.stopped.load(Ordering::Acquire) {
+                ConnectorHealth::Stopped
+            } else {
+                observed.and_then(|entry| entry.sample)
+                    .filter(|(health, at)| !matches!(health, ConnectorHealth::Receiving)
+                        || at.elapsed() <= Duration::from_secs(90))
+                    .map_or(ConnectorHealth::Unknown, |(health, _)| health)
+            },
+        })
+    }
+}
+
+#[cfg(test)]
+mod gateway_config_inventory_tests {
+    use super::*;
+
+    #[test]
+    fn connector_inventory_contains_only_typed_observations() {
+        let observations = ConnectorObservations::default();
+        observations.account("telegram", "123:fixture-secret");
+        assert_eq!(
+            observations.binding("research", "telegram"),
+            serde_json::json!({
+                "agent": "research", "account": null, "health": "unknown"
+            })
+        );
+        observations.account("telegram", "123");
+        observations.report("telegram", ConnectorHealth::Receiving);
+        assert_eq!(
+            observations.binding("research", "telegram"),
+            serde_json::json!({
+                "agent": "research", "account": "123", "health": "receiving"
+            })
+        );
+        observations
+            .entries
+            .lock()
+            .unwrap()
+            .get_mut("telegram")
+            .unwrap()
+            .sample = Some((
+            ConnectorHealth::Receiving,
+            Instant::now() - Duration::from_secs(91),
+        ));
+        assert_eq!(
+            observations.binding("research", "telegram")["health"],
+            "unknown"
+        );
+        observations.report("telegram", ConnectorHealth::Retrying);
+        assert_eq!(
+            observations.binding("research", "telegram")["health"],
+            "retrying"
+        );
+        observations.stop();
+        assert_eq!(
+            observations.binding("research", "telegram")["health"],
+            "stopped"
+        );
+    }
 }

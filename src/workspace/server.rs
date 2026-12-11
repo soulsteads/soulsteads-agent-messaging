@@ -211,6 +211,7 @@ struct App {
 struct Core {
     config: Arc<Config>,
     agents: Arc<BTreeMap<String, Arc<Bridge>>>,
+    gateway_agents: BTreeMap<String, Arc<Bridge>>,
     disk: Arc<Mutex<Disk>>,
     turns: Arc<RegistryLock<Workers>>,
     stopping: AtomicBool,
@@ -386,6 +387,14 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn bind(config: Config, agents: BTreeMap<String, Arc<Bridge>>) -> Result<Self> {
+        Self::bind_gateway(config, agents.clone(), agents)
+    }
+
+    pub fn bind_gateway(
+        config: Config,
+        agents: BTreeMap<String, Arc<Bridge>>,
+        gateway_agents: BTreeMap<String, Arc<Bridge>>,
+    ) -> Result<Self> {
         config.validate_directory()?;
         ensure!(
             agents.len() == config.agents.len()
@@ -436,6 +445,7 @@ impl Workspace {
             core: Arc::new(Core {
                 config: Arc::new(config),
                 agents: Arc::new(agents),
+                gateway_agents,
                 disk: Arc::new(Mutex::new(disk)),
                 turns: Arc::default(),
                 stopping: AtomicBool::new(false),
@@ -455,6 +465,9 @@ impl Workspace {
         };
         let router = Router::new()
             .route("/", get(page))
+            .route("/config", get(config_page))
+            .route("/gateway-config.js", get(config_script))
+            .route("/api/config", get(connector_inventory))
             .route("/workspace.js", get(script))
             .route("/workspace.css", get(styles))
             .route("/favicon.svg", get(crate::web::favicon))
@@ -574,6 +587,41 @@ async fn page() -> impl IntoResponse {
         include_str!("../../assets/workspace.html"),
     )
 }
+async fn config_page() -> impl IntoResponse {
+    (
+        [("content-type", "text/html; charset=utf-8")],
+        include_str!("../../assets/gateway-config.html"),
+    )
+}
+
+async fn config_script() -> impl IntoResponse {
+    (
+        [("content-type", "text/javascript; charset=utf-8")],
+        include_str!("../../assets/gateway-config.js"),
+    )
+}
+
+async fn connector_inventory(State(app): State<App>) -> Json<Value> {
+    let cards: Vec<_> = crate::gateway::PLATFORMS
+        .iter()
+        .map(|&platform| {
+            let bindings: Vec<_> = app
+                .gateway_agents
+                .iter()
+                .filter(|(_, bridge)| bridge.config[platform]["enabled"] == true)
+                .map(|(id, bridge)| bridge.connector_observations.binding(id, platform))
+                .collect();
+            let availability = match platform {
+                "matrix" | "whatsapp" if !cfg!(feature = "platform-sdks") => "unavailable_in_build",
+                "slack" | "discord" | "whatsapp" => "legacy_only",
+                _ => "available",
+            };
+            json!({"platform": platform, "availability": availability, "bindings": bindings})
+        })
+        .collect();
+    Json(json!({"connectors": cards}))
+}
+
 async fn script() -> impl IntoResponse {
     (
         [("content-type", "text/javascript; charset=utf-8")],
@@ -1127,6 +1175,12 @@ async fn send(
     Path(agent): Path<String>,
     Json(input): Json<NewTurn>,
 ) -> Api<(StatusCode, Json<Turn>)> {
+    if crate::gateway::is_config_command(&input.text) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Open /config for gateway settings.",
+        ));
+    }
     let bridge = app.agents.get(&agent).ok_or(NOT_FOUND)?.clone();
     let mut workers = app.workers.lock().await;
     while let Some(result) = workers.try_join_next() {

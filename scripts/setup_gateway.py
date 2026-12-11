@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare one isolated per-user Telegram gateway instance."""
+"""Prepare private Messaging gateways and stage per-user Telegram services."""
 
 from __future__ import annotations
 
@@ -247,6 +247,45 @@ def prepare(arguments: argparse.Namespace) -> None:
     print(f"Prepared isolated gateway at {root}; service is staged but not installed or started.")
 
 
+def prepare_workspace(arguments: argparse.Namespace) -> None:
+    root = absolute_path(arguments.root, "root")
+    if os.path.lexists(root):
+        raise SetupError("root already exists; choose a fresh workspace root")
+    binary = require_executable(arguments.binary, "binary")
+    # Exclusive root creation and mode 0700 keep the staged files private.
+    root.mkdir(mode=0o700, parents=True)
+    root = root.resolve()
+    config_dir = root / "config"
+    runtime = root / "runtime"
+    for directory in (config_dir, runtime, root / "state", root / "workspace"):
+        directory.mkdir(mode=0o700)
+    config = config_dir / "soulsteads-messaging.json"
+    manifest = {
+        "stateDir": str(root / "state"),
+        "agents": [],
+        "privateWorkspace": {
+            "directory": str(root / "workspace"),
+            "owner": arguments.owner,
+            "origin": arguments.origin,
+            "agents": [],
+        },
+    }
+    write_private(config, json.dumps(manifest, indent=2) + "\n", 0o600)
+    try:
+        check_config(binary, root, None, "")
+    except SetupError as error:
+        raise SetupError(f"{error}; use a fresh --root after correcting the workspace inputs") from None
+    write_private(root / "run-gateway", "\n".join([
+        "#!/bin/sh",
+        "set -eu",
+        f"cd {quote(str(runtime))}",
+        f"exec {quote(str(binary))} --serve --config {quote(str(config))}",
+        "",
+    ]), 0o700)
+    print(f"Prepared private workspace at {root}; gateway is staged.")
+    print(f"Start with {quote(str(root / 'run-gateway'))} and configure trusted HTTPS ingress for {root / 'workspace' / 'workspace.sock'}.")
+
+
 def systemctl(command: list[str]) -> subprocess.CompletedProcess[bytes]:
     executable = shutil.which("systemctl")
     if executable is None:
@@ -326,7 +365,7 @@ def install_service(arguments: argparse.Namespace) -> None:
 
 
 def parser() -> argparse.ArgumentParser:
-    result = argparse.ArgumentParser(description="Prepare an isolated Telegram gateway on Linux or macOS; no Home integration.")
+    result = argparse.ArgumentParser(description="Stage private Messaging setup; no Home integration.")
     commands = result.add_subparsers(dest="command", required=True, title="commands")
     prepare_parser = commands.add_parser("prepare", help="stage private config, runner, and user unit without installing it")
     prepare_parser.add_argument("--backend", choices=("claude", "codex"), required=True)
@@ -335,6 +374,11 @@ def parser() -> argparse.ArgumentParser:
     prepare_parser.add_argument("--binary", required=True, help="absolute or relative soulsteads-messaging executable")
     prepare_parser.add_argument("--harness-binary", help="optional executable for the selected Claude or Codex backend")
     prepare_parser.add_argument("--root", default=os.path.join(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share")), "soulsteads-agent-messaging"))
+    workspace_parser = commands.add_parser("prepare-workspace", help="stage a private workspace without agents or app connectors")
+    workspace_parser.add_argument("--binary", required=True, help="existing soulsteads-messaging executable")
+    workspace_parser.add_argument("--root", required=True, help="new private workspace root (use a short absolute path)")
+    workspace_parser.add_argument("--owner", required=True, help="exact username authenticated by the trusted HTTPS proxy")
+    workspace_parser.add_argument("--origin", required=True, help="exact HTTPS origin served by the trusted proxy")
     install_parser = commands.add_parser("install-service", help="install the staged service on Linux; on macOS, requires --start to install")
     install_parser.add_argument("--root", default=os.path.join(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share")), "soulsteads-agent-messaging"))
     install_parser.add_argument("--start", action="store_true", help="enable and start on Linux, or install and load the LaunchAgent on macOS")
@@ -346,6 +390,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if arguments.command == "prepare":
             prepare(arguments)
+        elif arguments.command == "prepare-workspace":
+            prepare_workspace(arguments)
         else:
             install_service(arguments)
     except SetupError as error:

@@ -309,3 +309,66 @@ fn check_config_rejects_aliased_agent_state() {
     assert!(String::from_utf8_lossy(&result.stderr).contains("agent state directory"));
     assert_eq!(fs::read_dir(state.join("first")).unwrap().count(), 0);
 }
+
+#[test]
+fn empty_workspace_manifest_validates_without_initializing_any_state() {
+    let root = tempfile::tempdir().unwrap();
+    let canonical = root.path().canonicalize().unwrap();
+    let state = canonical.join("agents");
+    let workspace = canonical.join("workspace");
+    private_directory(&state);
+    private_directory(&workspace);
+    let manifest = json!({"stateDir": state, "agents": [], "privateWorkspace": {
+        "directory": workspace, "owner": "fixture-owner", "origin": "https://workspace.example.org", "agents": []
+    }});
+    assert!(
+        Gateway::load(manifest.clone(), &BTreeMap::new())
+            .unwrap()
+            .agents
+            .is_empty()
+    );
+    for (path, value) in [
+        ("/privateWorkspace/agents", json!(["unknown"])),
+        (
+            "/privateWorkspace/origin",
+            json!("https://user:fixture-secret@workspace.example.org"),
+        ),
+    ] {
+        let mut invalid = manifest.clone();
+        *invalid.pointer_mut(path).unwrap() = value;
+        let error = Gateway::load(invalid, &BTreeMap::new())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(!error.contains("fixture-secret"));
+    }
+    assert_eq!(fs::read_dir(state).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(workspace).unwrap().count(), 0);
+}
+
+#[test]
+fn gateway_config_admin_ids_are_validated_per_platform() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().canonicalize().unwrap().join("state");
+    private_directory(&state);
+    private_directory(&state.join("research"));
+    let manifest = json!({"stateDir": state, "agents": [{"id": "research", "config": {
+        "telegram": {"enabled": true, "token": "123:fixture-only", "allowedUsers": ["55"], "configAdmins": ["55"]},
+    }}]});
+    Gateway::load(manifest.clone(), &BTreeMap::new()).unwrap();
+    for invalid in [
+        json!(["Alice"]),
+        json!([55]),
+        json!(["55", "55"]),
+        json!("55"),
+    ] {
+        let mut supplied = manifest.clone();
+        supplied["agents"][0]["config"]["telegram"]["configAdmins"] = invalid;
+        let error = Gateway::load(supplied, &BTreeMap::new())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("telegram.configAdmins"));
+        assert!(!error.contains("fixture-only"));
+    }
+}
