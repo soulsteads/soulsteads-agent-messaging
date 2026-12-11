@@ -466,6 +466,51 @@ http {
   assert.equal(await readFile(await download.path(), 'utf8'), 'First line\n/sample/reports/report.txt\n');
   assert.equal(await mobile.getByRole('button', {name: /Download .*ignored/}).count(), 0);
 
+  // A second browser context updates the transcript while the download retains focus.
+  const downloadButton = page.getByRole('button', {name: 'Download notes.txt', exact: true});
+  await downloadButton.focus();
+  await mobile.getByLabel('Message', {exact: true}).fill('A second-device update while download is focused');
+  await mobile.getByRole('button', {name: 'Send message'}).click();
+  const focusUpdate = await waitFor(async () => (await narrow.request.get(path)).json(), row =>
+    row.turns.at(-1)?.text === 'A second-device update while download is focused' && row.turns.at(-1)?.state === 'completed', gateway);
+  await says(page, '#transcript', focusUpdate.turns.at(-1).reply);
+  await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Download notes.txt');
+  assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('aria-label')), 'Download notes.txt',
+    'A transcript refresh must preserve focus on the same available download');
+
+  // A retained draft stays guarded, with an in-view explanation and recovery action.
+  await page.setViewportSize({width: 390, height: 430});
+  const guardedDraft = page.getByLabel('Message', {exact: true});
+  await guardedDraft.fill('Keep this draft until I refresh');
+  await page.getByRole('button', {name: 'Send message'}).evaluate(el => el.scrollIntoView({block: 'end'}));
+  await mobile.getByLabel('Message', {exact: true}).fill('Competing device update for draft guard');
+  await mobile.getByRole('button', {name: 'Send message'}).click();
+  const guardUpdate = await waitFor(async () => (await narrow.request.get(path)).json(), row =>
+    row.turns.at(-1)?.text === 'Competing device update for draft guard' && row.turns.at(-1)?.state === 'completed', gateway);
+  await says(page, '#status', 'Chat changed on another device. Refresh before sending.');
+  await page.waitForFunction(() => document.querySelector('#draft-conflict')?.hidden === false);
+  assert.equal(await guardedDraft.inputValue(), 'Keep this draft until I refresh');
+  assert.equal(await page.getByRole('button', {name: 'Send message'}).isDisabled(), true);
+  assert.equal(await page.locator('#draft-conflict p').isVisible(), true);
+  const visibleGuide = await page.locator('#draft-conflict').evaluate(el => {
+    const r = el.getBoundingClientRect();
+    return r.top >= 0 && r.bottom <= innerHeight;
+  });
+  assert.equal(visibleGuide, true, 'The conflict explanation must be in view beside the composer');
+  const statusOffscreen = await page.locator('#status').evaluate(el => {
+    const r = el.getBoundingClientRect();
+    return r.bottom < 0 || r.top > innerHeight;
+  });
+  assert.equal(statusOffscreen, true, 'The regression requires the top status to be outside the viewport');
+  const refreshDraft = page.getByRole('button', {name: 'Refresh chat before sending'});
+  assert.equal(await refreshDraft.isVisible(), true);
+  await refreshDraft.click();
+  await says(page, '#status', 'Chat refreshed. Check the transcript before resending.');
+  assert.equal(await guardedDraft.inputValue(), 'Keep this draft until I refresh');
+  assert.equal(await page.getByRole('button', {name: 'Send message'}).isDisabled(), false);
+  assert.equal((await narrow.request.get(path).then(response => response.json())).turns.at(-1).text,
+    guardUpdate.turns.at(-1).text, 'Refresh must not send or duplicate the retained draft');
+
   await conversationsButton.click();
   await mobile.getByRole('button', {name: 'operations', exact: true}).click();
   await mobile.getByLabel('Message', {exact: true}).fill('workspace-approval');

@@ -117,6 +117,8 @@ function drawTranscript(toLatest = false) {
   const history = $('transcript').parentElement;
   const atBottom = history.scrollHeight - history.scrollTop - history.clientHeight < 24;
   const previousTop = history.scrollTop;
+  const focusedDownload = document.activeElement?.matches('button[data-download-identity]')
+    ? document.activeElement.dataset.downloadIdentity : null;
   const turns = state.selected?.turns ?? [];
   const items = turns.map(turn => {
     const item = document.createElement('li');
@@ -126,7 +128,7 @@ function drawTranscript(toLatest = false) {
       const heading = document.createElement('strong');
       heading.textContent = label;
       const body = node(speaker === 'agent' ? 'div' : 'p', 'message');
-      if (speaker === 'agent') renderReply(body, text, files);
+      if (speaker === 'agent') renderReply(body, text, files, turn.id);
       else body.textContent = text;
       block.append(heading, body);
       item.append(block);
@@ -141,6 +143,11 @@ function drawTranscript(toLatest = false) {
   $('welcome').hidden = !state.selected || state.selected.readOnly || Boolean(items.length);
   if (!items.length && state.selected?.readOnly) items.push(node('li', 'empty-thread', 'No messages in this chat.'));
   $('transcript').replaceChildren(...items);
+  if (focusedDownload !== null) {
+    const replacement = [...$('transcript').querySelectorAll('button[data-download-identity]')]
+      .find(button => button.dataset.downloadIdentity === focusedDownload);
+    replacement?.focus({preventScroll: true});
+  }
   history.scrollTop = toLatest || atBottom ? history.scrollHeight : previousTop;
 }
 
@@ -153,7 +160,7 @@ function node(tag, className, text = '') {
   return el;
 }
 
-function renderReply(host, text, files = false) {
+function renderReply(host, text, files = false, turnId = '') {
   let count = 0;
   window.OpenCodeMessageRenderer.render(host, text, document, files ? (parent, filename, contents) => {
     if (count >= 4) return false;
@@ -164,6 +171,7 @@ function renderReply(host, text, files = false) {
     details.append(node('strong', '', filename), node('span', '', `Generated file · ${file.size.toLocaleString()} bytes`));
     const download = node('button', 'secondary', 'Download');
     download.type = 'button';
+    download.dataset.downloadIdentity = JSON.stringify([turnId, filename, count]);
     download.setAttribute('aria-label', `Download ${filename}`);
     download.addEventListener('click', () => {
       const url = URL.createObjectURL(file);
@@ -292,6 +300,7 @@ function show(row, {focus, preservePrompt = false, remember = true} = {}) {
   state.selected = row;
   state.follow = Boolean(activeTurn());
   state.writeUnconfirmed = false;
+  $('draft-conflict').hidden = true;
   state.liveUnavailable = false;
   if (changedConversation) state.submittedApprovals.clear();
   if (remember) history.replaceState({agent: row?.agent ?? null}, '');
@@ -398,9 +407,13 @@ function reconcileApprovalDecisions(row) {
 function updateTurn(row) {
   const previous = state.selected;
   if (!previous || previous.readOnly || row.agent !== previous.agent || state.locked) return;
+  let revealDraftConflict = false;
   // Another device can advance the chat, but never silently rebase a draft.
   if (row.revision !== previous.revision && hasPromptDraft() && !state.writeUnconfirmed) {
     state.writeUnconfirmed = true;
+    const composer = $('message').getBoundingClientRect();
+    revealDraftConflict = composer.top < window.innerHeight && composer.bottom > 0;
+    $('draft-conflict').hidden = false;
     status('Chat changed on another device. Refresh before sending.');
   }
   const changed = JSON.stringify(previous.turns ?? []) !== JSON.stringify(row.turns ?? []);
@@ -409,6 +422,7 @@ function updateTurn(row) {
   if (changed) drawTranscript();
   state.follow = Boolean(activeTurn());
   drawProgress();
+  if (revealDraftConflict) $('prompt').scrollIntoView({block: 'nearest', inline: 'nearest'});
   if (decisionStatus && row.revision === previous.revision) status(decisionStatus);
 }
 
@@ -582,6 +596,7 @@ $('toggle-conversations').addEventListener('click', () => {
   sidebarOpen[mode] = !sidebarOpen[mode];
   drawSidebar();
 });
+$('draft-refresh').addEventListener('click', () => $('reload').click());
 $('reload').addEventListener('click', () => {
   const agent = draftAgent();
   if (!agent) return;
