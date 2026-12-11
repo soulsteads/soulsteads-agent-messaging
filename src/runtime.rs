@@ -674,6 +674,7 @@ const MATRIX_COMMAND_MENU: &str = "Matrix commands:
 - /effort [status|list|value] - Show or select advertised reasoning effort
 - /mode [status|list|value] - Show or select advertised session mode
 - /cancel - Request cancellation in this thread
+- /steer <text> - Queue a correction for an active Soulsteads Harness run
 - /compact - Compact the current backend conversation
 - /commands - Show this menu; add all [page] to browse backend commands
 - /clear - Delete current session history; next message starts fresh
@@ -1882,6 +1883,9 @@ impl Bridge {
         if event.platform == "matrix" && !event.id.is_empty() {
             matrix_read(sink, &event.id).await;
         }
+        if event.platform == "matrix" && command == "/steer" && file_input {
+            return sink.emit(json!({"type":"notice","text":"Usage: /steer <correction text> (no attachments)."})).await;
+        }
         if let Some(loader) = file_loader {
             let loaded = loader.await.map(|text| {
                 if let Some(caption) = slack_caption {
@@ -1958,6 +1962,16 @@ impl Bridge {
                 );
             sink.emit(json!({"type":"notice", "text":if decided { "Approval decision recorded." } else { "No matching pending approval for this request." }})).await?;
             return Ok(());
+        }
+        if file_input
+            && event.platform == "matrix"
+            && event
+                .text
+                .split_whitespace()
+                .next()
+                .is_some_and(|word| word.eq_ignore_ascii_case("/steer"))
+        {
+            return sink.emit(json!({"type":"notice","text":"Usage: /steer <correction text> (no attachments)."})).await;
         }
         let result = self
             .process(
@@ -3027,6 +3041,43 @@ impl Bridge {
                 self.shared_help(event, &state).await
             };
             return sink.emit(json!({"type":"response","text":text})).await;
+        }
+        if event.platform == "matrix" && command == "/steer" {
+            let client = match &state.client {
+                Some(Client::Acp(client)) if state.backend == "soulsteads" => Some(client.clone()),
+                _ => None,
+            };
+            // Snapshot before checking the Matrix owner. If ownership changes
+            // later, the ACP dispatch guard will not follow a newer prompt.
+            let generation = client
+                .as_ref()
+                .and_then(crate::acp::Client::steer_generation);
+            drop(state);
+            let text = if argument.is_empty() || !event.images.is_empty() {
+                "Usage: /steer <correction text> (no attachments).".to_owned()
+            } else if !boolean(&self.config["matrix"], "threadIsolation") || event.thread.is_empty()
+            {
+                "Steering requires an isolated Matrix thread.".to_owned()
+            } else if !turn.as_ref().is_some_and(|owner| {
+                !owner.cancelled.load(std::sync::atomic::Ordering::SeqCst)
+                    && conversation
+                        .matrix_admission
+                        .lock()
+                        .unwrap()
+                        .turn
+                        .as_ref()
+                        .is_some_and(|active| Arc::ptr_eq(active, owner))
+            }) {
+                "No active Harness run in this Matrix thread.".to_owned()
+            } else if let Some(client) = client {
+                match generation {
+                    Some(generation) => client.steer(argument, generation).await,
+                    None => "No active Harness run in this Matrix thread.".to_owned(),
+                }
+            } else {
+                "Steering requires the Soulsteads Harness backend.".to_owned()
+            };
+            return sink.emit(json!({"type":"notice","text":text})).await;
         }
         if state.client.as_ref().is_some_and(Client::accepts_followups) {
             if event.platform == "matrix" && !event.text.starts_with('/') {
