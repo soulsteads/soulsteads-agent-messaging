@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in · Soulsteads Messaging</title>
+  <link rel="stylesheet" href="/login.css">
+</head>
+<body>
+  <main aria-labelledby="title">
+    <header>
+      <p class="brand">Soulsteads Messaging</p>
+      <h1 id="title">Sign in</h1>
+      <p>Use your private workspace account to continue.</p>
+    </header>
+    <!-- login-feedback -->
+    <form action="/login" method="post">
+      <label for="username">Username</label>
+      <input id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required maxlength="128">
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required maxlength="1024">
+      <button type="submit">Sign in</button>
+    </form>
+  </main>
+</body>
+</html>

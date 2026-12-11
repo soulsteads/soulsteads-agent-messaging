@@ -6,14 +6,14 @@ import {chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile} from 'node:fs/
 import {createServer} from 'node:net';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath, pathToFileURL} from 'node:url';
 
 // Exercise the embedded UI, actual gateway and the documented ingress together.
 const chromiumModule = process.env.SOULSTEADS_PLAYWRIGHT_MODULE;
 const {chromium} = await import(chromiumModule ? pathToFileURL(resolve(chromiumModule)).href : 'playwright');
 const binary = await realpath(process.argv[2] ?? 'target/debug/soulsteads-messaging');
 const backend = await realpath(process.argv[3] ?? 'target/debug/acp-fixture');
-const root = await realpath(await mkdtemp(join(tmpdir(), 'msg-qa-')));
+const root = await realpath(await mkdtemp(join(tmpdir(), 'm-')));
 const children = [];
 let browser;
 const owner = 'fixture-owner';
@@ -73,7 +73,13 @@ async function assertTurnStatusExposed(page, stage) {
     await session.detach();
   }
 }
-function credential(username) { return {username, password}; }
+async function signIn(page, username = owner, secret = password) {
+  await page.getByLabel('Username').fill(username);
+  await page.getByLabel('Password').fill(secret);
+  const response = page.waitForResponse(r => new URL(r.url()).pathname === '/login' && r.request().method() === 'POST');
+  await page.getByRole('button', {name: 'Sign in', exact: true}).click();
+  return await response;
+}
 
 try {
   for (const dir of ['work', 'agents', 'agents/research', 'agents/build', 'agents/operations']) {
@@ -90,7 +96,7 @@ try {
       {id: 'operations', config: {rateLimitSeconds: 0, acp: {command: backend, args: []},
         toolMessages: {mode: 'events', showArguments: true, showOutputFor: ['bash']}}},
     ],
-    privateWorkspace: {directory: join(root, 'work'), owner, origin, agents: ['research', 'build', 'operations'], toolApprovals: true},
+    privateWorkspace: {directory: join(root, 'work'), owner, origin, browserLogin: true, agents: ['research', 'build', 'operations'], toolApprovals: true},
   }), {mode: 0o600});
   run(binary, ['--check-config', '--config', manifest], {env: {}});
   const archiveId = randomUUID();
@@ -100,14 +106,16 @@ try {
     turns: [{id: randomUUID(), conversation: archiveId, state: 'completed', text: 'An earlier message', attachments: 0,
       reply: 'An earlier reply', reply_truncated: false}],
   }), {mode: 0o600});
+  // Exercise the production provisioning function with a synthetic password
+  // over stdin, without putting it in argv or on disk.
+  const provision = fileURLToPath(new URL('../../scripts/setup_workspace_password.py', import.meta.url));
+  run('python3', ['-B', '-c',
+    'import pathlib,runpy,sys; runpy.run_path(sys.argv[1])["provision"](pathlib.Path(sys.argv[2]), sys.stdin.read())',
+    provision, join(root, 'work')], {input: password});
   let gateway = start(binary, ['--serve', '--config', manifest], {});
-  const auth = join(root, 'auth');
-  run('htpasswd', ['-Bci', auth, owner], {input: `${password}\n`});
-  run('htpasswd', ['-Bi', auth, other], {input: `${password}\n`});
-  await chmod(auth, 0o600);
   run('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
     '-subj', `/CN=${host}`, '-keyout', 'tls.key', '-out', 'tls.crt']);
-  const site = await readFile(new URL('../../docs/examples/private-workspace-location.nginx', import.meta.url), 'utf8');
+  const site = await readFile(new URL('../../docs/examples/private-workspace-login.nginx', import.meta.url), 'utf8');
   const listen = new URL(origin).port;
   const nginxConfig = join(root, 'nginx.conf');
   await writeFile(nginxConfig, `daemon off;
@@ -128,35 +136,42 @@ http {
     listen ${host}:${listen} ssl;
     ssl_certificate ${root}/tls.crt;
     ssl_certificate_key ${root}/tls.key;
-    ${site.replace('/etc/nginx/private-messaging.htpasswd', auth)}
+    ${site}
   }
 }`);
   run('nginx', ['-p', root, '-c', nginxConfig, '-t']);
   const proxy = start('nginx', ['-p', root, '-c', nginxConfig]);
   browser = await chromium.launch({executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE || undefined});
   const context = await browser.newContext({baseURL: origin, ignoreHTTPSErrors: true,
-    httpCredentials: {...credential(owner), origin, send: 'always'}, viewport: {width: 1280, height: 800}});
+    viewport: {width: 1280, height: 800}});
   context.setDefaultTimeout(7500);
-  await waitFor(async () => (await context.request.get('/api/workspace', {timeout: 750})).status(), code => code === 200, gateway);
+  await waitFor(async () => (await context.request.get('/login', {timeout: 750})).status(), code => code === 200, gateway);
   assert.equal(proxy.exitCode, null);
   const guest = await browser.newContext({baseURL: origin, ignoreHTTPSErrors: true});
-  const reader = await browser.newContext({baseURL: origin, ignoreHTTPSErrors: true,
-    httpCredentials: {...credential(other), origin, send: 'always'}});
-  // An unauthenticated navigation may raise an auth prompt instead of
-  // exposing its HTTP status to Playwright. Assert the real response directly.
-  assert.equal((await guest.request.get('/')).status(), 401);
+  const guestPage = await guest.newPage();
+  const loginResponse = await guestPage.goto('/');
+  assert.equal(loginResponse?.status(), 200, 'Anonymous navigation should render a sign-in page, not a browser challenge');
+  assert.equal(new URL(guestPage.url()).pathname, '/login');
+  assert.equal(loginResponse.headers()['www-authenticate'], undefined);
+  assert.equal(await guestPage.getByRole('heading', {name: 'Sign in'}).isVisible(), true);
   assert.equal((await guest.request.get('/workspace.js')).status(), 401);
-  const readerPage = await reader.newPage();
-  assert.equal((await readerPage.goto('/')).status(), 403);
-  assert.equal((await reader.request.get('/api/settings')).status(), 403);
+  assert.equal((await guest.request.get('/api/settings', {headers: {'X-Workspace-User': owner}})).status(), 401);
+  assert.equal(await guestPage.getByLabel('Password').getAttribute('type'), 'password');
+  assert.equal((await signIn(guestPage, other)).status(), 401);
+  await guestPage.getByRole('alert').getByText('The username or password is incorrect.').waitFor();
+  assert.equal((await guest.request.post('/login', {form: {username: owner, password}})).status(), 403);
+  assert.equal((await guest.request.get('/api/workspace')).status(), 401);
+  await new Promise(resolve => setTimeout(resolve, 1100));
   assert.equal((await context.request.patch('/api/settings', {data: {revision: 1, defaultAgent: 'build', showLiveProgress: false}})).status(), 403);
   const page = await context.newPage();
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   page.on('dialog', dialog => dialog.accept());
-  const response = await page.goto('/');
-  assert.equal(response.status(), 200);
-  assert.equal(response.headers()['cache-control'], 'no-store');
+  assert.equal((await page.goto('/')).headers()['cache-control'], 'no-store');
+  assert.equal((await signIn(page)).status(), 303);
+  const [session] = await context.cookies();
+  assert.ok(session?.httpOnly && session.secure && session.sameSite === 'Strict');
+  assert.equal(session.name, '__Host-messaging-workspace');
   await says(page, '#status', 'Connected');
   // Keep the navigation and primary action aligned with the Gateway console.
   assert.equal(await page.locator('.sidebar-shell').evaluate(el => getComputedStyle(el).backgroundColor), 'rgb(19, 33, 49)');
@@ -184,6 +199,9 @@ http {
   assert.equal(await page.getByRole('button', {name: 'New chat', exact: true}).count(), 0);
   const desktopToggle = page.getByRole('button', {name: 'Agents', exact: true});
   assert.equal(await desktopToggle.isVisible(), true, 'Desktop must have a sidebar toggle');
+  await page.keyboard.press('Tab');
+  assert.equal(await page.getByRole('button', {name: 'Sign out', exact: true})
+    .evaluate(el => el === document.activeElement && getComputedStyle(el).outlineStyle !== 'none'), true);
   await page.keyboard.press('Tab');
   assert.equal(await desktopToggle.evaluate(el => el === document.activeElement && getComputedStyle(el).outlineStyle !== 'none'), true);
   await page.keyboard.press('Tab');
@@ -307,7 +325,7 @@ http {
   assert.equal(await message.isVisible(), false);
   await page.getByRole('button', {name: 'research', exact: true}).click();
   await says(page, '#transcript', first.turns[0].reply);
-  assert.equal((await reader.request.get(path)).status(), 403);
+  assert.equal((await guest.request.get(path)).status(), 401);
   await message.fill('Keep the draft when collapsing the sidebar');
   const desktopSearch = page.getByRole('searchbox', {name: 'Find agents'});
   await desktopSearch.fill('research');
@@ -354,12 +372,15 @@ http {
   assert.notEqual(await composerBorder(), restingBorder, 'Focusing the message field highlights its composer');
   // A second device opens the same agent chat without choosing a session.
   const narrow = await browser.newContext({baseURL: origin, ignoreHTTPSErrors: true,
-    httpCredentials: {...credential(owner), origin, send: 'always'}, viewport: {width: 375, height: 812}});
+    viewport: {width: 375, height: 812}});
   narrow.setDefaultTimeout(7500);
   const mobile = await narrow.newPage();
   mobile.on('pageerror', error => errors.push(error.message));
   mobile.on('dialog', dialog => dialog.accept());
   await mobile.goto('/');
+  assert.equal(new URL(mobile.url()).pathname, '/login');
+  assert.equal(await mobile.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  assert.equal((await signIn(mobile)).status(), 303);
   const conversationsButton = mobile.getByRole('button', {name: 'Agents', exact: true});
   await conversationsButton.click();
   await mobile.getByRole('button', {name: title, exact: true}).click();
@@ -411,7 +432,7 @@ http {
   await mobile.waitForFunction(() => document.getElementById('turn-activity').getAnimations({subtree: true}).length === 3);
   await mobile.emulateMedia({reducedMotion: 'reduce'});
   assert.equal(await activity.evaluate(el => el.getAnimations({subtree: true}).length), 0);
-  assert.equal((await reader.request.post(`${controls}/turns/${running.turns.at(-1).id}/cancel`, {headers: {Origin: origin}})).status(), 403);
+  assert.equal((await guest.request.post(`${controls}/turns/${running.turns.at(-1).id}/cancel`, {headers: {Origin: origin}})).status(), 401);
   assert.equal(await mobile.getByRole('button', {name: 'Stop generation'}).isVisible(), true);
   const mobileMessage = mobile.getByLabel('Message', {exact: true});
   await mobileMessage.fill('/status');
@@ -457,8 +478,14 @@ http {
   await stop(gateway);
   assert.equal(gateway.exitCode, 0, gateway.diagnostic);
   gateway = start(binary, ['--serve', '--config', manifest], {});
-  await waitFor(async () => (await context.request.get('/api/workspace', {timeout: 750})).status(), code => code === 200, gateway);
+  await waitFor(async () => (await guest.request.get('/login', {timeout: 750})).status(), code => code === 200, gateway);
+  assert.equal((await narrow.request.get('/api/workspace')).status(), 401, 'Restart revokes old sessions');
   await mobile.reload();
+  assert.equal((await signIn(mobile)).status(), 303);
+  await page.reload();
+  await new Promise(resolve => setTimeout(resolve, 1100));
+  assert.equal((await signIn(page)).status(), 303);
+  await page.getByRole('button', {name: 'research', exact: true}).click();
   await says(mobile, '#detail-heading', 'build');
   await mobile.locator('#transcript .chat-agent').getByText(/Second agent chat via /).waitFor();
   await conversationsButton.click();
@@ -744,8 +771,16 @@ http {
     'Activity must not cross into a different agent’s conversation');
   assert.equal((await readFile(join(root, 'work', 'workspace.json'), 'utf8')).includes('release-checklist'), false,
     'Tool activity must not be written to the chat journal');
+  const [mobileSession] = await narrow.cookies();
+  assert.equal((await narrow.request.post('/logout', {headers: {Origin: 'https://other.example'}})).status(), 403);
+  assert.equal((await narrow.request.get('/api/workspace')).status(), 200);
+  await mobile.getByRole('button', {name: 'Sign out', exact: true}).click();
+  await mobile.waitForURL('**/login');
+  assert.equal((await narrow.request.get('/api/workspace')).status(), 401);
+  assert.equal((await guest.request.get('/api/workspace', {headers: {Cookie: `${mobileSession.name}=${mobileSession.value}`}})).status(), 401, 'Sign-out revokes the old token server-side');
+  assert.equal((await context.request.get('/api/workspace')).status(), 200, 'Signing out does not revoke other devices');
   assert.deepEqual(errors, []);
-  console.log('Private workspace HTTPS Chromium passed: owner/denied access, agent-first direct chats, lost send acknowledgement, desktop and narrow UI, slash commands and native pass-through, image input, settings, cancellation, read-only history, restart continuity, Markdown, file downloads, in-chat approvals and shared tool, skill and command presentation.');
+  console.log('Private workspace HTTPS Chromium passed: form sign-in, denied access, sign-out and revocation, agent-first direct chats, lost send acknowledgement, desktop and narrow UI, slash commands and native pass-through, image input, settings, cancellation, read-only history, restart continuity, Markdown, file downloads, in-chat approvals and shared tool, skill and command presentation.');
 } finally {
   await browser?.close();
   for (const child of children.reverse()) await stop(child);

@@ -1,0 +1,11 @@
+# Dedicated private HTTPS vhost only. Define workspace_backend as the
+# owner-only Unix socket upstream, not the legacy Messaging listener.
+location / {
+    auth_basic off;
+    client_max_body_size 8m;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header Authorization "";
+    proxy_set_header X-Workspace-User "";
+    proxy_pass http://workspace_backend;
+}

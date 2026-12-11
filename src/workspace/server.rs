@@ -1,15 +1,18 @@
-use super::Config;
+use super::{
+    Config,
+    login::{AttemptError, Login},
+};
 use crate::{
     private_journal::Disk,
     runtime::{Bridge, Sink, WorkspaceToolApprovals},
 };
 use anyhow::{Context, Result, ensure};
 use axum::{
-    Json, Router,
+    Form, Json, Router,
     extract::{DefaultBodyLimit, Path, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
-    response::{IntoResponse, Response},
+    response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
@@ -210,6 +213,7 @@ struct App {
 
 struct Core {
     config: Arc<Config>,
+    login: Option<Login>,
     agents: Arc<BTreeMap<String, Arc<Bridge>>>,
     disk: Arc<Mutex<Disk>>,
     turns: Arc<RegistryLock<Workers>>,
@@ -393,6 +397,10 @@ impl Workspace {
             "Workspace agent bindings do not match configuration"
         );
         let disk = Disk::open(&config.directory, "workspace.json", MAX_JOURNAL)?;
+        let login = config
+            .browser_login
+            .then(|| Login::load(&disk))
+            .transpose()?;
         // Acquire the listener before initializing or recovering the journal.
         // A failed bind must not change conversation state. The guard removes
         // our socket if the journal cannot be admitted.
@@ -435,6 +443,7 @@ impl Workspace {
         Ok(Self {
             core: Arc::new(Core {
                 config: Arc::new(config),
+                login,
                 agents: Arc::new(agents),
                 disk: Arc::new(Mutex::new(disk)),
                 turns: Arc::default(),
@@ -455,6 +464,9 @@ impl Workspace {
         };
         let router = Router::new()
             .route("/", get(page))
+            .route("/login", get(login_page).post(sign_in))
+            .route("/login.css", get(login_styles))
+            .route("/logout", post(sign_out))
             .route("/workspace.js", get(script))
             .route("/workspace.css", get(styles))
             .route("/favicon.svg", get(crate::web::favicon))
@@ -536,10 +548,30 @@ fn exact_header(headers: &HeaderMap, name: &'static str, expected: &str) -> bool
 }
 
 async fn admit(State(app): State<App>, request: Request, next: Next) -> Response {
-    let owner = request.headers().contains_key("x-workspace-user");
+    let safe_method = matches!(*request.method(), Method::GET | Method::HEAD);
+    let origin_allowed =
+        safe_method || exact_header(request.headers(), "origin", &app.config.origin);
+    let path = request.uri().path();
+    let browser_document = matches!(path, "/" | "/login");
     let mut response = if *app.stop.borrow() || app.stop.has_changed().is_err() {
         (StatusCode::SERVICE_UNAVAILABLE, "Workspace is stopping").into_response()
-    } else if !owner {
+    } else if let Some(login) = &app.login {
+        let public = matches!(path, "/login" | "/login.css" | "/logout");
+        let admitted = !public && login.admitted(request.headers());
+        if !origin_allowed {
+            (StatusCode::FORBIDDEN, "Workspace origin denied").into_response()
+        } else if public || admitted {
+            next.run(request).await
+        } else if safe_method && path == "/" {
+            Redirect::to("/login").into_response()
+        } else {
+            (
+                StatusCode::UNAUTHORIZED,
+                "Sign in at /login, then refresh the workspace",
+            )
+                .into_response()
+        }
+    } else if !request.headers().contains_key("x-workspace-user") {
         (
             StatusCode::UNAUTHORIZED,
             "Sign in through the private proxy",
@@ -547,19 +579,28 @@ async fn admit(State(app): State<App>, request: Request, next: Next) -> Response
             .into_response()
     } else if !exact_header(request.headers(), "x-workspace-user", &app.config.owner) {
         (StatusCode::FORBIDDEN, "Workspace access denied").into_response()
-    } else if request.method() != Method::GET
-        && request.method() != Method::HEAD
-        && !exact_header(request.headers(), "origin", &app.config.origin)
-    {
+    } else if !origin_allowed {
         (StatusCode::FORBIDDEN, "Workspace origin denied").into_response()
     } else {
         next.run(request).await
     };
+    let csp = if app.login.is_some() {
+        "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    } else {
+        CSP
+    };
+    // Native form navigations need a same-origin referrer policy so Chromium
+    // sends the real Origin instead of `null`. Never send a cross-origin referrer.
+    let referrer = if app.login.is_some() && browser_document {
+        "same-origin"
+    } else {
+        "no-referrer"
+    };
     for (name, value) in [
         ("cache-control", "no-store"),
-        ("referrer-policy", "no-referrer"),
+        ("referrer-policy", referrer),
         ("x-content-type-options", "nosniff"),
-        ("content-security-policy", CSP),
+        ("content-security-policy", csp),
     ] {
         response
             .headers_mut()
@@ -568,11 +609,100 @@ async fn admit(State(app): State<App>, request: Request, next: Next) -> Response
     response
 }
 
-async fn page() -> impl IntoResponse {
-    (
-        [("content-type", "text/html; charset=utf-8")],
-        include_str!("../../assets/workspace.html"),
+async fn page(State(app): State<App>) -> Html<String> {
+    let sign_out = if app.login.is_some() {
+        r#"<form class="sign-out" method="post" action="/logout"><button type="submit">Sign out</button></form>"#
+    } else {
+        ""
+    };
+    Html(
+        include_str!("../../assets/workspace.html")
+            .replace("<!-- workspace-sign-out -->", sign_out),
     )
+}
+
+fn login_view(status: StatusCode, message: &'static str) -> Response {
+    (
+        status,
+        Html(
+            include_str!("../../assets/workspace-login.html")
+                .replace("<!-- login-feedback -->", message),
+        ),
+    )
+        .into_response()
+}
+
+async fn login_page(State(app): State<App>, headers: HeaderMap) -> Response {
+    match &app.login {
+        None => StatusCode::NOT_FOUND.into_response(),
+        Some(login) if login.admitted(&headers) => Redirect::to("/").into_response(),
+        Some(_) => login_view(StatusCode::OK, ""),
+    }
+}
+
+async fn login_styles(State(app): State<App>) -> Response {
+    if app.login.is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    (
+        [("content-type", "text/css; charset=utf-8")],
+        include_str!("../../assets/workspace-login.css"),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignIn {
+    username: String,
+    password: String,
+}
+
+async fn sign_in(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Form(input): Form<SignIn>,
+) -> Response {
+    let Some(login) = &app.login else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if input.password.is_empty() || input.password.len() > 1024 || input.username.len() > 128 {
+        return login_view(StatusCode::UNAUTHORIZED, INVALID_LOGIN);
+    }
+    match login
+        .attempt(input.username == app.config.owner, input.password, &headers)
+        .await
+    {
+        Ok(cookie) => ([("set-cookie", cookie)], Redirect::to("/")).into_response(),
+        Err(AttemptError::Invalid) => login_view(StatusCode::UNAUTHORIZED, INVALID_LOGIN),
+        Err(AttemptError::SlowDown) => {
+            let mut response = login_view(
+                StatusCode::TOO_MANY_REQUESTS,
+                r#"<p role="alert">Wait a moment, then try again.</p>"#,
+            );
+            response
+                .headers_mut()
+                .insert("retry-after", HeaderValue::from_static("1"));
+            response
+        }
+        Err(AttemptError::Unavailable) => login_view(
+            StatusCode::SERVICE_UNAVAILABLE,
+            r#"<p role="alert">Sign-in is temporarily unavailable.</p>"#,
+        ),
+    }
+}
+
+const INVALID_LOGIN: &str = r#"<p role="alert">The username or password is incorrect.</p>"#;
+
+async fn sign_out(State(app): State<App>, headers: HeaderMap) -> Response {
+    let Some(login) = &app.login else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    (
+        [("set-cookie", login.revoke(&headers))],
+        Redirect::to("/login"),
+    )
+        .into_response()
 }
 async fn script() -> impl IntoResponse {
     (
