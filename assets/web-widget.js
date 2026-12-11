@@ -1122,7 +1122,8 @@
     setStatus(reconnAttempts > 0 ? "Reconnecting..." : "Connecting...")
 
     connectTimer = setTimeout(function () {
-      if (ws !== socket || socket.readyState !== WebSocket.CONNECTING) return
+      if (ws !== socket) return
+      if (STANDALONE ? relayConnected() : socket.readyState !== WebSocket.CONNECTING) return
       ws = null
       setStatus("Connection timed out")
       try { socket.close() } catch (e) {}
@@ -1134,10 +1135,12 @@
         socket.close()
         return
       }
+      // The standalone page cannot send until the relay registers the open socket.
+      if (STANDALONE) return
       clearConnectTimer()
       reconnAttempts = 0
       setStatus("Online")
-      if (!STANDALONE) sendBtn.disabled = isProcessing
+      sendBtn.disabled = isProcessing
 
       // Flush any message queued while disconnected
       if (pendingMessage) {
@@ -1186,8 +1189,10 @@
 
       case "connected":
         clientId = d.clientId
-        if (relayClear) {
+        if (STANDALONE) {
           registeredSocket = ws
+          clearConnectTimer()
+          reconnAttempts = 0
           setStatus("Online")
         }
         // Connection state is informational. A bridge restart or unavailable

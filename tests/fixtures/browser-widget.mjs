@@ -402,14 +402,25 @@ try {
   const clearedStore=JSON.parse(await readFile(storeFile,'utf8'))
   assert.equal(clearedStore.sessions.length,0)
   const firstChat = await browser.newPage()
-  let allowConnection = false
+  firstChat.setDefaultTimeout(4000)
+  await firstChat.clock.install()
+  let nextConnection = 'offline'
+  let withheldRegistration = false
   const draftPrompts = []
   await firstChat.routeWebSocket('**/ws?*', client => {
-    if (!allowConnection) {
+    const connection = nextConnection
+    if (connection === 'offline') {
       client.close({code: 1013, reason: 'fixture relay offline'})
       return
     }
     const relay = client.connectToServer()
+    relay.onMessage(message => {
+      if (connection === 'stalled') {
+        if (JSON.parse(String(message)).type === 'connected') withheldRegistration = true
+        return
+      }
+      client.send(message)
+    })
     client.onMessage(message => {
       const event = JSON.parse(String(message))
       if (event.type === 'message') draftPrompts.push(event.text)
@@ -430,7 +441,22 @@ try {
     userMessages: await firstChat.locator('.oc-msg--user').count(),
     canReconnect: await firstReconnect.isEnabled(),
   }, {sendDisabled:true, draft:'keep this offline draft', userMessages:0, canReconnect:true})
-  allowConnection = true
+  nextConnection = 'stalled'
+  await firstReconnect.press('Enter')
+  for (let attempt = 0; !withheldRegistration && attempt < 100; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+  assert.equal(withheldRegistration, true, 'the socket opened but registration was withheld')
+  assert.equal(await firstChat.locator('#ss-chat-connection-status').textContent(), 'Connecting...')
+  assert.equal(await firstReconnect.isDisabled(), true)
+  assert.equal(await firstSend.isDisabled(), true)
+  await firstDraft.press('Enter')
+  assert.equal(await firstDraft.inputValue(), 'keep this offline draft')
+  assert.deepEqual(draftPrompts, [])
+  await firstChat.clock.fastForward(10000)
+  await firstChat.waitForFunction(() => document.getElementById('ss-chat-connection-status').textContent.startsWith('Reconnecting in'))
+  assert.equal(await firstReconnect.isEnabled(), true)
+  nextConnection = 'online'
   await firstReconnect.press('Enter')
   assert.equal(await firstDraft.evaluate(element => element === document.activeElement), true)
   await firstChat.waitForFunction(() => document.getElementById('ss-chat-connection-status').textContent === 'Online')
@@ -441,7 +467,7 @@ try {
   await firstChat.getByText('reply to the deliberately sent draft', {exact:true}).waitFor()
   assert.deepEqual(draftPrompts, ['keep this offline draft'])
   await firstChat.close()
-  outcomes.push('offline drafts survive manual reconnect and send only on explicit submission')
+  outcomes.push('offline or stalled relay registration preserves drafts and allows retry without sending')
   await context.close()
   console.log(JSON.stringify({directory,binary,outcomes,passed:outcomes.length}))
 } finally {
