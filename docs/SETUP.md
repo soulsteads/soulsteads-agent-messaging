@@ -725,8 +725,9 @@ Then open `http://127.0.0.1:3420/chat`. The page address must match an entry in 
 `WEB_PUBLIC_URL` and `WEB_ALLOWED_ORIGINS` can set the same options from your
 environment file.
 
-**Reconnect** reopens an online browser connection without sending another
-prompt. If the connection drops, the browser already retries automatically.
+**Reconnect** reopens an idle browser connection or retries immediately during
+reconnection backoff. You can keep editing your draft while offline. Sending is
+available after the relay is online, and reconnecting never sends the draft for you.
 **Clear browser transcript** clears the saved messages for this browser origin
 and thumbnails saved in this tab. It keeps the draft and does not reset the
 relay conversation. Close other chat tabs before clearing; they can have copies

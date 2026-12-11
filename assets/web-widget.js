@@ -48,6 +48,7 @@
   var WS_URL = WS_PROTO + "//" + (scriptUrl ? scriptUrl.host : window.location.host) + "/ws"
 
   var MODE = UC.mode || "widget" // "widget" | "embedded"
+  var STANDALONE = MODE === "embedded" && UC.standaloneControls === true
   var CONTAINER_SEL = UC.container || null
   var WidgetState = window.OpenCodeWidgetState
   var CONNECT_TIMEOUT_MS = WidgetState.positiveTimeout(UC.connectTimeoutMs, 10000)
@@ -512,7 +513,7 @@
     }
 
     renderHistory()
-    if (MODE === "embedded" && UC.standaloneControls === true) bindStandaloneControls(clearBtn)
+    if (STANDALONE) bindStandaloneControls(clearBtn)
   }
 
   function bindStandaloneControls(clearBtn) {
@@ -541,14 +542,16 @@
     statusEl.setAttribute("aria-hidden", "true")
     controls.hidden = false
     pageReconnect.onclick = function () {
-      if (isProcessing || pendingMessage || !relayConnected()) return
+      if (isProcessing || pendingMessage || !canReconnect()) return
+      var focusComposer = document.activeElement === pageReconnect
       var previous = ws
       ws = null // Ignore events from the replaced socket.
       registeredSocket = null
-      previous.close()
+      if (previous) previous.close()
       reconnAttempts = 0
       pageFeedback.textContent = ""
       connect()
+      if (focusComposer) inputEl.focus()
     }
     pageClear.onclick = function () {
       if (isProcessing || pendingMessage || (supportsDialog && dialog.open)) return
@@ -577,9 +580,15 @@
     return ws && registeredSocket === ws && ws.readyState === WebSocket.OPEN
   }
 
+  function canReconnect() {
+    // Retrying in backoff is safe. Do not replace a socket still connecting or registering.
+    return !ws || relayConnected()
+  }
+
   function syncStandaloneControls() {
     var busy = isProcessing || pendingMessage !== null
-    if (pageReconnect) pageReconnect.disabled = busy || !relayConnected()
+    if (STANDALONE) sendBtn.disabled = busy || !relayConnected()
+    if (pageReconnect) pageReconnect.disabled = busy || !canReconnect()
     if (pageClear) pageClear.disabled = busy
     if (relayClear) relayClear.disabled = busy || !relayConnected()
   }
@@ -916,6 +925,9 @@
   }
 
   function doSend() {
+    // In the standalone chat, an unregistered relay cannot have accepted this draft.
+    // Keep it editable and never replay it automatically after reconnecting.
+    if (STANDALONE && !relayConnected()) return
     var text = inputEl.value.trim()
     if (addingImages) {
       showImageError("Wait for the image preview before sending.")
@@ -1125,7 +1137,7 @@
       clearConnectTimer()
       reconnAttempts = 0
       setStatus("Online")
-      sendBtn.disabled = isProcessing ? true : false
+      if (!STANDALONE) sendBtn.disabled = isProcessing
 
       // Flush any message queued while disconnected
       if (pendingMessage) {
