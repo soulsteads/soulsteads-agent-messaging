@@ -20,7 +20,6 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
-    future::IntoFuture,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
@@ -28,7 +27,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    net::UnixListener,
+    net::{TcpListener, TcpSocket, UnixListener},
     sync::{Mutex, watch},
 };
 use uuid::Uuid;
@@ -382,15 +381,20 @@ impl Drop for SocketPath {
     }
 }
 
+enum Listener {
+    Local(TcpListener),
+    Unix(UnixListener),
+}
+
 pub struct Workspace {
     core: Arc<Core>,
-    listener: UnixListener,
-    socket: SocketPath,
+    listener: Listener,
+    socket: Option<SocketPath>,
 }
 
 impl Workspace {
     pub fn bind(config: Config, agents: BTreeMap<String, Arc<Bridge>>) -> Result<Self> {
-        config.validate_directory()?;
+        let address = config.listener_address()?;
         ensure!(
             agents.len() == config.agents.len()
                 && config.agents.iter().all(|id| agents.contains_key(id)),
@@ -404,19 +408,30 @@ impl Workspace {
         // Acquire the listener before initializing or recovering the journal.
         // A failed bind must not change conversation state. The guard removes
         // our socket if the journal cannot be admitted.
-        let path = config.socket_path();
-        let listener = UnixListener::bind(&path).context("Cannot bind private workspace socket; check the configured directory and existing listener")?;
-        let metadata = fs::symlink_metadata(&path)?;
-        ensure!(
-            metadata.file_type().is_socket(),
-            "Unexpected workspace listener type"
-        );
-        let socket = SocketPath {
-            path,
-            dev: metadata.dev(),
-            ino: metadata.ino(),
+        let (listener, socket) = if let Some(address) = address {
+            let socket = TcpSocket::new_v4()?;
+            // Allow a clean restart while old HTTP connections are in TIME_WAIT.
+            socket.set_reuseaddr(true)?;
+            socket.bind(address.into()).context(
+                "Cannot bind private workspace loopback HTTP port; check for an existing listener",
+            )?;
+            (Listener::Local(socket.listen(1024)?), None)
+        } else {
+            let path = config.socket_path();
+            let listener = UnixListener::bind(&path).context("Cannot bind private workspace socket; check the configured directory and existing listener")?;
+            let metadata = fs::symlink_metadata(&path)?;
+            ensure!(
+                metadata.file_type().is_socket(),
+                "Unexpected workspace listener type"
+            );
+            let socket = SocketPath {
+                path,
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+            };
+            fs::set_permissions(&socket.path, fs::Permissions::from_mode(0o600))?;
+            (Listener::Unix(listener), Some(socket))
         };
-        fs::set_permissions(&socket.path, fs::Permissions::from_mode(0o600))?;
         if let Some(bytes) = disk.read()? {
             let mut doc: Document =
                 serde_json::from_slice(&bytes).context("Invalid workspace journal")?;
@@ -488,9 +503,21 @@ impl Workspace {
             .layer(DefaultBodyLimit::max(16 * 1024))
             .layer(middleware::from_fn_with_state(app.clone(), admit))
             .with_state(app.clone());
-        let server = axum::serve(self.listener, router)
-            .with_graceful_shutdown(wait_for_stop(stop.clone()))
-            .into_future();
+        let shutdown = wait_for_stop(stop.clone());
+        let server = async move {
+            match self.listener {
+                Listener::Local(listener) => {
+                    axum::serve(listener, router)
+                        .with_graceful_shutdown(shutdown)
+                        .await
+                }
+                Listener::Unix(listener) => {
+                    axum::serve(listener, router)
+                        .with_graceful_shutdown(shutdown)
+                        .await
+                }
+            }
+        };
         tokio::pin!(server);
         let served = tokio::select! {
             result = &mut server => Some(result),
@@ -512,7 +539,10 @@ impl Workspace {
                 app.journal_transaction(true, |_| Ok(((), false))).await
             }),
         );
-        let socket = self.socket.remove_owned();
+        let socket = self
+            .socket
+            .as_ref()
+            .map_or(Ok(()), SocketPath::remove_owned);
         let settlement = settlement
             .context("Timed out settling private workspace turns")
             .and_then(|result| {
@@ -551,10 +581,21 @@ async fn admit(State(app): State<App>, request: Request, next: Next) -> Response
     let safe_method = matches!(*request.method(), Method::GET | Method::HEAD);
     let origin_allowed =
         safe_method || exact_header(request.headers(), "origin", &app.config.origin);
+    // Only the direct listener checks Host. The Unix socket remains behind a
+    // trusted proxy and does not derive identity from any forwarded header here.
+    let host_allowed = app
+        .config
+        .origin
+        .strip_prefix("http://")
+        .is_none_or(|host| {
+            exact_header(request.headers(), "host", host) && request.uri().authority().is_none()
+        });
     let path = request.uri().path();
     let browser_document = matches!(path, "/" | "/login");
     let mut response = if *app.stop.borrow() || app.stop.has_changed().is_err() {
         (StatusCode::SERVICE_UNAVAILABLE, "Workspace is stopping").into_response()
+    } else if !host_allowed {
+        (StatusCode::FORBIDDEN, "Workspace host denied").into_response()
     } else if let Some(login) = &app.login {
         let public = matches!(path, "/login" | "/login.css" | "/logout");
         let admitted = !public && login.admitted(request.headers());
@@ -654,8 +695,7 @@ async fn login_styles(State(app): State<App>) -> Response {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SignIn {
-    username: String,
-    password: String,
+    access_key: String,
 }
 
 async fn sign_in(
@@ -666,25 +706,10 @@ async fn sign_in(
     let Some(login) = &app.login else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if input.password.is_empty() || input.password.len() > 1024 || input.username.len() > 128 {
-        return login_view(StatusCode::UNAUTHORIZED, INVALID_LOGIN);
-    }
-    match login
-        .attempt(input.username == app.config.owner, input.password, &headers)
-        .await
-    {
+    match login.attempt(&input.access_key, &headers) {
         Ok(cookie) => ([("set-cookie", cookie)], Redirect::to("/")).into_response(),
         Err(AttemptError::Invalid) => login_view(StatusCode::UNAUTHORIZED, INVALID_LOGIN),
-        Err(AttemptError::SlowDown) => {
-            let mut response = login_view(
-                StatusCode::TOO_MANY_REQUESTS,
-                r#"<p role="alert">Wait a moment, then try again.</p>"#,
-            );
-            response
-                .headers_mut()
-                .insert("retry-after", HeaderValue::from_static("1"));
-            response
-        }
+
         Err(AttemptError::Unavailable) => login_view(
             StatusCode::SERVICE_UNAVAILABLE,
             r#"<p role="alert">Sign-in is temporarily unavailable.</p>"#,
@@ -692,7 +717,7 @@ async fn sign_in(
     }
 }
 
-const INVALID_LOGIN: &str = r#"<p role="alert">The username or password is incorrect.</p>"#;
+const INVALID_LOGIN: &str = r#"<p role="alert">The workspace access key is incorrect.</p>"#;
 
 async fn sign_out(State(app): State<App>, headers: HeaderMap) -> Response {
     let Some(login) = &app.login else {
@@ -1584,6 +1609,7 @@ mod durability_tests {
             origin: "https://workspace.example.org".into(),
             agents: vec![],
             tool_approvals: false,
+            browser_login: false,
         };
         let workspace = Workspace::bind(config, BTreeMap::new()).unwrap();
         (dir, workspace)
@@ -1766,6 +1792,7 @@ mod durability_tests {
                 origin: "https://workspace.example.org".into(),
                 agents: vec![],
                 tool_approvals: false,
+                browser_login: false,
             };
             let workspace = Workspace::bind(config, BTreeMap::new()).unwrap();
             let core = workspace.core;

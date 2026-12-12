@@ -1,9 +1,12 @@
 //! Opt-in private browser workspace. Its listener and stores are separate from the widget.
 
 use crate::{gateway::Agent, private_journal::Disk};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
-use std::path::{Path, PathBuf};
+use std::{
+    net::{Ipv4Addr, SocketAddrV4},
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -23,15 +26,44 @@ impl Config {
         self.agents.iter().any(|agent| agent == id)
     }
 
-    fn validate_directory(&self) -> Result<()> {
+    fn listener_address(&self) -> Result<Option<SocketAddrV4>> {
+        let url = url::Url::parse(&self.origin)
+            .ok()
+            .filter(|url| {
+                !self.origin.contains('*') && url.origin().ascii_serialization() == self.origin
+            })
+            .context(
+                "privateWorkspace.origin must be an exact HTTPS origin or http://127.0.0.1:PORT",
+            )?;
+        let address = match url.scheme() {
+            "https" => None,
+            "http" => {
+                let port = url.port();
+                ensure!(
+                    url.host() == Some(url::Host::Ipv4(Ipv4Addr::LOCALHOST))
+                        && port.is_some_and(|port| port >= 1024),
+                    "Private workspace HTTP requires http://127.0.0.1:PORT with a port of 1024 or higher"
+                );
+                ensure!(
+                    self.browser_login,
+                    "Private workspace HTTP requires browserLogin: true"
+                );
+                Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port.unwrap()))
+            }
+            _ => anyhow::bail!(
+                "privateWorkspace.origin must be an exact HTTPS origin or http://127.0.0.1:PORT"
+            ),
+        };
         validate_private_directory(&self.directory)?;
         #[cfg(unix)]
-        std::os::unix::net::SocketAddr::from_pathname(self.socket_path()).map_err(|_| {
-            anyhow::anyhow!(
-                "Workspace socket path is too long; use a shorter privateWorkspace.directory"
-            )
-        })?;
-        Ok(())
+        if address.is_none() {
+            std::os::unix::net::SocketAddr::from_pathname(self.socket_path()).map_err(|_| {
+                anyhow::anyhow!(
+                    "Workspace socket path is too long; use a shorter privateWorkspace.directory"
+                )
+            })?;
+        }
+        Ok(address)
     }
 
     #[cfg(unix)]
@@ -40,7 +72,7 @@ impl Config {
     }
 
     pub(crate) fn validate(&self, state_dir: &Path, agents: &[Agent]) -> Result<()> {
-        self.validate_directory()?;
+        self.listener_address()?;
         ensure!(
             !self.directory.starts_with(state_dir) && !state_dir.starts_with(&self.directory),
             "privateWorkspace.directory must be separate from stateDir"
@@ -54,13 +86,7 @@ impl Config {
                     .all(|b| b.is_ascii_alphanumeric() || b"_.@-".contains(&b)),
             "privateWorkspace.owner must be an exact, nonempty username"
         );
-        ensure!(
-            !self.origin.contains('*')
-                && url::Url::parse(&self.origin).is_ok_and(|url| {
-                    url.scheme() == "https" && url.origin().ascii_serialization() == self.origin
-                }),
-            "privateWorkspace.origin must be an exact HTTPS origin"
-        );
+
         ensure!(
             !self.agents.is_empty()
                 && self.agents.len() <= 32
@@ -110,6 +136,8 @@ pub(crate) fn validate_private_directory(path: &Path) -> Result<()> {
 
 #[cfg(unix)]
 mod login;
+#[cfg(unix)]
+pub use login::issue_access_key;
 #[cfg(unix)]
 mod server;
 #[cfg(unix)]

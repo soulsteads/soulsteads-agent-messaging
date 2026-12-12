@@ -6,9 +6,9 @@ import {chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile} from 'node:fs/
 import {createServer} from 'node:net';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
-import {fileURLToPath, pathToFileURL} from 'node:url';
+import {pathToFileURL} from 'node:url';
 
-// Exercise the embedded UI, actual gateway and the documented ingress together.
+// Exercise the embedded UI on direct loopback HTTP or the optional HTTPS ingress.
 const chromiumModule = process.env.SOULSTEADS_PLAYWRIGHT_MODULE;
 const {chromium} = await import(chromiumModule ? pathToFileURL(resolve(chromiumModule)).href : 'playwright');
 const binary = await realpath(process.argv[2] ?? 'target/debug/soulsteads-messaging');
@@ -17,9 +17,9 @@ const root = await realpath(await mkdtemp(join(tmpdir(), 'm-')));
 const children = [];
 let browser;
 const owner = 'fixture-owner';
-const other = 'fixture-reader';
-const password = randomBytes(18).toString('hex');
-const host = 'localhost';
+let accessKey;
+const proxyMode = process.env.SOULSTEADS_WORKSPACE_TEST_HTTPS === '1';
+const host = proxyMode ? 'localhost' : '127.0.0.1';
 const manifest = join(root, 'gateway.json');
 
 function run(file, args, options = {}) {
@@ -73,9 +73,8 @@ async function assertTurnStatusExposed(page, stage) {
     await session.detach();
   }
 }
-async function signIn(page, username = owner, secret = password) {
-  await page.getByLabel('Username').fill(username);
-  await page.getByLabel('Password').fill(secret);
+async function signIn(page, secret = accessKey) {
+  await page.getByLabel('Workspace access key').fill(secret);
   const response = page.waitForResponse(r => new URL(r.url()).pathname === '/login' && r.request().method() === 'POST');
   await page.getByRole('button', {name: 'Sign in', exact: true}).click();
   return await response;
@@ -86,7 +85,7 @@ try {
     await mkdir(join(root, dir), {mode: 0o700});
   }
   await chmod(root, 0o700);
-  const origin = `https://${host}:${await port()}`;
+  const origin = `${proxyMode ? 'https' : 'http'}://${host}:${await port()}`;
   const agent = {rateLimitSeconds: 0, acp: {command: backend, args: ['--echo-prompt']}};
   await writeFile(manifest, JSON.stringify({
     stateDir: join(root, 'agents'),
@@ -106,48 +105,23 @@ try {
     turns: [{id: randomUUID(), conversation: archiveId, state: 'completed', text: 'An earlier message', attachments: 0,
       reply: 'An earlier reply', reply_truncated: false}],
   }), {mode: 0o600});
-  // Exercise the production provisioning function with a synthetic password
-  // over stdin, without putting it in argv or on disk.
-  const provision = fileURLToPath(new URL('../../scripts/setup_workspace_password.py', import.meta.url));
-  run('python3', ['-B', '-c',
-    'import pathlib,runpy,sys; runpy.run_path(sys.argv[1])["provision"](pathlib.Path(sys.argv[2]), sys.stdin.read())',
-    provision, join(root, 'work')], {input: password});
+  const issueArgs = ['workspace', 'issue-key', '--directory', join(root, 'work')];
+  accessKey = run(binary, issueArgs, {env: {}}).toString().trim();
+  assert.ok(accessKey.startsWith('swk_') && accessKey.length === 47, 'Issuer must return a workspace key');
   let gateway = start(binary, ['--serve', '--config', manifest], {});
-  run('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
-    '-subj', `/CN=${host}`, '-keyout', 'tls.key', '-out', 'tls.crt']);
-  const site = await readFile(new URL('../../docs/examples/private-workspace-login.nginx', import.meta.url), 'utf8');
-  const listen = new URL(origin).port;
-  const nginxConfig = join(root, 'nginx.conf');
-  await writeFile(nginxConfig, `daemon off;
-worker_processes 1;
-error_log stderr;
-pid ${root}/nginx.pid;
-events { worker_connections 64; }
-http {
-  access_log off;
-  client_body_temp_path ${root}/client;
-  proxy_temp_path ${root}/proxy;
-  fastcgi_temp_path ${root}/fastcgi;
-  uwsgi_temp_path ${root}/uwsgi;
-  scgi_temp_path ${root}/scgi;
-  map $http_upgrade $workspace_connection { default upgrade; '' close; }
-  upstream workspace_backend { server unix:${root}/work/workspace.sock; }
-  server {
-    listen ${host}:${listen} ssl;
-    ssl_certificate ${root}/tls.crt;
-    ssl_certificate_key ${root}/tls.key;
-    ${site}
-  }
-}`);
-  run('nginx', ['-p', root, '-c', nginxConfig, '-t']);
-  const proxy = start('nginx', ['-p', root, '-c', nginxConfig]);
-  browser = await chromium.launch({executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE || undefined});
-  const context = await browser.newContext({baseURL: origin, ignoreHTTPSErrors: true,
+  const proxy = proxyMode ? await startHttpsProxy(origin) : null;
+  const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE;
+  browser = await chromium.launch(executablePath ? {executablePath} : {});
+  const context = await browser.newContext({baseURL: origin, ignoreHTTPSErrors: proxyMode,
     viewport: {width: 1280, height: 800}});
   context.setDefaultTimeout(7500);
   await waitFor(async () => (await context.request.get('/login', {timeout: 750})).status(), code => code === 200, gateway);
-  assert.equal(proxy.exitCode, null);
-  const guest = await browser.newContext({baseURL: origin, ignoreHTTPSErrors: true});
+  if (proxy) assert.equal(proxy.exitCode, null);
+  else {
+    await assert.rejects(readFile(join(root, 'work', 'workspace.sock')), {code: 'ENOENT'});
+    assert.equal((await context.request.get('/login', {headers: {Host: 'untrusted.example.org'}})).status(), 403);
+  }
+  const guest = await browser.newContext({baseURL: origin, ignoreHTTPSErrors: proxyMode});
   const guestPage = await guest.newPage();
   const loginResponse = await guestPage.goto('/');
   assert.equal(loginResponse?.status(), 200, 'Anonymous navigation should render a sign-in page, not a browser challenge');
@@ -156,12 +130,19 @@ http {
   assert.equal(await guestPage.getByRole('heading', {name: 'Sign in'}).isVisible(), true);
   assert.equal((await guest.request.get('/workspace.js')).status(), 401);
   assert.equal((await guest.request.get('/api/settings', {headers: {'X-Workspace-User': owner}})).status(), 401);
-  assert.equal(await guestPage.getByLabel('Password').getAttribute('type'), 'password');
-  assert.equal((await signIn(guestPage, other)).status(), 401);
-  await guestPage.getByRole('alert').getByText('The username or password is incorrect.').waitFor();
-  assert.equal((await guest.request.post('/login', {form: {username: owner, password}})).status(), 403);
+  assert.equal(await guestPage.getByLabel('Workspace access key').count(), 1);
+  assert.equal(await guestPage.getByLabel('Username').count(), 0);
+  assert.equal(await guestPage.getByLabel('Workspace access key').getAttribute('type'), 'password');
+  const wrongKey = `swk_${randomBytes(32).toString('base64url')}`;
+  const deniedLogin = await signIn(guestPage, wrongKey);
+  assert.equal(deniedLogin.status(), 401);
+  assert.equal((await deniedLogin.text()).includes(wrongKey), false, 'No key is echoed');
+  await guestPage.getByRole('alert').getByText('The workspace access key is incorrect.').waitFor();
+  const form = {access_key: accessKey};
+  assert.equal((await guest.request.post('/login', {form})).status(), 403);
+  assert.equal((await guest.request.post('/login', {form, headers: {Origin: 'https://other.example'}})).status(), 403);
+  assert.equal((await guest.request.get('/api/workspace', {headers: {Authorization: `Bearer ${accessKey}`}})).status(), 401);
   assert.equal((await guest.request.get('/api/workspace')).status(), 401);
-  await new Promise(resolve => setTimeout(resolve, 1100));
   assert.equal((await context.request.patch('/api/settings', {data: {revision: 1, defaultAgent: 'build', showLiveProgress: false}})).status(), 403);
   const page = await context.newPage();
   const errors = [];
@@ -173,10 +154,15 @@ http {
   assert.ok(session?.httpOnly && session.secure && session.sameSite === 'Strict');
   assert.equal(session.name, '__Host-messaging-workspace');
   await says(page, '#status', 'Connected');
+  if (!proxyMode) {
+    const denied = await context.request.get('/api/workspace', {headers: {Host: 'untrusted.example.org'}});
+    assert.equal(denied.status(), 403, 'A valid session cannot authorize a different Host');
+  }
   // Keep the navigation and primary action aligned with the Gateway console.
   assert.equal(await page.locator('.sidebar-shell').evaluate(el => getComputedStyle(el).backgroundColor), 'rgb(19, 33, 49)');
   await page.waitForFunction(() => !document.querySelector('#prompt').hidden && !document.querySelector('#conversation').hidden);
   assert.equal(await page.locator('#send').evaluate(el => getComputedStyle(el).backgroundColor), 'rgb(20, 98, 84)');
+
 
   for (const label of ['Earlier chats', 'Settings']) {
     const summary = page.getByText(label, {exact: true});
@@ -779,10 +765,50 @@ http {
   assert.equal((await narrow.request.get('/api/workspace')).status(), 401);
   assert.equal((await guest.request.get('/api/workspace', {headers: {Cookie: `${mobileSession.name}=${mobileSession.value}`}})).status(), 401, 'Sign-out revokes the old token server-side');
   assert.equal((await context.request.get('/api/workspace')).status(), 200, 'Signing out does not revoke other devices');
+  // Rotation invalidates both the old key and the current browser session.
+  await stop(gateway);
+  accessKey = run(binary, [...issueArgs, '--rotate'], {env: {}}).toString().trim();
+  gateway = start(binary, ['--serve', '--config', manifest], {});
+  await waitFor(async () => (await guest.request.get('/login', {timeout: 750})).status(), code => code === 200, gateway);
+  assert.equal((await context.request.get('/api/workspace')).status(), 401);
+  assert.equal((await guest.request.post('/login', {form, headers: {Origin: origin}})).status(), 401);
+  assert.equal((await signIn(mobile)).status(), 303);
+  assert.equal((await narrow.request.get('/api/workspace')).status(), 200);
   assert.deepEqual(errors, []);
-  console.log('Private workspace HTTPS Chromium passed: form sign-in, denied access, sign-out and revocation, agent-first direct chats, lost send acknowledgement, desktop and narrow UI, slash commands and native pass-through, image input, settings, cancellation, read-only history, restart continuity, Markdown, file downloads, in-chat approvals and shared tool, skill and command presentation.');
+  console.log(`Private workspace ${proxyMode ? 'HTTPS proxy' : 'loopback HTTP'} Chromium passed: form sign-in, denied access, sign-out and revocation, agent-first direct chats, lost send acknowledgement, desktop and narrow UI, slash commands and native pass-through, image input, settings, cancellation, read-only history, restart continuity, Markdown, file downloads, in-chat approvals and shared tool, skill and command presentation.`);
 } finally {
   await browser?.close();
   for (const child of children.reverse()) await stop(child);
   await rm(root, {force: true, recursive: true});
+}
+
+async function startHttpsProxy(origin) {
+  run('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+    '-subj', `/CN=${host}`, '-keyout', 'tls.key', '-out', 'tls.crt']);
+  const site = await readFile(new URL('../../docs/examples/private-workspace-login.nginx', import.meta.url), 'utf8');
+  const listen = new URL(origin).port;
+  const nginxConfig = join(root, 'nginx.conf');
+  await writeFile(nginxConfig, `daemon off;
+worker_processes 1;
+error_log stderr;
+pid ${root}/nginx.pid;
+events { worker_connections 64; }
+http {
+  access_log off;
+  client_body_temp_path ${root}/client;
+  proxy_temp_path ${root}/proxy;
+  fastcgi_temp_path ${root}/fastcgi;
+  uwsgi_temp_path ${root}/uwsgi;
+  scgi_temp_path ${root}/scgi;
+  map $http_upgrade $workspace_connection { default upgrade; '' close; }
+  upstream workspace_backend { server unix:${root}/work/workspace.sock; }
+  server {
+    listen ${host}:${listen} ssl;
+    ssl_certificate ${root}/tls.crt;
+    ssl_certificate_key ${root}/tls.key;
+    ${site}
+  }
+}`);
+  run('nginx', ['-p', root, '-c', nginxConfig, '-t']);
+  return start('nginx', ['-p', root, '-c', nginxConfig]);
 }

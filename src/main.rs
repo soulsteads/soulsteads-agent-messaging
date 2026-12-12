@@ -46,6 +46,25 @@ enum Command {
         #[command(subcommand)]
         command: ServiceCommand,
     },
+    #[cfg(unix)]
+    Workspace {
+        #[command(subcommand)]
+        command: WorkspaceCommand,
+    },
+}
+
+#[cfg(unix)]
+#[derive(Subcommand)]
+enum WorkspaceCommand {
+    /// Generate a private browser access key while the gateway is stopped.
+    IssueKey {
+        /// Existing absolute privateWorkspace.directory (owned by you, mode 0700).
+        #[arg(long)]
+        directory: PathBuf,
+        /// Replace the existing key instead of failing if one exists.
+        #[arg(long)]
+        rotate: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -182,7 +201,7 @@ async fn start() -> Result<()> {
             || arguments.no_images
             || !arguments.prompt.is_empty()
         {
-            bail!("service installation cannot be combined with gateway execution options");
+            bail!("administrative commands cannot be combined with gateway execution options");
         }
         return run_command(command, arguments.config);
     }
@@ -530,13 +549,17 @@ async fn serve_agents(
         if let Some((config, bindings)) = workspace {
             #[cfg(unix)]
             {
-                let workspace = soulsteads_messaging::workspace::Workspace::bind(config, bindings)?;
+                let workspace = soulsteads_messaging::workspace::Workspace::bind(config, bindings)
+                    .map_err(|error| {
+                        eprintln!("Private workspace: {error}");
+                        error
+                    })?;
                 workspace_task = Some(Box::pin(workspace.serve(receiver.clone())));
             }
             #[cfg(not(unix))]
             {
                 let _ = (config, bindings);
-                bail!("The private workspace requires Unix sockets");
+                bail!("The private workspace requires Unix");
             }
         }
         Ok::<_, anyhow::Error>((pending, workspace_task))
@@ -596,6 +619,22 @@ async fn serve_agents(
 
 fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
     match command {
+        #[cfg(unix)]
+        Command::Workspace {
+            command: WorkspaceCommand::IssueKey { directory, rotate },
+        } => {
+            if config.is_some() {
+                eprintln!("workspace issue-key takes --directory, not --config");
+                bail!("Unexpected config option");
+            }
+            let key = soulsteads_messaging::workspace::issue_access_key(&directory, rotate)
+                .map_err(|error| {
+                    eprintln!("Workspace key: {error}");
+                    error
+                })?;
+            println!("{key}");
+            Ok(())
+        }
         Command::Service {
             command:
                 ServiceCommand::Install {
