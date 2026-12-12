@@ -1180,6 +1180,7 @@ fn telegram_label_is_command(presentation: &Value) -> bool {
 
 fn telegram_tool_label(entry: &Value) -> Option<String> {
     let details = &entry["details"];
+    let skill_notice = || action_label("skill").map(|(icon, label)| format!("{icon} {label}"));
     if details["type"] == "commandExecution" {
         let actions = details["commandActions"].as_array()?;
         if let [action] = actions.as_slice()
@@ -1190,9 +1191,9 @@ fn telegram_tool_label(entry: &Value) -> Option<String> {
             if let (Some(file), Some(name), Some(skills), Some(root)) = (parts.next(), parts.next(), parts.next(), parts.next())
                 && file.as_os_str() == "SKILL.md" && skills.as_os_str() == "skills"
                 && matches!(root.as_os_str().to_str(), Some(".agents" | ".codex" | ".hermes" | ".claude"))
-                && let std::path::Component::Normal(name) = name
+                && matches!(name, std::path::Component::Normal(_))
             {
-                return Some(format!("📚 Skill: {}", bounded_presentation_text(&name.to_string_lossy())));
+                return skill_notice();
             }
         }
     }
@@ -1209,12 +1210,8 @@ fn telegram_tool_label(entry: &Value) -> Option<String> {
         return Some(format!("📝 File change: {}{suffix}", names.join(", ")));
     }
     let tool = details["tool"].as_str().or_else(|| entry["tool"].as_str())?;
-    if matches!(tool, "skill" | "skill_view" | "skill_activate") {
-        let name = details["arguments"]["name"].as_str().or_else(|| details["name"].as_str());
-        return Some(match name {
-            Some(name) => format!("📚 Skill: {}", bounded_presentation_text(name)),
-            None => "📚 Skill".into(),
-        });
+    if entry["action"].as_str().or_else(|| tool_action(tool)) == Some("skill") {
+        return skill_notice();
     }
     None
 }
@@ -1454,7 +1451,7 @@ mod terminal_presentation_tests {
     #[test]
     fn telegram_labels_a_structured_skill_read_but_not_arbitrary_shell_text() {
         let evidence = json!({"details":{"type":"commandExecution","commandActions":[{"type":"read","path":"/home/user/.codex/skills/forge/SKILL.md"}]}});
-        assert_eq!(telegram_tool_label(&evidence).as_deref(), Some("📚 Skill: forge"));
+        assert_eq!(telegram_tool_label(&evidence).as_deref(), Some("📚 Loading skill"));
         let shell_text = json!({"details":{"type":"commandExecution","command":"echo /home/user/.codex/skills/forge/SKILL.md"}});
         assert!(telegram_tool_label(&shell_text).is_none());
     }
@@ -1466,7 +1463,7 @@ mod terminal_presentation_tests {
         let mut telegram = TurnPresenter::new(options, "telegram", Value::Null);
         for (id, title, kind, raw, label) in [
             ("a", "fileChange", "edit", json!({"type":"fileChange","changes":[{"path":"/private/project/notes.md","diff":"private-diff"}]}), "📝 File change: notes.md"),
-            ("b", "skill_view", "other", json!({"type":"mcpToolCall","tool":"skill_view","arguments":{"name":"forge","extra":"private-diff"}}), "📚 Skill: forge"),
+            ("b", "skill_view", "other", json!({"type":"mcpToolCall","tool":"skill_view","arguments":{"name":"forge","extra":"private-diff"}}), "📚 Loading skill"),
             ("c", "github.fetch_workflow_run_jobs", "other", json!({"type":"mcpToolCall","tool":"github.fetch_workflow_run_jobs","arguments":{"marker":"private-diff"}}), "github.fetch_workflow_run_jobs"),
         ] {
             let update = json!({"sessionUpdate":"tool_call","toolCallId":id,"title":title,"kind":kind,"status":"in_progress","rawInput":raw});
@@ -1474,6 +1471,7 @@ mod terminal_presentation_tests {
             assert!(output.iter().any(|event| event["toolPresentation"]["tool"] == label), "{output:?}");
             let serialized = serde_json::to_string(&output).unwrap();
             assert!(!serialized.contains("private-diff") && !serialized.contains("/private/project"));
+            assert!(!serialized.contains("forge"), "{serialized}");
         }
     }
 
