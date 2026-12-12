@@ -1,161 +1,198 @@
 ---
 name: setup-soulsteads-messaging
-description: Set up a Telegram gateway for a local agent harness.
+description: Set up Messaging, its connectors, and an agent harness.
 version: 0.4.0
-author: Scott Glover (scottgl), with agent assistance
+author: Scott Glover
 license: MIT
-platforms: [linux]
+platforms: [linux, macos]
 ---
 
 # Set up Soulsteads Agent Messaging
 
-Use when a user asks to connect their installed Claude Code or Codex to Telegram
-as a user service. Use your harness's approved terminal/file tools for the commands
-below. Read the repository README and docs/SETUP.md first. This skill requires no particular
-skill-manager product.
+Use this skill to choose and check a harness, configure chat connectors, and
+bring up a user service on Linux or macOS. Messaging starts or resumes its own
+harness-managed conversations. It does not sign in to the harness for you,
+attach to your terminal conversation, or sandbox its tools.
 
-Do not use this path to migrate a live bot, publish the repository, update an
-existing installation, or configure an unsupported platform. Those need a
-separately scoped procedure.
+## 1. Inspect the host and choose a setup
 
-## Prerequisites
+- Identify the OS, service account, and exact Messaging binary or source
+  revision. Check the installed binary's `--version` and `--help`. Read the
+  [setup guide](../../../docs/SETUP.md) and [service guide](../../../docs/MANUAL-SERVICE.md)
+  for that revision; don't assume an older build has options from `main`.
+- Check for existing services, configuration, and state without dumping secrets.
+  If a service or bot is already in use, plan a backed-up change with a rollback
+  path. Don't run a first-install helper over it or start a second consumer.
+- Ask only for missing choices: which connectors, which users and conversations
+  to allow, which harness and agent each should reach, and whether to prepare,
+  install, or also start. One agent can serve multiple connectors. For distinct
+  agents, use the supported [gateway bindings](../../../docs/SETUP.md#run-multiple-agents-in-one-gateway).
+- Use a systemd user service on Linux or a LaunchAgent on macOS. If there is no
+  usable user manager, offer an approved foreground run or the documented
+  [container route](../../../docs/containers.md). A container doesn't automatically
+  have the host's executable, home directory, or login.
 
-- Linux, Python 3.11+, Git, a systemd user manager, and Rust/Cargo for a source build.
-- An installed Claude Code or Codex CLI authenticated as the service's Unix user.
-- Explicit user authorization to install the gateway; separate consent before
-  starting it or replacing an existing bot connection.
-- A dedicated Telegram bot token in an owned, private regular `.env` file, outside
-  the repository. Content: `TELEGRAM_BOT_TOKEN=...`. Never ask the user to paste
-  the token into chat, put it in command arguments, or print the file.
-- The user's numeric Telegram **user ID**, not their username or chat ID.
+## 2. Discover and verify the harness
 
-## Procedure
-
-1. **Inspect before changing anything.** Confirm the repository URL/revision,
-   working-tree state, supported OS, native CLI path, and user service manager.
-   Read `python3 scripts/setup_gateway.py --help` and subcommand help. Preserve
-   existing files and services. Never bypass missing CLI login or permissions.
-   Ask only for missing choices: backend, user ID, private credential-file path,
-   and whether the dedicated bot is already connected elsewhere.
-
-2. **Explain the session boundary.** The gateway creates harness-managed sessions
-   for messaging conversations using the native CLI's authentication. It does
-   not attach to the terminal session that installed it or transfer that session's
-   history, identity, MCP configuration, or project context. Native sessions and
-   files remain governed by the selected harness and Unix account.
-
-3. **Build from the inspected source.** In the checkout, run:
-
-   ```sh
-   mkdir -p .build-tmp
-   cargo build --release --locked --no-default-features --bin soulsteads-messaging
-   ./target/release/soulsteads-messaging --help
-   ```
-
-   Use an explicit external `CARGO_TARGET_DIR`/`TMPDIR` if appropriate, then supply
-   the actual resulting binary path. Do not guess a public release download,
-   silently install system packages, use sudo, or change global harness settings.
-   A first source build is not instant. If Rust is missing, explain the prerequisite
-   and use the user's approved toolchain-installation process.
-
-4. **Prepare a private standalone gateway.** Use the confirmed values:
-
-   ```sh
-   python3 scripts/setup_gateway.py prepare \
-     --backend claude \
-     --telegram-user NUMERIC_USER_ID \
-     --env-file /absolute/path/to/private-telegram.env \
-     --binary /absolute/path/to/soulsteads-messaging
-   ```
-
-   Use `codex` instead of `claude` when selected, and `--harness-binary` for an
-   explicit native CLI path. Setup otherwise resolves the CLI on the installing
-   PATH and stores that PATH in the private runner. Inspect it for stable, intended
-   tool directories; the user manager may otherwise have a different PATH.
-   `--root` selects a non-default private installation;
-   repeat it for subsequent commands. Do not print credential contents. Success
-   means only the local files and bridge configuration check passed. The helper
-   does not test platform authentication or a provider response.
-
-5. **Review activation with the user.** Report the backend, allowed sender ID,
-   installation/state paths, and intended service name, without secrets. Explain
-   that native tools can act under the service user, Telegram does not provide an
-   end-to-end-encrypted secret channel. New preparations enable scoped shell-command
-   approvals: review the literal command/cwd and use `/approve ID` or `/deny ID`
-   from the requesting account in the same chat/topic. Approvals are one operation
-   only, expire after 45 minutes, and do not cover arbitrary tools or question forms.
-   Existing installations need an explicitly reviewed config change to enable
-   `telegram.interactivePermissions`; this helper does not update them. Never grant
-   blanket tool access to bypass unsupported previews. Codex has a documented native shell-survival issue
-   after cancellation; do not call `/cancel` a verified execution stop.
-
-   Activation selects Telegram long polling and calls `deleteWebhook`; do not
-   activate a bot owned by another gateway or webhook consumer without an explicit
-   handoff plan. Do not drop pending updates or enable linger as a convenience.
-
-6. **Install; start only when authorized.** To install the staged unit without
-   activation:
-
-   ```sh
-   python3 scripts/setup_gateway.py install-service
-   ```
-
-   With explicit start authorization:
-
-   ```sh
-   python3 scripts/setup_gateway.py install-service --start
-   ```
-
-   Use the same `--root` if customized. Refuse unit conflicts rather than overwrite
-   them. Read back the exact managed unit's state using the reported name. A user
-   service's current activity does not prove logout/reboot persistence.
-
-7. **Verify a real conversation.** Ask the authorized user to open the dedicated
-   bot and send `/status`, then a harmless prompt requesting a unique short reply
-   without tools. Confirm the response came from the intended harness, then a
-   follow-up. With a consented second test account, verify unauthorized messages
-   do not reach the harness. Never borrow an account or send unsolicited tests.
-   Do not submit private documents or use live destructive commands as probes.
-
-8. **Report precisely.** Separate prepared, installed, running, platform-connected,
-   and message/reply-verified outcomes. List missing checks and the exact service
-   control commands. When credentials, a user manager, native login, or authorized
-   platform testing are unavailable, report the blocker and stop at the last
-   verified step. Do not fabricate chat evidence or repeatedly retry activation
-   whose effects are unknown.
-
-## Pitfalls
-
-- Empty sender allowlists can mean public access in manually configured gateways;
-  the setup helper requires one numeric sender. Do not remove that requirement.
-- Existing ambient `TELEGRAM_ALLOWED_USERS` can alter native configuration;
-  use the managed runner and do not inject unreviewed override variables.
-- Permission settings and workspace paths are not OS sandboxing. Do not promise
-  that this gateway isolates the harness from files owned by the Unix user.
-- Shared credentials must not have simultaneous pollers. Do not reuse the user's
-  existing bot merely because its token is accessible.
-- Restarting the gateway is not equivalent to resuming an arbitrary terminal chat.
-- Do not dump the environment, raw config, or journals into a model conversation.
-  Inspect local diagnostics with appropriate redaction.
-- A failed prepare can retain a private partial root and credential copy. A
-  rejected config check stages no installable unit. Preserve the partial root,
-  correct inputs, and retry with a fresh `--root`; do not silently remove evidence.
-- The first-install helper preserves existing roots; it is not an updater. Stop
-  and disable the exact managed unit before any separately authorized removal,
-  preserving credentials and recovery/session data.
-
-## Verification
-
-The required local check is a successful helper preparation with its native
-`--check-config` invocation. The required live acceptance is an authorized
-Telegram message, a native harness-generated reply, and a follow-up—not merely
-`systemctl --user is-active` or a copied historical test log.
-
-For helper development, run:
+Run this on the gateway host as the intended service account. Check configured
+absolute paths separately if the executables are not on PATH.
 
 ```sh
-python3 -m unittest discover -s tests -p 'test_setup_gateway.py' -v
+for cli in claude codex opencode pi copilot soulsteads-harness; do
+  if resolved=$(command -v "$cli"); then
+    printf '%s: %s\n' "$cli" "$resolved"
+  else
+    printf '%s: not on PATH\n' "$cli"
+  fi
+done
 ```
 
-See the README for current setup scope and known limits. Do not enable
-opt-in live/provider tests or additional connectors as part of routine setup.
+- **Claude Code, Codex, Pi:** set `acp.defaultBackend` to `claude`, `codex`, or
+  `pi`. Keep the built-in adapter; it still needs the corresponding CLI. Use
+  `CLAUDE_CODE_EXECUTABLE`, `CODEX_PATH`, or `PI_PATH` in that backend's
+  `acp.backends.<name>.env` when the native executable needs an explicit path.
+- **OpenCode:** the default is `opencode acp`. If needed, set `acp.command` to
+  the absolute path and keep `acp.args` as `["acp"]`.
+- **GitHub Copilot CLI:** select `copilot`; it launches `copilot --acp --stdio`.
+  Check CLI sign-in and Copilot entitlement, not just `gh` login. See the
+  [Copilot setup](../../../docs/SETUP.md#github-copilot-cli-native-acp).
+- **Soulsteads Harness or custom ACP:** verify the actual executable,
+  documented stdio ACP arguments, and working directory. For `soulsteads`, use
+  the explicit [harness configuration](../../../docs/SETUP.md#soulsteads-native-harness-opt-in-acp).
+  Don't assume another installed CLI speaks ACP or silently switch harnesses.
+
+Confirm the selected path is an executable file, not an alias or function.
+Run its documented help or version command. Ensure the service can resolve the
+same executable; a login shell's PATH can differ from systemd's or launchd's.
+If missing, offer the official install instructions and get permission before
+installing. Verify authentication separately with a supported status check or
+have the operator sign in locally as the service account. Verify the intended
+model, working directory, and permission policy. Never copy another account's
+credentials. A configured `agentHome` must already exist and is not a sandbox.
+
+## 3. Build and configure the connectors
+
+Use a verified binary matching the docs, or build the inspected checkout with
+`cargo build --release --locked --bin soulsteads-messaging`. Keep the default
+features for Matrix or WhatsApp. Check help and version on the actual binary
+that will run, not another copy on PATH.
+
+- **[Telegram](../../../docs/SETUP.md#telegram):** for a fresh Telegram-only
+  setup with Claude Code or Codex, use the Python 3.11+ helper. Inspect
+  `python3 scripts/setup_gateway.py prepare --help`. Run `prepare` with
+  `--backend`, `--telegram-user` (the allowed numeric **user** ID), `--env-file`
+  (a private input file path), and `--binary`. Use `--harness-binary` if needed
+  and reuse a custom `--root` on subsequent calls. Configure Telegram manually
+  for other harnesses or combinations. Set `telegram.enabled`, supply
+  `TELEGRAM_BOT_TOKEN`, and list allowed numeric user IDs. Starting Telegram
+  removes the bot's webhook for long polling; use a dedicated bot or get an
+  explicit handoff.
+- **[Matrix](../../../docs/SETUP.md#matrix):** configure the homeserver,
+  dedicated account and `MATRIX_ACCESS_TOKEN`, allowed Matrix user IDs, and
+  rooms. Check the requirements for encrypted rooms.
+- **[Mattermost](../../../docs/MATTERMOST.md):** configure the server, dedicated
+  bot and `MATTERMOST_TOKEN`, allowed user IDs, and channels.
+- **[Slack](../../../docs/SETUP.md#slack):** use the linked Socket Mode manifest,
+  set `SLACK_BOT_TOKEN` and `SLACK_APP_TOKEN`, and restrict users and channel traffic.
+- **[Discord](../../../docs/SETUP.md#discord):** use `DISCORD_BOT_TOKEN`, enable
+  the Message Content intent, and set the intended user/channel permissions.
+- **[WhatsApp](../../../docs/SETUP.md#whatsapp):** configure allowed senders and
+  let the operator pair the intended account after startup is approved. Treat
+  the QR code and persisted device state as credentials.
+- **[Web chat/widget](../../../docs/SETUP.md#web-interface):** prefer loopback,
+  and use exact allowed origins where required. Origin checks are not
+  authentication. For the separate owner-only browser app, use the
+  [Private Workspace guide](../../../docs/PRIVATE-WORKSPACE.md) if the selected
+  version supports it. Don't reuse a connector or harness token as a workspace key.
+
+For manual setup, start with the selected revision's examples and
+[defaults](../../../src/defaults.json). Set the backend, enable only requested
+connectors, and set narrow sender/room/channel allowlists where supported.
+Check for environment overrides. Don't use a trigger as authorization or set
+`allowAllUsers` to clear a validation error. Have the operator supply secrets
+locally, in an owned mode-`0600` `.env` outside the checkout in the service
+working directory. Use `{env:NAME}` where supported. Keep secret values out of
+chat, tracked files, command arguments, units, screenshots, and reports.
+
+### Combine connectors for one agent
+
+Create **one** manual configuration and **one** service. Set the harness once
+and merge just the requested top-level connector blocks; don't paste multiple
+complete JSON documents or run the Telegram helper alongside the manual service.
+For example, this routes Telegram and Slack to Codex. Replace the example user
+and channel IDs with the actual allowlist before starting it:
+
+```json
+{
+  "acp": { "defaultBackend": "codex" },
+  "trigger": "!agent",
+  "telegram": {
+    "enabled": true,
+    "token": "{env:TELEGRAM_BOT_TOKEN}",
+    "allowedUsers": ["123456789"]
+  },
+  "slack": {
+    "enabled": true,
+    "allowedUsers": ["REPLACE_WITH_SLACK_MEMBER_ID"],
+    "allowedChannels": ["REPLACE_WITH_SLACK_CHANNEL_ID"]
+  }
+}
+```
+
+Put the Telegram and both Slack credentials in the private `.env`. To extend
+this configuration, add the selected `matrix`, `mattermost`, or `discord`
+block from its guide and supply only that connector's credentials. For a
+Telegram/Matrix/Mattermost example, see
+[multiple connectors, one agent](../../../docs/MANUAL-SERVICE.md#multiple-connectors-one-agent).
+All enabled connectors share the selected harness and service lifecycle, but
+conversations and permissions stay platform-scoped. Keep one active consumer
+per bot/account. A restart affects all connectors in that service. Verify each
+connector independently; a working Telegram chat does not prove Slack connected.
+
+## 4. Validate, install, and start separately
+
+For manual setup, run the offline config check as the service account, from the
+working directory that provides `.env` and relative paths. Set `WORKDIR`, `BIN`,
+and `CONFIG` to the inspected absolute paths first:
+
+```sh
+(
+  cd "${WORKDIR:?set the service working directory}" &&
+  "${BIN:?set the Messaging binary path}" --check-config --config "${CONFIG:?set the config path}"
+)
+```
+
+- **Preview:** From that same directory, run
+  `"$BIN" --config "$CONFIG" service install --user --dry-run`. Review the
+  binary, config, working directory, and service account. For guided Telegram,
+  inspect the definition staged by `prepare` instead. Stop on invalid config,
+  unresolved dependencies, or a conflicting service.
+- **Install without starting:** With permission, run the manual installer
+  without `--dry-run`, or the helper's `install-service` without `--start`.
+  Read back the exact definition. The manual Linux installer doesn't reload,
+  enable, or start a unit. On macOS no-start setup stages a plist outside the
+  automatic-load directories; staged is not loaded.
+- **Activate with explicit authorization:** On Linux, reload the user manager
+  and start the exact installed unit as directed by the service guide. Enabling
+  it for future logins is separate. On macOS follow the
+  [LaunchAgent procedure](../../../docs/MANUAL-SERVICE.md#load-a-macos-launchagent)
+  for a manual install. For guided Telegram follow its platform-specific
+  activation instructions; `install-service --start` is not a preview and can
+  enable login startup. Don't enable linger, expose a listener, or restart a
+  live gateway just to check it.
+
+## 5. Verify and report
+
+1. Read back the exact unit/job status and verify the executable, config, and
+   absence of immediate exits or restart loops. Keep diagnostics bounded and
+   redacted. A running service doesn't prove connector or harness authentication.
+2. With consent, have an allowed user send a harmless prompt with a unique
+   short expected reply on each enabled connector. Check the reply and a
+   follow-up reach the intended agent and conversation. Use separate authorized
+   test accounts for denial checks. Don't send unsolicited messages, upload
+   private documents, or grant blanket tool permissions to make a test pass.
+3. Report the selected executable, backend, and connector scopes. Distinguish
+   **configuration validated**, **installed/staged**, **running**, and **verified
+   by a real round trip**. Provide the exact status and stop commands and name
+   any missing login, pairing, or service-manager access. Reconcile an unknown
+   start or send outcome before retrying.
