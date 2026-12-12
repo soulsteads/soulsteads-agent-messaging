@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {randomBytes, randomUUID} from 'node:crypto';
+import {createHash, randomBytes, randomUUID} from 'node:crypto';
 import {execFileSync, spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile} from 'node:fs/promises';
@@ -81,7 +81,7 @@ async function signIn(page, secret = accessKey) {
 }
 
 try {
-  for (const dir of ['work', 'agents', 'agents/research', 'agents/build', 'agents/operations']) {
+  for (const dir of ['work', 'agents', 'agents/research', 'agents/build', 'agents/operations', 'agents/history']) {
     await mkdir(join(root, dir), {mode: 0o700});
   }
   await chmod(root, 0o700);
@@ -92,18 +92,36 @@ try {
     agents: [
       {id: 'research', config: {...agent, web: {attachments: {enabled: true, allowedMimeTypes: ['image/png']}}}},
       {id: 'build', config: agent},
+      {id: 'history', config: agent},
       {id: 'operations', config: {rateLimitSeconds: 0, acp: {command: backend, args: []},
         toolMessages: {mode: 'events', showArguments: true, showOutputFor: ['bash']}}},
     ],
-    privateWorkspace: {directory: join(root, 'work'), owner, origin, browserLogin: true, agents: ['research', 'build', 'operations'], toolApprovals: true},
+    privateWorkspace: {directory: join(root, 'work'), owner, origin, browserLogin: true, agents: ['research', 'build', 'operations', 'history'], toolApprovals: true},
   }), {mode: 0o600});
   run(binary, ['--check-config', '--config', manifest], {env: {}});
   const archiveId = randomUUID();
+  const longChatId = randomUUID();
+  const deterministicId = index => {
+    const bytes = createHash('sha256').update(`workspace-history-${index}`).digest().subarray(0, 16);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = bytes.toString('hex');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  };
+  const archivedTurns = Array.from({length: 61}, (_, index) => ({
+    id: deterministicId(index), conversation: archiveId, state: 'completed',
+    text: `Legacy message ${String(index + 1).padStart(2, '0')}`, attachments: 0,
+    reply: `Legacy reply ${String(index + 1).padStart(2, '0')}`, reply_truncated: false,
+  }));
   await writeFile(join(root, 'work', 'workspace.json'), JSON.stringify({
     version: 1, owner, settings: {revision: 1, defaultAgent: 'research', showLiveProgress: true},
-    conversations: [{id: archiveId, agent: 'research', title: 'Previous project', archived: true, revision: 2}],
-    turns: [{id: randomUUID(), conversation: archiveId, state: 'completed', text: 'An earlier message', attachments: 0,
-      reply: 'An earlier reply', reply_truncated: false}],
+    conversations: [
+      {id: archiveId, agent: 'research', title: 'Previous project', archived: true, revision: 2},
+      {id: longChatId, agent: 'history', title: 'History fixture', archived: false, revision: 62},
+    ],
+    turns: [...archivedTurns, ...archivedTurns.map((turn, index) => ({
+      ...turn, id: deterministicId(index + archivedTurns.length), conversation: longChatId,
+    }))],
   }), {mode: 0o600});
   const issueArgs = ['workspace', 'issue-key', '--directory', join(root, 'work')];
   accessKey = run(binary, issueArgs, {env: {}}).toString().trim();
@@ -181,7 +199,7 @@ try {
   assert.equal(await page.getByRole('textbox', {name: 'Message', exact: true}).isVisible(), true,
     'A fresh workspace must have a message composer before any conversation exists');
   assert.equal((await (await context.request.get('/api/agents/research/chat')).json()).id, null);
-  assert.equal(await page.getByRole('list', {name: 'Direct chats'}).getByRole('button').count(), 3);
+  assert.equal(await page.getByRole('list', {name: 'Direct chats'}).getByRole('button').count(), 4);
   assert.equal(await page.getByRole('button', {name: 'New chat', exact: true}).count(), 0);
   const desktopToggle = page.getByRole('button', {name: 'Agents', exact: true});
   assert.equal(await desktopToggle.isVisible(), true, 'Desktop must have a sidebar toggle');
@@ -307,8 +325,62 @@ try {
   await page.getByText('Earlier chats', {exact: true}).click();
   await page.getByRole('button', {name: 'Previous project · research (archived)', exact: true}).click();
   await says(page, '#detail-hint', 'Read-only history');
-  await says(page, '#transcript', 'An earlier reply');
-  assert.equal(await message.isVisible(), false);
+  const archivedApi = `/api/conversations/${archiveId}`;
+  const latestArchive = await (await context.request.get(archivedApi)).json();
+  assert.deepEqual(latestArchive.turns.map(turn => turn.text),
+    Array.from({length: 24}, (_, index) => `Legacy message ${String(index + 38).padStart(2, '0')}`),
+    'Conversation detail returns the chronologically ascending recent window');
+  assert.equal(latestArchive.before, deterministicId(37), 'The first older-page cursor identifies the oldest latest turn');
+  const firstOlderPage = await (await context.request.get(`${archivedApi}/turns?before=${encodeURIComponent(latestArchive.before)}`)).json();
+  assert.deepEqual(firstOlderPage.turns.map(turn => turn.text),
+    Array.from({length: 24}, (_, index) => `Legacy message ${String(index + 14).padStart(2, '0')}`),
+    'Opaque cursor pages are older-only and remain chronologically ascending');
+  assert.equal(firstOlderPage.before, deterministicId(13));
+  await says(page, '#transcript', 'Legacy reply 61');
+  assert.equal(await page.getByRole('button', {name: 'Load older messages', exact: true}).isVisible(), true);
+  assert.equal(await page.getByLabel('Message', {exact: true}).isVisible(), false);
+  const older = page.getByRole('button', {name: 'Load older messages', exact: true});
+  assert.equal(await page.locator('#transcript > li').count(), 24, 'The initial transcript contains only the latest window');
+  await older.focus();
+  const anchor = await page.locator('#transcript > li').evaluateAll(items => {
+    const scroll = document.querySelector('.transcript-scroll').getBoundingClientRect();
+    const item = items.find(candidate => {
+      const rect = candidate.getBoundingClientRect();
+      return rect.bottom > scroll.top && rect.top < scroll.bottom;
+    });
+    return item && {id: item.dataset.turnId, top: item.getBoundingClientRect().top};
+  });
+  await older.press('Enter');
+  await page.getByText('Legacy message 14', {exact: true}).waitFor();
+  assert.equal(await page.locator('#transcript > li').count(), 48, 'Loading older history prepends one full contiguous page');
+  const restoredAnchor = page.locator(`#transcript > li[data-turn-id="${anchor.id}"]`);
+  assert.ok(Math.abs((await restoredAnchor.evaluate(el => el.getBoundingClientRect().top)) - anchor.top) < 1,
+    'Prepending preserves the currently visible transcript position');
+  assert.equal(await page.locator('#transcript .chat-you').first().textContent(), 'YouLegacy message 14');
+  assert.equal(await page.evaluate(() => document.activeElement?.id), 'load-older',
+    'Loading older messages keeps keyboard focus on its control');
+  await older.click();
+  await page.getByText('Legacy message 01', {exact: true}).waitFor();
+  assert.equal(await page.locator('#transcript > li').count(), 61, 'Repeated paging reaches the beginning without duplicates');
+  assert.equal(await page.getByRole('button', {name: 'Load older messages', exact: true}).count(), 0,
+    'The older-page control disappears when there is no earlier page');
+  await page.getByRole('button', {name: 'history', exact: true}).click();
+  await says(page, '#transcript', 'Legacy reply 61');
+  await older.click();
+  await says(page, '#transcript', 'Legacy reply 14');
+  const appendedText = 'A new turn while reading older messages';
+  const historyPath = '/api/agents/history/chat';
+  const queued = await context.request.post(`${historyPath}/turns`, {
+    headers: {Origin: origin}, data: {revision: 62, text: appendedText},
+  });
+  assert.equal(queued.status(), 202);
+  await says(page, '#transcript', appendedText);
+  assert.equal(await page.locator('#transcript > li').count(), 49,
+    'Polling a shifted latest page retains loaded history without a gap or duplicates');
+  await older.click();
+  await says(page, '#transcript', 'Legacy reply 01');
+  assert.equal(await page.locator('#transcript > li').count(), 62,
+    'After live polling, the older cursor still continues from the oldest loaded turn');
   await page.getByRole('button', {name: 'research', exact: true}).click();
   await says(page, '#transcript', first.turns[0].reply);
   assert.equal((await guest.request.get(path)).status(), 401);
@@ -449,7 +521,7 @@ try {
   await search.fill('  RESEARCH  ');
   assert.equal(await saved.getByRole('button').count(), 1);
   assert.equal(await saved.getByRole('button', {name: 'research', exact: true}).count(), 1);
-  await says(mobile, '#conversation-results', '1 of 3 agents');
+  await says(mobile, '#conversation-results', '1 of 4 agents');
   assert.equal(await mobile.getByLabel('Message', {exact: true}).inputValue(), 'Keep this unsent draft');
   await says(mobile, '#detail-heading', 'build');
   await search.fill('BUILD');
@@ -459,7 +531,7 @@ try {
   await says(mobile, '#conversation-results', 'No agents match your search.');
   assert.equal(await saved.getByRole('button').count(), 0);
   await search.fill('');
-  assert.equal(await saved.getByRole('button').count(), 3);
+  assert.equal(await saved.getByRole('button').count(), 4);
 
   await stop(gateway);
   assert.equal(gateway.exitCode, 0, gateway.diagnostic);
