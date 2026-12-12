@@ -380,6 +380,119 @@ fn workspace_manifest_validates_before_binding_or_creating_state() {
 }
 
 #[test]
+fn workspace_http_requires_an_exact_numeric_loopback_origin_and_native_login() {
+    let f = Fixture::new();
+    let mut manifest = f.manifest.clone();
+    let long_directory = f.dir.join("a".repeat(128));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&long_directory)
+        .unwrap();
+    manifest["privateWorkspace"]["directory"] = json!(long_directory);
+    for (origin, login, valid) in [
+        ("http://127.0.0.1:8787", true, true),
+        ("http://127.0.0.1:8787", false, false),
+        ("http://127.0.0.1:8787/", true, false),
+        ("http://127.0.0.1:0", true, false),
+        ("http://localhost:8787", true, false),
+        ("http://0.0.0.0:8787", true, false),
+        ("http://192.0.2.1:8787", true, false),
+        ("http://example.org:8787", true, false),
+    ] {
+        manifest["privateWorkspace"]["origin"] = json!(origin);
+        manifest["privateWorkspace"]["browserLogin"] = json!(login);
+        fs::write(&f.config, manifest.to_string()).unwrap();
+        let output = f.check();
+        assert_eq!(
+            output.status.success(),
+            valid,
+            "{origin} (login={login}): {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(fs::read_dir(&long_directory).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn workspace_cli_issues_and_rotates_only_an_owner_private_key_verifier() {
+    let f = Fixture::new();
+    let issue = |rotate| {
+        let mut command = Command::new(BINARY);
+        command.env_clear().current_dir(f.root.path());
+        command
+            .args(["workspace", "issue-key", "--directory"])
+            .arg(&f.dir);
+        if rotate {
+            command.arg("--rotate");
+        }
+        command.stdin(Stdio::null()).output().unwrap()
+    };
+    let path = f.dir.join("workspace-access-key.sha256");
+    let absent = issue(true);
+    assert!(!absent.status.success() && absent.stdout.is_empty());
+    assert!(!path.exists());
+    let first = issue(false);
+    assert!(
+        first.status.success(),
+        "access key issuance failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let key = String::from_utf8(first.stdout).unwrap();
+    assert!(key.starts_with("swk_") && key.trim_end().len() == 47);
+    let before = fs::read(&path).unwrap();
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(
+        !before
+            .windows(key.trim_end().len())
+            .any(|w| w == key.trim_end().as_bytes())
+    );
+    let duplicate = issue(false);
+    assert!(!duplicate.status.success() && duplicate.stdout.is_empty());
+    assert_eq!(fs::read(&path).unwrap(), before);
+    let lock = fs::File::open(&f.dir).unwrap();
+    lock.try_lock().unwrap();
+    let blocked = issue(true);
+    assert!(!blocked.status.success() && blocked.stdout.is_empty());
+    assert_eq!(fs::read(&path).unwrap(), before);
+    drop(lock);
+    let next = issue(true);
+    assert!(next.status.success());
+    assert!(String::from_utf8_lossy(&next.stdout).starts_with("swk_"));
+    assert!(next.stdout != key.as_bytes());
+    assert_ne!(fs::read(&path).unwrap(), before);
+    assert_eq!(fs::read_dir(&f.dir).unwrap().count(), 1);
+}
+
+#[test]
+fn workspace_browser_login_refuses_missing_or_unsafe_verifiers_before_startup() {
+    let f = Fixture::new();
+    let mut manifest = f.manifest.clone();
+    manifest["privateWorkspace"]["browserLogin"] = json!(true);
+    fs::write(&f.config, manifest.to_string()).unwrap();
+    let path = f.dir.join("workspace-access-key.sha256");
+    let refused = || {
+        let output = f.command("--serve").output().unwrap();
+        assert!(!output.status.success());
+        assert!(!f.dir.join("workspace.json").exists());
+        assert!(!f.dir.join("workspace.sock").exists());
+        String::from_utf8(output.stderr).unwrap()
+    };
+    assert!(refused().contains("Missing workspace access key"));
+    fs::write(&path, b"not a verifier").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(refused().contains("Invalid workspace access-key verifier"));
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(refused().contains("Unsafe or oversized journal"));
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&f.config, &path).unwrap();
+    assert!(refused().contains("Private workspace:"));
+    assert_eq!(fs::read_to_string(&f.config).unwrap(), manifest.to_string());
+}
+
+#[test]
 fn workspace_rejects_a_socket_path_that_cannot_be_bound() {
     let f = Fixture::new();
     assert!(f.check().status.success());

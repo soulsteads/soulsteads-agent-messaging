@@ -56,18 +56,24 @@ jobs:
     - uses: actions/setup-node@v4
       with:
         node-version: '22'
-    - name: Private workspace HTTPS and Chromium journeys
+    - name: Private workspace loopback and Chromium journeys
       run: |
         set -euo pipefail
-        sudo apt-get update
-        sudo apt-get install -y --no-install-recommends nginx apache2-utils openssl
         browser_dir="$RUNNER_TEMP/messaging-browser"
         npm install --prefix "$browser_dir" --no-save --ignore-scripts --no-audit --no-fund 'playwright@1.63.0'
         export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/messaging-browsers"
         export SOULSTEADS_PLAYWRIGHT_MODULE="$browser_dir/node_modules/playwright/index.mjs"
         node "$browser_dir/node_modules/playwright/cli.js" install --with-deps --only-shell chromium
-        python3 -B tests/private_workspace_ingress.py
         node tests/fixtures/browser-workspace.mjs
+    - name: Private workspace optional HTTPS proxy compatibility
+      run: |
+        set -euo pipefail
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends nginx apache2-utils openssl
+        export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/messaging-browsers"
+        export SOULSTEADS_PLAYWRIGHT_MODULE="$RUNNER_TEMP/messaging-browser/node_modules/playwright/index.mjs"
+        python3 -B tests/private_workspace_ingress.py
+        SOULSTEADS_WORKSPACE_TEST_HTTPS=1 node tests/fixtures/browser-workspace.mjs
     # The optional reference-conformance feature requires a separately supplied
     # TypeScript checkout and Bun; it is not part of public/self-contained CI.
     - name: Run self-contained tests

@@ -1,15 +1,14 @@
 use crate::private_journal::Disk;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use axum::http::{HeaderMap, HeaderValue, header};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ring::{
-    digest, pbkdf2,
+    digest, hmac,
     rand::{SecureRandom, SystemRandom},
 };
-use serde::Deserialize;
 use std::{
     collections::BTreeMap,
-    num::NonZeroU32,
+    path::Path,
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -17,76 +16,87 @@ use std::{
 const COOKIE: &str = "__Host-messaging-workspace";
 const LIFETIME: Duration = Duration::from_secs(8 * 60 * 60);
 const MAX_SESSIONS: usize = 32;
-const ITERATIONS: NonZeroU32 = NonZeroU32::new(600_000).unwrap();
+const ACCESS_KEY_PREFIX: &str = "swk_";
+const VERIFIER_FILE: &str = "workspace-access-key.sha256";
+const VERIFIER_CONTEXT: &[u8] = b"soulsteads-messaging/workspace-access-key/v1";
+const ENCODED_LEN: usize = 43;
 type TokenDigest = [u8; 32];
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StoredVerifier {
-    salt: String,
-    verifier: String,
+fn read_verifier(disk: &Disk) -> Result<Option<TokenDigest>> {
+    disk.read_private(VERIFIER_FILE, ENCODED_LEN)?
+        .map(|bytes| {
+            std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(decode)
+                .context("Invalid workspace access-key verifier")
+        })
+        .transpose()
+}
+
+/// Issue a workspace-only credential from a trusted local operator command.
+/// The journal directory lock excludes a running gateway or another issuer.
+pub fn issue_access_key(directory: &Path, rotate: bool) -> Result<String> {
+    super::validate_private_directory(directory)?;
+    let disk = Disk::open(directory, VERIFIER_FILE, ENCODED_LEN)?;
+    let prior = read_verifier(&disk)?;
+    if rotate {
+        ensure!(prior.is_some(), "No workspace access key to rotate");
+    } else {
+        ensure!(
+            prior.is_none(),
+            "Workspace access key already exists; use --rotate to replace it"
+        );
+    }
+    let mut key = [0_u8; 32];
+    SystemRandom::new()
+        .fill(&mut key)
+        .map_err(|_| anyhow::anyhow!("Could not generate workspace access key"))?;
+    let verifier = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &key), VERIFIER_CONTEXT);
+    disk.write(
+        URL_SAFE_NO_PAD.encode(verifier.as_ref()).as_bytes(),
+        !rotate,
+    )
+    .context("Could not publish the workspace access-key verifier; inspect it before retrying")?;
+    Ok(format!(
+        "{ACCESS_KEY_PREFIX}{}",
+        URL_SAFE_NO_PAD.encode(key)
+    ))
 }
 
 pub(super) struct Login {
-    salt: [u8; 16],
-    verifier: [u8; 32],
+    verifier: TokenDigest,
     sessions: Mutex<BTreeMap<TokenDigest, Instant>>,
-    next_try: tokio::sync::Mutex<Option<Instant>>,
 }
 
 pub(super) enum AttemptError {
     Invalid,
-    SlowDown,
     Unavailable,
 }
 
 impl Login {
     pub(super) fn load(disk: &Disk) -> Result<Self> {
-        let data = disk
-            .read_private("workspace-password.json", 512)?
-            .context("Missing workspace-password.json for browser login")?;
-        let stored: StoredVerifier = serde_json::from_slice(&data)
-            .ok()
-            .context("Invalid workspace password verifier")?;
         Ok(Self {
-            salt: decode(&stored.salt).context("Invalid workspace password salt")?,
-            verifier: decode(&stored.verifier).context("Invalid workspace password verifier")?,
+            verifier: read_verifier(disk)?
+                .context("Missing workspace access key; run workspace issue-key while stopped")?,
             sessions: Mutex::default(),
-            next_try: tokio::sync::Mutex::default(),
         })
     }
 
-    pub(super) async fn attempt(
+    pub(super) fn attempt(
         &self,
-        owner_matches: bool,
-        password: String,
+        access_key: &str,
         headers: &HeaderMap,
     ) -> std::result::Result<HeaderValue, AttemptError> {
-        let mut next_try = self
-            .next_try
-            .try_lock()
-            .map_err(|_| AttemptError::SlowDown)?;
-        let now = Instant::now();
-        if next_try.is_some_and(|until| now < until) {
-            return Err(AttemptError::SlowDown);
-        }
-        *next_try = Some(now + Duration::from_secs(1));
-        let (salt, verifier) = (self.salt, self.verifier);
-        let verified = tokio::task::spawn_blocking(move || {
-            pbkdf2::verify(
-                pbkdf2::PBKDF2_HMAC_SHA256,
-                ITERATIONS,
-                &salt,
-                password.as_bytes(),
-                &verifier,
-            )
-            .is_ok()
-        })
-        .await
-        .map_err(|_| AttemptError::Unavailable)?;
-        if !owner_matches || !verified {
-            return Err(AttemptError::Invalid);
-        }
+        let key = access_key
+            .strip_prefix(ACCESS_KEY_PREFIX)
+            .and_then(decode)
+            .ok_or(AttemptError::Invalid)?;
+        hmac::verify(
+            &hmac::Key::new(hmac::HMAC_SHA256, &key),
+            VERIFIER_CONTEXT,
+            &self.verifier,
+        )
+        .map_err(|_| AttemptError::Invalid)?;
         let mut token = [0_u8; 32];
         SystemRandom::new()
             .fill(&mut token)
@@ -130,9 +140,12 @@ impl Login {
     }
 }
 
-fn decode<const N: usize>(value: &str) -> Option<[u8; N]> {
-    let mut decoded = [0; N];
-    (URL_SAFE_NO_PAD.decode_slice(value, &mut decoded).ok()? == N).then_some(decoded)
+fn decode(value: &str) -> Option<[u8; 32]> {
+    if value.len() != ENCODED_LEN {
+        return None;
+    }
+    let mut decoded = [0; 32];
+    (URL_SAFE_NO_PAD.decode_slice(value, &mut decoded).ok()? == decoded.len()).then_some(decoded)
 }
 
 fn token_digest(token: &[u8; 32]) -> TokenDigest {
@@ -150,7 +163,7 @@ fn cookie_digest(headers: &HeaderMap) -> Option<TokenDigest> {
                 continue;
             };
             if name == COOKIE {
-                if found.is_some() || value.len() != 43 {
+                if found.is_some() {
                     return None;
                 }
                 found = Some(token_digest(&decode(value)?));

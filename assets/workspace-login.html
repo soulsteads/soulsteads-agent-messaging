@@ -11,14 +11,12 @@
     <header>
       <p class="brand">Soulsteads Messaging</p>
       <h1 id="title">Sign in</h1>
-      <p>Use your private workspace account to continue.</p>
+      <p>Enter the access key generated for this private workspace.</p>
     </header>
     <!-- login-feedback -->
     <form action="/login" method="post">
-      <label for="username">Username</label>
-      <input id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required maxlength="128">
-      <label for="password">Password</label>
-      <input id="password" name="password" type="password" autocomplete="current-password" required maxlength="1024">
+      <label for="access-key">Workspace access key</label>
+      <input id="access-key" name="access_key" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" required>
       <button type="submit">Sign in</button>
     </form>
   </main>
