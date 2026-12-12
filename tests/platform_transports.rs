@@ -337,11 +337,16 @@ async fn native_adapter_edits_one_cumulative_tool_trace_preserving_initial_names
         .map(|(_, _, body)| serde_json::from_str(body).unwrap())
         .collect();
     assert!(
-        messages.iter().any(|body| body["message"]
-            .as_str()
-            .is_some_and(|text| text.contains("Tool trace (completed)")
-                && text.contains("[completed] filePath=notes.txt [read]")
-                && text.contains("[completed] pattern=test [grep]")))
+        messages
+            .iter()
+            .any(|body| body["message"].as_str().is_some_and(|text| text
+                .contains("Tool trace (completed)")
+                && text
+                    .lines()
+                    .any(|line| line == "[completed] 📖 Reading notes.txt")
+                && text
+                    .lines()
+                    .any(|line| line == "[completed] 🔎 Searching files for test")))
     );
     assert_eq!(
         messages

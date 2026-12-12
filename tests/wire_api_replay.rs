@@ -469,16 +469,16 @@ fn assert_routing(case: &ProtocolCase, request: &RecordedRequest, id: u64) -> Re
 fn is_tool_activity(case: &ProtocolCase, request: &RecordedRequest) -> bool {
     if case.kind == "telegram" {
         return request.path.ends_with(case.activity_path)
-            && output_text(case, request).is_some_and(|text| text == "📖 read — running")
+            && output_text(case, request).is_some_and(|text| text == "📖 Reading — running")
             && request.body["entities"]
                 .as_array()
                 .is_some_and(|entities| entities.iter().any(|entity| entity["type"] == "bold"));
     }
     // Slack escapes the leading '>' on the wire; the other sinks send it literally.
     let expected = if case.kind == "slack" {
-        "&gt; [read]"
+        "&gt; 📖 Reading"
     } else {
-        "> [read]"
+        "> 📖 Reading"
     };
     request.path.ends_with(case.activity_path) && output_text(case, request) == Some(expected)
 }
