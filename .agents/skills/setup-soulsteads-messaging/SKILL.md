@@ -1,7 +1,7 @@
 ---
 name: setup-soulsteads-messaging
 description: Set up Messaging, its connectors, and an agent harness.
-version: 0.4.0
+version: 0.5.0
 author: Scott Glover
 license: Apache-2.0
 platforms: [linux, macos]
