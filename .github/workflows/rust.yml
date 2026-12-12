@@ -60,7 +60,8 @@ jobs:
       run: |
         set -euo pipefail
         browser_dir="$RUNNER_TEMP/messaging-browser"
-        npm install --prefix "$browser_dir" --no-save --ignore-scripts --no-audit --no-fund 'playwright@1.63.0'
+        # Keep Chromium's Secure loopback cookies in Playwright's API requests.
+        npm install --prefix "$browser_dir" --no-save --ignore-scripts --no-audit --no-fund 'playwright@1.65.1'
         export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/messaging-browsers"
         export SOULSTEADS_PLAYWRIGHT_MODULE="$browser_dir/node_modules/playwright/index.mjs"
         node "$browser_dir/node_modules/playwright/cli.js" install --with-deps --only-shell chromium
