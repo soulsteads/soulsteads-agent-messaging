@@ -820,7 +820,8 @@ impl ActivityLog {
         let mut completed = None;
         let mut push = |p: &Value| {
             rows.push(json!({"id":p["id"], "title":p["tool"], "kind":p["operation"],
-                "status":p["status"], "arguments":p["arguments"], "command":p["command"], "skill":p["skill"]}));
+                "status":p["status"], "arguments":p["arguments"], "command":p["command"], "skill":p["skill"],
+                "icon":p["icon"], "label":p["label"]}));
         };
         for (_, p) in &self.notices {
             match p["kind"].as_str() {

@@ -133,7 +133,7 @@ http {
 }`);
   run('nginx', ['-p', root, '-c', nginxConfig, '-t']);
   const proxy = start('nginx', ['-p', root, '-c', nginxConfig]);
-  browser = await chromium.launch();
+  browser = await chromium.launch({executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE || undefined});
   const context = await browser.newContext({baseURL: origin, ignoreHTTPSErrors: true,
     httpCredentials: {...credential(owner), origin, send: 'always'}, viewport: {width: 1280, height: 800}});
   context.setDefaultTimeout(7500);
@@ -142,8 +142,9 @@ http {
   const guest = await browser.newContext({baseURL: origin, ignoreHTTPSErrors: true});
   const reader = await browser.newContext({baseURL: origin, ignoreHTTPSErrors: true,
     httpCredentials: {...credential(other), origin, send: 'always'}});
-  const guestPage = await guest.newPage();
-  assert.equal((await guestPage.goto('/')).status(), 401);
+  // An unauthenticated navigation may raise an auth prompt instead of
+  // exposing its HTTP status to Playwright. Assert the real response directly.
+  assert.equal((await guest.request.get('/')).status(), 401);
   assert.equal((await guest.request.get('/workspace.js')).status(), 401);
   const readerPage = await reader.newPage();
   assert.equal((await readerPage.goto('/')).status(), 403);
@@ -646,7 +647,13 @@ http {
   await mobile.locator('#transcript .chat-agent').getByText('Activity demo done.').waitFor();
   await says(mobile, '#activity', 'release-checklist');
   const activityPanel = mobile.getByRole('region', {name: 'Tool activity'});
-  assert.equal(await activityPanel.getByText(/Loading skill/).count(), 1);
+  async function assertSharedActivityLabels() {
+    for (const [label, icon] of [['Loading skill release-checklist', '📚'], ['Reading', '📖'], ['Searching files', '🔎']]) {
+      const row = activityPanel.getByRole('listitem').filter({has: mobile.getByText(label, {exact: true})});
+      assert.equal(await row.locator('.tool-icon').textContent(), icon);
+    }
+  }
+  await assertSharedActivityLabels();
   assert.equal(await activityPanel.getByText("printf 'workspace demo'", {exact: true}).count(), 1);
   await activityPanel.getByText('Show output', {exact: true}).click();
   assert.equal(await activityPanel.locator('pre').filter({hasText: 'workspace demo'}).last().textContent(),
@@ -656,6 +663,7 @@ http {
   assert.equal((await getApprovalDetail()).turns.at(-1).reply, 'Activity demo done.');
   await mobile.reload();
   await says(mobile, '#activity', 'release-checklist');
+  await assertSharedActivityLabels();
   assert.equal(await mobile.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   assert.equal((await (await narrow.request.get(path)).json()).recentActivity, undefined,
     'Activity must not cross into a different agent’s conversation');

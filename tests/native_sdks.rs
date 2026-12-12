@@ -513,8 +513,12 @@ async fn matrix_name_address_and_tool_trace_use_real_sync_and_correlated_notice_
                         .as_str()
                         .is_some_and(|text| {
                             text.contains("Tool trace (completed)")
-                                && text.contains("[read]")
-                                && text.contains("[grep]")
+                                && text
+                                    .lines()
+                                    .any(|line| line == "[completed] 📖 Reading notes.txt")
+                                && text
+                                    .lines()
+                                    .any(|line| line == "[completed] 🔎 Searching files for test")
                         })
             }));
         }

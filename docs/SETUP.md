@@ -558,6 +558,8 @@ the agent does, its permissions, or its final replies.
 **Tool notices.** `toolMessages.mode` is `off`, `events` (the default), `status`,
 `trace` or `hermes`. `showCalls: false` or `mode: "off"` hides tool-call notices.
 `showArguments` and `showOutputFor` (default `["bash"]`) choose what else is shown.
+Recognized skill loads, reads, file searches and web searches use the same icons
+and action labels in messaging apps and web chat, including in `events` mode.
 
 **File labels.** Read, edit and write notices show only the file name by default,
 for example `🔧 Editing config.rs`, even when `showArguments` is `false`. File

@@ -344,6 +344,48 @@ async fn copilot_acp_tools_reach_native_telegram_with_independent_privacy_gates(
 }
 
 #[tokio::test]
+async fn telegram_renders_shared_skill_label_on_send_and_sparse_edit() {
+    for mode in ["events", "hermes", "trace", "status"] {
+        let (platform, event, requests, server) = fixture().await;
+        let sink = PlatformSink::new(platform, event);
+        let mut calls = TurnPresenter::new(options(mode, false), "telegram", Value::Null);
+        for update in [
+            json!({"sessionUpdate":"tool_call","toolCallId":"one","name":"skill_activate","title":"Load instructions","kind":"read","status":"in_progress","rawInput":{"name":"hidden-name"}}),
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"one","status":"completed"}),
+        ] {
+            for output in calls.update(&update) {
+                sink.emit(output).await.unwrap();
+            }
+        }
+        let bodies = requests.lock().await;
+        assert_eq!(bodies.len(), 2, "{mode}");
+        assert!(
+            bodies[0].1["text"]
+                .as_str()
+                .unwrap()
+                .contains("📚 Loading skill — running")
+        );
+        let completed = bodies[1].1["text"].as_str().unwrap();
+        assert!(
+            completed.contains(if mode == "status" {
+                "Completed: 1 tools"
+            } else {
+                "📚 Loading skill — completed"
+            }),
+            "{mode}: {completed}"
+        );
+        for (_, body) in bodies.iter() {
+            assert!(!body["text"].as_str().unwrap().contains("hidden-name"));
+            assert_eq!(body["entities"][0]["type"], "bold");
+            assert!(body.get("parse_mode").is_none());
+        }
+        drop(bodies);
+        server.abort();
+        let _ = server.await;
+    }
+}
+
+#[tokio::test]
 async fn telegram_tool_metadata_uses_native_entities_and_completion_edit() {
     let (platform, event, requests, server) = fixture().await;
     let sink = PlatformSink::new(platform, event);

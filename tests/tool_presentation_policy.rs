@@ -686,9 +686,8 @@ fn connector_page_wire_budget_covers_1024_hidden_hostile_labels() {
 }
 
 #[test]
-fn immutable_base_matrix_web_cli_status_trace_hermes_sparse_pages_and_output() {
-    // Exact base schemas transcribed from `git show 05d5ea9:src/tools.rs`; these
-    // expected events never invoke the current Presenter to derive an oracle.
+fn matrix_web_cli_preserve_page_and_output_contract_with_shared_labels() {
+    // Keep the base page and output contract; only the grep label changes.
     let first = call("one", "bash", json!({"command":"first"}));
     let second = call("two", "grep", json!({"query":"second"}));
     let expected = [
@@ -698,7 +697,7 @@ fn immutable_base_matrix_web_cli_status_trace_hermes_sparse_pages_and_output() {
                 json!({"type":"activity","activityId":"trace:0","message":"Working...\nCurrent: [running] [bash]\nCompleted: 0 tools"}),
             ],
             vec![
-                json!({"type":"activity","activityId":"trace:0","message":"Working...\nCurrent: [running] [grep]\nCompleted: 0 tools"}),
+                json!({"type":"activity","activityId":"trace:0","message":"Working...\nCurrent: [running] 🔎 Searching files\nCompleted: 0 tools"}),
             ],
         ),
         (
@@ -708,7 +707,7 @@ fn immutable_base_matrix_web_cli_status_trace_hermes_sparse_pages_and_output() {
             ],
             vec![
                 json!({"type":"activity","activityId":"trace:0","message":"Tool trace (part 1/2, working)\n\n[running] [bash]"}),
-                json!({"type":"activity","activityId":"trace:1","message":"Tool trace (part 2/2, working)\n\n[running] [grep]"}),
+                json!({"type":"activity","activityId":"trace:1","message":"Tool trace (part 2/2, working)\n\n[running] 🔎 Searching files"}),
             ],
         ),
         (
