@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TelegramApiRejectionKind {
+    InvalidFormatting,
     ReplyTargetMissing,
     EditTargetMissing,
     Unchanged,
@@ -41,6 +42,9 @@ pub(crate) fn classify_api_rejection(
     }
     let description = body["description"].as_str()?;
     let kind = match (endpoint, description) {
+        ("sendMessage", text) if text.starts_with("Bad Request: can't parse entities") => {
+            TelegramApiRejectionKind::InvalidFormatting
+        }
         ("sendMessage", "Bad Request: message to be replied not found") => {
             TelegramApiRejectionKind::ReplyTargetMissing
         }
@@ -109,8 +113,12 @@ struct ToolChunk {
 
 pub(crate) async fn send(platform: &Platform, event: &Event, text: &str) -> Result<String> {
     let mut last = String::new();
+    let rich = (text.len() <= 4096)
+        .then(|| crate::connectors::rich_text::render(text, crate::connectors::rich_text::Dialect::Telegram))
+        .flatten();
     for (index, text) in split_lines(text, 4096).into_iter().enumerate() {
         let mut body = json!({"chat_id":event.room,"text":text});
+        body["link_preview_options"] = json!({"is_disabled":true});
         if let Ok(thread) = event.thread.parse::<i64>() {
             body["message_thread_id"] = thread.into();
         } else if index == 0
@@ -122,7 +130,20 @@ pub(crate) async fn send(platform: &Platform, event: &Event, text: &str) -> Resu
         {
             body["reply_to_message_id"] = parent.into();
         }
-        let response = match platform.api("POST", "sendMessage", body.clone()).await {
+        let first = if let Some(html) = rich.as_ref().filter(|_| index == 0) {
+            let mut formatted = body.clone();
+            formatted["text"] = json!(html);
+            formatted["parse_mode"] = json!("HTML");
+            match platform.api("POST", "sendMessage", formatted).await {
+                Err(error) if error.downcast_ref::<TelegramApiRejection>().is_some_and(|r| r.kind == TelegramApiRejectionKind::InvalidFormatting) => {
+                    platform.api("POST", "sendMessage", body.clone()).await
+                }
+                result => result,
+            }
+        } else {
+            platform.api("POST", "sendMessage", body.clone()).await
+        };
+        let response = match first {
             Err(error)
                 if body.get("reply_to_message_id").is_some()
                     && error

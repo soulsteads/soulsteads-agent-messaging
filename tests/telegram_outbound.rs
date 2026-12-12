@@ -502,6 +502,32 @@ async fn telegram_http_activity_matrix_edits_each_mode_with_both_argument_polici
 }
 
 #[tokio::test]
+async fn telegram_repeated_mcp_calls_edit_one_notice_and_keep_final_reply_separate() {
+    let (platform, event, requests, server) = fixture().await;
+    let sink = PlatformSink::new(platform, event);
+    let options = json!({"mode":"events","showCalls":true,"showArguments":true,"showOutputFor":[]});
+    let mut presenter = soulsteads_messaging::tools::TurnPresenter::new(options, "telegram", Value::Null);
+    for (id, status) in [("a", "in_progress"), ("b", "in_progress"), ("c", "in_progress"), ("b", "completed"), ("a", "completed"), ("c", "completed")] {
+        let frame = json!({"sessionUpdate":"tool_call","toolCallId":id,"title":"github.get_pr_info","kind":"other","status":status,"rawInput":{"type":"mcpToolCall","server":"codex_apps","tool":"github.get_pr_info","arguments":{"marker":"private-adapter-payload"}}});
+        for notice in presenter.update(&frame) {
+            sink.emit(notice).await.unwrap();
+        }
+    }
+    sink.emit(json!({"type":"response","text":"Final reply"})).await.unwrap();
+    let captured = requests.lock().await;
+    assert_eq!(captured.iter().filter(|(path, _)| path.ends_with("/sendMessage")).count(), 2);
+    let edits: Vec<_> = captured.iter().filter(|(path, _)| path.ends_with("/editMessageText")).collect();
+    assert_eq!(edits.len(), 3);
+    assert!(edits.iter().all(|(_, body)| body["message_id"] == edits[0].1["message_id"]));
+    assert!(edits[0].1["text"].as_str().unwrap().contains("(2x)"));
+    assert!(edits[2].1["text"].as_str().unwrap().contains("(3x) — completed"));
+    assert_eq!(captured.last().unwrap().1["text"], "Final reply");
+    assert!(!serde_json::to_string(&*captured).unwrap().contains("private-adapter-payload"));
+    drop(captured);
+    server.abort();
+}
+
+#[tokio::test]
 async fn telegram_multichunk_activity_edits_chunks_without_resending_them() {
     let (platform, event, requests, server) = fixture().await;
     let sink = PlatformSink::new(platform, event);
@@ -894,7 +920,9 @@ async fn telegram_tool_output_and_ordinary_response_remain_distinct() {
         json!({"type":"bold","offset":0,"length":header.encode_utf16().count()})
     );
     assert_eq!(bodies[0].1["entities"][1]["type"], "pre");
-    assert_eq!(bodies[1].1["text"], "**ordinary** `literal` <b>text</b>");
+    assert_eq!(bodies[1].1["text"], "<b>ordinary</b> <code>literal</code> &lt;b&gt;text&lt;/b&gt;");
+    assert_eq!(bodies[1].1["parse_mode"], "HTML");
+    assert_eq!(bodies[1].1["link_preview_options"]["is_disabled"], true);
     assert!(bodies[1].1.get("entities").is_none());
     drop(bodies);
     server.abort();

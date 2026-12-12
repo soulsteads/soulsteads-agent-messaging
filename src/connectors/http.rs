@@ -305,7 +305,7 @@ impl Platform {
 
                 "discord" => (
                     format!("channels/{}/messages", segment(&event.room)),
-                    json!({"content":text,"message_reference":{"message_id":event.id},"allowed_mentions":{"parse":[]}}),
+                    json!({"content":text,"flags":4,"message_reference":{"message_id":event.id},"allowed_mentions":{"parse":[]}}),
                 ),
                 _ => bail!("Unknown connector"),
             };
