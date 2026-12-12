@@ -1,6 +1,114 @@
 # Changelog
 
-## 0.4.0 (proposed)
+## 0.5.0
+
+Changes since [`v0.4.0`](https://github.com/soulsteads/soulsteads-agent-messaging/releases/tag/v0.4.0), peeled to [`32660af`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/32660af4a43b8b9bbf261a24e8584c9616bc51c3).
+
+### Highlights
+
+- **Private Workspace:** Use a separate, opt-in browser app with one direct chat per
+  configured agent, saved conversation history, live progress, and tool activity.
+  Sign in with a workspace access key on a trusted local computer over loopback HTTP,
+  or use a dedicated private HTTPS origin. HTTPS also supports proxy authentication.
+- **Multi-agent gateway:** Configure multiple agents in one gateway and bind
+  incoming chats to the intended agent. The standalone web chat and embedded widget
+  have updated controls, clearer attachment errors, and better keyboard focus handling.
+- **Slack and connector reliability:** Add Slack Socket Mode; improve Telegram replies,
+  attachments, and rate-limit handling, Matrix message behavior, and Mattermost turn
+  outcomes. Keep Telegram and Discord typing active during long agent turns and
+  use consistent tool activity labels across connectors and the workspace.
+- **Setup and packaging:** Add native profiles and manually activated user services
+  on macOS. The updated setup skill guides harness selection, configuring one or
+  more connectors, and verifying each connector before use. CI builds and checks
+  an amd64 Debian package for testing; the GitHub
+  Release workflow publishes the licensed Linux x86_64 tarball and `SHA256SUMS`.
+
+### Upgrade notes
+
+- Back up gateway configuration and state. Preserve agent IDs, connector bindings,
+  and enabled build features when rebuilding. Before restarting a service, check the
+  configuration with `soulsteads-messaging --check-config --config "$CONFIG"`.
+  See [setup and upgrade guidance](docs/SETUP.md).
+- Private Workspace is disabled until configured and is separate from `/chat` and the
+  widget. To use the built-in sign-in, set `browserLogin: true` and issue a separate
+  workspace key. Keep direct HTTP on `127.0.0.1`; use a dedicated private HTTPS
+  ingress for other devices. See the [Private Workspace guide](docs/PRIVATE-WORKSPACE.md).
+- Web origin allowlists require exact origins (scheme, host, and port when applicable),
+  not wildcards. Recheck the configured origins before upgrading a Web connector.
+
+### Included public commits
+
+All 65 commits already on the public default branch in this release range,
+including merges, are listed in oldest-first topological order. Unmerged branches
+and the release-preparation commit are not included in this list.
+
+- [`482e2e0`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/482e2e036a325f6c2f529abfd29f60d24f06ee44) build: add Debian binary packaging
+- [`6a6683c`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/6a6683cb2e7122bde66a8443548b29473d6eb1c8) test: verify Debian prerelease version ordering
+- [`ae3e64a`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/ae3e64add71b1f04a50f09ded7f4a5b178b623a2) [verified] Add multi-agent gateway bindings
+- [`ce9725a`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/ce9725aa10085b530ea5535a6125e68635e5c91e) [verified] fix(gateway): require exact Web origins
+- [`d15baa6`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/d15baa6339eeb9602e9a8facc0cd39f5c75496ad) docs(mattermost): correct service dotenv and preflight
+- [`cb6dba9`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/cb6dba902f2e6fd2d9a5afc143277a03149662a7) docs: clarify Mattermost dotenv working directory
+- [`33547fd`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/33547fdbc8db79e05b8f89e15d665c8712755678) docs: add a high-level architecture guide
+- [`38f5b74`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/38f5b74f0c83f325fc4b557642759e8d33672da6) Prevent accidental sends from the web chat composer
+- [`015a415`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/015a415f78bd7e6d8c1fb14ecff55fb138ebe89e) Test dedicated private workspace ingress authentication
+- [`dcdbb95`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/dcdbb950aba568a4d3272f1db0a62845020e5038) feat(ui): refresh the chat page and widget
+- [`83b42a9`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/83b42a9cca2ba8dcd8874a6250e973cc8709c77b) fix(web): improve chat focus and preserve Send themes
+- [`49b0d9a`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/49b0d9a1639b329e3eb6a6acf224c6abf0c107b3) feat(web): add standalone browser chat controls
+- [`4ecdc54`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/4ecdc5442b5cf81f7fd50444b3ccf9db1a5ea138) feat(workspace): add an authenticated private messaging workspace
+- [`c46d787`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/c46d78791cfa271660ef6df638f26a8ba5b500b3) Use the Agent Messaging favicon in both browser interfaces
+- [`8533c44`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/8533c440caf07ddc22d8721a81a175b09621105b) test: import Pi schema type directly from typebox
+- [`2d00bf6`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/2d00bf6fdd07728bb9002e789074bfb6f6d4c4f2) test: pin WhatsApp SDK version in loopback fixture
+- [`db595b8`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/db595b8dbb5ce4e9db1dbc8a5e6dd01baed047a4) feat(workspace): filter saved conversations
+- [`5417d52`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/5417d52a842971b1be99ad64fd31f78d2c81464b) feat(workspace): modernize the private messaging UI
+- [`127e402`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/127e4028a860307e57e10303fb4c49f83c4d88e5) fix(workspace): expose the initial turn status to assistive technology
+- [`a5b57ac`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/a5b57ac77891ec09ee24669f5bc5e9a30ae24cb3) feat(workspace): modernize private live chat
+- [`e0b1463`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/e0b1463587f460d5238a05213cf33f1a4e477cef) fix(workspace): reconcile unconfirmed approval decisions
+- [`39c72ea`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/39c72ea2ee75ac127972ea5bcd16ddfe6f1b5a3a) docs: Preserve Messaging features and bindings during upgrades
+- [`2de9b72`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/2de9b7239419be27dd75f1e86a10c42bc542c4e6) feat(workspace): add direct agent chats and tool activity
+- [`9ccbc78`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/9ccbc78344e1af6d725d98eadf7fab1622e80848) fix(workspace): hide console labels when arguments are disabled
+- [`f65ea22`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/f65ea224081e382b032473bbb06d4c1d8b73de65) docs: remove the Apache license template appendix
+- [`3c70858`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/3c70858a0a9b858cc9f4d8122fb3f71597ccd602) [verified] Stabilize workspace and native question CI tests
+- [`30f461c`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/30f461c08fd8f0bd72b704e04f82354e19446e97) Retry plain-text Telegram rate-limit responses
+- [`11e1bf1`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/11e1bf1ccbc6373777558cb65a7d04280aa7422d) Complete Slack Socket Mode messaging support
+- [`4fbbc91`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/4fbbc919279fae4dab8a5ea9b3de16e6a0755082) Fix Slack wire fixtures in platform transport tests
+- [`36d0910`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/36d091081163ff7822e5eb661153715f0c1db5a8) test(slack): update lifecycle and wire replay fixtures
+- [`50d7537`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/50d753768793b6b8e94b22845ca70302c9f9cec9) Show typed ACP prompt throttling to chat users
+- [`1656787`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/16567878b75dd38f6dfbdce2e320bde8cd7da44a) fix(slack): isolate missing credentials at startup
+- [`a65eede`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/a65eedea4dced2afb1a4e5a619042c712cbcbdc3) Explain what Messaging connects and align the chat interfaces
+- [`703adea`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/703adea17608994db4e53e6a2b339add66901b73) fix(web): announce browser attachment validation errors
+- [`eea3ee4`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/eea3ee473c1c6f31e0c3b3ba2da1edcf294c02bf) fix(web): restore focus when closing the floating chat widget
+- [`0127aa0`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/0127aa0570c880cabe0c74be346e75766429d0e5) test(web): scope header focus checks to the header controls
+- [`8d35a0f`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/8d35a0f82cb887227a4da8939aee4e6629c6b8b8) Support native Messaging profiles and services on macOS
+- [`4aa259b`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/4aa259bb283f6c6ad485d6630f163a1d6cefbe6e) Document manually configured Messaging LaunchAgents
+- [`ef76097`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/ef76097499dec05a74eed65f421fd4fcba763f55) Run Messaging ACP fixtures with the CI Python interpreter
+- [`c8348f6`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/c8348f69b947d8d60efcfeb7d0ff78b27779b643) Allow for OpenCode fixture startup on hosted runners
+- [`aa6d172`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/aa6d172b53b6e8f04fc312850c569b9065379089) Separate the OpenCode fixture startup and RPC deadlines
+- [`5315ed7`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/5315ed7d734b963de480c29bc4a27d0ccc7f303c) fix(service): require explicit macOS service activation
+- [`d7a079e`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/d7a079edc32d2693d3c4ba68b3bd22373630eaaa) fix(web): keep standalone chat drafts editable while offline
+- [`ebd5bd3`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/ebd5bd3daab2293c77b98737ded51ccec2ba5035) fix(web): time out stalled relay registration
+- [`5ce40e0`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/5ce40e0f3224bd3fa73af0ece8cb5115c88d829e) Align the Private Messaging workspace with the Soulsteads console
+- [`b590534`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/b59053494eaf3a04c82d2861ca35a97ce4aad152) [verified] Refresh Telegram and Discord typing during agent turns
+- [`381900c`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/381900cf227c0461cff14714e18fdabeda67dd8e) fix(chat): keep typing active through live tool output
+- [`a115b3a`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/a115b3a3890b72be10139056653a96146c6235a6) fix(workspace): validate socket paths and recover chat drafts
+- [`db42059`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/db420599c00ead62af3b55ecc262b71f325b5d09) fix(connectors): preserve Telegram and Matrix message behavior
+- [`7f19d84`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/7f19d84d8c868821e187ba8f14a0678c870001b7) fix(telegram): preserve cancellation and report missing attachment paths
+- [`051b466`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/051b466a5163f120ebb5b4ae0e546984db4a0803) [verified] fix(workspace): show draft recovery after an unconfirmed send
+- [`3973668`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/39736682e59fc81a456625fb4a73d06a26643579) Merge pull request #82 from soulsteads/fix/private-workspace-recovery
+- [`c26134a`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/c26134abd5e424ac6358ff268f64ff971f417782) fix(mattermost): clarify turn outcomes and preserve graphemes
+- [`0ba839e`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/0ba839e6e9207b96370e76117011ab7bf2202be8) Merge pull request #83 from soulsteads/fix/mattermost-reply-and-reset
+- [`8a6e77b`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/8a6e77b182b22669afee4bd50c5437c8426aa059) [verified] fix: unify tool activity labels across chat surfaces
+- [`0a02e23`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/0a02e239cd789e6cb4be5a9f9e1dd3f6b7a330e9) [verified] fix(matrix): wait for late read input in event notices
+- [`4074312`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/4074312a6d891078e243a0d20ec44a0a4ebfc4b3) test: verify unified tool labels in connector fixtures
+- [`e0883da`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/e0883dab43934efb65707d69705f23f3204088cc) Merge pull request #84 from soulsteads/fix/native-harness-tool-notices
+- [`2076f7d`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/2076f7d166df8dc722796036a43f87fa8c07576f) Polish the Private Workspace conversation layout
+- [`3e0260b`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/3e0260b623d95bb306605959643b7cb7591778b7) Keep short workspace chats and tool details reachable
+- [`544f3e8`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/544f3e8f549f7544564fe8e6d705b112cc2ff4d8) [verified] feat(workspace): add a dedicated sign-in page
+- [`696da30`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/696da3072a0442112a45cffdf27e6068518bd1ea) feat(workspace): use owner access keys and serve loopback HTTP
+- [`f113470`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/f1134705108f8c66f8a4c9953942275a80b81420) ci: refresh Playwright pin for workspace browser checks
+- [`4fe8f07`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/4fe8f074c52a014e57a186b4e27c1dd4bc4f523c) docs: guide Messaging setup across chat connectors
+- [`6da5eb6`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/6da5eb6bc2e83fa9fa1f369852387da5c7d7e60a) docs: align Messaging setup skill license with the project
+
+## 0.4.0
 
 Changes since [`v0.2.0`](https://github.com/soulsteads/soulsteads-agent-messaging/releases/tag/v0.2.0), peeled to [`baa57df`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/baa57df107b3d4062f6e78817b7aa51a9a3ace77).
 

@@ -67,7 +67,7 @@ need Git, Rust/Cargo, Python 3.11+, a user login session, and a dedicated Telegr
 > [!NOTE]
 > **Only Telegram has a guided setup, for Claude Code or Codex on Linux and macOS.**
 > Other platforms and agents need manual configuration. Connectors are included,
-> not preconfigured; each needs its own credentials. This is an early `0.4.0`
+> not preconfigured; each needs its own credentials. This is an early
 > release, not a promise that every combination has been tested live.
 
 **Optional local agent tools:** With the `agent-network` build feature and an
