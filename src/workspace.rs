@@ -141,4 +141,4 @@ pub use login::issue_access_key;
 #[cfg(unix)]
 mod server;
 #[cfg(unix)]
-pub use server::Workspace;
+pub use server::{Workspace, archive_transcript};
