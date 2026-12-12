@@ -1,0 +1,159 @@
+//! A small, safe CommonMark subset for outbound chat replies.
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use std::fmt::Write;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Dialect {
+    Telegram,
+    Slack,
+}
+
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn safe_url(raw: &str) -> Option<String> {
+    let u = url::Url::parse(raw).ok()?;
+    if !matches!(u.scheme(), "http" | "https")
+        || u.host_str().is_none()
+        || !u.username().is_empty()
+        || u.password().is_some()
+    {
+        return None;
+    }
+    Some(escape(u.as_str()).replace('"', "%22").replace('|', "%7C"))
+}
+
+pub(crate) fn render(source: &str, dialect: Dialect) -> Option<String> {
+    let html = dialect == Dialect::Telegram;
+    let mut out = String::new();
+    let mut changed = false;
+    let mut code_block = false;
+    let mut link = false;
+    let mut list: Vec<Option<u64>> = Vec::new();
+    for event in Parser::new_ext(source, Options::ENABLE_STRIKETHROUGH) {
+        match event {
+            Event::Start(Tag::Strong | Tag::Heading { .. }) => {
+                changed = true;
+                out.push_str(if html { "<b>" } else { "*" });
+            }
+            Event::End(TagEnd::Strong | TagEnd::Heading(_)) => {
+                out.push_str(if html { "</b>" } else { "*" })
+            }
+            Event::Start(Tag::Emphasis) => {
+                changed = true;
+                out.push_str(if html { "<i>" } else { "_" });
+            }
+            Event::End(TagEnd::Emphasis) => out.push_str(if html { "</i>" } else { "_" }),
+            Event::Start(Tag::Strikethrough) => {
+                changed = true;
+                out.push_str(if html { "<s>" } else { "~" });
+            }
+            Event::End(TagEnd::Strikethrough) => out.push_str(if html { "</s>" } else { "~" }),
+            Event::Code(text) => {
+                changed = true;
+                if html {
+                    let _ = write!(out, "<code>{}</code>", escape(&text));
+                } else {
+                    let _ = write!(out, "`{}`", escape(&text).replace('`', "′"));
+                }
+            }
+            Event::Start(Tag::CodeBlock(_)) => {
+                changed = true;
+                code_block = true;
+                out.push_str(if html { "<pre><code>" } else { "```\n" });
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                code_block = false;
+                out.push_str(if html {
+                    "</code></pre>\n\n"
+                } else {
+                    "\n```\n\n"
+                });
+            }
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                if let Some(url) = safe_url(&dest_url) {
+                    changed = true;
+                    link = true;
+                    if html {
+                        let _ = write!(out, "<a href=\"{url}\">");
+                    } else {
+                        let _ = write!(out, "<{url}|");
+                    }
+                } else {
+                    changed = true;
+                }
+            }
+            Event::End(TagEnd::Link) => {
+                if link {
+                    out.push_str(if html { "</a>" } else { ">" });
+                    link = false;
+                }
+            }
+            Event::Start(Tag::List(number)) => list.push(number),
+            Event::End(TagEnd::List(_)) => {
+                list.pop();
+                out.push('\n');
+            }
+            Event::Start(Tag::Item) => {
+                if let Some(Some(n)) = list.last_mut() {
+                    let _ = write!(out, "{n}. ");
+                    *n = n.saturating_add(1);
+                } else {
+                    out.push_str("• ");
+                }
+            }
+            Event::End(TagEnd::Item) => {
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            Event::End(TagEnd::Paragraph | TagEnd::Heading(_)) => out.push_str("\n\n"),
+            Event::SoftBreak | Event::HardBreak => out.push('\n'),
+            Event::Rule => out.push_str("\n───\n"),
+            Event::Text(text) | Event::Html(text) | Event::InlineHtml(text) => {
+                let text = escape(&text);
+                if !html && code_block {
+                    out.push_str(&text.replace("```", "``\u{200b}`"));
+                } else if !html && link {
+                    out.push_str(&text.replace('|', "｜"));
+                } else {
+                    out.push_str(&text);
+                }
+            }
+            _ => {}
+        }
+    }
+    let out = out.trim().to_owned();
+    (changed && !out.is_empty()).then_some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_reply_uses_native_markup_and_blocks_raw_html() {
+        let s = "**Ready** & `status` [PR](https://example.org/pr?a=1&b=2) <b>literal</b>";
+        let t = render(s, Dialect::Telegram).unwrap();
+        assert!(t.contains("<b>Ready</b> &amp; <code>status</code>"));
+        assert!(t.contains("href=\"https://example.org/pr?a=1&amp;b=2\""));
+        assert!(t.contains("&lt;b&gt;literal&lt;/b&gt;"));
+        let s = render(s, Dialect::Slack).unwrap();
+        assert!(s.contains("*Ready* &amp; `status`"));
+        assert!(s.contains("<https://example.org/pr?a=1&amp;b=2|PR>"));
+    }
+
+    #[test]
+    fn unsafe_links_dont_become_clickable_and_plain_text_is_unchanged() {
+        for d in [Dialect::Slack, Dialect::Telegram] {
+            assert_eq!(
+                render("[bad](javascript:alert%281%29)", d).as_deref(),
+                Some("bad")
+            );
+            assert_eq!(render("hello 👋", d), None);
+        }
+    }
+}

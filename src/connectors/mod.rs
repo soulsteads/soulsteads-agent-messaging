@@ -4,6 +4,7 @@ pub mod matrix;
 #[cfg(feature = "platform-sdks")]
 #[path = "matrix/attachment.rs"]
 mod matrix_attachment;
+mod rich_text;
 mod slack;
 pub(crate) mod telegram;
 

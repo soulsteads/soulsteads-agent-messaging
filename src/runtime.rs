@@ -630,6 +630,91 @@ impl Drop for MatrixAdmissionGuard<'_> {
         }
     }
 }
+fn telegram_model_view(options: &[Value]) -> String {
+    fn short(text: &str) -> String {
+        text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(64).collect()
+    }
+
+    fn choices(option: &Value) -> &[Value] {
+        option["options"].as_array().map(Vec::as_slice).unwrap_or_default()
+    }
+
+    fn current(option: &Value) -> Option<String> {
+        let value = option["currentValue"].as_str()?;
+        let label = choices(option)
+            .iter()
+            .find(|choice| choice["value"].as_str() == Some(value))
+            .and_then(|choice| choice["name"].as_str())
+            .unwrap_or(value);
+        Some(short(label))
+    }
+
+    let find = |key: &str| {
+        options.iter().find(|option| {
+            option["category"].as_str() == Some(key) || option["id"].as_str() == Some(key)
+        })
+    };
+    let Some(model) = find("model") else {
+        return "This backend did not report any models.".into();
+    };
+    let mut lines = vec![format!("Current model: {}", current(model).unwrap_or_else(|| "Not reported".into()))];
+    if let Some(mode) = find("mode").and_then(current) {
+        lines.push(format!("Mode: {mode}"));
+    }
+    if let Some(effort) = find("thought_level").or_else(|| find("reasoning_effort")).and_then(current) {
+        lines.push(format!("Reasoning effort: {effort}"));
+    }
+    let available: Vec<_> = choices(model)
+        .iter()
+        .filter_map(|choice| {
+            let value = choice["value"].as_str()?;
+            if value.is_empty() || value.len() > 96 || value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return None;
+            }
+            let name = short(choice["name"].as_str().unwrap_or(value));
+            let selected = if model["currentValue"].as_str() == Some(value) { " (current)" } else { "" };
+            Some(format!("• {name} — /model {value}{selected}"))
+        })
+        .collect();
+    if !available.is_empty() {
+        lines.push("\nAvailable models:".into());
+        lines.extend(available.iter().take(16).cloned());
+        if available.len() > 16 {
+            lines.push(format!("… and {} more.", available.len() - 16));
+        }
+    }
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod telegram_model_view_tests {
+    use super::*;
+
+    #[test]
+    fn shows_current_settings_and_model_commands_without_raw_json() {
+        let options = json!([
+            {"id":"model", "category":"model", "currentValue":"sol", "options":[
+                {"value":"sol", "name":"GPT Sol"}, {"value":"astra", "name":"GPT Astra"}
+            ]},
+            {"id":"mode", "category":"mode", "currentValue":"workspace-write", "options":[
+                {"value":"workspace-write", "name":"Workspace access"}
+            ]},
+            {"id":"reasoning_effort", "category":"thought_level", "currentValue":"xhigh"}
+        ]);
+        let text = telegram_model_view(options.as_array().unwrap());
+        assert!(text.contains("Current model: GPT Sol"));
+        assert!(text.contains("Mode: Workspace access"));
+        assert!(text.contains("Reasoning effort: xhigh"));
+        assert!(text.contains("GPT Astra — /model astra"));
+        assert!(!text.contains("currentValue"));
+    }
+
+    #[test]
+    fn reports_unavailable_models_for_an_empty_catalog() {
+        assert_eq!(telegram_model_view(&[]), "This backend did not report any models.");
+    }
+}
+
 fn matrix_control(command: &str) -> bool {
     matches!(
         command,
@@ -3265,7 +3350,13 @@ impl Bridge {
                     .set_option(option["id"].as_str().unwrap_or(kind), argument)
                     .await?;
             }
-            return sink.emit(json!({"type":"response","text":serde_json::to_string(&client.config_options().await)?})).await;
+            let options = client.config_options().await;
+            let text = if event.platform == "telegram" && command == "/model" {
+                telegram_model_view(&options)
+            } else {
+                serde_json::to_string(&options)?
+            };
+            return sink.emit(json!({"type":"response","text":text})).await;
         }
         if command == "/restart" {
             return sink
@@ -3715,8 +3806,9 @@ impl Bridge {
                             }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let first_overflow = !presentation_lost;
                             presentation_lost = true;
-                            if submission.presentation.live_updates {
+                            if first_overflow && submission.presentation.live_updates {
                                 let _ = sink.emit(json!({"type":"error","message":"Activity stream overflow; final response remains intact."})).await;
                             }
                         }

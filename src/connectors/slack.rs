@@ -397,7 +397,12 @@ pub(super) async fn send(platform: &Platform, event: &Event, text: &str) -> Resu
     // Preserve complete markup entities even when the source contains thousands
     // of ampersands: each raw chunk expands by at most 5x, below Slack's 40k cap.
     for chunk in split(text, TEXT_LIMIT) {
-        let mut body = json!({"channel":event.room,"text":escape(&chunk),
+        let rendered = if text.len() <= TEXT_LIMIT {
+            super::rich_text::render(&chunk, super::rich_text::Dialect::Slack)
+        } else {
+            None
+        };
+        let mut body = json!({"channel":event.room,"text":rendered.unwrap_or_else(|| escape(&chunk)),
             "unfurl_links":false,"unfurl_media":false,"parse":"none"});
         destination(&mut body, event);
         let posted = platform.api("POST", "chat.postMessage", body).await?;
