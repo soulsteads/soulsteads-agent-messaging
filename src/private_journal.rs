@@ -155,6 +155,20 @@ mod platform {
         }
 
         pub(crate) fn write(&self, bytes: &[u8], initialize: bool) -> Result<()> {
+            self.publish(self.filename, bytes, initialize)
+        }
+
+        /// Publish a new private snapshot while holding this journal's directory lock.
+        /// Never replace an existing snapshot.
+        pub(crate) fn write_snapshot(&self, filename: &str, bytes: &[u8]) -> Result<()> {
+            self.publish(filename, bytes, true)
+        }
+
+        fn publish(&self, filename: &str, bytes: &[u8], initialize: bool) -> Result<()> {
+            ensure!(
+                !filename.is_empty() && !filename.contains('/') && !matches!(filename, "." | ".."),
+                "Invalid private filename"
+            );
             ensure!(bytes.len() <= self.limit, "Private journal is too large");
             self.rebind()?;
             let mut tmp = tempfile::NamedTempFile::new_in(&self.path)?;
@@ -163,7 +177,7 @@ mod platform {
             tmp.write_all(bytes)?;
             tmp.as_file().sync_all()?;
             self.rebind()?;
-            let path = self.path.join(self.filename);
+            let path = self.path.join(filename);
             let file = if initialize {
                 tmp.persist_noclobber(&path)
             } else {
@@ -172,7 +186,7 @@ mod platform {
             .map_err(|e| e.error)?;
             self.pending_publication.store(true, Ordering::Relaxed);
             self.sync_directory()?;
-            let named = fs::symlink_metadata(self.path.join(self.filename))?;
+            let named = fs::symlink_metadata(path)?;
             let opened = file.metadata()?;
             ensure!(
                 named.is_file()
