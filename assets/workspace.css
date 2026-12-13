@@ -197,6 +197,7 @@ details form { margin-top: .7rem; }
   scrollbar-color: var(--control) transparent;
 }
 .transcript-scroll:focus-visible { outline-offset: -4px; }
+.load-older { display: block; margin: 0 auto 1rem; color: var(--brand-strong); }
 #transcript { list-style: none; margin: 0; padding: 0; }
 #transcript > li + li { margin-top: 1.25rem; }
 .chat-line { min-width: 0; overflow-wrap: anywhere; }

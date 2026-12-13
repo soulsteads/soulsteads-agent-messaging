@@ -3887,6 +3887,7 @@ dependencies = [
  "hashlink",
  "libsqlite3-sys",
  "smallvec",
+ "sqlite-wasm-rs",
 ]
 
 [[package]]
@@ -4447,6 +4448,7 @@ dependencies = [
  "regex",
  "reqwest 0.12.28",
  "ring",
+ "rusqlite",
  "rustls",
  "serde",
  "serde_json",

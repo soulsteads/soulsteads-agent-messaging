@@ -6,6 +6,7 @@ const state = {
   busy: false, locked: false, polling: false, follow: false,
   selection: 0, writeUnconfirmed: false,
   activityKey: '', activityTurn: '', approvalKey: '', submittedApprovals: new Map(), liveUnavailable: false, streamText: '',
+  history: historyWindow(null, null), latestTurns: [],
   commandsDismissed: false,
 };
 const sessions = '/api/conversations';
@@ -125,9 +126,10 @@ function drawTranscript(toLatest = false) {
   const previousTop = history.scrollTop;
   const focusedDownload = document.activeElement?.matches('button[data-download-identity]')
     ? document.activeElement.dataset.downloadIdentity : null;
-  const turns = state.selected?.turns ?? [];
+  const turns = [...state.history.turns, ...state.latestTurns];
   const items = turns.map(turn => {
     const item = document.createElement('li');
+    item.dataset.turnId = turn.id;
     const line = (speaker, label, text, files = false) => {
       const block = document.createElement('div');
       block.className = `chat-line chat-${speaker}`;
@@ -155,7 +157,81 @@ function drawTranscript(toLatest = false) {
     replacement?.focus({preventScroll: true});
   }
   history.scrollTop = toLatest || atBottom ? history.scrollHeight : previousTop;
+  syncHistoryControl();
 }
+
+const transcriptPageSize = 24;
+
+function historyWindow(scope, before) {
+  return {scope, before, turns: [], loading: false};
+}
+
+// When a live update slides the latest page forward, keep the boundary of
+// previously loaded history. An in-flight page still belongs to that boundary.
+function advanceHistory(scope, nextTurns, before) {
+  const history = state.history;
+  if (scope === history.scope && (history.loading || history.turns.length)) {
+    const firstShared = state.latestTurns.findIndex(turn => turn.id === nextTurns[0]?.id);
+    if (firstShared >= 0 && state.latestTurns.slice(firstShared).every((turn, i) => turn.id === nextTurns[i]?.id)) {
+      history.turns.push(...state.latestTurns.slice(0, firstShared));
+      return;
+    }
+    // The latest window no longer overlaps. Drop detached pages and invalidate
+    // their in-flight reads rather than showing history with a silent gap.
+  }
+  state.history = historyWindow(scope, before);
+}
+
+function syncHistoryControl() {
+  const button = $('load-older');
+  const available = Boolean(state.selected?.id && state.history.scope === state.selected.id && state.history.before);
+  button.hidden = !available;
+  button.disabled = state.history.loading;
+  button.textContent = state.history.loading ? 'Loading older messages…' : 'Load older messages';
+}
+
+async function loadOlder() {
+  const page = state.history;
+  if (page.loading || !page.before || !state.selected?.id || page.scope !== state.selected.id) return;
+  const cursor = page.before;
+  const buttonHadFocus = document.activeElement === $('load-older');
+  const scroll = $('transcript').parentElement;
+  page.loading = true;
+  syncHistoryControl();
+  try {
+    const result = await api(`${endpoint(page.scope)}/turns?before=${encodeURIComponent(cursor)}`);
+    if (state.history !== page || state.selected?.id !== page.scope || page.before !== cursor) return;
+    if (!Array.isArray(result.turns)) throw new Error('Workspace returned an invalid history page.');
+    const known = new Set([...page.turns, ...state.latestTurns].map(turn => turn.id));
+    const additions = result.turns.filter(turn => !known.has(turn.id));
+    // The reader may have scrolled while the page was in flight.
+    const port = scroll.getBoundingClientRect();
+    const visible = [...$('transcript').children].find(item => {
+      const rect = item.getBoundingClientRect();
+      return rect.bottom > port.top && rect.top < port.bottom;
+    });
+    const anchor = visible && {id: visible.dataset.turnId, top: visible.getBoundingClientRect().top};
+    page.turns = [...additions, ...page.turns];
+    page.before = result.before ?? null;
+    drawTranscript();
+    if (anchor) {
+      const replacement = [...$('transcript').children].find(item => item.dataset.turnId === anchor.id);
+      if (replacement) scroll.scrollTop += replacement.getBoundingClientRect().top - anchor.top;
+    }
+  } catch (error) {
+    if (state.history === page && state.selected?.id === page.scope) status(error.message);
+  } finally {
+    if (state.history === page) {
+      page.loading = false;
+      syncHistoryControl();
+      if (buttonHadFocus && (document.activeElement === document.body || document.activeElement === $('load-older'))) {
+        if (page.before) $('load-older').focus({preventScroll: true});
+        else scroll.focus({preventScroll: true});
+      }
+    }
+  }
+}
+$('load-older').addEventListener('click', loadOlder);
 
 const toolLabels = {pending: 'Queued', running: 'Running', completed: 'Completed', failed: 'Failed'};
 
@@ -348,7 +424,11 @@ function show(row, {focus, preservePrompt = false, remember = true} = {}) {
   if (row && state.locked) return;
   const changedConversation = state.selected?.agent !== row?.agent || state.selected?.id !== row?.id;
   state.selection++;
+  const nextTurns = [...(row?.turns ?? [])];
+  if (changedConversation) state.history = historyWindow(row?.id ?? null, row?.before ?? null);
+  else advanceHistory(row?.id ?? null, nextTurns, row?.before ?? null);
   state.selected = row;
+  state.latestTurns = nextTurns;
   state.follow = Boolean(activeTurn());
   state.writeUnconfirmed = false;
   $('draft-conflict').hidden = true;
@@ -482,8 +562,11 @@ function updateTurn(row) {
     revealDraftConflict = guardDraft(message);
     status(message, {quiet: true});
   }
-  const changed = JSON.stringify(previous.turns ?? []) !== JSON.stringify(row.turns ?? []);
+  const nextTurns = row.turns ?? [];
+  const changed = previous.id !== row.id || JSON.stringify(state.latestTurns) !== JSON.stringify(nextTurns);
   const decisionStatus = reconcileApprovalDecisions(row);
+  if (changed) advanceHistory(row.id, nextTurns, row.before ?? null);
+  state.latestTurns = nextTurns;
   state.selected = {...row, revision: state.writeUnconfirmed ? previous.revision : row.revision};
   if (changed) drawTranscript();
   state.follow = Boolean(activeTurn());
@@ -737,7 +820,13 @@ $('prompt').addEventListener('submit', event => {
     }
     clearDraft();
     drawAttachments();
-    state.selected = {...row, id: turn.conversation, revision: row.revision + 1, turns: [...row.turns, turn], progress: null};
+    const appended = [...state.latestTurns, turn];
+    const latest = appended.slice(-transcriptPageSize);
+    const before = appended.length > transcriptPageSize ? latest[0].id : row.before ?? null;
+    advanceHistory(turn.conversation, latest, before);
+    state.latestTurns = latest;
+    state.selected = {...row, id: turn.conversation, revision: row.revision + 1,
+      turns: latest, before, progress: null};
     state.follow = true;
     drawTranscript(true);
     drawProgress();

@@ -9,7 +9,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use axum::{
     Form, Json, Router,
-    extract::{DefaultBodyLimit, Path, Request, State},
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Redirect, Response},
@@ -32,9 +32,13 @@ use tokio::{
 };
 use uuid::Uuid;
 
+#[path = "store.rs"]
+mod store;
+use store::{JOURNAL, Page, Store, Transaction};
+
 const MAX_JOURNAL: usize = 32 * 1024 * 1024;
 const MAX_SESSIONS: usize = 128;
-const MAX_TURNS: usize = 128;
+const LEGACY_MAX_TURNS: usize = 128;
 const MAX_PROMPT: usize = 24 * 1024;
 const MAX_REPLY: usize = 64 * 1024;
 const MAX_ACTIVE: usize = 4;
@@ -151,22 +155,17 @@ impl Document {
             );
         }
         ensure!(
-            self.turns.len() <= MAX_TURNS,
-            "Workspace turn limit exceeded"
+            self.turns.len() <= LEGACY_MAX_TURNS,
+            "Legacy workspace turn limit exceeded"
         );
         let mut turn_ids = BTreeSet::new();
         let mut active = BTreeSet::new();
         for turn in &self.turns {
+            validate_turn(turn)?;
             ensure!(
-                turn.id.get_version_num() == 4
-                    && turn_ids.insert(turn.id)
+                turn_ids.insert(turn.id)
                     && ids.contains(&turn.conversation)
-                    && valid_prompt(&turn.text, turn.attachments)
-                    && turn.reply.len() <= MAX_REPLY
-                    && (turn.state != TurnState::Running
-                        || turn.reply.is_empty()
-                            && !turn.reply_truncated
-                            && active.insert(turn.conversation)),
+                    && (turn.state != TurnState::Running || active.insert(turn.conversation)),
                 "Invalid workspace turn"
             );
         }
@@ -176,6 +175,22 @@ impl Document {
         );
         Ok(())
     }
+}
+
+fn validate_turn(turn: &Turn) -> Result<()> {
+    ensure!(
+        turn.id.get_version_num() == 4
+            && turn.conversation.get_version_num() == 4
+            && valid_prompt(&turn.text, turn.attachments)
+            && turn.reply.len() <= MAX_REPLY
+            && (turn.state != TurnState::Running || turn.reply.is_empty() && !turn.reply_truncated),
+        "Invalid workspace turn"
+    );
+    Ok(())
+}
+
+fn storage(_: anyhow::Error) -> Error {
+    STORAGE
 }
 
 fn valid_agent(id: &str) -> bool {
@@ -214,7 +229,7 @@ struct Core {
     config: Arc<Config>,
     login: Option<Login>,
     agents: Arc<BTreeMap<String, Arc<Bridge>>>,
-    disk: Arc<Mutex<Disk>>,
+    disk: Arc<Mutex<Store>>,
     turns: Arc<RegistryLock<Workers>>,
     stopping: AtomicBool,
     #[cfg(test)]
@@ -229,10 +244,17 @@ impl std::ops::Deref for App {
 }
 
 impl Core {
-    // All reads and writes re-admit the actual journal. No successful memory-only writes.
+    // Conversation metadata and turn rows share one transactional store.
     async fn journal<T: Send + 'static>(
         &self,
         op: impl FnOnce(&mut Document) -> Api<(T, bool)> + Send + 'static,
+    ) -> Api<T> {
+        self.journal_with(move |doc, _| op(doc)).await
+    }
+
+    async fn journal_with<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(&mut Document, &Transaction<'_>) -> Api<(T, bool)> + Send + 'static,
     ) -> Api<T> {
         self.journal_transaction(false, op).await
     }
@@ -240,11 +262,10 @@ impl Core {
     async fn journal_transaction<T: Send + 'static>(
         &self,
         settle: bool,
-        op: impl FnOnce(&mut Document) -> Api<(T, bool)> + Send + 'static,
+        op: impl FnOnce(&mut Document, &Transaction<'_>) -> Api<(T, bool)> + Send + 'static,
     ) -> Api<T> {
         let disk = self.disk.clone().lock_owned().await;
-        // Check under the same lock used for publication. An already-started
-        // blocking transaction keeps the guard even if its caller is dropped.
+        // A started blocking transaction retains the guard on caller cancellation.
         if !settle && self.stopping.load(Ordering::Acquire) {
             return Err(STOPPING);
         }
@@ -253,28 +274,26 @@ impl Core {
         #[cfg(test)]
         let fault = self.write_fault.clone();
         tokio::task::spawn_blocking(move || {
-            disk.confirm_pending_publication().map_err(|_| STORAGE)?;
-            let bytes = disk.read().map_err(|_| STORAGE)?.ok_or(STORAGE)?;
-            let mut doc: Document = serde_json::from_slice(&bytes).map_err(|_| STORAGE)?;
-            doc.validate(&config.owner).map_err(|_| STORAGE)?;
-            let save = |doc: &Document| -> Api<()> {
-                doc.validate(&config.owner).map_err(|_| STORAGE)?;
+            let commit = |tx: Transaction<'_>, _changed: bool| -> Api<()> {
                 #[cfg(test)]
-                let fault = fault.swap(0, std::sync::atomic::Ordering::SeqCst);
+                let fault = if _changed {
+                    fault.swap(0, Ordering::SeqCst)
+                } else {
+                    0
+                };
                 #[cfg(test)]
                 if fault == 1 {
                     return Err(STORAGE);
                 }
-                disk.write(&serde_json::to_vec(doc).map_err(|_| STORAGE)?, false)
-                    .map_err(|_| STORAGE)?;
+                tx.commit().map_err(storage)?;
                 #[cfg(test)]
                 if fault == 2 {
                     return Err(STORAGE);
                 }
                 Ok(())
             };
-            // Browser requests can retain progress handles, but only the turn
-            // task owns its registration. Recover results before lost workers.
+            // A browser can retain progress handles, but only the worker owns
+            // its registration. Reconcile known results before lost workers.
             let (live, pending) = {
                 let turns = turns.lock().unwrap();
                 let live = turns.active.keys().copied().collect::<BTreeSet<_>>();
@@ -286,17 +305,16 @@ impl Core {
                     .collect::<BTreeMap<_, _>>();
                 (live, ready)
             };
+            let recovery = disk.begin().map_err(storage)?;
+            let mut doc = recovery.load(&config.owner).map_err(storage)?;
             let mut recovered = false;
             for (id, result) in &pending {
-                let row = doc
-                    .turns
-                    .iter_mut()
-                    .find(|row| row.id == *id)
-                    .ok_or(STORAGE)?;
+                let mut row = recovery.get(*id).map_err(storage)?.ok_or(STORAGE)?;
                 if row.state == TurnState::Running {
                     row.state = result.state;
                     row.reply.clone_from(&result.reply);
                     row.reply_truncated = result.reply_truncated;
+                    recovery.finish(&row).map_err(storage)?;
                     recovered = true;
                 } else if row.state != result.state
                     || row.reply != result.reply
@@ -305,20 +323,30 @@ impl Core {
                     return Err(STORAGE);
                 }
             }
-            recovered |= interrupt_abandoned(&mut doc, &live);
-            if recovered {
-                save(&doc)?;
+            for mut row in recovery.running().map_err(storage)? {
+                if !doc.conversations.iter().any(|c| c.id == row.conversation) {
+                    return Err(STORAGE);
+                }
+                if !live.contains(&row.id) {
+                    row.state = TurnState::Interrupted;
+                    recovery.finish(&row).map_err(storage)?;
+                    recovered = true;
+                }
             }
+            // Preserve recovery even when the subsequent HTTP operation fails.
+            commit(recovery, recovered)?;
             if !pending.is_empty() {
                 let mut turns = turns.lock().unwrap();
                 for id in pending.keys() {
                     turns.pending.remove(id);
                 }
             }
-            let (output, changed) = op(&mut doc)?;
+            let tx = disk.begin().map_err(storage)?;
+            let (output, changed) = op(&mut doc, &tx)?;
             if changed {
-                save(&doc)?;
+                tx.save(&doc, &config.owner).map_err(storage)?;
             }
+            commit(tx, changed)?;
             Ok(output)
         })
         .await
@@ -334,17 +362,6 @@ impl Core {
         let turns = self.turns.lock().unwrap();
         turns.active.get(&id).cloned()
     }
-}
-
-fn interrupt_abandoned(doc: &mut Document, live: &BTreeSet<Uuid>) -> bool {
-    let mut changed = false;
-    for turn in &mut doc.turns {
-        if turn.state == TurnState::Running && !live.contains(&turn.id) {
-            turn.state = TurnState::Interrupted;
-            changed = true;
-        }
-    }
-    changed
 }
 
 struct SocketPath {
@@ -400,7 +417,7 @@ impl Workspace {
                 && config.agents.iter().all(|id| agents.contains_key(id)),
             "Workspace agent bindings do not match configuration"
         );
-        let disk = Disk::open(&config.directory, "workspace.json", MAX_JOURNAL)?;
+        let disk = Disk::open(&config.directory, JOURNAL, MAX_JOURNAL)?;
         let login = config
             .browser_login
             .then(|| Login::load(&disk))
@@ -432,17 +449,10 @@ impl Workspace {
             fs::set_permissions(&socket.path, fs::Permissions::from_mode(0o600))?;
             (Listener::Unix(listener), Some(socket))
         };
-        if let Some(bytes) = disk.read()? {
-            let mut doc: Document =
-                serde_json::from_slice(&bytes).context("Invalid workspace journal")?;
-            doc.validate(&config.owner)?;
-            if interrupt_abandoned(&mut doc, &BTreeSet::new()) {
-                disk.write(&serde_json::to_vec(&doc)?, false)?;
-            } else {
-                disk.sync_directory()?;
-            }
-        } else {
-            let doc = Document {
+        let disk = Store::open(
+            disk,
+            &config.directory,
+            Document {
                 version: 1,
                 owner: config.owner.clone(),
                 settings: Settings {
@@ -452,9 +462,8 @@ impl Workspace {
                 },
                 conversations: Vec::new(),
                 turns: Vec::new(),
-            };
-            disk.write(&serde_json::to_vec(&doc)?, true)?;
-        }
+            },
+        )?;
         Ok(Self {
             core: Arc::new(Core {
                 config: Arc::new(config),
@@ -494,6 +503,10 @@ impl Workspace {
             )
             .route("/api/conversations", get(list))
             .route("/api/conversations/{id}", get(open))
+            .route(
+                "/api/conversations/{id}/turns",
+                get(older_turns).fallback(|| async { StatusCode::NOT_FOUND }),
+            )
             .route("/api/conversations/{id}/turns/{turn}/cancel", post(cancel))
             .route(
                 "/api/conversations/{id}/turns/{turn}/approvals/{approval}",
@@ -536,7 +549,7 @@ impl Workspace {
             },
             tokio::time::timeout(Duration::from_secs(5), async {
                 app.workers.lock().await.shutdown().await;
-                app.journal_transaction(true, |_| Ok(((), false))).await
+                app.journal_transaction(true, |_, _| Ok(((), false))).await
             }),
         );
         let socket = self
@@ -846,13 +859,13 @@ async fn chat(State(app): State<App>, Path(agent): Path<String>) -> Api<Json<Val
     if !app.agents.contains_key(&agent) {
         return Err(NOT_FOUND);
     }
-    detail(&app, move |doc| {
+    detail(&app, move |doc, tx| {
         if let Some(row) = direct_chat(doc, &agent) {
-            conversation_detail(doc, row)
+            conversation_detail(tx, row)
         } else {
             Ok((
                 json!({"id": null, "agent": agent, "title": agent, "archived": false,
-                "revision": 0, "turns": []}),
+                "revision": 0, "turns": [], "before": null}),
                 None,
             ))
         }
@@ -862,34 +875,62 @@ async fn chat(State(app): State<App>, Path(agent): Path<String>) -> Api<Json<Val
 
 async fn open(State(app): State<App>, Path(id): Path<Uuid>) -> Api<Json<Value>> {
     let agents = app.agents.clone();
-    detail(&app, move |doc| {
+    detail(&app, move |doc, tx| {
         let row = doc
             .conversations
             .iter()
             .find(|row| row.id == id && agents.contains_key(&row.agent))
             .ok_or(NOT_FOUND)?;
-        conversation_detail(doc, row)
+        conversation_detail(tx, row)
     })
     .await
 }
 
-fn conversation_detail(doc: &Document, row: &Conversation) -> Api<(Value, Option<Uuid>)> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryQuery {
+    before: Uuid,
+}
+
+async fn older_turns(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    Query(query): Query<HistoryQuery>,
+) -> Api<Json<Page>> {
+    let agents = app.agents.clone();
+    app.journal_with(move |doc, tx| {
+        if !doc
+            .conversations
+            .iter()
+            .any(|row| row.id == id && agents.contains_key(&row.agent))
+        {
+            return Err(NOT_FOUND);
+        }
+        let page = tx
+            .page(id, Some(query.before))
+            .map_err(storage)?
+            .ok_or(NOT_FOUND)?;
+        Ok((Json(page), false))
+    })
+    .await
+}
+
+fn conversation_detail(tx: &Transaction<'_>, row: &Conversation) -> Api<(Value, Option<Uuid>)> {
     let mut value = summary(row);
-    let turns: Vec<_> = doc
-        .turns
-        .iter()
-        .filter(|turn| turn.conversation == row.id)
-        .collect();
-    let latest = turns.last().map(|turn| turn.id);
-    value["turns"] = serde_json::to_value(turns).map_err(|_| STORAGE)?;
+    let page = tx.page(row.id, None).map_err(storage)?.ok_or(STORAGE)?;
+    let latest = page.turns.last().map(|turn| turn.id);
+    value["turns"] = serde_json::to_value(page.turns).map_err(|_| STORAGE)?;
+    value["before"] = json!(page.before);
     Ok((value, latest))
 }
 
 async fn detail(
     app: &Core,
-    read: impl FnOnce(&Document) -> Api<(Value, Option<Uuid>)> + Send + 'static,
+    read: impl FnOnce(&Document, &Transaction<'_>) -> Api<(Value, Option<Uuid>)> + Send + 'static,
 ) -> Api<Json<Value>> {
-    let (mut value, latest) = app.journal(move |doc| Ok((read(doc)?, false))).await?;
+    let (mut value, latest) = app
+        .journal_with(move |doc, tx| Ok((read(doc, tx)?, false)))
+        .await?;
     let sink = latest.and_then(|turn| app.progress(turn));
     value["progress"] = if let Some(sink) = sink {
         sink.snapshot().await
@@ -1337,20 +1378,17 @@ async fn reserve(
     turn_id: Uuid,
     input: NewTurn,
 ) -> Api<(Turn, Vec<Value>)> {
-    core.journal(move |doc| {
+    core.journal_with(move |doc, tx| {
         let existing = direct_chat(doc, &agent);
         let id = existing.map(|row| row.id);
+        let running = tx.running().map_err(storage)?;
         if existing.map_or(0, |row| row.revision) != input.revision
-            || id.is_some_and(|id| {
-                doc.turns
-                    .iter()
-                    .any(|turn| turn.conversation == id && turn.state == TurnState::Running)
-            })
+            || running.iter().any(|turn| Some(turn.conversation) == id)
         {
             return Err(CONFLICT);
         }
-        if doc.turns.len() >= MAX_TURNS {
-            return Err((StatusCode::CONFLICT, "Workspace transcript limit reached"));
+        if running.len() >= MAX_ACTIVE {
+            return Err((StatusCode::SERVICE_UNAVAILABLE, "Workspace is busy"));
         }
         let images = crate::web::validate_images(&input.images, &limits).map_err(|_| {
             (
@@ -1410,7 +1448,7 @@ async fn reserve(
             reply: String::new(),
             reply_truncated: false,
         };
-        doc.turns.push(turn.clone());
+        tx.insert(&turn).map_err(storage)?;
         Ok(((turn, images), true))
     })
     .await
@@ -1523,7 +1561,7 @@ async fn decide_approval(
         return Err(CONFLICT);
     }
     let agents = app.agents.clone();
-    app.journal(move |doc| {
+    app.journal_with(move |doc, tx| {
         if !doc
             .conversations
             .iter()
@@ -1531,10 +1569,10 @@ async fn decide_approval(
         {
             return Err(NOT_FOUND);
         }
-        let row = doc
-            .turns
-            .iter()
-            .find(|row| row.id == turn && row.conversation == id)
+        let row = tx
+            .get(turn)
+            .map_err(storage)?
+            .filter(|row| row.conversation == id)
             .ok_or(NOT_FOUND)?;
         (row.state == TurnState::Running)
             .then_some(())
@@ -1558,7 +1596,7 @@ async fn cancel(
     Path((id, turn)): Path<(Uuid, Uuid)>,
 ) -> Api<(StatusCode, Json<Value>)> {
     let agents = app.agents.clone();
-    app.journal(move |doc| {
+    app.journal_with(move |doc, tx| {
         if !doc
             .conversations
             .iter()
@@ -1566,10 +1604,10 @@ async fn cancel(
         {
             return Err(NOT_FOUND);
         }
-        let row = doc
-            .turns
-            .iter()
-            .find(|row| row.id == turn && row.conversation == id)
+        let row = tx
+            .get(turn)
+            .map_err(storage)?
+            .filter(|row| row.conversation == id)
             .ok_or(NOT_FOUND)?;
         if row.state != TurnState::Running {
             return Err(CONFLICT);
@@ -1631,7 +1669,7 @@ mod durability_tests {
     }
 
     #[tokio::test]
-    async fn settings_read_and_noop_cannot_confirm_unsynced_revision() {
+    async fn settings_retry_observes_only_committed_revision() {
         let (_dir, workspace) = fixture();
         let core = workspace.core;
         let app = App {
@@ -1646,33 +1684,31 @@ mod durability_tests {
                 show_live_progress: false,
             })
         };
-        core.disk.lock().await.fail_next_directory_sync();
+        core.write_fault.store(1, Ordering::SeqCst);
         assert_eq!(
             save_settings(State(app.clone()), setting(1)).await.err(),
             Some(STORAGE)
         );
-        core.disk.lock().await.fail_next_directory_sync();
+        assert_eq!(settings(State(app.clone())).await.unwrap().0.revision, 1);
+        core.write_fault.store(2, Ordering::SeqCst);
         assert_eq!(
-            settings(State(app.clone())).await.err(),
-            Some(STORAGE),
-            "read exposed an unsynced revision"
+            save_settings(State(app.clone()), setting(1)).await.err(),
+            Some(STORAGE)
         );
-        core.disk.lock().await.fail_next_directory_sync();
         assert_eq!(
-            save_settings(State(app.clone()), setting(2)).await.err(),
-            Some(STORAGE),
-            "no-op save acknowledged an unsynced revision"
+            save_settings(State(app.clone()), setting(1)).await.err(),
+            Some(CONFLICT)
         );
-        let Json(saved) = settings(State(app)).await.unwrap();
+        let Json(saved) = save_settings(State(app), setting(2)).await.unwrap();
         assert_eq!(saved.revision, 2);
         assert!(!saved.show_live_progress);
     }
 
     #[tokio::test]
     async fn settings_admitted_before_stop_cannot_write_after_final_settlement() {
-        let (_dir, workspace) = fixture();
+        let (dir, workspace) = fixture();
         let core = workspace.core.clone();
-        let before = core.disk.lock().await.read().unwrap().unwrap();
+        let before = fs::read(dir.path().join(JOURNAL)).unwrap();
         let (shutdown, stop) = watch::channel(false);
         let admitted = App {
             core: core.clone(),
@@ -1691,7 +1727,7 @@ mod durability_tests {
         server.await.unwrap().unwrap();
         let result = save_settings(State(admitted), settings).await;
         assert_eq!(
-            core.disk.lock().await.read().unwrap().unwrap(),
+            fs::read(dir.path().join(JOURNAL)).unwrap(),
             before,
             "a settings transaction wrote after shutdown settlement"
         );
@@ -1713,7 +1749,7 @@ mod durability_tests {
             approvals: Mutex::default(),
         });
         let worker = core.register(turn, sink);
-        core.journal(move |doc| {
+        core.journal_with(move |doc, tx| {
             doc.conversations.push(Conversation {
                 id: conversation,
                 agent: "fixture".into(),
@@ -1722,7 +1758,7 @@ mod durability_tests {
                 revision: 2,
                 creation: None,
             });
-            doc.turns.push(Turn {
+            tx.insert(&Turn {
                 id: turn,
                 conversation,
                 state: TurnState::Running,
@@ -1730,7 +1766,8 @@ mod durability_tests {
                 attachments: 0,
                 reply: String::new(),
                 reply_truncated: false,
-            });
+            })
+            .unwrap();
             Ok(((), true))
         })
         .await
@@ -1744,7 +1781,7 @@ mod durability_tests {
         core.write_fault.store(1, Ordering::SeqCst);
         assert_eq!(core.journal(|_| Ok(((), false))).await, Err(STORAGE));
         let settled = core
-            .journal(|doc| Ok((doc.turns[0].clone(), false)))
+            .journal_with(move |_, tx| Ok((tx.get(turn).unwrap().unwrap(), false)))
             .await
             .unwrap();
         assert!(
@@ -1755,7 +1792,7 @@ mod durability_tests {
     }
 
     #[tokio::test]
-    async fn first_send_does_not_acknowledge_or_repeat_unsynced_admission() {
+    async fn admission_with_lost_commit_ack_does_not_duplicate_turn_or_conversation() {
         let (_dir, workspace) = fixture();
         let core = workspace.core;
         let input = || NewTurn {
@@ -1765,18 +1802,19 @@ mod durability_tests {
         };
         let first = Uuid::new_v4();
         let attempt = |turn| reserve(&core, "fixture".into(), Value::Null, turn, input());
-        core.disk.lock().await.fail_next_directory_sync();
+        core.write_fault.store(2, Ordering::SeqCst);
         assert_eq!(attempt(first).await.err(), Some(STORAGE));
-        core.disk.lock().await.fail_next_directory_sync();
-        assert_eq!(attempt(Uuid::new_v4()).await.err(), Some(STORAGE));
         assert_eq!(attempt(Uuid::new_v4()).await.err(), Some(CONFLICT));
-        let bytes = core.disk.lock().await.read().unwrap().unwrap();
-        let doc: Document = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(doc.conversations.len(), 1);
-        assert_eq!(doc.turns.len(), 1);
-        assert_eq!(doc.turns[0].id, first);
-        assert_eq!(doc.turns[0].conversation, doc.conversations[0].id);
-        assert!(doc.turns[0].state == TurnState::Interrupted);
+        core.journal_with(move |doc, tx| {
+            assert_eq!(doc.conversations.len(), 1);
+            let page = tx.page(doc.conversations[0].id, None).unwrap().unwrap();
+            assert_eq!(page.turns.len(), 1);
+            assert_eq!(page.turns[0].id, first);
+            assert!(page.turns[0].state == TurnState::Interrupted);
+            Ok(((), false))
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -1809,7 +1847,7 @@ mod durability_tests {
                 core.write_fault.store(fault, Ordering::SeqCst);
             }
             let admitted = core
-                .journal(move |doc| {
+                .journal_with(move |doc, tx| {
                     doc.conversations.push(Conversation {
                         id: conversation,
                         agent: "fixture".into(),
@@ -1818,7 +1856,7 @@ mod durability_tests {
                         revision: 2,
                         creation: None,
                     });
-                    doc.turns.push(Turn {
+                    tx.insert(&Turn {
                         id: turn,
                         conversation,
                         state: TurnState::Running,
@@ -1826,7 +1864,8 @@ mod durability_tests {
                         attachments: 0,
                         reply: String::new(),
                         reply_truncated: false,
-                    });
+                    })
+                    .unwrap();
                     Ok(((), true))
                 })
                 .await;
@@ -1834,8 +1873,10 @@ mod durability_tests {
                 admitted.unwrap();
                 core.write_fault.store(fault, Ordering::SeqCst);
                 assert!(
-                    core.journal(|doc| {
-                        doc.turns[0].state = TurnState::Completed;
+                    core.journal_with(move |_, tx| {
+                        let mut row = tx.get(turn).unwrap().unwrap();
+                        row.state = TurnState::Completed;
+                        tx.finish(&row).unwrap();
                         Ok(((), true))
                     })
                     .await
@@ -1848,15 +1889,18 @@ mod durability_tests {
             let browser_read = core.progress(turn).unwrap();
             drop(worker);
             assert!(
-                core.journal(|doc| Ok((doc.turns[0].state == TurnState::Interrupted, false)))
-                    .await
-                    .unwrap(),
+                core.journal_with(move |_, tx| Ok((
+                    tx.get(turn).unwrap().unwrap().state == TurnState::Interrupted,
+                    false
+                )))
+                .await
+                .unwrap(),
                 "abandoned turn still running after write fault {fault}"
             );
             drop(browser_read);
-            let bytes = core.disk.lock().await.read().unwrap().unwrap();
-            let doc: Document = serde_json::from_slice(&bytes).unwrap();
-            assert!(doc.turns[0].state == TurnState::Interrupted);
+            let disk = core.disk.lock().await;
+            let tx = disk.begin().unwrap();
+            assert!(tx.get(turn).unwrap().unwrap().state == TurnState::Interrupted);
         }
     }
 }

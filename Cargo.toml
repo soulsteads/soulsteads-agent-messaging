@@ -75,6 +75,9 @@ agent-client-protocol = { version = "3.3.0", features = ["stdio"] }
 futures = "0.3"
 tempfile = "3"
 
+[target.'cfg(unix)'.dependencies]
+rusqlite = { version = "0.40.2", features = ["bundled", "limits"] }
+
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
 

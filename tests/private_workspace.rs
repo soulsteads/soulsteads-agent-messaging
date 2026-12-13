@@ -158,6 +158,167 @@ async fn call(
 }
 
 #[tokio::test]
+async fn full_legacy_journal_migrates_and_keeps_growing_with_paged_history() {
+    let f = Fixture::new();
+    let conversation = uuid::Uuid::new_v4();
+    let ids: Vec<_> = (0..128).map(|_| uuid::Uuid::new_v4()).collect();
+    let turns: Vec<_> = ids.iter().enumerate().map(|(n, id)| json!({
+        "id": id, "conversation": conversation, "state": "completed",
+        "text": format!("Saved {n}"), "attachments": 0, "reply": "Saved reply", "reply_truncated": false,
+    })).collect();
+    let legacy = serde_json::to_vec(&json!({"version": 1, "owner": OWNER,
+        "settings": {"revision": 4, "defaultAgent": "research", "showLiveProgress": false},
+        "conversations": [{"id": conversation, "agent": "research", "title": "Saved chat",
+            "archived": false, "revision": 129}], "turns": turns}))
+    .unwrap();
+    let path = f.dir.join("workspace.json");
+    fs::write(&path, &legacy).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let (service, client) = f.start().await;
+    let initial = wait_for_detail(&client, RESEARCH_CHAT, |_| true).await;
+    assert_eq!(initial["id"], json!(conversation));
+    let sent = call(
+        &client,
+        Method::POST,
+        RESEARCH_TURNS,
+        Some(OWNER),
+        Some(ORIGIN),
+        Some(json!({"revision":129,"text":"No workspace-wide turn quota"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        sent.status(),
+        StatusCode::ACCEPTED,
+        "a full legacy journal blocked a new send"
+    );
+    let new_turn: Value = sent.json().await.unwrap();
+    assert_eq!(new_turn["conversation"], json!(conversation));
+    wait_for_detail(&client, RESEARCH_CHAT, |row| {
+        row["turns"]
+            .as_array()
+            .unwrap()
+            .last()
+            .is_some_and(|last| last["state"] == "completed")
+    })
+    .await;
+    let cursor = initial["before"]
+        .as_str()
+        .expect("latest page should have older turns");
+    for (owner, id, before, expected) in [
+        (
+            "other-owner",
+            conversation,
+            cursor.to_owned(),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            OWNER,
+            uuid::Uuid::new_v4(),
+            cursor.to_owned(),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            OWNER,
+            conversation,
+            uuid::Uuid::new_v4().to_string(),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            OWNER,
+            conversation,
+            "incomplete".to_owned(),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let route = format!("/api/conversations/{id}/turns?before={before}");
+        assert_eq!(
+            call(&client, Method::GET, &route, Some(owner), None, None)
+                .await
+                .unwrap()
+                .status(),
+            expected
+        );
+    }
+    let mut cursor = Some(cursor.to_owned());
+    let mut all = initial["turns"].as_array().unwrap().clone();
+    assert!(
+        cursor.is_some() && all.len() < ids.len(),
+        "opening read the whole transcript"
+    );
+    while let Some(before) = cursor {
+        let route = format!("/api/conversations/{conversation}/turns?before={before}");
+        let page: Value = call(&client, Method::GET, &route, Some(OWNER), None, None)
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        cursor = page["before"].as_str().map(str::to_owned);
+        let older = page["turns"].as_array().unwrap();
+        assert!(!older.is_empty() && all.len() + older.len() <= ids.len());
+        all.splice(0..0, older.iter().cloned());
+    }
+    assert_eq!(
+        all.iter()
+            .map(|turn| turn["id"].clone())
+            .collect::<Vec<_>>(),
+        ids.iter().map(|id| json!(id)).collect::<Vec<_>>()
+    );
+    let backup = f.dir.join("workspace-v1.json");
+    assert_eq!(fs::read(&backup).unwrap(), legacy);
+    assert_eq!(
+        fs::metadata(backup).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    service.stop().await;
+    let (restarted, client) = f.start().await;
+    let row = wait_for_detail(&client, RESEARCH_CHAT, |_| true).await;
+    assert_eq!(
+        row["turns"].as_array().unwrap().last().unwrap()["id"],
+        new_turn["id"]
+    );
+    restarted.stop().await;
+}
+
+#[test]
+fn migration_never_opens_empty_history_or_overwrites_a_conflicting_backup() {
+    for legacy_present in [false, true] {
+        let f = Fixture::new();
+        let active = f.dir.join("workspace.json");
+        let backup = f.dir.join("workspace-v1.json");
+        let owner_fixture = |revision| {
+            serde_json::to_vec(&json!({"version":1,"owner":OWNER,
+            "settings":{"revision":revision,"defaultAgent":null,"showLiveProgress":true},
+            "conversations":[],"turns":[]}))
+            .unwrap()
+        };
+        let saved = owner_fixture(1);
+        let input = owner_fixture(2);
+        fs::write(&backup, &saved).unwrap();
+        fs::set_permissions(&backup, fs::Permissions::from_mode(0o600)).unwrap();
+        if legacy_present {
+            fs::write(&active, &input).unwrap();
+            fs::set_permissions(&active, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let refused = f.command("--serve").output().unwrap();
+        assert!(
+            !refused.status.success(),
+            "startup silently selected or overwrote history"
+        );
+        assert_eq!(fs::read(&backup).unwrap(), saved);
+        if legacy_present {
+            assert_eq!(fs::read(&active).unwrap(), input);
+        } else {
+            assert!(!active.exists());
+        }
+        assert!(!f.dir.join("workspace.sock").exists());
+    }
+}
+
+#[tokio::test]
 async fn direct_chat_is_lazy_and_has_one_backend_owned_thread_per_agent() {
     let f = Fixture::new();
     let (service, client) = f.start().await;
@@ -262,6 +423,8 @@ async fn direct_chat_preserves_the_newest_unarchived_binding_and_earlier_history
     fs::write(&path, &bytes).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     let (service, client) = f.start().await;
+    let after_upgrade = fs::read(&path).unwrap();
+    assert_eq!(fs::read(f.dir.join("workspace-v1.json")).unwrap(), bytes);
     let chat = wait_for_detail(&client, RESEARCH_CHAT, |_| true).await;
     assert_eq!(chat["id"], json!(selected));
     let history: Vec<Value> = call(
@@ -328,7 +491,7 @@ async fn direct_chat_preserves_the_newest_unarchived_binding_and_earlier_history
     }
     assert_eq!(
         fs::read(&path).unwrap(),
-        bytes,
+        after_upgrade,
         "reads and stale clients must not rewrite history"
     );
     let turn: Value = call(
@@ -1199,11 +1362,21 @@ async fn orderly_stop_retains_a_reply_during_transport_retirement() {
     let settle = async {
         // Check the durable terminal result before allowing the old peer to exit.
         for _ in 0..200 {
-            let doc: Value =
-                serde_json::from_slice(&fs::read(f.dir.join("workspace.json")).unwrap()).unwrap();
-            if doc["turns"][0]["state"] != "running" {
-                fs::write(&release, "").unwrap();
-                return doc["turns"][0]["state"].clone();
+            let result = (|| -> rusqlite::Result<Vec<u8>> {
+                let db = rusqlite::Connection::open_with_flags(
+                    f.dir.join("workspace.json"),
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )?;
+                db.query_row("SELECT body FROM turns ORDER BY seq LIMIT 1", [], |r| {
+                    r.get(0)
+                })
+            })();
+            if let Ok(bytes) = result {
+                let turn: Value = serde_json::from_slice(&bytes).unwrap();
+                if turn["state"] != "running" {
+                    fs::write(&release, "").unwrap();
+                    return turn["state"].clone();
+                }
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
