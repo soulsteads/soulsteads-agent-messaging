@@ -2,7 +2,7 @@
   "botName":"oc", "trigger":"!oc", "rateLimitSeconds":5,
   "sessionStorePath":"./.opencode/chat-sessions.json", "defaultAgent":null,
   "verboseErrors":false,
-  "toolMessages":{"mode":"events","showCalls":true,"showArguments":false,"showOutputFor":["bash"],"maxTraceEntries":20},
+  "toolMessages":{"mode":"events","showCalls":true,"showArguments":false,"showOpenCodeCommandPreview":false,"showOutputFor":["bash"],"maxTraceEntries":20},
   "sessionPicker":{"enabled":false,"connectors":[],"mirrorIntervalSeconds":60},
   "acp":{"command":"opencode","args":["acp"],"backendId":"","profileDir":"","agentHome":"","defaultBackend":"opencode","backends":{"codex":{"command":"builtin:codex","args":[]},"claude":{"command":"builtin:claude","args":[]},"pi":{"command":"builtin:pi","args":[]},"copilot":{"command":"copilot","args":["--acp","--stdio"]}}},
   "matrix":{"enabled":false,"homeserver":"https://matrix.org","userId":"","accessToken":"","password":"","deviceId":"OPENCODE_BRIDGE","encryption":{"enabled":false,"storePath":"./matrix-store/"},"autoJoin":true,"allowedRooms":[],"strictAllowedRooms":false,"interactivePermissions":false,"triggerPatterns":["!oc "],"ignoreRooms":[],"ignoreUsers":[],"allowedUsers":[],"allowAllUsers":false,"formatHtml":false,"threadIsolation":true,"respondToThreadReplies":true,"respondToAllMessages":false,"showFullPaths":false,"terminalThread":{"mode":"off","threshold":3}},
