@@ -55,6 +55,19 @@ pub(crate) fn text(
     Ok(())
 }
 
+pub(crate) const PI_SESSION_MISSING: i32 = -32070;
+
+#[derive(Debug)]
+pub(crate) struct PiSessionMissing;
+
+impl std::fmt::Display for PiSessionMissing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Pi session not found in this workspace")
+    }
+}
+
+impl std::error::Error for PiSessionMissing {}
+
 pub(crate) fn protocol_error(error: impl std::fmt::Display) -> agent_client_protocol::Error {
     let message = error.to_string();
     let mut end = message.len().min(8192);

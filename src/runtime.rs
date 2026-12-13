@@ -465,6 +465,7 @@ async fn matrix_read(sink: &dyn Sink, id: &str) {
 }
 enum SessionOpen {
     Ensure(Option<Entry>),
+    Select(Option<Entry>),
     Resume(Entry),
 }
 
@@ -2213,9 +2214,10 @@ impl Bridge {
         state: &mut Conversation,
         operation: SessionOpen,
     ) -> Result<Client> {
-        let (stored, resume_only) = match operation {
-            SessionOpen::Ensure(stored) => (stored, false),
-            SessionOpen::Resume(stored) => (Some(stored), true),
+        let (stored, resume_only, allow_missing_pi) = match operation {
+            SessionOpen::Ensure(stored) => (stored, false, false),
+            SessionOpen::Select(stored) => (stored, false, backend == "pi"),
+            SessionOpen::Resume(stored) => (Some(stored), true, false),
         };
         let configured_home = self.agent_home(backend)?;
         let directory = configured_home.clone().unwrap_or_else(|| {
@@ -2286,8 +2288,17 @@ impl Bridge {
                 if stored.cwd != directory.to_string_lossy() || stored.backend_id != identity {
                     bail!("Stored backend identity or workspace differs; history preserved");
                 }
-                client.load_session(&stored.session_id, true).await?;
-                stored.session_id
+                match client.load_session(&stored.session_id, true).await {
+                    Ok(_) => stored.session_id,
+                    // Pi may return a session ID before writing a history file.
+                    // Only an explicit switch may replace an unresolvable link.
+                    Err(error)
+                        if allow_missing_pi && error.is::<crate::adapters::PiSessionMissing>() =>
+                    {
+                        client.new_session().await?
+                    }
+                    Err(error) => return Err(error),
+                }
             } else {
                 client.new_session().await?
             };
@@ -3298,9 +3309,23 @@ impl Bridge {
         if state.backend != backend {
             self.revoke_local_client(&event.platform, context);
         }
-        let mut client = self
-            .open(&event.platform, context, &backend, &mut state)
-            .await?;
+        let mut client = if command == "/backend"
+            && backend == "pi"
+            && (state.backend != backend || state.client.is_none())
+        {
+            let stored = self.store.get(&event.platform, context, &backend)?;
+            self.open_session(
+                &event.platform,
+                context,
+                &backend,
+                &mut state,
+                SessionOpen::Select(stored),
+            )
+            .await?
+        } else {
+            self.open(&event.platform, context, &backend, &mut state)
+                .await?
+        };
         if event.platform == "matrix"
             && matches!(
                 command.as_str(),
