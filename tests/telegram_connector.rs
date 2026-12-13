@@ -146,8 +146,8 @@ async fn telegram_send_retries_once_without_rejected_parent() {
     assert_eq!(
         *requests.lock().await,
         vec![
-            json!({"chat_id":"7","text":"answer","reply_to_message_id":41}),
-            json!({"chat_id":"7","text":"answer"}),
+            json!({"chat_id":"7","text":"answer","reply_to_message_id":41,"link_preview_options":{"is_disabled":true}}),
+            json!({"chat_id":"7","text":"answer","link_preview_options":{"is_disabled":true}}),
         ]
     );
     server.abort();
