@@ -196,12 +196,6 @@ async function loadOlder() {
   const cursor = page.before;
   const buttonHadFocus = document.activeElement === $('load-older');
   const scroll = $('transcript').parentElement;
-  const visible = [...$('transcript').children].find(item => {
-    const rect = item.getBoundingClientRect();
-    const port = scroll.getBoundingClientRect();
-    return rect.bottom > port.top && rect.top < port.bottom;
-  });
-  const anchor = visible && {id: visible.dataset.turnId, top: visible.getBoundingClientRect().top};
   page.loading = true;
   syncHistoryControl();
   try {
@@ -210,6 +204,13 @@ async function loadOlder() {
     if (!Array.isArray(result.turns)) throw new Error('Workspace returned an invalid history page.');
     const known = new Set([...page.turns, ...state.latestTurns].map(turn => turn.id));
     const additions = result.turns.filter(turn => !known.has(turn.id));
+    // The reader may have scrolled while the page was in flight.
+    const port = scroll.getBoundingClientRect();
+    const visible = [...$('transcript').children].find(item => {
+      const rect = item.getBoundingClientRect();
+      return rect.bottom > port.top && rect.top < port.bottom;
+    });
+    const anchor = visible && {id: visible.dataset.turnId, top: visible.getBoundingClientRect().top};
     page.turns = [...additions, ...page.turns];
     page.before = result.before ?? null;
     drawTranscript();
@@ -423,9 +424,11 @@ function show(row, {focus, preservePrompt = false, remember = true} = {}) {
   if (row && state.locked) return;
   const changedConversation = state.selected?.agent !== row?.agent || state.selected?.id !== row?.id;
   state.selection++;
+  const nextTurns = [...(row?.turns ?? [])];
+  if (changedConversation) state.history = historyWindow(row?.id ?? null, row?.before ?? null);
+  else advanceHistory(row?.id ?? null, nextTurns, row?.before ?? null);
   state.selected = row;
-  state.latestTurns = [...(row?.turns ?? [])];
-  state.history = historyWindow(row?.id ?? null, row?.before ?? null);
+  state.latestTurns = nextTurns;
   state.follow = Boolean(activeTurn());
   state.writeUnconfirmed = false;
   $('draft-conflict').hidden = true;

@@ -341,35 +341,78 @@ try {
   assert.equal(await page.getByLabel('Message', {exact: true}).isVisible(), false);
   const older = page.getByRole('button', {name: 'Load older messages', exact: true});
   assert.equal(await page.locator('#transcript > li').count(), 24, 'The initial transcript contains only the latest window');
-  await older.focus();
-  const anchor = await page.locator('#transcript > li').evaluateAll(items => {
-    const scroll = document.querySelector('.transcript-scroll').getBoundingClientRect();
-    const item = items.find(candidate => {
-      const rect = candidate.getBoundingClientRect();
-      return rect.bottom > scroll.top && rect.top < scroll.bottom;
-    });
-    return item && {id: item.dataset.turnId, top: item.getBoundingClientRect().top};
+  const readAnchor = () => page.locator('#transcript > li').evaluateAll(items => {
+    const port = document.querySelector('.transcript-scroll').getBoundingClientRect();
+    for (const item of items) {
+      const rect = item.getBoundingClientRect();
+      if (rect.bottom > port.top && rect.top < port.bottom) {
+        return {id: item.dataset.turnId, top: rect.top - port.top};
+      }
+    }
   });
-  await older.press('Enter');
-  await page.getByText('Legacy message 14', {exact: true}).waitFor();
+  const scrollToTurn = index => page.locator('#transcript > li')
+    .filter({has: page.getByText(`Legacy message ${String(index).padStart(2, '0')}`, {exact: true})})
+    .evaluate(row => row.scrollIntoView({block: 'start'}));
+  const olderUrl = `${origin}${archivedApi}/turns?*`;
+  const ready = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const holdOlder = async route => {
+    try {
+      const response = await route.fetch({timeout: 5000});
+      ready.resolve(response.status());
+      await release.promise;
+      await route.fulfill({response});
+    } catch {
+      ready.resolve(0);
+      await route.abort();
+    }
+  };
+  await page.route(olderUrl, holdOlder, {times: 1});
+  let readingPosition;
+  try {
+    await older.focus();
+    const requestPosition = await readAnchor();
+    const [responseStatus] = await Promise.all([ready.promise, page.waitForRequest(olderUrl), older.press('Enter')]);
+    assert.equal(responseStatus, 200, 'Paging uses the genuine history response');
+    await scrollToTurn(43);
+    readingPosition = await readAnchor();
+    assert.notEqual(readingPosition.id, requestPosition.id, 'The reader moved during the pending history request');
+  } finally {
+    release.resolve();
+  }
+  await says(page, '#transcript', 'Legacy reply 14');
+  const afterPaging = await readAnchor();
+  assert.equal(afterPaging.id, readingPosition.id, 'Delayed paging keeps the row the reader moved to');
+  assert.ok(Math.abs(afterPaging.top - readingPosition.top) < 1, 'Delayed paging keeps the row at the same offset');
   assert.equal(await page.locator('#transcript > li').count(), 48, 'Loading older history prepends one full contiguous page');
-  const restoredAnchor = page.locator(`#transcript > li[data-turn-id="${anchor.id}"]`);
-  assert.ok(Math.abs((await restoredAnchor.evaluate(el => el.getBoundingClientRect().top)) - anchor.top) < 1,
-    'Prepending preserves the currently visible transcript position');
   assert.equal(await page.locator('#transcript .chat-you').first().textContent(), 'YouLegacy message 14');
   assert.equal(await page.evaluate(() => document.activeElement?.id), 'load-older',
     'Loading older messages keeps keyboard focus on its control');
   await older.click();
   await page.getByText('Legacy message 01', {exact: true}).waitFor();
   assert.equal(await page.locator('#transcript > li').count(), 61, 'Repeated paging reaches the beginning without duplicates');
-  assert.equal(await page.getByRole('button', {name: 'Load older messages', exact: true}).count(), 0,
-    'The older-page control disappears when there is no earlier page');
+  assert.equal(await older.count(), 0, 'The older-page control disappears when there is no earlier page');
   await page.getByRole('button', {name: 'history', exact: true}).click();
-  await says(page, '#transcript', 'Legacy reply 61');
+  await message.waitFor({state: 'visible'});
   await older.click();
   await says(page, '#transcript', 'Legacy reply 14');
-  const appendedText = 'A new turn while reading older messages';
   const historyPath = '/api/agents/history/chat';
+  const draft = 'Keep this draft while refreshing history';
+  await message.fill(draft);
+  await scrollToTurn(16);
+  const beforeRefresh = await readAnchor();
+  await page.locator('summary[aria-label="Chat options"]').click();
+  const refreshResponse = page.waitForResponse(`${origin}${historyPath}`);
+  await page.getByRole('button', {name: 'Refresh chat', exact: true}).click();
+  assert.equal((await refreshResponse).status(), 200);
+  await says(page, '#status', 'Chat refreshed.');
+  assert.equal(await page.locator('#transcript > li').count(), 48, 'Refreshing the same chat retains the loaded page');
+  const afterRefresh = await readAnchor();
+  assert.equal(afterRefresh.id, beforeRefresh.id, 'Refreshing the same chat keeps the visible row');
+  assert.ok(Math.abs(afterRefresh.top - beforeRefresh.top) < 1, 'Refreshing keeps the row at the same offset');
+  assert.equal(await message.inputValue(), draft, 'Refreshing retains the unsent draft');
+  await message.fill('');
+  const appendedText = 'A new turn while reading older messages';
   const queued = await context.request.post(`${historyPath}/turns`, {
     headers: {Origin: origin}, data: {revision: 62, text: appendedText},
   });
