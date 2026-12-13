@@ -36,6 +36,57 @@ fn rpc(path: &std::path::Path) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn selecting_pi_recovers_a_missing_session_after_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let workspace = root.join("workspace");
+    let store_path = root.join("store.json");
+    let cfg = config::load(&json!({
+        "rateLimitSeconds": 0,
+        "sessionStorePath": store_path,
+        "acp": {"backends":{"pi":{
+            "command":env!("CARGO_BIN_EXE_pi-acp-rust"),"args":[],
+            "env":{"PI_PATH":env!("CARGO_BIN_EXE_acp-fixture"),"ACP_PI_FIXTURE":"1","PI_CODING_AGENT_DIR":root.join("pi"),"PI_FIXTURE_AUDIT":root.join("pi-audit.jsonl")}
+        }}}
+    }).to_string(), &BTreeMap::new()).unwrap();
+    let mut input = event("/backend pi");
+    input.platform = "telegram".into();
+    let sink = Recorder::default();
+    let bridge = Bridge::new(cfg.clone(), BTreeMap::new(), workspace.clone()).unwrap();
+    let context = bridge.context(&input);
+    bridge.handle(input.clone(), &sink).await.unwrap();
+    let store = Store::new(store_path);
+    let mut entry = store.get("telegram", &context, "pi").unwrap().unwrap();
+    let missing = "00000000-0000-4000-8000-000000000001";
+    entry.session_id = missing.into();
+    store.set(entry, true).unwrap();
+    drop(bridge);
+
+    let bridge = Bridge::new(cfg, BTreeMap::new(), workspace).unwrap();
+    let sink = Recorder::default();
+    let mut model_request = input.clone();
+    model_request.text = "/model".into();
+    assert!(bridge.handle(model_request, &sink).await.is_err());
+    assert_eq!(store.get("telegram", &context, "pi").unwrap().unwrap().session_id, missing);
+    bridge.handle(input, &sink).await.unwrap();
+    assert!(
+        sink.0
+            .lock()
+            .await
+            .iter()
+            .any(|event| event["text"] == "Backend selected: pi")
+    );
+    assert_ne!(
+        store
+            .get("telegram", &context, "pi")
+            .unwrap()
+            .unwrap()
+            .session_id,
+        missing
+    );
+}
+
+#[tokio::test]
 async fn nondefault_picker_uses_selected_backend_and_switch_invalidates_cached_selection() {
     for backend in ["codex", "claude"] {
         let root = tempfile::tempdir().unwrap();
