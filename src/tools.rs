@@ -547,7 +547,10 @@ impl Presenter {
         let arguments_visible = self.options["showArguments"] == true;
         let text_arguments_visible =
             entry_arguments_visible(entry, arguments_visible, self.matrix_file_paths.is_some());
-        let telegram_label = self.compact_tool_notices.then(|| telegram_tool_label(entry)).flatten();
+        let telegram_label = self
+            .compact_tool_notices
+            .then(|| telegram_tool_label(entry, self.options["showSkillNames"] == true))
+            .flatten();
         let compact_adapter_event = self.compact_tool_notices
             && matches!(entry["details"]["type"].as_str(), Some("commandExecution" | "mcpToolCall" | "dynamicToolCall" | "fileChange"));
         let compact_event = compact_adapter_event || telegram_label.is_some();
@@ -1178,9 +1181,33 @@ fn telegram_label_is_command(presentation: &Value) -> bool {
     !string(presentation, "tool").starts_with("📚 Skill")
 }
 
-fn telegram_tool_label(entry: &Value) -> Option<String> {
+#[cfg(test)]
+#[test]
+fn telegram_skill_name_requires_opt_in_and_a_short_identifier() {
+    for (name, allowed) in [("forge", true), ("build-tools_2", true), ("/private/forge", false), ("forge\nsecret", false), ("<forge>", false), ("", false)] {
+        let entry = json!({"tool":"skill", "action":"skill", "details":{"arguments":{"name":name,"query":"not-for-chat"}}});
+        assert_eq!(telegram_tool_label(&entry, false).as_deref(), Some("📚 Loading skill"));
+        let expected = if allowed { format!("📚 Loading skill {name}") } else { "📚 Loading skill".into() };
+        assert_eq!(telegram_tool_label(&entry, true).as_deref(), Some(expected.as_str()));
+    }
+}
+
+fn telegram_tool_label(entry: &Value, show_skill_names: bool) -> Option<String> {
     let details = &entry["details"];
-    let skill_notice = || action_label("skill").map(|(icon, label)| format!("{icon} {label}"));
+    let skill_notice = |name: Option<&str>| {
+        let (icon, label) = action_label("skill")?;
+        let name = name.filter(|name| {
+            let bytes = name.as_bytes();
+            show_skill_names
+                && (1..=64).contains(&bytes.len())
+                && bytes[0].is_ascii_alphanumeric()
+                && bytes.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        });
+        Some(match name {
+            Some(name) => format!("{icon} {label} {name}"),
+            None => format!("{icon} {label}"),
+        })
+    };
     if details["type"] == "commandExecution" {
         let actions = details["commandActions"].as_array()?;
         if let [action] = actions.as_slice()
@@ -1191,9 +1218,9 @@ fn telegram_tool_label(entry: &Value) -> Option<String> {
             if let (Some(file), Some(name), Some(skills), Some(root)) = (parts.next(), parts.next(), parts.next(), parts.next())
                 && file.as_os_str() == "SKILL.md" && skills.as_os_str() == "skills"
                 && matches!(root.as_os_str().to_str(), Some(".agents" | ".codex" | ".hermes" | ".claude"))
-                && matches!(name, std::path::Component::Normal(_))
+                && let std::path::Component::Normal(name) = name
             {
-                return skill_notice();
+                return skill_notice(name.to_str());
             }
         }
     }
@@ -1211,7 +1238,7 @@ fn telegram_tool_label(entry: &Value) -> Option<String> {
     }
     let tool = details["tool"].as_str().or_else(|| entry["tool"].as_str())?;
     if entry["action"].as_str().or_else(|| tool_action(tool)) == Some("skill") {
-        return skill_notice();
+        return skill_notice(details["arguments"]["name"].as_str().or_else(|| details["name"].as_str()));
     }
     None
 }
@@ -1451,9 +1478,10 @@ mod terminal_presentation_tests {
     #[test]
     fn telegram_labels_a_structured_skill_read_but_not_arbitrary_shell_text() {
         let evidence = json!({"details":{"type":"commandExecution","commandActions":[{"type":"read","path":"/home/user/.codex/skills/forge/SKILL.md"}]}});
-        assert_eq!(telegram_tool_label(&evidence).as_deref(), Some("📚 Loading skill"));
+        assert_eq!(telegram_tool_label(&evidence, false).as_deref(), Some("📚 Loading skill"));
+        assert_eq!(telegram_tool_label(&evidence, true).as_deref(), Some("📚 Loading skill forge"));
         let shell_text = json!({"details":{"type":"commandExecution","command":"echo /home/user/.codex/skills/forge/SKILL.md"}});
-        assert!(telegram_tool_label(&shell_text).is_none());
+        assert!(telegram_tool_label(&shell_text, true).is_none());
     }
 
 

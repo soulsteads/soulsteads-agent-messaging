@@ -558,6 +558,11 @@ the agent does, its permissions, or its final replies.
 **Tool notices.** `toolMessages.mode` is `off`, `events` (the default), `status`,
 `trace` or `hermes`. `showCalls: false` or `mode: "off"` hides tool-call notices.
 `showArguments` and `showOutputFor` (default `["bash"]`) choose what else is shown.
+For compact Telegram notices, set `toolMessages.showSkillNames` to `true` to
+show short skill names without enabling `showArguments`. It is off by default.
+Recognized skill calls and structured skill-file reads show only the validated
+name, never the full path. If the name is missing or invalid, the notice says
+`Loading skill`.
 Recognized skill loads, reads, file searches and web searches use the same icons
 and action labels in messaging apps and web chat, including in `events` mode.
 
