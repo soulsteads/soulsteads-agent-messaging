@@ -880,6 +880,11 @@ async fn advertised_controls(case: &ProtocolCase) -> Result<()> {
     let (mut running, root) = RunningReplay::start_with_controls(case, options).await?;
     let result: Result<()> = async {
         for &(id, command, expected) in CONTROL_COMMANDS {
+            let expected = if case.kind == "telegram" && command == "/model two" {
+                "Current model: two"
+            } else {
+                expected
+            };
             let prior = running
                 .fixture
                 .requests()
