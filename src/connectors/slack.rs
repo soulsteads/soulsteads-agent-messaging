@@ -426,6 +426,120 @@ pub(super) fn activity_text(text: &str) -> String {
     end.map_or_else(|| text.to_owned(), |end| format!("{}…", &text[..end]))
 }
 
+fn tool_activity_blocks(presentation: &Value) -> Option<Value> {
+    let text = |value: &str| json!({"type":"text","text":value});
+    let bound = |value: &str, limit| -> String {
+        if let Some((end, _)) = value.char_indices().nth(limit) {
+            format!("{}…", &value[..end])
+        } else {
+            value.to_owned()
+        }
+    };
+    let mut elements = Vec::new();
+    let mut entry = |item: &Value| {
+        let label = field(item, "label")
+            .or_else(|| field(item, "tool"))
+            .unwrap_or("Tool");
+        let status = field(item, "status").unwrap_or("pending");
+        let icon = field(item, "icon").map_or(String::new(), |icon| format!("{icon} "));
+        let heading = bound(&format!("{icon}{label} — {status}"), 160);
+        elements.push(json!({"type":"text","text":heading,"style":{"bold":true}}));
+        if let Some(details) = field(item, "command").or_else(|| field(item, "arguments")) {
+            // Keep each summary within a line; complete output is a separate block.
+            let details = bound(
+                &details.split_whitespace().collect::<Vec<_>>().join(" "),
+                240,
+            );
+            elements.push(json!({"type":"text","text":details,"style":{"code":true}}));
+        }
+    };
+    match field(presentation, "kind")? {
+        "tool_page" => {
+            let entries = presentation["entries"].as_array()?;
+            let working = presentation["working"] == true;
+            let mut rows = vec![text(if working {
+                "Tool trace working"
+            } else {
+                "Tool trace"
+            })];
+            // Render the most recent entries in display order within one Slack message.
+            for item in entries.iter().skip(entries.len().saturating_sub(8)) {
+                entry(item);
+            }
+            for item in elements {
+                rows.push(text(if item["style"]["code"] == true {
+                    "\n"
+                } else {
+                    "\n\n"
+                }));
+                rows.push(item);
+            }
+            elements = rows;
+        }
+        "tool_call" => entry(presentation),
+        "tool_output" => {
+            let tool = field(presentation, "tool").unwrap_or("Tool");
+            let output = field(presentation, "output")?;
+            return Some(json!([{"type":"rich_text","elements":[
+                {"type":"rich_text_section","elements":[text(&bound(&format!("{tool} — output"), 160))]},
+                {"type":"rich_text_preformatted","elements":[text(&activity_text(output))]}
+            ]}]));
+        }
+        _ => return None,
+    }
+    if field(presentation, "kind") == Some("tool_call") && elements.len() > 1 {
+        elements.insert(1, text("\n"));
+    }
+    Some(
+        json!([{"type":"rich_text","elements":[{"type":"rich_text_section","elements":elements}]}]),
+    )
+}
+
+fn tool_activity_payload(
+    channel: &str,
+    presentation: &Value,
+    thread: &str,
+    existing: Option<&str>,
+) -> Value {
+    let fallback = field(presentation, "label")
+        .or_else(|| field(presentation, "tool"))
+        .unwrap_or("Tool activity");
+    let fallback = match field(presentation, "status") {
+        Some(status) => format!("{fallback} — {status}"),
+        None => fallback.to_owned(),
+    };
+    let mut body = json!({"channel":channel,"text":escape(&activity_text(&fallback)),
+        "blocks":tool_activity_blocks(presentation),"mrkdwn":false,"parse":"none"});
+    if let Some(ts) = existing {
+        body["ts"] = json!(ts);
+    } else {
+        if !thread.is_empty() {
+            body["thread_ts"] = json!(thread);
+        }
+        body["unfurl_links"] = json!(false);
+        body["unfurl_media"] = json!(false);
+    }
+    body
+}
+
+pub(super) async fn send_tool_activity(
+    platform: &Platform,
+    event: &Event,
+    presentation: &Value,
+    existing: Option<&str>,
+) -> Result<String> {
+    let body = tool_activity_payload(&event.room, presentation, &event.thread, existing);
+    if let Some(ts) = existing {
+        platform.api("POST", "chat.update", body).await?;
+        return Ok(ts.to_owned());
+    }
+    let posted = platform.api("POST", "chat.postMessage", body).await?;
+    Ok(field(&posted, "ts")
+        .filter(|ts| timestamp(ts))
+        .context("Slack post timestamp missing")?
+        .to_owned())
+}
+
 pub(super) async fn edit(platform: &Platform, event: &Event, ts: &str, text: &str) -> Result<()> {
     platform
         .api(
@@ -539,4 +653,92 @@ async fn load_files(platform: &Platform, files: &[Value]) -> Result<String> {
         )?;
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod activity_presentation_tests {
+    use super::*;
+
+    #[test]
+    fn renders_tool_activity_from_structured_presentation_as_literal_rich_text() {
+        let presentation = json!({
+            "kind": "tool_call",
+            "tool": "shell",
+            "status": "running",
+            "label": "Shell",
+            "icon": "⚙️",
+            "command": "echo <@here> & done"
+        });
+
+        let blocks = tool_activity_blocks(&presentation).expect("native tool activity");
+        let elements = &blocks[0]["elements"][0]["elements"];
+        assert_eq!(elements[0]["text"], "⚙️ Shell — running");
+        assert_eq!(elements[2]["text"], "echo <@here> & done");
+        assert_eq!(elements[2]["style"]["code"], true);
+        assert_eq!(elements[2]["type"], "text");
+    }
+
+    #[test]
+    fn renders_activity_entries_and_status_without_parsing_transcript_text() {
+        let presentation = json!({
+            "kind": "tool_page",
+            "mode": "trace",
+            "working": true,
+            "pages": 1,
+            "entries": [{
+                "tool": "shell",
+                "status": "completed",
+                "label": "Shell",
+                "icon": "⚙️",
+                "command": "printf '<b>literal</b>'"
+            }]
+        });
+
+        let blocks = tool_activity_blocks(&presentation).expect("native tool page");
+        let elements = blocks[0]["elements"][0]["elements"].as_array().unwrap();
+        assert!(
+            elements
+                .iter()
+                .any(|element| element["text"] == "Tool trace working")
+        );
+        assert!(
+            elements
+                .iter()
+                .any(|element| element["text"] == "⚙️ Shell — completed")
+        );
+        assert!(elements.iter().any(|element| {
+            element["text"] == "printf '<b>literal</b>'" && element["style"]["code"] == true
+        }));
+    }
+
+    #[test]
+    fn post_and_update_share_slack_block_payload_and_bound_visible_content() {
+        let presentation = json!({
+            "kind": "tool_call",
+            "tool": "shell",
+            "status": "running",
+            "command": "x".repeat(TEXT_LIMIT + 50)
+        });
+        let payload = tool_activity_payload("C123", &presentation, "1700.000001", None);
+        assert_eq!(payload["channel"], "C123");
+        assert_eq!(payload["thread_ts"], "1700.000001");
+        assert_eq!(payload["blocks"][0]["type"], "rich_text");
+        assert!(payload["blocks"][0].to_string().len() < 1024);
+        let edit = tool_activity_payload("C123", &presentation, "1700.000001", Some("1700.000002"));
+        assert_eq!(edit["ts"], "1700.000002");
+        assert!(edit.get("thread_ts").is_none());
+        assert_eq!(edit["blocks"], payload["blocks"]);
+        assert_eq!(edit["text"], payload["text"]);
+    }
+
+    #[test]
+    fn formats_visible_output_as_bounded_literal_preformatted_text() {
+        let output = "  <@here>\n  <b>not markup</b>";
+        let blocks =
+            tool_activity_blocks(&json!({"kind":"tool_output","tool":"Shell","output":output}))
+                .unwrap();
+        let node = &blocks[0]["elements"][1];
+        assert_eq!(node["type"], "rich_text_preformatted");
+        assert_eq!(node["elements"][0], json!({"type":"text","text":output}));
+    }
 }

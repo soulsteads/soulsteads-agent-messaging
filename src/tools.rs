@@ -1347,7 +1347,7 @@ fn tool_page_presentation(
     })
 }
 fn connector_presentation(platform: &str) -> bool {
-    matches!(platform, "telegram" | "workspace")
+    matches!(platform, "telegram" | "workspace" | "slack")
 }
 pub fn hermes(entry: &Value, arguments: bool) -> String {
     let first = |keys: &[&str]| {

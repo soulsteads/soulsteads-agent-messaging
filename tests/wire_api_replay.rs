@@ -474,13 +474,16 @@ fn is_tool_activity(case: &ProtocolCase, request: &RecordedRequest) -> bool {
                 .as_array()
                 .is_some_and(|entities| entities.iter().any(|entity| entity["type"] == "bold"));
     }
-    // Slack escapes the leading '>' on the wire; the other sinks send it literally.
-    let expected = if case.kind == "slack" {
-        "&gt; 📖 Reading"
-    } else {
-        "> 📖 Reading"
-    };
-    request.path.ends_with(case.activity_path) && output_text(case, request) == Some(expected)
+    if case.kind == "slack" {
+        let block = &request.body["blocks"][0];
+        let title = &block["elements"][0]["elements"][0];
+        return request.path.ends_with(case.activity_path)
+            && block["type"] == "rich_text"
+            && title["type"] == "text"
+            && title["style"]["bold"] == true
+            && title["text"] == "📖 Reading — running";
+    }
+    request.path.ends_with(case.activity_path) && output_text(case, request) == Some("> 📖 Reading")
 }
 
 fn assert_activity_routing(case: &ProtocolCase, request: &RecordedRequest) -> Result<()> {

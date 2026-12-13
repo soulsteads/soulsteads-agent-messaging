@@ -855,10 +855,19 @@ try {
   assert.equal(await activityPanel.getByText(/Loading skill/).count(), 1);
   await assertSharedActivityLabels();
   assert.equal(await activityPanel.getByText("printf 'workspace demo'", {exact: true}).count(), 1);
+  await activityPanel.getByText('Show command', {exact: true}).click();
+  await narrow.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await activityPanel.getByRole('button', {name: 'Copy command', exact: true}).click();
+  await activityPanel.getByText('Copied', {exact: true}).waitFor();
+  assert.equal(await mobile.evaluate(() => navigator.clipboard.readText()), "printf 'workspace demo'");
   await activityPanel.getByText('Show output', {exact: true}).click();
   assert.equal(await activityPanel.locator('pre').filter({hasText: 'workspace demo'}).last().textContent(),
     '**literal** <b data-demo>output</b>\nworkspace demo');
   assert.equal(await activityPanel.locator('[data-demo]').count(), 0);
+  await activityPanel.getByRole('button', {name: 'Copy output', exact: true}).click();
+  await activityPanel.getByText('Copied', {exact: true}).nth(1).waitFor();
+  assert.equal(await mobile.evaluate(() => navigator.clipboard.readText()),
+    '**literal** <b data-demo>output</b>\nworkspace demo');
   assert.equal(await activityPanel.getByText('unselected skill output').count(), 0);
   assert.equal((await getApprovalDetail()).turns.at(-1).reply, 'Activity demo done.');
   await mobile.reload();
@@ -867,6 +876,9 @@ try {
   await summary.focus();
   await mobile.keyboard.press('Enter');
   await assertSharedActivityLabels();
+  assert.equal(await activityPanel.getByText('Show command', {exact: true}).isVisible(), true);
+  await activityPanel.getByText('Show output', {exact: true}).click();
+  assert.equal(await activityPanel.getByRole('button', {name: 'Copy output', exact: true}).isVisible(), true);
   assert.equal(await mobile.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   assert.equal((await (await narrow.request.get(path)).json()).recentActivity, undefined,
     'Activity must not cross into a different agent’s conversation');

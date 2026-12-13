@@ -280,12 +280,13 @@ function drawActivity(view, live, turnId) {
   const section = $('activity');
   const drawer = $('activity-drawer');
   const list = $('activity-items');
-  const focusedSummary = list.contains(document.activeElement) ? document.activeElement : null;
-  const focusKey = focusedSummary?.parentElement?.dataset.key;
+  const focusedControl = list.contains(document.activeElement) ? document.activeElement : null;
+  const focusKey = focusedControl?.closest('details')?.dataset.key;
+  const copyFocused = focusedControl?.matches('button.tool-copy');
   const sameTurn = state.activityTurn === turnKey;
   state.activityTurn = turnKey;
   if (!sameTurn) {
-    if (drawer.open && focusedSummary) drawer.querySelector('summary').focus({preventScroll: true});
+    if (drawer.open && focusedControl) drawer.querySelector('summary').focus({preventScroll: true});
     drawer.open = false;
   }
   const open = sameTurn
@@ -304,17 +305,18 @@ function drawActivity(view, live, turnId) {
     row.firstElementChild.setAttribute('aria-hidden', 'true');
     if (label) row.dataset.state = label === 'Unfinished' ? 'unfinished' : tool.status;
     const excerpt = byId.get(tool.id);
-    const addDetails = (name, text, truncated = false) => {
+    const addDetails = (label, text, truncated = false) => {
       const details = node('details', 'tool-details');
-      details.dataset.key = JSON.stringify([turnId, tool.id, name]);
+      details.dataset.key = JSON.stringify([turnId, tool.id, label]);
       details.open = open.has(details.dataset.key);
-      details.append(node('summary', '', name), node('pre', 'tool-literal', text));
+      details.append(node('summary', '', `Show ${label}`));
+      window.OpenCodeMessageRenderer.appendToolLiteral(details, text, label, document);
       if (truncated) details.append(node('span', 'tool-limit', 'Output truncated.'));
       row.append(details);
     };
-    if (tool.command) row.append(node('pre', 'tool-literal tool-command', tool.command));
-    if (tool.arguments && !tool.command && !tool.skill) addDetails('Show arguments', tool.arguments);
-    if (excerpt) addDetails('Show output', excerpt.text, excerpt.truncated);
+    if (tool.command) addDetails('command', tool.command);
+    if (tool.arguments && !tool.command && !tool.skill) addDetails('arguments', tool.arguments);
+    if (excerpt) addDetails('output', excerpt.text, excerpt.truncated);
     return row;
   }));
   const notes = [];
@@ -331,7 +333,9 @@ function drawActivity(view, live, turnId) {
   section.hidden = hidden;
   if (!hidden && sameTurn && focusKey && drawer.open) {
     const replacement = [...list.querySelectorAll('details')].find(el => el.dataset.key === focusKey);
-    (replacement ?? drawer).querySelector('summary').focus({preventScroll: true});
+    const target = copyFocused && replacement?.open
+      ? replacement.querySelector('button.tool-copy') : (replacement ?? drawer).querySelector('summary');
+    target?.focus({preventScroll: true});
   }
 }
 
