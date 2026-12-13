@@ -554,6 +554,12 @@ impl Presenter {
         let compact_adapter_event = self.compact_tool_notices
             && matches!(entry["details"]["type"].as_str(), Some("commandExecution" | "mcpToolCall" | "dynamicToolCall" | "fileChange"));
         let compact_event = compact_adapter_event || telegram_label.is_some();
+        if update["nativeOpenCodeShell"] == true {
+            entry["nativeOpenCodeShell"] = true.into();
+        }
+        let telegram_shell = self.compact_tool_notices
+            && entry["nativeOpenCodeShell"] == true
+            && !compact_event;
         if mode == "events" {
             let terminal = matches!(entry["status"].as_str(), Some("completed" | "failed"));
             // Matrix emits one notice per call. Wait for the filename instead
@@ -571,7 +577,7 @@ impl Presenter {
                 return vec![];
             }
             self.started.insert(id.clone());
-            let text_arguments_visible = text_arguments_visible && !compact_event;
+            let text_arguments_visible = text_arguments_visible && !compact_event && !telegram_shell;
             let message = if let Some(label) = &telegram_label {
                 label.clone()
             } else if !entry["action"].is_null() {
@@ -593,11 +599,16 @@ impl Presenter {
             if self.connector_presentation {
                 let mut presentation = tool_activity_presentation(
                     entry,
-                    self.options["showArguments"] == true && !compact_event,
+                    arguments_visible && !compact_event && !telegram_shell,
                     self.workspace,
                 );
                 if let Some(label) = telegram_label {
                     presentation["tool"] = label.into();
+                }
+                if telegram_shell && self.options["showOpenCodeCommandPreview"] == true
+                    && let Some(command) = entry["details"]["command"].as_str().and_then(telegram_shell_preview)
+                {
+                    presentation["command"] = command.into();
                 }
                 let mut notice_id = id.clone();
                 let details = &entry["details"];
@@ -1243,6 +1254,34 @@ fn telegram_tool_label(entry: &Value, show_skill_names: bool) -> Option<String> 
     None
 }
 
+// Compact notices are chat-visible. Do not echo arbitrary shell arguments, which
+// can contain secrets even when they are not in a recognizable token format.
+fn telegram_shell_preview(command: &str) -> Option<&str> {
+    let command = command.trim_matches(' ');
+    if command.len() > 160 || command.chars().any(char::is_control) {
+        return None;
+    }
+    let mut words = command.split_ascii_whitespace();
+    match (words.next(), words.next()) {
+        (Some("git"), Some("status")) if words.all(|word| matches!(word, "--short" | "-s" | "--branch" | "-b" | "--porcelain")) => Some(command),
+        (Some("gh"), Some("pr")) if words.next() == Some("list") => {
+            while let Some(flag) = words.next() {
+                let valid = match flag {
+                    "--state" | "-s" => matches!(words.next(), Some("open" | "closed" | "merged" | "all")),
+                    "--limit" | "-L" => words.next().and_then(|word| word.parse::<u16>().ok()).is_some_and(|limit| (1..=1000).contains(&limit)),
+                    "--json" => words.next().is_some_and(|fields| fields.split(',').all(|field| matches!(field, "number" | "title" | "url" | "isDraft" | "state" | "baseRefName" | "headRefName" | "updatedAt"))),
+                    _ => false,
+                };
+                if !valid {
+                    return None;
+                }
+            }
+            Some(command)
+        }
+        _ => None,
+    }
+}
+
 fn tool_activity_presentation(entry: &Value, arguments_visible: bool, workspace: bool) -> Value {
     let tool = bounded_presentation_text(entry["tool"].as_str().unwrap_or("unknown"));
     let details = &entry["details"];
@@ -1503,6 +1542,25 @@ mod terminal_presentation_tests {
         }
     }
 
+
+    #[test]
+    fn telegram_native_opencode_terminal_shows_only_a_safe_command() {
+        for (show, command, expected) in [
+            (true, "gh pr list --state open --json number,title", true),
+            (false, "gh pr list", false),
+            (true, "gh pr list; echo private-preview-fixture", false),
+        ] {
+            let options = json!({"mode":"events","showCalls":true,"showArguments":false,"showOpenCodeCommandPreview":show,"showOutputFor":[]});
+            let mut telegram = TurnPresenter::new(options, "telegram", Value::Null);
+            let update = json!({"sessionUpdate":"tool_call","toolCallId":"one","title":"terminal","kind":"execute","nativeOpenCodeShell":true,"status":"in_progress","rawInput":{"command":command,"description":"private-preview-fixture"}});
+            let _ = telegram.calls.update(&update);
+            let finished = telegram.calls.update(&json!({"sessionUpdate":"tool_call_update","toolCallId":"one","status":"completed"}));
+            let presentation = finished.iter().find_map(|event| event.get("toolPresentation")).expect("completion notice");
+            assert_eq!(presentation["command"].as_str(), expected.then_some(command));
+            assert!(presentation["arguments"].is_null());
+            assert!(!finished.iter().any(|event| event.to_string().contains("private-preview-fixture")));
+        }
+    }
 
     #[test]
     fn telegram_notice_keeps_command_but_not_adapter_arguments() {

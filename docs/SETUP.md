@@ -378,6 +378,11 @@ of `cargo test --locked`.
 
 ## Telegram
 
+Set `toolMessages.showOpenCodeCommandPreview` to `true` to show supported
+read-only shell commands in native OpenCode tool notices. It defaults to `false`.
+This is separate from `showArguments`: you can leave general tool arguments off.
+Unsupported commands show status only.
+
 For optional Skillstore approval messages, see the [Telegram review inbox](SKILL-REVIEWS.md).
 
 The guided setup prepares a new bridge on Linux or macOS using Claude Code or

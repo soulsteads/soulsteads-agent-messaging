@@ -26,6 +26,21 @@ fn safe_url(raw: &str) -> Option<String> {
     Some(escape(u.as_str()).replace('"', "%22").replace('|', "%7C"))
 }
 
+#[cfg(test)]
+#[test]
+fn telegram_table_preserves_inline_markup_in_wrapping_rows() {
+    let source = "| PR | Title | Status |\n|---|---|---|\n| [#103](https://example.com/103) | Store `SQLite` & notes | Open |";
+    assert_eq!(
+        render(source, Dialect::Telegram).as_deref(),
+        Some("<b>PR · Title · Status</b>\n• <a href=\"https://example.com/103\">#103</a> · Store <code>SQLite</code> &amp; notes · Open")
+    );
+    let fenced = format!("```\n{source}\n```");
+    let rendered = render(&fenced, Dialect::Telegram).unwrap();
+    assert!(rendered.contains("|---|---|---|"));
+    assert!(!rendered.contains("• "));
+    assert!(render(source, Dialect::Slack).unwrap().contains("|---|---|---|"));
+}
+
 pub(crate) fn render(source: &str, dialect: Dialect) -> Option<String> {
     let html = dialect == Dialect::Telegram;
     let mut out = String::new();
@@ -33,8 +48,30 @@ pub(crate) fn render(source: &str, dialect: Dialect) -> Option<String> {
     let mut code_block = false;
     let mut link = false;
     let mut list: Vec<Option<u64>> = Vec::new();
-    for event in Parser::new_ext(source, Options::ENABLE_STRIKETHROUGH) {
+    let mut options = Options::ENABLE_STRIKETHROUGH;
+    if html {
+        options.insert(Options::ENABLE_TABLES);
+    }
+    let mut table_cell = 0;
+    for event in Parser::new_ext(source, options) {
         match event {
+            Event::Start(Tag::Table(_)) => changed = true,
+            Event::Start(Tag::TableHead) => {
+                table_cell = 0;
+                out.push_str("<b>");
+            }
+            Event::End(TagEnd::TableHead) => out.push_str("</b>\n"),
+            Event::Start(Tag::TableRow) => {
+                table_cell = 0;
+                out.push_str("• ");
+            }
+            Event::Start(Tag::TableCell) => {
+                if table_cell > 0 {
+                    out.push_str(" · ");
+                }
+                table_cell += 1;
+            }
+            Event::End(TagEnd::TableRow | TagEnd::Table) => out.push('\n'),
             Event::Start(Tag::Strong | Tag::Heading { .. }) => {
                 changed = true;
                 out.push_str(if html { "<b>" } else { "*" });

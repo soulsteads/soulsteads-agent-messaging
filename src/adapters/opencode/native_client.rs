@@ -1039,6 +1039,9 @@ impl Client {
         match kind {
             "session.tool.input.started" => {
                 tool["title"] = data["name"].clone();
+                if matches!(data["name"].as_str(), Some("bash" | "terminal")) {
+                    tool["nativeOpenCodeShell"] = true.into();
+                }
                 tool["kind"] = if data["name"] == "bash" {
                     "execute"
                 } else {
