@@ -65,6 +65,15 @@ enum WorkspaceCommand {
         #[arg(long)]
         rotate: bool,
     },
+    /// Preview or archive saved browser history while the gateway is stopped.
+    ArchiveTranscript {
+        /// Existing absolute privateWorkspace.directory (owned by you, mode 0700).
+        #[arg(long)]
+        directory: PathBuf,
+        /// Move history out of the browser only after saving a private archive.
+        #[arg(long)]
+        confirm: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -633,6 +642,36 @@ fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
                     error
                 })?;
             println!("{key}");
+            Ok(())
+        }
+        #[cfg(unix)]
+        Command::Workspace {
+            command: WorkspaceCommand::ArchiveTranscript { directory, confirm },
+        } => {
+            if config.is_some() {
+                bail!("workspace archive-transcript takes --directory, not --config");
+            }
+            let (turns, earlier, archive) = soulsteads_messaging::workspace::archive_transcript(
+                &directory, confirm,
+            )
+            .map_err(|error| {
+                eprintln!("Workspace transcript: {error}");
+                error
+            })?;
+            if let Some(path) = archive {
+                println!(
+                    "Archived {turns} saved turns and {earlier} earlier chats at {}.",
+                    path.display()
+                );
+                println!("Agent session bindings and workspace preferences were kept.");
+            } else if turns == 0 && earlier == 0 {
+                println!("No saved turns or earlier chats to archive.");
+            } else {
+                println!(
+                    "Would archive {turns} saved turns and {earlier} earlier chats. Nothing changed."
+                );
+                println!("Add --confirm to write a private archive and free transcript space.");
+            }
             Ok(())
         }
         Command::Service {

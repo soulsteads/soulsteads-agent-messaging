@@ -57,6 +57,8 @@ const STORAGE: Error = (
     "Workspace state is unavailable",
 );
 const STOPPING: Error = (StatusCode::SERVICE_UNAVAILABLE, "Workspace is stopping");
+const TRANSCRIPT_LIMIT: Error = (StatusCode::CONFLICT, "Workspace transcript limit reached");
+const CONVERSATION_LIMIT: Error = (StatusCode::CONFLICT, "Workspace conversation limit reached");
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -115,6 +117,10 @@ struct Document {
 }
 
 impl Document {
+    fn transcript_capacity(&self) -> Value {
+        json!({"used": self.turns.len(), "limit": MAX_TURNS})
+    }
+
     fn validate(&self, owner: &str) -> Result<()> {
         ensure!(
             self.version == 1 && self.owner == owner,
@@ -183,6 +189,59 @@ fn valid_agent(id: &str) -> bool {
     id.len() <= 64
         && id.bytes().next().is_some_and(alnum)
         && id.bytes().all(|b| alnum(b) || b == b'-')
+}
+
+/// Archive the exact saved journal before changing the live one. The same
+/// directory lock used by the server excludes a running gateway.
+pub fn archive_transcript(
+    directory: &std::path::Path,
+    confirm: bool,
+) -> Result<(usize, usize, Option<PathBuf>)> {
+    super::validate_private_directory(directory)?;
+    let disk = Disk::open(directory, "workspace.json", MAX_JOURNAL)?;
+    let bytes = disk.read()?.context("No workspace journal exists yet")?;
+    let mut doc: Document = serde_json::from_slice(&bytes).context("Invalid workspace journal")?;
+    doc.validate(&doc.owner)?;
+    ensure!(
+        doc.turns
+            .iter()
+            .all(|turn| turn.state != TurnState::Running),
+        "The transcript has an unsettled turn; start and stop the gateway cleanly before archiving"
+    );
+    let mut agents = BTreeSet::new();
+    let direct: BTreeSet<_> = doc
+        .conversations
+        .iter()
+        .rev()
+        .filter(|row| !row.archived && agents.insert(&row.agent))
+        .map(|row| row.id)
+        .collect();
+    let turns = doc.turns.len();
+    let earlier = doc.conversations.len() - direct.len();
+    if !confirm || turns == 0 && earlier == 0 {
+        return Ok((turns, earlier, None));
+    }
+    doc.conversations.retain(|row| direct.contains(&row.id));
+    for row in &mut doc.conversations {
+        row.revision = row
+            .revision
+            .checked_add(1)
+            .context("Invalid chat revision")?;
+    }
+    doc.turns.clear();
+    doc.validate(&doc.owner)?;
+    let updated = serde_json::to_vec(&doc)?;
+    let name = format!("workspace-transcript-{}.json", Uuid::new_v4());
+    disk.write_snapshot(&name, &bytes)
+        .context("Could not confirm the archive; the live journal was not changed")?;
+    let archive = directory.join(name);
+    disk.write(&updated, false).with_context(|| {
+        format!(
+            "Could not confirm the live journal update; the original is preserved at {}",
+            archive.display()
+        )
+    })?;
+    Ok((turns, earlier, Some(archive)))
 }
 
 fn valid_title(title: &str) -> bool {
@@ -889,7 +948,13 @@ async fn detail(
     app: &Core,
     read: impl FnOnce(&Document) -> Api<(Value, Option<Uuid>)> + Send + 'static,
 ) -> Api<Json<Value>> {
-    let (mut value, latest) = app.journal(move |doc| Ok((read(doc)?, false))).await?;
+    let (mut value, latest) = app
+        .journal(move |doc| {
+            let (mut value, latest) = read(doc)?;
+            value["transcriptCapacity"] = doc.transcript_capacity();
+            Ok(((value, latest), false))
+        })
+        .await?;
     let sink = latest.and_then(|turn| app.progress(turn));
     value["progress"] = if let Some(sink) = sink {
         sink.snapshot().await
@@ -1282,7 +1347,27 @@ async fn send(
     State(app): State<App>,
     Path(agent): Path<String>,
     Json(input): Json<NewTurn>,
-) -> Api<(StatusCode, Json<Turn>)> {
+) -> Response {
+    match submit_turn(app, agent, input).await {
+        Ok(accepted) => accepted.into_response(),
+        Err(error) => {
+            let mut response = error.into_response();
+            let code = match error {
+                TRANSCRIPT_LIMIT => Some("transcript-limit"),
+                CONVERSATION_LIMIT => Some("conversation-limit"),
+                _ => None,
+            };
+            if let Some(code) = code {
+                response
+                    .headers_mut()
+                    .insert("x-workspace-conflict", HeaderValue::from_static(code));
+            }
+            response
+        }
+    }
+}
+
+async fn submit_turn(app: App, agent: String, input: NewTurn) -> Api<(StatusCode, Json<Turn>)> {
     let bridge = app.agents.get(&agent).ok_or(NOT_FOUND)?.clone();
     let mut workers = app.workers.lock().await;
     while let Some(result) = workers.try_join_next() {
@@ -1350,7 +1435,7 @@ async fn reserve(
             return Err(CONFLICT);
         }
         if doc.turns.len() >= MAX_TURNS {
-            return Err((StatusCode::CONFLICT, "Workspace transcript limit reached"));
+            return Err(TRANSCRIPT_LIMIT);
         }
         let images = crate::web::validate_images(&input.images, &limits).map_err(|_| {
             (
@@ -1388,7 +1473,7 @@ async fn reserve(
             id
         } else {
             if doc.conversations.len() >= MAX_SESSIONS {
-                return Err((StatusCode::CONFLICT, "Workspace conversation limit reached"));
+                return Err(CONVERSATION_LIMIT);
             }
             let id = Uuid::new_v4();
             doc.conversations.push(Conversation {

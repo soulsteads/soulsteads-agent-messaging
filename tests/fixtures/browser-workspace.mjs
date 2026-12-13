@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {randomBytes, randomUUID} from 'node:crypto';
 import {execFileSync, spawn} from 'node:child_process';
 import {once} from 'node:events';
-import {chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile} from 'node:fs/promises';
+import {chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile} from 'node:fs/promises';
 import {createServer} from 'node:net';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
@@ -774,8 +774,86 @@ try {
   assert.equal((await guest.request.post('/login', {form, headers: {Origin: origin}})).status(), 401);
   assert.equal((await signIn(mobile)).status(), 303);
   assert.equal((await narrow.request.get('/api/workspace')).status(), 200);
+  // Exercise the global cap across different agents and the safe host recovery.
+  const journalPath = join(root, 'work', 'workspace.json');
+  const archiveArgs = ['workspace', 'archive-transcript', '--directory', join(root, 'work')];
+  await stop(gateway);
+  const fixture = JSON.parse(await readFile(journalPath, 'utf8'));
+  const lastDirect = fixture.conversations.find(row => row.agent === 'operations' && !row.archived);
+  assert.ok(lastDirect);
+  fixture.turns = Array.from({length: 127}, (_, i) => ({
+    id: randomUUID(), conversation: archiveId, state: 'completed', text: `Earlier prompt ${i + 1}`, attachments: 0,
+    reply: `Earlier answer ${i + 1}`, reply_truncated: false,
+  }));
+  await writeFile(journalPath, JSON.stringify(fixture), {mode: 0o600});
+  gateway = start(binary, ['--serve', '--config', manifest], {});
+  await waitFor(async () => (await narrow.request.get('/login', {timeout: 750})).status(), code => code === 200, gateway);
+  await mobile.goto('/');
+  assert.equal((await signIn(mobile)).status(), 303);
+  await says(mobile, '#history-capacity-message', '1 message left');
+  assert.equal(await mobile.getByRole('link', {name: /Archive instructions/}).isVisible(), true);
+
+  // Retain the old read briefly to exercise a stale device at the limit.
+  const oldDetail = await (await narrow.request.get('/api/agents/operations/chat')).json();
+  assert.equal(oldDetail.transcriptCapacity.used, 127);
+  const detailRoute = '**/api/agents/operations/chat';
+  await mobile.route(detailRoute, route => route.fulfill({json: oldDetail}));
+  const nextDevice = await context.newPage();
+  await nextDevice.goto('/');
+  assert.equal((await signIn(nextDevice)).status(), 303);
+  const research = await (await context.request.get('/api/agents/research/chat')).json();
+  const lastTurn = await context.request.post('/api/agents/research/chat/turns', {
+    headers: {Origin: origin}, data: {revision: research.revision, text: 'Last fixture message'},
+  });
+  assert.equal(lastTurn.status(), 202);
+  const operations = await (await narrow.request.get('/api/agents/operations/chat')).json();
+  assert.equal(operations.transcriptCapacity.used, operations.transcriptCapacity.limit);
+  const blocked = await narrow.request.post('/api/agents/operations/chat/turns', {
+    headers: {Origin: origin}, data: {revision: operations.revision, text: 'Capacity rejection'},
+  });
+  assert.equal(blocked.status(), 409);
+  assert.equal(blocked.headers()['x-workspace-conflict'], 'transcript-limit');
+  await mobile.getByLabel('Message', {exact: true}).fill('My unsent draft');
+  await mobile.getByRole('button', {name: 'Send message'}).click();
+  await says(mobile, '#history-capacity-message', 'Workspace transcript is full');
+  await mobile.unroute(detailRoute);
+  assert.equal(await mobile.getByRole('button', {name: 'Send message'}).isDisabled(), true);
+  assert.equal(await mobile.getByRole('button', {name: /Refresh chat before sending/}).isVisible(), false);
+  assert.equal(await mobile.getByLabel('Message', {exact: true}).inputValue(), 'My unsent draft');
+  let refused;
+  try { run(binary, [...archiveArgs, '--confirm'], {env: {}}); }
+  catch (error) { refused = error; }
+  assert.match(refused?.stderr?.toString() ?? '', /already in use/);
+
+  await stop(gateway);
+  const oldJournal = await readFile(journalPath);
+  assert.match(run(binary, archiveArgs, {env: {}}).toString(), /Would archive 128 saved turns/);
+  assert.deepEqual(await readFile(journalPath), oldJournal);
+  const archiveOutput = run(binary, [...archiveArgs, '--confirm'], {env: {}}).toString();
+  const archiveName = archiveOutput.match(/workspace-transcript-[a-f0-9-]+\.json/)?.[0];
+  assert.ok(archiveName);
+  const archivePath = join(root, 'work', archiveName);
+  assert.equal((await stat(archivePath)).mode & 0o777, 0o600);
+  assert.deepEqual(await readFile(archivePath), oldJournal);
+  const nextJournal = JSON.parse(await readFile(journalPath, 'utf8'));
+  assert.equal(nextJournal.turns.length, 0);
+  assert.ok(nextJournal.conversations.find(row => row.id === lastDirect.id));
+  assert.deepEqual(nextJournal.settings, fixture.settings);
+
+  gateway = start(binary, ['--serve', '--config', manifest], {});
+  await waitFor(async () => (await narrow.request.get('/login', {timeout: 750})).status(), code => code === 200, gateway);
+  await mobile.goto('/');
+  assert.equal((await signIn(mobile)).status(), 303);
+  await mobile.getByLabel('Message', {exact: true}).waitFor();
+  assert.equal(await mobile.locator('#history-capacity').isVisible(), false);
+  const afterArchiveChat = await (await narrow.request.get('/api/agents/research/chat')).json();
+  assert.equal(afterArchiveChat.id, research.id);
+  const after = await narrow.request.post('/api/agents/research/chat/turns', {
+    headers: {Origin: origin}, data: {revision: afterArchiveChat.revision, text: 'First message after archive'},
+  });
+  assert.equal(after.status(), 202);
   assert.deepEqual(errors, []);
-  console.log(`Private workspace ${proxyMode ? 'HTTPS proxy' : 'loopback HTTP'} Chromium passed: form sign-in, denied access, sign-out and revocation, agent-first direct chats, lost send acknowledgement, desktop and narrow UI, slash commands and native pass-through, image input, settings, cancellation, read-only history, restart continuity, Markdown, file downloads, in-chat approvals and shared tool, skill and command presentation.`);
+  console.log(`Private workspace ${proxyMode ? 'HTTPS proxy' : 'loopback HTTP'} Chromium passed: form sign-in, denied access, sign-out and revocation, agent-first direct chats, lost send acknowledgement, desktop and narrow UI, slash commands and native pass-through, image input, settings, cancellation, read-only history, restart continuity, Markdown, file downloads, in-chat approvals, shared tool, skill and command presentation, and transcript capacity/archival recovery.`);
 } finally {
   await browser?.close();
   for (const child of children.reverse()) await stop(child);

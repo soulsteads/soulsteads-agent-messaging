@@ -6,7 +6,7 @@ const state = {
   busy: false, locked: false, polling: false, follow: false,
   selection: 0, writeUnconfirmed: false,
   activityKey: '', activityTurn: '', approvalKey: '', submittedApprovals: new Map(), liveUnavailable: false, streamText: '',
-  commandsDismissed: false,
+  commandsDismissed: false, capacityConflict: '',
 };
 const sessions = '/api/conversations';
 const settingsPath = '/api/settings';
@@ -44,7 +44,8 @@ async function api(url, method = 'GET', body) {
       : response.status === 413 ? 'This request exceeds the workspace size limit.'
       : response.status === 422 ? 'Check the message or attachment limits and try again.'
       : `Workspace request failed (${response.status}).`;
-    throw Object.assign(new Error(message), {httpStatus: response.status});
+    const conflict = response.status === 409 ? response.headers.get('x-workspace-conflict') : null;
+    throw Object.assign(new Error(message), {httpStatus: response.status, conflict});
   }
   return response.json();
 }
@@ -351,6 +352,7 @@ function show(row, {focus, preservePrompt = false, remember = true} = {}) {
   state.selected = row;
   state.follow = Boolean(activeTurn());
   state.writeUnconfirmed = false;
+  state.capacityConflict = '';
   $('draft-conflict').hidden = true;
   state.liveUnavailable = false;
   if (changedConversation) state.submittedApprovals.clear();
@@ -405,15 +407,44 @@ function mayLeave() {
   return !hasPromptDraft() || window.confirm('Discard the unsent message or attachments?');
 }
 
+function remainingTurns() {
+  const {used, limit} = state.selected?.transcriptCapacity ?? {};
+  return Number.isSafeInteger(used) && Number.isSafeInteger(limit) && limit > 0
+    ? Math.max(0, limit - used) : null;
+}
+
+function workspaceFull() {
+  return remainingTurns() === 0 || Boolean(state.capacityConflict);
+}
+
+function drawCapacity() {
+  const remaining = remainingTurns();
+  let message = '';
+  if (draftAgent()) {
+    if (state.capacityConflict === 'conversation-limit') {
+      message = 'The workspace has no room for a new chat. Use an existing direct chat or ask the host operator to archive earlier chats. Copy any unsent draft before restarting.';
+    } else if (workspaceFull()) {
+      message = 'Workspace transcript is full. No new messages can be sent until history is archived on the host. Copy any unsent draft before restarting.';
+    } else if (remaining !== null && remaining <= 8) {
+      message = remaining === 1
+        ? '1 message left across the workspace before history must be archived.'
+        : `${remaining} messages left across the workspace before history must be archived.`;
+    }
+  }
+  $('history-capacity').hidden = !message;
+  if ($('history-capacity-message').textContent !== message) $('history-capacity-message').textContent = message;
+}
+
 function syncSend(active = Boolean(activeTurn())) {
   const local = $('message').value.trim() === '/' || Boolean(workspaceCommand($('message').value));
-  $('send').disabled = state.busy || !draftAgent() || (!local && (active || state.writeUnconfirmed));
+  $('send').disabled = state.busy || !draftAgent() || (!local && (active || state.writeUnconfirmed || workspaceFull()));
 }
 
 function syncControls() {
   $('workspace').querySelectorAll('button, input, select, textarea').forEach(el => { el.disabled = state.busy; });
   const active = Boolean(activeTurn());
   syncSend(active);
+  drawCapacity();
 
   for (const button of $('approval-items').querySelectorAll('button')) {
     button.disabled = state.busy || state.submittedApprovals.has(button.dataset.approval);
@@ -715,7 +746,7 @@ $('prompt').addEventListener('submit', event => {
     }
     return;
   }
-  if (!draftAgent() || activeTurn() || state.writeUnconfirmed) return;
+  if (!draftAgent() || activeTurn() || state.writeUnconfirmed || workspaceFull()) return;
   if (!text.trim() && !$('images').files.length) { status('Enter a message or attach an image.'); return; }
   if (new TextEncoder().encode(text.trim()).length > 24 * 1024 || /\p{Cc}/u.test(text.replace(/[\r\n\t]/g, ''))) {
     status('Messages must be at most 24 KiB and contain no unsupported control characters.');
@@ -727,6 +758,14 @@ $('prompt').addEventListener('submit', event => {
     let turn;
     try { turn = await api(`${chatEndpoint(row.agent)}/turns`, 'POST', {revision: row.revision, text, images}); }
     catch (error) {
+      if (error.conflict === 'transcript-limit' || error.conflict === 'conversation-limit') {
+        // Admission rejected; no message was sent. Keep the draft and don't offer a futile resend.
+        state.capacityConflict = error.conflict;
+        status('');
+        drawCapacity();
+        $('history-capacity').scrollIntoView({block: 'nearest', inline: 'nearest'});
+        return;
+      }
       // A transport failure can follow admission; do not allow an automatic resend.
       if (!state.locked && (!error.httpStatus || error.httpStatus === 409 || error.httpStatus >= 500)) {
         if (guardDraft('Could not confirm the send. Refresh and check the transcript before trying again.')) {
@@ -738,6 +777,10 @@ $('prompt').addEventListener('submit', event => {
     clearDraft();
     drawAttachments();
     state.selected = {...row, id: turn.conversation, revision: row.revision + 1, turns: [...row.turns, turn], progress: null};
+    if (row.transcriptCapacity) {
+      const {used, limit} = row.transcriptCapacity;
+      state.selected.transcriptCapacity = {used: Math.min(used + 1, limit), limit};
+    }
     state.follow = true;
     drawTranscript(true);
     drawProgress();
