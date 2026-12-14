@@ -69,13 +69,16 @@ enum WorkspaceCommand {
 
 #[derive(Subcommand)]
 enum ServiceCommand {
-    #[command(group(ArgGroup::new("scope").required(true).args(["user", "system"])))]
+    #[command(
+        about = "Install or preview a service definition. --config PATH is required. --system requires --run-as USER.",
+        group(ArgGroup::new("scope").required(true).args(["user", "system"]))
+    )]
     Install {
         #[arg(long)]
         user: bool,
         #[arg(long)]
         system: bool,
-        #[arg(long)]
+        #[arg(long, value_name = "USER")]
         run_as: Option<String>,
         #[arg(long)]
         dry_run: bool,
@@ -183,7 +186,11 @@ fn main() {
 
 #[tokio::main]
 async fn run_bridge() {
-    if let Err(_error) = start().await {
+    if let Err(error) = start().await {
+        // Only explicit CLI usage errors are safe to present here, not backend errors.
+        if let Some(usage) = error.downcast_ref::<clap::Error>() {
+            usage.exit();
+        }
         eprintln!("Chat bridge failed; verify local configuration and connector availability.");
         std::process::exit(1);
     }
@@ -649,7 +656,14 @@ fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
                 (false, true) => soulsteads_messaging::service::Scope::System,
                 _ => bail!("choose exactly one of --user or --system"),
             };
-            let config = config.context("service install requires --config PATH")?;
+            let missing_argument = |message| {
+                clap::Error::raw(clap::error::ErrorKind::MissingRequiredArgument, message)
+            };
+            let config =
+                config.ok_or_else(|| missing_argument("service install requires --config PATH"))?;
+            if system && run_as.is_none() {
+                return Err(missing_argument("--system requires --run-as USER").into());
+            }
             let message = soulsteads_messaging::service::install(
                 soulsteads_messaging::service::InstallRequest {
                     scope,
