@@ -15,6 +15,47 @@ use anyhow::{Result, bail};
 use serde_json::json;
 
 mod commands;
+
+tokio::task_local! {
+    static UPDATE_ID: Option<i64>;
+}
+
+fn delivery_record(update_id: i64, stage: &'static str) -> serde_json::Value {
+    json!({"component":"telegram_delivery", "update_id":update_id, "stage":stage})
+}
+
+fn observe(update_id: Option<i64>, stage: &'static str) {
+    if let Some(update_id) = update_id {
+        eprintln!("{}", delivery_record(update_id, stage));
+    }
+}
+
+pub(crate) fn observe_reply(stage: &'static str) {
+    if let Ok(update_id) = UPDATE_ID.try_with(|id| *id) {
+        observe(update_id, stage);
+    }
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn receipts_are_correlated_and_do_not_export_message_data() {
+        assert!(UPDATE_ID.try_with(|_| ()).is_err());
+        let record = UPDATE_ID
+            .scope(Some(42), async {
+                tokio::task::yield_now().await;
+                UPDATE_ID.with(|id| delivery_record(id.unwrap(), "reply_accepted"))
+            })
+            .await;
+        assert_eq!(
+            record,
+            json!({"component":"telegram_delivery", "update_id":42, "stage":"reply_accepted"})
+        );
+        assert!(UPDATE_ID.try_with(|_| ()).is_err());
+    }
+}
 use std::sync::Arc;
 use tokio::sync::{Semaphore, watch};
 
@@ -97,6 +138,8 @@ async fn poll_updates(
             Ok(updates) => {
                 failures = 0;
                 for update in updates.as_array().into_iter().flatten() {
+                    let update_id = update["update_id"].as_i64();
+                    observe(update_id, "update_received");
                     if let Some(reviews) = &reviews
                         && let Some(event) = inbound::map(&platform, update)
                         && skill_reviews::is_control(&event)
@@ -169,24 +212,42 @@ async fn poll_updates(
                     let bridge = bridge.clone();
                     let update = update.clone();
                     let menu_queue = menu_queue.clone();
-                    tasks.spawn(async move {
+                    tasks.spawn(UPDATE_ID.scope(update_id, async move {
                         let _permit = permit;
-                        if let Ok(Some(event)) = platform.prepare(&bridge, &update).await {
-                            if let Some(queue) = menu_queue
-                                && let Some(chat_id) =
-                                    commands::private_chat_id(&update, &event.room)
-                            {
-                                // Full queues and Telegram registration failures never block a turn.
-                                let _ = queue.try_send(chat_id);
+                        let event = match platform.prepare(&bridge, &update).await {
+                            Ok(Some(event)) => event,
+                            Ok(None) => {
+                                observe(update_id, "update_not_dispatched");
+                                return;
                             }
-                            let sink = PlatformSink::new(platform, event.clone())
-                                .with_thread_isolation(crate::config::boolean(
-                                    &bridge.config[&event.platform],
-                                    "threadIsolation",
-                                ));
-                            let _ = bridge.handle(event, &sink).await;
+                            Err(_) => {
+                                observe(update_id, "prepare_failed");
+                                return;
+                            }
+                        };
+                        if let Some(queue) = menu_queue
+                            && let Some(chat_id) = commands::private_chat_id(&update, &event.room)
+                        {
+                            // Full queues and Telegram registration failures never block a turn.
+                            let _ = queue.try_send(chat_id);
                         }
-                    });
+                        observe(update_id, "handler_started");
+                        let sink = PlatformSink::new(platform, event.clone())
+                            .with_thread_isolation(crate::config::boolean(
+                                &bridge.config[&event.platform],
+                                "threadIsolation",
+                            ));
+                        let result = bridge.handle(event, &sink).await;
+                        observe(
+                            update_id,
+                            if result.is_ok() {
+                                "handler_returned"
+                            } else {
+                                "handler_failed"
+                            },
+                        );
+                    }));
+
                 }
             }
             Err(_) => {
