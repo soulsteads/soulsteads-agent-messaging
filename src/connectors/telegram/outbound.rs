@@ -113,6 +113,16 @@ struct ToolChunk {
 }
 
 pub(crate) async fn send(platform: &Platform, event: &Event, text: &str) -> Result<String> {
+    let result = send_reply(platform, event, text).await;
+    super::observe_reply(match &result {
+        Ok(id) if !id.is_empty() => "reply_accepted",
+        Ok(_) => "reply_unconfirmed",
+        Err(_) => "reply_send_failed",
+    });
+    result
+}
+
+async fn send_reply(platform: &Platform, event: &Event, text: &str) -> Result<String> {
     let mut last = String::new();
     let chunks =
         crate::connectors::rich_text::render(text, crate::connectors::rich_text::Dialect::Telegram)
