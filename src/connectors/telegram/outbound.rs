@@ -665,37 +665,65 @@ impl<'a> RenderedReply<'a> {
     }
 }
 
+#[derive(Default)]
+struct ReplyChunk {
+    scalars: std::ops::Range<usize>,
+    decoded: std::ops::Range<usize>,
+    units: usize,
+    formatted: bool,
+}
+
+impl ReplyChunk {
+    fn fits(&self, reply: &RenderedReply<'_>, start: usize, end: usize, units: usize) -> bool {
+        units <= TELEGRAM_VISIBLE_LIMIT
+            && (!self.formatted
+                || reply.html_bytes(reply.scalars[start], reply.scalars[end - 1])
+                    <= TELEGRAM_RAW_TEXT_LIMIT)
+    }
+
+    fn include_blank(&mut self, reply: &RenderedReply<'_>, blank: &Self) -> bool {
+        // A discarded blank can leave a gap; an HTML slice must not span it.
+        if self.scalars.end != blank.scalars.start && blank.scalars.end != self.scalars.start {
+            return false;
+        }
+        let start = self.scalars.start.min(blank.scalars.start);
+        let end = self.scalars.end.max(blank.scalars.end);
+        let units = self.units + blank.units;
+        if !self.fits(reply, start, end, units) {
+            return false;
+        }
+        self.scalars = start..end;
+        self.decoded =
+            self.decoded.start.min(blank.decoded.start)..self.decoded.end.max(blank.decoded.end);
+        self.units = units;
+        true
+    }
+}
+
 fn split_rendered_html(html: &str) -> Option<Vec<(String, Option<String>)>> {
     let reply = RenderedReply::parse(html)?;
     let mut chunks = Vec::new();
-    let mut plain = String::new();
-    let mut start = 0;
-    let mut end = 0;
-    let mut units = 0;
-    let mut formatted = true;
+    let mut chunk = ReplyChunk::default();
     let mut append = |text: &str, width: usize| {
-        let first = reply.scalars[end];
+        let end = chunk.scalars.end;
         let next_end = end + text.chars().count();
-        let last = reply.scalars[next_end - 1];
-        let fits_html = reply.html_bytes(first, last) <= TELEGRAM_RAW_TEXT_LIMIT;
-        if units != 0
-            && (units + width > TELEGRAM_VISIBLE_LIMIT
-                || formatted != fits_html
-                || (formatted
-                    && reply.html_bytes(reply.scalars[start], last) > TELEGRAM_RAW_TEXT_LIMIT))
+        let fits_html = reply.html_bytes(reply.scalars[end], reply.scalars[next_end - 1])
+            <= TELEGRAM_RAW_TEXT_LIMIT;
+        if chunk.units != 0
+            && (chunk.formatted != fits_html
+                || !chunk.fits(&reply, chunk.scalars.start, next_end, chunk.units + width))
         {
-            let rich =
-                formatted.then(|| reply.html_chunk(reply.scalars[start], reply.scalars[end - 1]));
-            chunks.push((std::mem::take(&mut plain), rich));
-            start = end;
-            units = 0;
+            let decoded_end = chunk.decoded.end;
+            chunks.push(std::mem::take(&mut chunk));
+            chunk.scalars = end..end;
+            chunk.decoded = decoded_end..decoded_end;
         }
         // A span with more markup than can fit even by itself travels as plain
         // decoded text. Continue with HTML after leaving the over-budget span.
-        formatted = fits_html;
-        plain.push_str(text);
-        end = next_end;
-        units += width;
+        chunk.formatted = fits_html;
+        chunk.scalars.end = next_end;
+        chunk.decoded.end += text.len();
+        chunk.units += width;
     };
     for cluster in reply.text.graphemes(true) {
         let width = cluster.encode_utf16().count();
@@ -709,9 +737,38 @@ fn split_rendered_html(html: &str) -> Option<Vec<(String, Option<String>)>> {
             append(cluster, width);
         }
     }
-    let rich = formatted.then(|| reply.html_chunk(reply.scalars[start], reply.scalars[end - 1]));
-    chunks.push((plain, rich));
-    Some(chunks)
+    chunks.push(chunk);
+
+    // Telegram rejects whitespace-only messages. Preserve separators on either
+    // side when they fit, without changing a nonblank chunk's formatting mode.
+    let mut nonblank: Vec<ReplyChunk> = Vec::new();
+    let mut chunks = chunks.into_iter().peekable();
+    while let Some(chunk) = chunks.next() {
+        if !reply.text[chunk.decoded.clone()].trim().is_empty() {
+            nonblank.push(chunk);
+        } else if !nonblank
+            .last_mut()
+            .is_some_and(|last| last.include_blank(&reply, &chunk))
+            && let Some(next) = chunks.peek_mut()
+            && !reply.text[next.decoded.clone()].trim().is_empty()
+        {
+            next.include_blank(&reply, &chunk);
+        }
+    }
+    Some(
+        nonblank
+            .into_iter()
+            .map(|chunk| {
+                let rich = chunk.formatted.then(|| {
+                    reply.html_chunk(
+                        reply.scalars[chunk.scalars.start],
+                        reply.scalars[chunk.scalars.end - 1],
+                    )
+                });
+                (reply.text[chunk.decoded].to_owned(), rich)
+            })
+            .collect(),
+    )
 }
 
 fn split_lines(text: &str, limit: usize) -> Vec<String> {

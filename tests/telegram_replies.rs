@@ -20,12 +20,20 @@ async fn send(
 ) -> (axum::http::StatusCode, Json<Value>) {
     let reject = state.reject_reply && body.get("reply_to_message_id").is_some();
     let too_long = body["text"].as_str().unwrap().len() > 32_768;
+    let blank = visible_text(&body).trim().is_empty();
     state.requests.lock().await.push(body);
     if too_long {
         (
             axum::http::StatusCode::BAD_REQUEST,
             Json(
                 json!({"ok":false,"error_code":400,"description":"Bad Request: Text is too long"}),
+            ),
+        )
+    } else if blank {
+        (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(
+                json!({"ok":false,"error_code":400,"description":"Bad Request: Text must be non-empty"}),
             ),
         )
     } else if reject {
@@ -380,5 +388,50 @@ async fn telegram_rendered_reply_keeps_graphemes_across_escapes_and_tags() {
             calls.iter().map(visible_text).collect::<Vec<_>>(),
             [prefix.as_str(), suffix]
         );
+    }
+}
+
+#[tokio::test]
+async fn telegram_rendered_reply_delivers_past_blank_link_separators() {
+    let url = format!("https://example.org/report?q={}", "a".repeat(32_768));
+    let full_chunk = "x".repeat(4096);
+    // The first separator fits on its left; the second can only fit on its right.
+    for (first, expected) in [
+        (format!("[First]({url})"), "First"),
+        (format!("**{full_chunk}**"), full_chunk.as_str()),
+    ] {
+        let source = format!("{first} [Second]({url}) **End of report**");
+        let calls = rendered_reply_requests(&source).await;
+        assert_eq!(
+            calls.iter().map(visible_text).collect::<String>(),
+            format!("{expected} Second End of report")
+        );
+        assert_eq!(calls.last().unwrap()["text"], " <b>End of report</b>");
+        assert!(calls.iter().all(|call| {
+            let visible = visible_text(call);
+            !visible.trim().is_empty() && visible.encode_utf16().count() <= 4096
+        }));
+    }
+}
+
+#[tokio::test]
+async fn telegram_rendered_reply_does_not_send_a_fenced_newline_alone() {
+    for size in [4095, 4096, 4097] {
+        let line = "x".repeat(size);
+        let calls = rendered_reply_requests(&format!("```text\n{line}\n```")).await;
+        let decoded = calls.iter().map(visible_text).collect::<String>();
+        let expected = if size == 4096 {
+            line
+        } else {
+            format!("{line}\n")
+        };
+        assert_eq!(decoded, expected);
+        assert!(calls.iter().all(|call| {
+            let visible = visible_text(call);
+            call["parse_mode"] == "HTML"
+                && call["text"].as_str().unwrap().starts_with("<pre><code>")
+                && !visible.trim().is_empty()
+                && visible.encode_utf16().count() <= 4096
+        }));
     }
 }
