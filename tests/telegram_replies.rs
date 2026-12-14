@@ -19,8 +19,16 @@ async fn send(
     Json(body): Json<Value>,
 ) -> (axum::http::StatusCode, Json<Value>) {
     let reject = state.reject_reply && body.get("reply_to_message_id").is_some();
+    let too_long = body["text"].as_str().unwrap().len() > 32_768;
     state.requests.lock().await.push(body);
-    if reject {
+    if too_long {
+        (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(
+                json!({"ok":false,"error_code":400,"description":"Bad Request: Text is too long"}),
+            ),
+        )
+    } else if reject {
         (
             axum::http::StatusCode::BAD_REQUEST,
             Json(
@@ -234,4 +242,143 @@ async fn telegram_split_falls_back_to_scalar_boundaries_for_over_limit_graphemes
     );
     assert_eq!(chunks.concat(), text);
     task.abort();
+}
+
+async fn rendered_reply_requests(text: &str) -> Vec<Value> {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(
+        axum::serve(
+            listener,
+            Router::new().fallback(post(send)).with_state(Fixture {
+                requests: requests.clone(),
+                reject_reply: false,
+            }),
+        )
+        .into_future(),
+    );
+    let platform = Platform::new("telegram", &base, "fixture", "0", "bridge");
+    let event = platform.map(&json!({"message_id":20,"chat":{"id":7,"type":"private"},"from":{"id":8},"text":"hello"})).unwrap();
+    let delivered = platform.send(&event, text).await;
+    task.abort();
+    let calls = std::mem::take(&mut *requests.lock().await);
+    let sizes: Vec<_> = calls
+        .iter()
+        .map(|call| call["text"].as_str().unwrap().len())
+        .collect();
+    assert!(
+        delivered.is_ok(),
+        "reply failed with request text sizes {sizes:?}: {delivered:?}"
+    );
+    assert!(!calls.is_empty());
+    calls
+}
+
+fn visible_text(body: &Value) -> String {
+    let text = body["text"].as_str().unwrap();
+    if body["parse_mode"] != "HTML" {
+        return text.to_owned();
+    }
+    let mut visible = String::new();
+    let mut in_tag = false;
+    for character in text.chars() {
+        match character {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            _ if !in_tag => visible.push(character),
+            _ => (),
+        }
+    }
+    visible
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+#[tokio::test]
+async fn telegram_rendered_reply_budgets_html_bytes_and_reopened_links() {
+    let labels: Vec<_> = (0..90).map(|index| format!("entry {index}")).collect();
+    let links: Vec<_> = labels
+        .iter()
+        .map(|label| {
+            format!(
+                "[{label}](https://example.org/report?q={})",
+                "a".repeat(350)
+            )
+        })
+        .collect();
+    let long_label = "é".repeat(5000);
+    let source = format!(
+        "[{}](https://example.org/report?q={})\n\n{}\n\nEnd of report",
+        long_label,
+        "b".repeat(23_000),
+        links.join("\n")
+    );
+    let calls = rendered_reply_requests(&source).await;
+    assert!(calls.len() > 2);
+    let reopened = format!(
+        "<a href=\"https://example.org/report?q={}\">",
+        "b".repeat(23_000)
+    );
+    assert!(
+        calls[..2]
+            .iter()
+            .all(|call| call["text"].as_str().unwrap().starts_with(&reopened))
+    );
+    for call in &calls {
+        assert_eq!(call["parse_mode"], "HTML");
+        let html = call["text"].as_str().unwrap();
+        assert!(html.len() <= 32_768);
+        assert_eq!(
+            html.matches("<a href=").count(),
+            html.matches("</a>").count()
+        );
+        assert!(visible_text(call).encode_utf16().count() <= 4096);
+    }
+    assert_eq!(
+        calls.iter().map(visible_text).collect::<String>(),
+        format!("{long_label}\n\n{}\n\nEnd of report", labels.join("\n"))
+    );
+}
+
+#[tokio::test]
+async fn telegram_rendered_reply_sends_oversized_link_as_bounded_plain_text() {
+    let label = format!("{}<&>", "é".repeat(4200));
+    let source = format!(
+        "**Before** [{label}](https://example.org/report?q={}) **after**",
+        "a".repeat(32_768)
+    );
+    let calls = rendered_reply_requests(&source).await;
+    let plain: Vec<_> = calls
+        .iter()
+        .filter(|call| call["parse_mode"].is_null())
+        .map(visible_text)
+        .collect();
+    assert_eq!(plain.concat(), label);
+    assert!(
+        calls
+            .iter()
+            .all(|call| visible_text(call).encode_utf16().count() <= 4096)
+    );
+    assert_eq!(
+        calls.iter().map(visible_text).collect::<String>(),
+        format!("Before {label} after")
+    );
+    assert_eq!(calls.last().unwrap()["text"], " <b>after</b>");
+}
+
+#[tokio::test]
+async fn telegram_rendered_reply_keeps_graphemes_across_escapes_and_tags() {
+    let prefix = "x".repeat(4095);
+    for (source, suffix) in [
+        (format!("**{prefix}&\u{301}end**"), "&\u{301}end"),
+        (format!("**{prefix}e**\u{301}end"), "e\u{301}end"),
+    ] {
+        let calls = rendered_reply_requests(&source).await;
+        assert_eq!(
+            calls.iter().map(visible_text).collect::<Vec<_>>(),
+            [prefix.as_str(), suffix]
+        );
+    }
 }

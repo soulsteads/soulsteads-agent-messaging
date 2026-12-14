@@ -116,9 +116,9 @@ pub(crate) async fn send(platform: &Platform, event: &Event, text: &str) -> Resu
     let mut last = String::new();
     let chunks =
         crate::connectors::rich_text::render(text, crate::connectors::rich_text::Dialect::Telegram)
-            .and_then(|html| split_rendered_html(&html, 4096))
+            .and_then(|html| split_rendered_html(&html))
             .unwrap_or_else(|| {
-                split_lines(text, 4096)
+                split_lines(text, TELEGRAM_VISIBLE_LIMIT)
                     .into_iter()
                     .map(|text| (text, None))
                     .collect()
@@ -546,90 +546,171 @@ pub(crate) async fn upload(
     Ok(())
 }
 
-// Consume only the escaped HTML emitted by rich_text::render, never user-supplied HTML.
-// Close/reopen formatting at each message boundary and keep a decoded plain-text fallback.
-fn split_rendered_html(mut input: &str, limit: usize) -> Option<Vec<(String, Option<String>)>> {
-    let mut tags: Vec<(&str, &str)> = Vec::new();
-    let mut chunks = Vec::new();
-    let mut html = String::new();
-    let mut plain = String::new();
-    let mut used = 0;
-    let limit = limit.max(2);
-    let mut append = |html: &mut String,
-                      plain: &mut String,
-                      tags: &[(&str, &str)],
-                      encoded: &str,
-                      decoded: &str| {
-        let width = decoded.encode_utf16().count();
-        if used + width > limit {
-            for (name, _) in tags.iter().rev() {
-                html.push_str("</");
-                html.push_str(name);
-                html.push('>');
-            }
-            chunks.push((std::mem::take(plain), Some(std::mem::take(html))));
-            for (_, start) in tags {
-                html.push_str(start);
-            }
-            used = 0;
-        }
-        html.push_str(encoded);
-        plain.push_str(decoded);
-        used += width;
-    };
-    while !input.is_empty() {
-        if input.starts_with('<') {
-            let end = input.find('>')? + 1;
-            let tag = &input[..end];
-            let syntax = &tag[1..end - 1];
-            if let Some(name) = syntax.strip_prefix('/') {
-                if tags.pop()?.0 != name {
-                    return None;
-                }
-            } else {
-                let name = syntax.split_ascii_whitespace().next()?;
-                if !matches!(name, "a" | "b" | "code" | "i" | "pre" | "s" | "u") {
-                    return None;
-                }
-                tags.push((name, tag));
-            }
-            html.push_str(tag);
-            input = &input[end..];
-            continue;
-        }
-        // Entities are single visible characters; never split the encoding itself.
-        if input.starts_with('&') {
-            let entity = &input[..input.find(';')? + 1];
-            let decoded = match entity {
-                "&amp;" => "&",
-                "&lt;" => "<",
-                "&gt;" => ">",
-                "&quot;" => "\"",
-                _ => return None,
-            };
-            append(&mut html, &mut plain, &tags, entity, decoded);
-            input = &input[entity.len()..];
-        } else {
-            let run = &input[..input.find(['<', '&']).unwrap_or(input.len())];
-            for cluster in run.graphemes(true) {
-                if cluster.encode_utf16().count() > limit {
-                    // A pathological grapheme can be larger than a whole message.
-                    for scalar in cluster.chars() {
-                        let mut buf = [0; 4];
-                        let scalar = scalar.encode_utf8(&mut buf);
-                        append(&mut html, &mut plain, &tags, scalar, scalar);
+const TELEGRAM_VISIBLE_LIMIT: usize = 4096;
+// The Bot API checks the UTF-8 length of `text` before it parses HTML.
+const TELEGRAM_RAW_TEXT_LIMIT: usize = 32_768;
+
+struct ReplyTag<'a> {
+    name: &'a str,
+    opening: &'a str,
+    parent: Option<usize>,
+    open_bytes: usize,
+    close_bytes: usize,
+}
+
+#[derive(Clone, Copy)]
+struct ReplyScalar {
+    start: usize,
+    end: usize,
+    tag: Option<usize>,
+}
+
+struct RenderedReply<'a> {
+    html: &'a str,
+    text: String,
+    scalars: Vec<ReplyScalar>,
+    tags: Vec<ReplyTag<'a>>,
+}
+
+impl<'a> RenderedReply<'a> {
+    // Parse only the escaped HTML emitted by rich_text::render. Index each decoded
+    // scalar back to its full encoding and the active formatting at that point.
+    fn parse(html: &'a str) -> Option<Self> {
+        let mut reply = Self {
+            html,
+            text: String::new(),
+            scalars: Vec::new(),
+            tags: Vec::new(),
+        };
+        let mut pos = 0;
+        let mut active: Option<usize> = None;
+        while pos < html.len() {
+            let input = &html[pos..];
+            if input.starts_with('<') {
+                let end = input.find('>')? + 1;
+                let opening = &input[..end];
+                let syntax = &opening[1..end - 1];
+                if let Some(name) = syntax.strip_prefix('/') {
+                    let tag = &reply.tags[active?];
+                    if tag.name != name {
+                        return None;
                     }
+                    active = tag.parent;
                 } else {
-                    append(&mut html, &mut plain, &tags, cluster, cluster);
+                    let name = syntax.split_ascii_whitespace().next()?;
+                    if !matches!(name, "a" | "b" | "code" | "i" | "pre" | "s" | "u") {
+                        return None;
+                    }
+                    let parent = active.map(|index| &reply.tags[index]);
+                    let tag = ReplyTag {
+                        name,
+                        opening,
+                        parent: active,
+                        open_bytes: opening.len() + parent.map_or(0, |tag| tag.open_bytes),
+                        close_bytes: name.len() + 3 + parent.map_or(0, |tag| tag.close_bytes),
+                    };
+                    active = Some(reply.tags.len());
+                    reply.tags.push(tag);
                 }
+                pos += end;
+                continue;
             }
-            input = &input[run.len()..];
+            let (character, bytes) = if input.starts_with('&') {
+                let entity = &input[..input.find(';')? + 1];
+                let decoded = match entity {
+                    "&amp;" => '&',
+                    "&lt;" => '<',
+                    "&gt;" => '>',
+                    "&quot;" => '"',
+                    _ => return None,
+                };
+                (decoded, entity.len())
+            } else {
+                let character = input.chars().next()?;
+                (character, character.len_utf8())
+            };
+            reply.text.push(character);
+            reply.scalars.push(ReplyScalar {
+                start: pos,
+                end: pos + bytes,
+                tag: active,
+            });
+            pos += bytes;
+        }
+        (active.is_none() && !reply.text.is_empty()).then_some(reply)
+    }
+
+    fn html_bytes(&self, first: ReplyScalar, last: ReplyScalar) -> usize {
+        first.tag.map_or(0, |index| self.tags[index].open_bytes) + last.end - first.start
+            + last.tag.map_or(0, |index| self.tags[index].close_bytes)
+    }
+
+    fn tag_stack(&self, head: Option<usize>) -> impl Iterator<Item = &ReplyTag<'_>> {
+        std::iter::successors(head, |&index| self.tags[index].parent).map(|index| &self.tags[index])
+    }
+
+    fn html_chunk(&self, first: ReplyScalar, last: ReplyScalar) -> String {
+        let mut html = String::with_capacity(self.html_bytes(first, last));
+        let openings: Vec<_> = self.tag_stack(first.tag).map(|tag| tag.opening).collect();
+        for opening in openings.into_iter().rev() {
+            html.push_str(opening);
+        }
+        html.push_str(&self.html[first.start..last.end]);
+        for tag in self.tag_stack(last.tag) {
+            html.push_str("</");
+            html.push_str(tag.name);
+            html.push('>');
+        }
+        html
+    }
+}
+
+fn split_rendered_html(html: &str) -> Option<Vec<(String, Option<String>)>> {
+    let reply = RenderedReply::parse(html)?;
+    let mut chunks = Vec::new();
+    let mut plain = String::new();
+    let mut start = 0;
+    let mut end = 0;
+    let mut units = 0;
+    let mut formatted = true;
+    let mut append = |text: &str, width: usize| {
+        let first = reply.scalars[end];
+        let next_end = end + text.chars().count();
+        let last = reply.scalars[next_end - 1];
+        let fits_html = reply.html_bytes(first, last) <= TELEGRAM_RAW_TEXT_LIMIT;
+        if units != 0
+            && (units + width > TELEGRAM_VISIBLE_LIMIT
+                || formatted != fits_html
+                || (formatted
+                    && reply.html_bytes(reply.scalars[start], last) > TELEGRAM_RAW_TEXT_LIMIT))
+        {
+            let rich =
+                formatted.then(|| reply.html_chunk(reply.scalars[start], reply.scalars[end - 1]));
+            chunks.push((std::mem::take(&mut plain), rich));
+            start = end;
+            units = 0;
+        }
+        // A span with more markup than can fit even by itself travels as plain
+        // decoded text. Continue with HTML after leaving the over-budget span.
+        formatted = fits_html;
+        plain.push_str(text);
+        end = next_end;
+        units += width;
+    };
+    for cluster in reply.text.graphemes(true) {
+        let width = cluster.encode_utf16().count();
+        if width > TELEGRAM_VISIBLE_LIMIT {
+            // Only split inside a grapheme when it cannot fit even as plain text.
+            for character in cluster.chars() {
+                let mut bytes = [0; 4];
+                append(character.encode_utf8(&mut bytes), character.len_utf16());
+            }
+        } else {
+            append(cluster, width);
         }
     }
-    if !tags.is_empty() || plain.is_empty() {
-        return None;
-    }
-    chunks.push((plain, Some(html)));
+    let rich = formatted.then(|| reply.html_chunk(reply.scalars[start], reply.scalars[end - 1]));
+    chunks.push((plain, rich));
     Some(chunks)
 }
 
