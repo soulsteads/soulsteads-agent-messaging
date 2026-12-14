@@ -378,6 +378,14 @@ of `cargo test --locked`.
 
 ## Telegram
 
+Set `telegram.nativeCommands` to `true` to publish `/help`, `/status`,
+`/backend`, and `/model` in Telegram’s command menu. This defaults to `false`.
+Send a message in an authorized private chat to trigger registration. The
+gateway replaces the command list for that chat only; it does not change the
+bot-wide menu or group menus. This setting does not grant access or change how
+commands run. Turning it off stops synchronization but does not remove a menu
+already registered with Telegram.
+
 Set `toolMessages.showOpenCodeCommandPreview` to `true` to show supported
 read-only shell commands in native OpenCode tool notices. It defaults to `false`.
 This is separate from `showArguments`: you can leave general tool arguments off.

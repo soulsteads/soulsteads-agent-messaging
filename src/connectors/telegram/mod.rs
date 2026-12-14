@@ -13,6 +13,8 @@ use crate::{
 };
 use anyhow::{Result, bail};
 use serde_json::json;
+
+mod commands;
 use std::sync::Arc;
 use tokio::sync::{Semaphore, watch};
 
@@ -53,6 +55,13 @@ async fn poll_updates(
     // Keep one bounded lane for approvals so 64 permission-waiting
     // prompts cannot prevent their own approval or denial.
     let controls = Arc::new(Semaphore::new(1));
+    // Separate from handler capacity; dropping this set stops sync on shutdown.
+    let mut menu_worker = tokio::task::JoinSet::new();
+    let menu_queue = (bridge.config["telegram"]["nativeCommands"] == true).then(|| {
+        let (tx, rx) = tokio::sync::mpsc::channel(32);
+        menu_worker.spawn(commands::sync_menus(platform.clone(), rx));
+        tx
+    });
     let drop_pending = bridge
         .env
         .get("TELEGRAM_DROP_PENDING")
@@ -159,9 +168,17 @@ async fn poll_updates(
                     let platform = platform.clone();
                     let bridge = bridge.clone();
                     let update = update.clone();
+                    let menu_queue = menu_queue.clone();
                     tasks.spawn(async move {
                         let _permit = permit;
                         if let Ok(Some(event)) = platform.prepare(&bridge, &update).await {
+                            if let Some(queue) = menu_queue
+                                && let Some(chat_id) =
+                                    commands::private_chat_id(&update, &event.room)
+                            {
+                                // Full queues and Telegram registration failures never block a turn.
+                                let _ = queue.try_send(chat_id);
+                            }
                             let sink = PlatformSink::new(platform, event.clone())
                                 .with_thread_isolation(crate::config::boolean(
                                     &bridge.config[&event.platform],

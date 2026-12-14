@@ -1,8 +1,8 @@
 //! Human command presentation, session selection and Matrix controls.
 
 use super::{
-    Attachment, Bridge, Conversation, Event, Mirror, Sink, history_fingerprint, history_message,
-    picker_index, project_name,
+    Attachment, BRIDGE_CHAT_COMMANDS, Bridge, Conversation, Event, Mirror, Sink,
+    history_fingerprint, history_message, picker_index, project_name,
 };
 use crate::{
     backend::Client,
@@ -302,6 +302,17 @@ pub(super) async fn matrix_session_control(client: &Client, command: &str, argum
     ))
 }
 
+fn backend_command_label(backend: &str) -> &str {
+    match backend {
+        "pi" => "Pi",
+        "opencode" => "OpenCode",
+        "codex" => "Codex",
+        "claude" => "Claude",
+        "" => "Backend",
+        name => name,
+    }
+}
+
 impl Bridge {
     pub(super) fn picker_enabled(&self, platform: &str) -> bool {
         let picker = &self.config["sessionPicker"];
@@ -318,9 +329,12 @@ impl Bridge {
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| string(&self.config, "trigger"));
         let mut text = format!(
-            "{} - Soulsteads Agent Messaging\n\nBridge commands:\n- /h or /help - Show this help\n- /status - Show current chat session info\n",
+            "{} - Soulsteads Agent Messaging\n\nBridge commands:\n",
             string(&self.config, "botName")
         );
+        for &(command, description) in BRIDGE_CHAT_COMMANDS {
+            text.push_str(&format!("- /{command} - {description}\n"));
+        }
         if self.picker_enabled(&event.platform) {
             let seconds = self.config["sessionPicker"]["mirrorIntervalSeconds"]
                 .as_f64()
@@ -351,7 +365,8 @@ impl Bridge {
         {
             let commands = client.commands().await;
             if !commands.is_empty() {
-                text.push_str("\nOpenCode commands:\n");
+                let label = backend_command_label(&state.backend);
+                text.push_str(&format!("\n{label} commands:\n"));
                 for command in commands {
                     text.push_str(&format!(
                         "- /{} - {}\n",
