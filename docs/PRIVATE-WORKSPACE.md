@@ -1,5 +1,7 @@
 # Private Messaging workspace
 
+**Using the published v0.5.0 binary?** Follow the [v0.5.0 Workspace guide](https://github.com/soulsteads/soulsteads-agent-messaging/blob/v0.5.0/docs/PRIVATE-WORKSPACE.md) for its JSON store. This guide describes current `main`, including the move to SQLite.
+
 The private workspace is an opt-in browser app for one owner. Choose an agent in the sidebar and start typing. Each enabled agent has one direct chat, shared across your authorized devices. Messaging opens or resumes the backend session for you. Opening an unused chat does not start a session; sending the first message does. Reloading the same tab returns to the selected agent when it is still available. Your default agent and live-progress preference are saved on the server.
 
 On upgrade, each agent's newest-created, unarchived conversation becomes its direct chat and keeps its original session binding. Other saved conversations remain available under **Earlier chats** as read-only transcripts. Nothing is merged, deleted, or imported from Matrix, Mattermost, or other connectors.
@@ -106,7 +108,15 @@ Open the workspace origin and paste the key into **Workspace access key**. The k
 
 On first start after upgrading, Messaging validates the old JSON journal, saves an exact copy as `workspace-v1.json` (mode `0600`), and atomically replaces the active file with the database. Conversation IDs, ordering, settings, and existing session bindings are preserved. If migration cannot be confirmed, the workspace reports a startup error; it does not fall back to an empty history. Keep the database, any rollback-journal companion, and the JSON backup private. Do not delete a rollback journal after a crash: SQLite may need it to recover the last transaction.
 
-Back up the workspace state and each agent's `sessions.json` while Messaging is stopped. Restore a consistent set with Messaging stopped and its original service-user permissions. An older binary cannot read the SQLite database. Downgrading requires explicitly restoring the pre-upgrade backup with the old binary and keeping the newer database separately; turns saved after migration are not present in the JSON backup.
+Back up the workspace state and each agent's `sessions.json` while Messaging is stopped. Restore a consistent set with Messaging stopped and its original service-user permissions. These files serve different purposes:
+
+- **Workspace state** restores the browser transcript, conversation IDs, and preferences.
+- **Each agent's `sessions.json`** restores Messaging's binding to a native session ID, not the backend's conversation history.
+- **Native session history** is stored by the selected backend. To resume the agent's context, back up and restore that history using the backend's supported method. Keep the original working path and matching backend configuration. Do not copy an entire credential-bearing home directory just to restore a session. See the [service guide's session notes](MANUAL-SERVICE.md#2-choose-a-harness-and-understand-sessions).
+
+If you restore only Messaging's files, treat the result as transcript recovery. Seeing old messages in the browser does not prove the agent can resume. After a full restore, verify that a follow-up requiring context from before the backup succeeds in the restored chat.
+
+An older binary cannot read the SQLite database. Downgrading requires explicitly restoring the pre-upgrade backup with the old binary and keeping the newer database separately; turns saved after migration are not present in the JSON backup.
 
 ## Test with disposable state
 

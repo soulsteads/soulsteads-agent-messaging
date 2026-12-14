@@ -30,7 +30,10 @@ existing sensitive room just to follow this guide.
 ## Create private configuration
 
 Follow steps 1–3 of the [service guide](MANUAL-SERVICE.md), with `INSTANCE=matrix`.
-In its private `credentials.env`, save:
+In a local editor, put the token in `$ROOT/work/.env` and keep the file at mode
+`0600`. Messaging loads dotenv from the service's `WorkingDirectory` (`$ROOT/work`
+in the shared guide), not from the directory containing `bridge.json`. The
+generated unit does not read a separate `credentials.env` file.
 
 ```dotenv
 MATRIX_ACCESS_TOKEN=REPLACE_WITH_BOT_ACCESS_TOKEN
