@@ -113,16 +113,30 @@ struct ToolChunk {
 }
 
 pub(crate) async fn send(platform: &Platform, event: &Event, text: &str) -> Result<String> {
-    let result = send_reply(platform, event, text).await;
+    send_reply(platform, event, text, &mut None).await
+}
+
+pub(crate) async fn send_final_answer(
+    platform: &Platform,
+    event: &Event,
+    text: &str,
+) -> Result<()> {
+    let mut confirmed = None;
+    let result = send_reply(platform, event, text, &mut confirmed).await;
     super::observe_reply(match &result {
-        Ok(id) if !id.is_empty() => "reply_accepted",
+        Ok(_) if confirmed == Some(true) => "reply_accepted",
         Ok(_) => "reply_unconfirmed",
         Err(_) => "reply_send_failed",
     });
-    result
+    result.map(|_| ())
 }
 
-async fn send_reply(platform: &Platform, event: &Event, text: &str) -> Result<String> {
+async fn send_reply(
+    platform: &Platform,
+    event: &Event,
+    text: &str,
+    confirmed: &mut Option<bool>,
+) -> Result<String> {
     let mut last = String::new();
     let chunks =
         crate::connectors::rich_text::render(text, crate::connectors::rich_text::Dialect::Telegram)
@@ -151,20 +165,27 @@ async fn send_reply(platform: &Platform, event: &Event, text: &str) -> Result<St
             let mut formatted = body.clone();
             formatted["text"] = json!(html);
             formatted["parse_mode"] = json!("HTML");
-            match platform.api("POST", "sendMessage", formatted).await {
+            match platform
+                .api_with_telegram_ack("POST", "sendMessage", formatted)
+                .await
+            {
                 Err(error)
                     if error
                         .downcast_ref::<TelegramApiRejection>()
                         .is_some_and(|r| r.kind == TelegramApiRejectionKind::InvalidFormatting) =>
                 {
-                    platform.api("POST", "sendMessage", body.clone()).await
+                    platform
+                        .api_with_telegram_ack("POST", "sendMessage", body.clone())
+                        .await
                 }
                 result => result,
             }
         } else {
-            platform.api("POST", "sendMessage", body.clone()).await
+            platform
+                .api_with_telegram_ack("POST", "sendMessage", body.clone())
+                .await
         };
-        let response = match first {
+        let (response, acknowledged) = match first {
             Err(error)
                 if body.get("reply_to_message_id").is_some()
                     && error
@@ -175,11 +196,17 @@ async fn send_reply(platform: &Platform, event: &Event, text: &str) -> Result<St
             {
                 let mut retry = body;
                 retry.as_object_mut().unwrap().remove("reply_to_message_id");
-                platform.api("POST", "sendMessage", retry).await?
+                platform
+                    .api_with_telegram_ack("POST", "sendMessage", retry)
+                    .await?
             }
             result => result?,
         };
-        last = scalar(&response["message_id"]);
+        let id = &response["message_id"];
+        // Only an explicit success with a positive integer ID confirms this chunk.
+        *confirmed =
+            Some(confirmed.unwrap_or(true) && acknowledged && id.as_i64().is_some_and(|id| id > 0));
+        last = scalar(id);
     }
     Ok(last)
 }

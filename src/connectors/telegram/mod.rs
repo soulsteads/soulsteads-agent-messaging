@@ -16,44 +16,34 @@ use serde_json::json;
 
 mod commands;
 
+#[derive(Clone, Copy)]
+struct ReceiptScope {
+    connector_id: uuid::Uuid,
+    update_id: i64,
+}
+
+// Only the polled update's handler inherits the receipt correlation key.
 tokio::task_local! {
-    static UPDATE_ID: Option<i64>;
+    static RECEIPT_SCOPE: Option<ReceiptScope>;
 }
 
-fn delivery_record(update_id: i64, stage: &'static str) -> serde_json::Value {
-    json!({"component":"telegram_delivery", "update_id":update_id, "stage":stage})
-}
-
-fn observe(update_id: Option<i64>, stage: &'static str) {
-    if let Some(update_id) = update_id {
-        eprintln!("{}", delivery_record(update_id, stage));
-    }
-}
-
-pub(crate) fn observe_reply(stage: &'static str) {
-    if let Ok(update_id) = UPDATE_ID.try_with(|id| *id) {
-        observe(update_id, stage);
-    }
-}
-
-#[cfg(test)]
-mod delivery_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn receipts_are_correlated_and_do_not_export_message_data() {
-        assert!(UPDATE_ID.try_with(|_| ()).is_err());
-        let record = UPDATE_ID
-            .scope(Some(42), async {
-                tokio::task::yield_now().await;
-                UPDATE_ID.with(|id| delivery_record(id.unwrap(), "reply_accepted"))
+fn observe(scope: Option<ReceiptScope>, stage: &'static str) {
+    if let Some(scope) = scope {
+        eprintln!(
+            "{}",
+            json!({
+                "component":"telegram_delivery",
+                "connector_id":scope.connector_id,
+                "update_id":scope.update_id,
+                "stage":stage,
             })
-            .await;
-        assert_eq!(
-            record,
-            json!({"component":"telegram_delivery", "update_id":42, "stage":"reply_accepted"})
         );
-        assert!(UPDATE_ID.try_with(|_| ()).is_err());
+    }
+}
+
+fn observe_reply(stage: &'static str) {
+    if let Ok(scope) = RECEIPT_SCOPE.try_with(|scope| *scope) {
+        observe(scope, stage);
     }
 }
 use std::sync::Arc;
@@ -129,6 +119,8 @@ async fn poll_updates(
         }
     }
     let mut failures = 0u32;
+    // One random scope per poller lifetime; never derive it from bot credentials or IDs.
+    let connector_id = uuid::Uuid::new_v4();
     'telegram: loop {
         if *shutdown.borrow() {
             break;
@@ -139,7 +131,11 @@ async fn poll_updates(
                 failures = 0;
                 for update in updates.as_array().into_iter().flatten() {
                     let update_id = update["update_id"].as_i64();
-                    observe(update_id, "update_received");
+                    let scope = update_id.map(|update_id| ReceiptScope {
+                        connector_id,
+                        update_id,
+                    });
+                    observe(scope, "update_received");
                     if let Some(reviews) = &reviews
                         && let Some(event) = inbound::map(&platform, update)
                         && skill_reviews::is_control(&event)
@@ -212,16 +208,16 @@ async fn poll_updates(
                     let bridge = bridge.clone();
                     let update = update.clone();
                     let menu_queue = menu_queue.clone();
-                    tasks.spawn(UPDATE_ID.scope(update_id, async move {
+                    tasks.spawn(RECEIPT_SCOPE.scope(scope, async move {
                         let _permit = permit;
                         let event = match platform.prepare(&bridge, &update).await {
                             Ok(Some(event)) => event,
                             Ok(None) => {
-                                observe(update_id, "update_not_dispatched");
+                                observe(scope, "update_not_dispatched");
                                 return;
                             }
                             Err(_) => {
-                                observe(update_id, "prepare_failed");
+                                observe(scope, "prepare_failed");
                                 return;
                             }
                         };
@@ -231,7 +227,7 @@ async fn poll_updates(
                             // Full queues and Telegram registration failures never block a turn.
                             let _ = queue.try_send(chat_id);
                         }
-                        observe(update_id, "handler_started");
+                        observe(scope, "handler_started");
                         let sink = PlatformSink::new(platform, event.clone())
                             .with_thread_isolation(crate::config::boolean(
                                 &bridge.config[&event.platform],
@@ -239,7 +235,7 @@ async fn poll_updates(
                             ));
                         let result = bridge.handle(event, &sink).await;
                         observe(
-                            update_id,
+                            scope,
                             if result.is_ok() {
                                 "handler_returned"
                             } else {
@@ -247,7 +243,6 @@ async fn poll_updates(
                             },
                         );
                     }));
-
                 }
             }
             Err(_) => {

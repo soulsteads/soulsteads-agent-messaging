@@ -752,6 +752,8 @@ impl Bridge {
             }
         }
         let clean = crate::core::sanitize(&clean);
+        let completed_answer =
+            !clean.trim().is_empty() && result.stop_reason.as_deref() == Some("end_turn");
         if !matches!(event.platform.as_str(), "matrix" | "cli") {
             state.output_chars += clean.encode_utf16().count();
         }
@@ -791,6 +793,12 @@ impl Bridge {
             let result = turn.finish(outcome, &text, sink).await;
             return observe_response(sink, &text, observation, successful_images, result).await;
         }
-        finish_response(sink, &text, observation, successful_images).await
+        if completed_answer {
+            sink.finish_typing().await;
+            let result = sink.emit_final_answer(&text).await;
+            observe_response(sink, &text, observation, successful_images, result).await
+        } else {
+            finish_response(sink, &text, observation, successful_images).await
+        }
     }
 }

@@ -140,6 +140,18 @@ impl Platform {
         }
     }
     pub async fn api(&self, method: &str, endpoint: &str, body: Value) -> Result<Value> {
+        self.api_with_telegram_ack(method, endpoint, body)
+            .await
+            .map(|(value, _)| value)
+    }
+
+    // Keep the permissive transport result separate from receipt evidence.
+    pub(super) async fn api_with_telegram_ack(
+        &self,
+        method: &str,
+        endpoint: &str,
+        body: Value,
+    ) -> Result<(Value, bool)> {
         let client = self.client()?;
         let url = self.url(endpoint)?;
         for attempt in 0..6 {
@@ -206,9 +218,9 @@ impl Platform {
                 bail!("{} API rejected request ({})", self.kind, status.as_u16());
             }
             return Ok(if self.kind == "telegram" {
-                value["result"].clone()
+                (value["result"].clone(), value["ok"] == true)
             } else {
-                value
+                (value, false)
             });
         }
         bail!("Connector retry exhausted")
@@ -794,6 +806,19 @@ impl Drop for PlatformSink {
 impl Sink for PlatformSink {
     async fn finish_typing(&self) {
         self.stop_typing().await;
+    }
+
+    async fn emit_final_answer(&self, text: &str) -> Result<()> {
+        if self.platform.kind == "telegram" {
+            crate::connectors::telegram::outbound::send_final_answer(
+                &self.platform,
+                &self.reply_event(),
+                text,
+            )
+            .await
+        } else {
+            self.emit(json!({"type":"response","text":text})).await
+        }
     }
 
     fn mattermost_receipt_identity(&self, event: &Event) -> Option<String> {
