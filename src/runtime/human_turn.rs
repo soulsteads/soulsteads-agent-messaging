@@ -1,0 +1,796 @@
+//! Human commands and legacy turn settlement after connector admission.
+
+use super::{
+    Bridge, Conversation, ConversationSlot, Event, MatrixTurn, SessionOpen, Sink,
+    controls::{MATRIX_COMMAND_MENU, matrix_session_control, telegram_model_view},
+    finish_response, observe_response,
+};
+use crate::{backend::Client, config::boolean};
+use anyhow::{Context, Result, bail};
+use serde_json::json;
+use std::{sync::Arc, time::Instant};
+
+impl Bridge {
+    pub(super) async fn process(
+        &self,
+        event: &Event,
+        context: &str,
+        conversation: &ConversationSlot,
+        turn: Option<Arc<MatrixTurn>>,
+        sink: &dyn Sink,
+        source_web_commands: bool,
+    ) -> Result<()> {
+        let mut command = event
+            .text
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let receipt = if event.platform == "mattermost" {
+            self.mattermost_receipts
+                .as_ref()
+                .map(|store| {
+                    Ok::<_, anyhow::Error>((
+                        store,
+                        crate::mattermost_receipts::Scope::new(event, sink)?,
+                    ))
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        if let Some((store, scope)) = &receipt {
+            if store.seen(scope)? {
+                // WebSocket replay is not permission to execute a turn again.
+                return Ok(());
+            }
+            if command == "/recover" {
+                if event.text.split_whitespace().count() != 1 {
+                    return sink
+                        .emit(
+                            json!({"type":"notice","text":"Usage: /recover (without arguments)."}),
+                        )
+                        .await;
+                }
+                return store.recover(scope, sink).await;
+            }
+        } else if event.platform == "mattermost" && command == "/recover" {
+            return sink
+                .emit(json!({"type":"notice","text":"Mattermost reply recovery is not enabled."}))
+                .await;
+        }
+        let cancel_dispatch = if command == "/cancel" {
+            if let Some(turn) = &turn {
+                Some(turn.cancel_dispatch.lock().await)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut state = conversation.lock().await;
+        if matches!(event.platform.as_str(), "matrix" | "cli") {
+            state.last_activity = Instant::now();
+        }
+        let argument = event
+            .text
+            .split_once(char::is_whitespace)
+            .map(|(_, tail)| tail.trim())
+            .unwrap_or("");
+        if !matches!(command.as_str(), "/m" | "/mirror") && state.mirror.take().is_some() {
+            sink.emit(json!({"type":"response","text":"Mirror mode stopped."}))
+                .await?;
+        }
+        if source_web_commands && event.text.starts_with('/') {
+            let normalized = event.text.to_lowercase();
+            let name = normalized
+                .strip_prefix('/')
+                .unwrap_or("")
+                .split(' ')
+                .next()
+                .unwrap_or("");
+            if matches!(
+                name,
+                "p" | "projects"
+                    | "s"
+                    | "sessions"
+                    | "m"
+                    | "mirror"
+                    | "r"
+                    | "reload"
+                    | "d"
+                    | "detach"
+            ) {
+                if !self.picker_enabled(&event.platform) {
+                    return sink.emit(json!({"type":"response","text":format!("Unknown command: {}. Try /help",event.text)})).await;
+                }
+                command = format!("/{name}");
+            } else if !matches!(
+                normalized.as_str(),
+                "/status" | "/help" | "/h" | "/clear" | "/reset" | "/cancel"
+            ) {
+                let commands = if let Some(client) = &state.client {
+                    client.commands().await
+                } else {
+                    vec![]
+                };
+                if commands.iter().any(|command| command["name"] == name) {
+                    command.clear();
+                } else {
+                    return sink.emit(json!({"type":"response","text":format!("Unknown command: {}. Try /help",event.text)})).await;
+                }
+            }
+        }
+        if command == "/cancel" {
+            if event.platform == "mattermost" {
+                if !argument.is_empty() {
+                    return sink
+                        .emit(
+                            json!({"type":"response","text":"Usage: /cancel (without arguments)."}),
+                        )
+                        .await;
+                }
+                if state.client.is_none() {
+                    let text = if boolean(&self.config["mattermost"], "threadIsolation") {
+                        "No open session in this thread."
+                    } else {
+                        "No open session in this channel."
+                    };
+                    return sink.emit(json!({"type":"response","text":text})).await;
+                }
+            }
+            if event.platform == "matrix" {
+                let Some(turn) = &turn else {
+                    return sink
+                        .emit(json!({"type":"notice","text":"No active prompt in this thread."}))
+                        .await;
+                };
+                if !conversation
+                    .matrix_admission
+                    .lock()
+                    .unwrap()
+                    .turn
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, turn))
+                {
+                    return sink
+                        .emit(json!({"type":"notice","text":"No active prompt in this thread."}))
+                        .await;
+                }
+                if turn.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                    return sink.emit(json!({"type":"notice","text":"Cancellation is already pending for this thread."})).await;
+                }
+            }
+            if let Some(client) = &state.client
+                && let Err(error) = client.cancel().await
+            {
+                if event.platform != "matrix" {
+                    return Err(error);
+                }
+                return sink.emit(json!({"type":"notice","text":"Cancellation failed; the active prompt remains running."})).await;
+            }
+            if let Some(turn) = &turn {
+                turn.cancelled
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            drop(cancel_dispatch);
+            return sink
+                .emit(json!({"type":"response","text":"Cancellation requested."}))
+                .await;
+        }
+        if command == "/status" {
+            let mut text = if matches!(event.platform.as_str(), "matrix" | "cli") {
+                format!(
+                    "Backend: {}\nMessages: {}\nInput/output chars: {}/{}",
+                    self.selected(&event.platform, context)?,
+                    state.message_count,
+                    state.input_chars,
+                    state.output_chars
+                )
+            } else if state.client.is_none() {
+                if event.platform == "mattermost"
+                    && boolean(&self.config["mattermost"], "threadIsolation")
+                    && !event.thread.is_empty()
+                    && self.has_persisted(&event.platform, context)?
+                {
+                    "This thread has a saved session. Address the bot with /resume to reopen it without starting a prompt.".to_owned()
+                } else {
+                    "No active session.".to_owned()
+                }
+            } else {
+                crate::core::session_status(
+                    state.message_count,
+                    state.input_chars,
+                    state.output_chars,
+                    state.created_at.elapsed(),
+                    state.last_activity.elapsed(),
+                )
+            };
+            if let Some((store, scope)) = &receipt {
+                text.push_str("\n\n");
+                text.push_str(store.status(scope)?);
+            }
+            return sink.emit(json!({"type":"response","text":text})).await;
+        }
+        if event.platform == "matrix" && matches!(command.as_str(), "/help" | "/h") {
+            return sink
+                .emit(json!({"type":"notice","text":MATRIX_COMMAND_MENU}))
+                .await;
+        }
+        if event.platform != "matrix"
+            && matches!(command.as_str(), "/help" | "/h" | "/commands")
+            && argument.is_empty()
+        {
+            let text = if event.platform == "cli" {
+                "Commands: /help /status /backend /model /models /effort /mode /cancel /compact /commands /clear /reset /restart; picker: /p /s /r /d /m".to_owned()
+            } else {
+                self.shared_help(event, &state).await
+            };
+            return sink.emit(json!({"type":"response","text":text})).await;
+        }
+        if state.client.as_ref().is_some_and(Client::accepts_followups) {
+            if event.platform == "matrix" && !event.text.starts_with('/') {
+                if turn
+                    .as_ref()
+                    .is_some_and(|turn| turn.cancelled.load(std::sync::atomic::Ordering::SeqCst))
+                {
+                    return sink.emit(json!({"type":"response","text":"Sorry, the backend did not accept your additional message."})).await;
+                }
+                if let Some(turn) = &turn {
+                    turn.forwarded
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                state.message_count += 1;
+                state.input_chars += event.text.encode_utf16().count();
+                let client = state.client.clone().unwrap();
+                drop(state);
+                if client
+                    .forward_content(&event.text, event.images.clone())
+                    .await
+                    .is_err()
+                {
+                    sink.emit(json!({"type":"response","text":"Sorry, the backend did not accept your additional message."})).await?;
+                } else if client.queues_followups() {
+                    sink.emit(json!({"type":"notice","text":"Additional message queued for this session after the current request. Unsubmitted queued messages are discarded on cancellation, non-successful completion or disconnect."})).await?;
+                }
+                return Ok(());
+            }
+            return sink.emit(json!({"type":"response","text":"A request is already running in this thread."})).await;
+        }
+        if event.platform == "mattermost" && command == "/resume" {
+            let text = if !boolean(&self.config["mattermost"], "threadIsolation")
+                || event.thread.is_empty()
+            {
+                "Resume requires an isolated Mattermost thread."
+            } else if !argument.is_empty() {
+                "Usage: /resume (without a session ID)."
+            } else {
+                let backend = self.selected(&event.platform, context)?;
+                let Some(saved) = self.store.get(&event.platform, context, &backend)? else {
+                    return sink.emit(json!({"type":"response","text":"No saved session is bound to this thread."})).await;
+                };
+                if let Some(client) = state
+                    .client
+                    .as_ref()
+                    .filter(|client| !client.acp_transport_closed())
+                {
+                    if state.backend != backend
+                        || client.session_id().await.as_deref() != Some(saved.session_id.as_str())
+                    {
+                        bail!("Active session does not match the saved thread binding");
+                    }
+                    "This thread's saved session is already active."
+                } else {
+                    self.open_session(
+                        &event.platform,
+                        context,
+                        &backend,
+                        &mut state,
+                        SessionOpen::Resume(saved),
+                    )
+                    .await?;
+                    "Saved session resumed."
+                }
+            };
+            return sink.emit(json!({"type":"response","text":text})).await;
+        }
+        if matches!(command.as_str(), "/clear" | "/reset" | "/d" | "/detach") {
+            let backend = self.selected(&event.platform, context)?;
+            let had_session = matches!(event.platform.as_str(), "matrix" | "cli")
+                || state.client.is_some()
+                || self
+                    .store
+                    .get(&event.platform, context, &backend)?
+                    .is_some();
+            self.revoke_local_client(&event.platform, context);
+            let mut backend_delete_confirmed = false;
+            if let Some(client) = state.client.take() {
+                let deletion = async {
+                    if matches!(command.as_str(), "/clear" | "/reset") {
+                        client.delete_session().await?;
+                        backend_delete_confirmed = true;
+                    } else {
+                        client.close_session().await?;
+                    }
+                    Result::<()>::Ok(())
+                }
+                .await;
+                let _ = client.shutdown().await;
+                // Source clear/reset discards the local binding even if backend
+                // deletion fails. Detach retains its existing error behavior.
+                if !matches!(command.as_str(), "/clear" | "/reset") {
+                    deletion?;
+                }
+            } else if matches!(command.as_str(), "/clear" | "/reset") {
+                backend_delete_confirmed = self
+                    .clear_stored(&event.platform, context, &backend)
+                    .await?;
+            }
+            self.store
+                .remove(&event.platform, context, Some(&backend))?;
+            if !matches!(event.platform.as_str(), "matrix" | "cli") {
+                state.message_count = 0;
+                state.input_chars = 0;
+                state.output_chars = 0;
+            }
+            let text = if event.platform != "matrix" && !had_session {
+                "No active session."
+            } else if !backend_delete_confirmed
+                && (event.platform == "telegram"
+                    || (event.platform == "mattermost"
+                        && matches!(command.as_str(), "/clear" | "/reset")))
+            {
+                "Local session reset. The backend did not confirm deletion of previous history, which may remain; the next message will start a fresh session."
+            } else {
+                "Session cleared. Next message will start a fresh session."
+            };
+            if matches!(event.platform.as_str(), "matrix" | "cli") {
+                sink.emit(json!({"type":"session_state","state":"cleared"}))
+                    .await?;
+                return sink.emit(json!({"type":"response","text":text})).await;
+            }
+            sink.emit(json!({"type":"response","text":text})).await?;
+            sink.emit(json!({"type":"session_state","state":"cleared"}))
+                .await?;
+            return Ok(());
+        }
+        if event.platform == "matrix" && command == "/backend" {
+            let arguments: Vec<_> = argument.split_whitespace().collect();
+            if arguments.is_empty()
+                || (arguments.len() == 1 && matches!(arguments[0], "status" | "list"))
+            {
+                let mut names = vec!["opencode".to_owned()];
+                if let Some(backends) = self.config["acp"]["backends"].as_object() {
+                    names.extend(
+                        backends
+                            .keys()
+                            .filter(|name| name.as_str() != "opencode")
+                            .cloned(),
+                    );
+                }
+                return sink.emit(json!({"type":"notice","text":format!("Backend: {}; configured: {}", self.selected(&event.platform, context)?, names.join(", "))})).await;
+            }
+            if arguments.len() != 1 {
+                bail!("Usage: /backend [name|status|list]");
+            }
+        }
+        if command == "/backend" && argument.is_empty() {
+            return sink.emit(json!({"type":"response","text":format!("Backend: {}",self.selected(&event.platform,context)?)})).await;
+        }
+        let backend = if command == "/backend" {
+            argument.to_owned()
+        } else {
+            self.selected(&event.platform, context)?
+        };
+        if [
+            "/p",
+            "/projects",
+            "/s",
+            "/sessions",
+            "/r",
+            "/reload",
+            "/m",
+            "/mirror",
+        ]
+        .contains(&command.as_str())
+        {
+            return self
+                .picker(event, context, &command, argument, &mut state, sink)
+                .await;
+        }
+        if event.platform == "matrix"
+            && ![
+                "/backend", "/model", "/models", "/effort", "/mode", "/agent", "/config",
+                "/restart",
+            ]
+            .contains(&command.as_str())
+        {
+            let _ = sink.emit(json!({"type":"thinking"})).await;
+        }
+        if state.backend != backend {
+            self.revoke_local_client(&event.platform, context);
+        }
+        let mut client = if command == "/backend"
+            && backend == "pi"
+            && (state.backend != backend || state.client.is_none())
+        {
+            let stored = self.store.get(&event.platform, context, &backend)?;
+            self.open_session(
+                &event.platform,
+                context,
+                &backend,
+                &mut state,
+                SessionOpen::Select(stored),
+            )
+            .await?
+        } else {
+            self.open(&event.platform, context, &backend, &mut state)
+                .await?
+        };
+        if event.platform == "matrix"
+            && matches!(
+                command.as_str(),
+                "/model" | "/models" | "/effort" | "/mode" | "/agent" | "/commands"
+            )
+        {
+            let text = matrix_session_control(&client, &command, argument).await?;
+            return sink.emit(json!({"type":"notice","text":text})).await;
+        }
+        if command == "/backend" {
+            return sink
+                .emit(json!({"type":"response","text":format!("Backend selected: {backend}")}))
+                .await;
+        }
+        if ["/model", "/models", "/effort", "/mode", "/agent", "/config"]
+            .contains(&command.as_str())
+        {
+            let options = client.config_options().await;
+            let kind = if command == "/effort" {
+                "thought_level"
+            } else {
+                "model"
+            };
+            if matches!(command.as_str(), "/mode" | "/agent") {
+                if !argument.is_empty() && !["list", "status"].contains(&argument) {
+                    client.set_mode(argument).await?;
+                }
+                return sink
+                    .emit(json!({"type":"response","text":client.modes().await.to_string()}))
+                    .await;
+            }
+            if command == "/config" {
+                let mut args = argument.split_whitespace();
+                if let (Some(id), Some(value)) = (args.next(), args.next()) {
+                    client.set_option(id, value).await?;
+                }
+            } else if !argument.is_empty() && !["list", "status"].contains(&argument) {
+                let option = options
+                    .iter()
+                    .find(|item| {
+                        item["id"] == kind
+                            || item["category"] == kind
+                            || (kind == "thought_level" && item["id"] == "effort")
+                    })
+                    .context("ACP does not advertise this option")?;
+                client
+                    .set_option(option["id"].as_str().unwrap_or(kind), argument)
+                    .await?;
+            }
+            let options = client.config_options().await;
+            let text = if event.platform == "telegram" && command == "/model" {
+                telegram_model_view(&options)
+            } else {
+                serde_json::to_string(&options)?
+            };
+            return sink.emit(json!({"type":"response","text":text})).await;
+        }
+        if command == "/restart" {
+            return sink
+                .emit(json!({"type":"response","text":"Restart is not enabled."}))
+                .await;
+        }
+        state.input_chars += event.text.encode_utf16().count();
+        if event.platform != "matrix" {
+            sink.emit(json!({"type":"thinking"})).await?;
+        }
+        let durable_turn = receipt
+            .as_ref()
+            .map(|(store, scope)| store.begin(scope))
+            .transpose()?;
+        drop(state);
+        let local_client = self
+            .issue_local_client(event, context, &backend, &client, sink)
+            .await;
+        #[cfg(not(feature = "agent-network"))]
+        let _ = local_client;
+        #[cfg(feature = "agent-network")]
+        let human_root_ask_budget = crate::delivery::agent_tools::HumanRootAskBudget::new();
+        #[cfg(feature = "agent-network")]
+        let mut tool_scope = self
+            .activate_human_tool_scope(conversation, local_client, &human_root_ask_budget)
+            .await;
+        let mut retried = false;
+        let mut completion_guard = None;
+        let (result, tool_results, observation, delivery) = loop {
+            if let Some(turn) = &turn {
+                let dispatch = turn.cancel_dispatch.lock().await;
+                if turn.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                    return sink.emit(json!({"type":"response","text":if retried { "Request cancelled before retrying." } else { "Request cancelled before prompting." }})).await;
+                }
+                drop(dispatch);
+            }
+            let submission = self.resolve_human_prompt(&client, event, sink).await?;
+            let (result, tool_results, had_activity, observation, delivery) = self
+                .prompt_attempt(&client, &submission, sink, None, None)
+                .await?;
+            if event.platform == "web" {
+                let empty = crate::core::sanitize(&crate::core::media(&result.text, false).1)
+                    .trim()
+                    .is_empty();
+                let normal = result.stop_reason.as_deref() == Some("end_turn");
+                let has_markers = [false, true].into_iter().any(|document| {
+                    !crate::core::media(&result.text, document).0.is_empty()
+                        || !crate::core::media(&tool_results, document).0.is_empty()
+                });
+                if empty
+                    && !has_markers
+                    && normal
+                    && !had_activity
+                    && !result.output.had_server_request
+                    && !result.output.output_lost
+                    && result.output.raw_chars == 0
+                    && result.output.chunks == 0
+                    && result.output.tool_calls == 0
+                    && event.images.is_empty()
+                    && delivery.uploaded == 0
+                    && delivery.processed == 0
+                {
+                    if retried {
+                        let mut state = conversation.lock().await;
+                        self.revoke_local_client(&event.platform, context);
+                        self.store
+                            .remove(&event.platform, context, Some(&backend))?;
+                        if let Some(previous) = state.client.take() {
+                            let _ = previous.shutdown().await;
+                        }
+                        *state = Conversation::default();
+                        drop(state);
+                        sink.emit(json!({"type":"session_state","state":"stale-invalidated"}))
+                            .await?;
+                        let delivered = sink.emit(json!({"type":"error","message":"The AI service completed without returning a usable response. Please try again."})).await;
+                        let mut observation = observation;
+                        observation["failed"] = true.into();
+                        observation["usableOutput"] = false.into();
+                        observation["deliveredChars"] = 0.into();
+                        observation["uploadedImages"] = 0.into();
+                        observation["deliveryFailed"] = delivered.is_err().into();
+                        crate::debug_log::observation(&observation);
+                        let _ = sink.emit(observation).await;
+                        return delivered;
+                    }
+                    let mut observation = observation;
+                    observation["retry"] = true.into();
+                    observation["deliveredChars"] = 0.into();
+                    observation["uploadedImages"] = 0.into();
+                    crate::debug_log::observation(&observation);
+                    let _ = sink.emit(observation).await;
+                    let mut state = conversation.lock().await;
+                    self.revoke_local_client(&event.platform, context);
+                    self.store
+                        .remove(&event.platform, context, Some(&backend))?;
+                    if let Some(previous) = state.client.take() {
+                        let _ = previous.shutdown().await;
+                    }
+                    *state = Conversation::default();
+                    client = self
+                        .open(&event.platform, context, &backend, &mut state)
+                        .await?;
+                    state.input_chars += event.text.encode_utf16().count();
+                    drop(state);
+                    let local = self
+                        .issue_local_client(event, context, &backend, &client, sink)
+                        .await;
+                    #[cfg(feature = "agent-network")]
+                    {
+                        drop(tool_scope.take());
+                        tool_scope = self
+                            .activate_human_tool_scope(conversation, local, &human_root_ask_budget)
+                            .await;
+                    }
+                    #[cfg(not(feature = "agent-network"))]
+                    let _ = local;
+                    retried = true;
+                    continue;
+                }
+                break (result, tool_results, observation, delivery);
+            }
+            if event.platform != "matrix" {
+                break (result, tool_results, observation, delivery);
+            }
+            completion_guard = if let Some(turn) = &turn {
+                Some(turn.cancel_dispatch.lock().await)
+            } else {
+                None
+            };
+            if turn
+                .as_ref()
+                .is_some_and(|turn| turn.cancelled.load(std::sync::atomic::Ordering::SeqCst))
+                || result.stop_reason.as_deref() == Some("cancelled")
+            {
+                return finish_response(sink, "Request cancelled.", observation, delivery.uploaded)
+                    .await;
+            }
+            if event.text.split_whitespace().next() == Some("/compact") {
+                let transport = client.transport_name();
+                let text = if result.stop_reason.as_deref() == Some("end_turn") {
+                    format!("Compaction completed for this {transport} session.")
+                } else {
+                    format!(
+                        "Compaction was not confirmed by {transport} (stop reason: {}).",
+                        result
+                            .stop_reason
+                            .as_deref()
+                            .filter(|reason| !reason.is_empty())
+                            .unwrap_or("unknown")
+                    )
+                };
+                return finish_response(sink, &text, observation, delivery.uploaded).await;
+            }
+            if let Some(reason) = result
+                .stop_reason
+                .as_deref()
+                .filter(|reason| !reason.is_empty())
+                && reason != "end_turn"
+            {
+                return finish_response(
+                    sink,
+                    &format!(
+                        "{} stopped without normal completion ({reason}).",
+                        client.transport_name()
+                    ),
+                    observation,
+                    delivery.uploaded,
+                )
+                .await;
+            }
+            let clean = crate::core::sanitize(&crate::core::media(&result.text, false).1);
+            let has_markers = [false, true].into_iter().any(|document| {
+                !crate::core::media(&result.text, document).0.is_empty()
+                    || !crate::core::media(&result.output.tool_results, document)
+                        .0
+                        .is_empty()
+            });
+            if !clean.is_empty() || has_markers || result.output.image_count > 0 {
+                break (result, tool_results, observation, delivery);
+            }
+            if retried
+                || had_activity
+                || turn
+                    .as_ref()
+                    .is_some_and(|turn| turn.forwarded.load(std::sync::atomic::Ordering::SeqCst))
+            {
+                return finish_response(sink, "Sorry, the ACP backend completed without returning a usable response. Please try again.", observation, delivery.uploaded).await;
+            }
+            let mut observation = observation;
+            observation["retry"] = true.into();
+            observation["deliveredChars"] = 0.into();
+            observation["uploadedImages"] = 0.into();
+            crate::debug_log::observation(&observation);
+            let _ = sink.emit(observation).await;
+            drop(completion_guard.take());
+            let mut state = conversation.lock().await;
+            self.revoke_local_client(&event.platform, context);
+            self.store
+                .remove(&event.platform, context, Some(&backend))?;
+            if let Some(previous) = state.client.take() {
+                let _ = previous.shutdown().await;
+            }
+            *state = Conversation::default();
+            client = self
+                .open(&event.platform, context, &backend, &mut state)
+                .await?;
+            state.input_chars += event.text.encode_utf16().count();
+            drop(state);
+            let local = self
+                .issue_local_client(event, context, &backend, &client, sink)
+                .await;
+            #[cfg(feature = "agent-network")]
+            {
+                drop(tool_scope.take());
+                tool_scope = self
+                    .activate_human_tool_scope(conversation, local, &human_root_ask_budget)
+                    .await;
+            }
+            #[cfg(not(feature = "agent-network"))]
+            let _ = local;
+            retried = true;
+        };
+        let _completion_guard = completion_guard;
+        let mut state = conversation.lock().await;
+        state.message_count += 1;
+        if matches!(event.platform.as_str(), "matrix" | "cli") {
+            state.output_chars += result.text.encode_utf16().count();
+        }
+        state.last_activity = Instant::now();
+        let mut clean = result.text.clone();
+        let mut uploaded = delivery.attempted;
+        let mut successful_uploads = delivery.uploaded;
+        let mut successful_images = delivery.uploaded;
+        let mut failed_uploads = delivery.failed;
+        let cwd = client.working_directory();
+        for document in [false, true] {
+            let (paths, remaining) = crate::core::media(&clean, document);
+            clean = remaining;
+            let (tool_paths, _) = crate::core::media(&tool_results, document);
+            for path in tool_paths.into_iter().chain(paths) {
+                if uploaded.len() >= 16 {
+                    break;
+                }
+                if !uploaded.insert(path.clone()) {
+                    continue;
+                }
+                if let Ok(media) = crate::media::read_supported(
+                    cwd,
+                    &std::env::temp_dir().join("doclibrary_cache"),
+                    &path,
+                    20 * 1024 * 1024,
+                ) {
+                    let is_image = media.mime.starts_with("image/");
+                    if sink
+                        .upload(&media.name, &media.mime, media.bytes)
+                        .await
+                        .is_ok()
+                    {
+                        successful_uploads += 1;
+                        successful_images += usize::from(is_image);
+                    } else {
+                        failed_uploads += 1;
+                    }
+                } else {
+                    failed_uploads += 1;
+                }
+            }
+        }
+        let clean = crate::core::sanitize(&clean);
+        if !matches!(event.platform.as_str(), "matrix" | "cli") {
+            state.output_chars += clean.encode_utf16().count();
+        }
+        let text = if (event.platform == "matrix" && clean.is_empty())
+            || (event.platform != "matrix" && clean.trim().is_empty())
+        {
+            (if result.stop_reason.as_deref() == Some("cancelled") {
+                "Request cancelled."
+            } else if successful_uploads > 0 {
+                ""
+            } else if !uploaded.is_empty()
+                || result.output.image_count > 0
+                || result.output.had_tool_activity
+            {
+                "Sorry, the ACP backend completed without returning a usable response. Please try again."
+            } else {
+                "The AI returned no text response."
+            })
+            .to_owned()
+        } else if matches!(event.platform.as_str(), "telegram" | "mattermost")
+            && result.stop_reason.as_deref() == Some("cancelled")
+        {
+            format!("Partial response (cancelled): {clean}\nRequest cancelled.")
+        } else {
+            clean
+        };
+        let mut observation = observation;
+        observation["uploadedMedia"] = successful_uploads.into();
+        observation["uploadFailures"] = failed_uploads.into();
+        if let Some(turn) = durable_turn {
+            drop(state);
+            let outcome = match result.stop_reason.as_deref() {
+                Some("cancelled") => crate::mattermost_receipts::Outcome::Cancelled,
+                Some("end_turn") => crate::mattermost_receipts::Outcome::Completed,
+                _ => crate::mattermost_receipts::Outcome::Stopped,
+            };
+            let result = turn.finish(outcome, &text, sink).await;
+            return observe_response(sink, &text, observation, successful_images, result).await;
+        }
+        finish_response(sink, &text, observation, successful_images).await
+    }
+}
