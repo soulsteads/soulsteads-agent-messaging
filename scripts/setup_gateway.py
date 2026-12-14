@@ -305,13 +305,23 @@ def install_service(arguments: argparse.Namespace) -> None:
     if sys.platform == "darwin":
         domain = f"gui/{os.getuid()}"
         target = f"{domain}/{LAUNCHD_LABEL}"
-        def launchctl(*args):
-            return subprocess.run(
-                ["/bin/launchctl", *args], stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20,
-            ).returncode
+        retained = f"It remains installed at {destination} and may start at a later login."
+
+        def launchctl(operation: str, *args: str) -> int:
+            try:
+                return subprocess.run(
+                    ["/bin/launchctl", operation, *args], stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20,
+                ).returncode
+            except (OSError, subprocess.TimeoutExpired):
+                raise SetupError(
+                    f"launchctl {operation} could not confirm whether the LaunchAgent loaded. {retained}"
+                ) from None
+
         if launchctl("print", target) and launchctl("bootstrap", domain, str(destination)):
-            raise SetupError("launchctl could not load the LaunchAgent from this user session")
+            raise SetupError(
+                f"launchctl could not load the LaunchAgent from this user session. {retained}"
+            )
         print(f"Installed and loaded {name}.")
         return
     if systemctl(["show-environment"]).returncode:
