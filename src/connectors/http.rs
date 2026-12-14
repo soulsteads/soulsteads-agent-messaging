@@ -903,6 +903,18 @@ impl Sink for PlatformSink {
                             text,
                         )
                         .await?;
+                    } else if self.platform.kind == "slack"
+                        && value["toolPresentation"]["kind"] == "tool_output"
+                    {
+                        let mut presentation = value["toolPresentation"].clone();
+                        presentation["output"] = json!(text);
+                        slack::send_tool_activity(
+                            &self.platform,
+                            &self.reply_event(),
+                            &presentation,
+                            None,
+                        )
+                        .await?;
                     } else {
                         self.platform.send(&self.reply_event(), text).await?;
                     }
@@ -919,6 +931,11 @@ impl Sink for PlatformSink {
                 } else {
                     &value["telegramPresentation"]
                 };
+                let slack_native = self.platform.kind == "slack"
+                    && matches!(
+                        value["toolPresentation"]["kind"].as_str(),
+                        Some("tool_call" | "tool_page")
+                    );
                 let native = self.platform.kind == "telegram"
                     && matches!(
                         presentation["kind"].as_str(),
@@ -936,6 +953,25 @@ impl Sink for PlatformSink {
                             )
                             .await?;
                         }
+                        Activity::Single(id) if slack_native => {
+                            if slack::send_tool_activity(
+                                &self.platform,
+                                &self.event,
+                                presentation,
+                                Some(id),
+                            )
+                            .await
+                            .is_err()
+                            {
+                                *id = slack::send_tool_activity(
+                                    &self.platform,
+                                    &self.event,
+                                    presentation,
+                                    None,
+                                )
+                                .await?;
+                            }
+                        }
                         Activity::Single(id) => {
                             if self.platform.edit(&self.event, id, &text).await.is_err() {
                                 let id = self
@@ -949,6 +985,11 @@ impl Sink for PlatformSink {
                             // A native activity remains native for its lifetime.
                         }
                     }
+                } else if slack_native {
+                    let id =
+                        slack::send_tool_activity(&self.platform, &self.event, presentation, None)
+                            .await?;
+                    activities.insert(key, Activity::Single(id));
                 } else if native {
                     // Insert the native state before the first transport call: a
                     // later chunk can fail after earlier sends have succeeded.

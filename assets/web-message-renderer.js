@@ -304,6 +304,28 @@
     return index - startIndex
   }
 
+  function appendToolLiteral(container, value, label, documentRef) {
+    var pre = documentRef.createElement("pre")
+    pre.className = "tool-literal"
+    pre.textContent = value
+    var button = documentRef.createElement("button")
+    button.className = "secondary tool-copy"
+    button.type = "button"
+    button.textContent = "Copy " + label
+    var feedback = documentRef.createElement("span")
+    feedback.className = "tool-limit"
+    feedback.setAttribute("role", "status")
+    button.addEventListener("click", async function () {
+      try {
+        await documentRef.defaultView.navigator.clipboard.writeText(value)
+        feedback.textContent = "Copied"
+      } catch (_) {
+        feedback.textContent = "Copy unavailable. Select the text to copy it."
+      }
+    })
+    container.append(pre, button, feedback)
+  }
+
   function renderMessage(container, source, documentRef, renderFile) {
     var doc = documentRef || container.ownerDocument || global.document
     while (container.firstChild) container.removeChild(container.firstChild)
@@ -399,5 +421,6 @@
 
   global.OpenCodeMessageRenderer = {
     render: renderMessage,
+    appendToolLiteral: appendToolLiteral,
   }
 })(typeof window !== "undefined" ? window : globalThis)

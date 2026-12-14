@@ -426,6 +426,138 @@ pub(super) fn activity_text(text: &str) -> String {
     end.map_or_else(|| text.to_owned(), |end| format!("{}…", &text[..end]))
 }
 
+fn tool_page_title(presentation: &Value) -> String {
+    if presentation["mode"] == "status" {
+        let count = presentation["completed"].as_u64().unwrap_or_default();
+        let plural = if count == 1 { "" } else { "s" };
+        return format!("Completed {count} tool{plural}");
+    }
+    match (
+        presentation["page"].as_u64(),
+        presentation["pages"].as_u64(),
+    ) {
+        (Some(page), Some(pages)) if pages > 1 => format!("Tool trace ({page}/{pages})"),
+        _ => "Tool trace".to_owned(),
+    }
+}
+
+fn tool_activity_blocks(presentation: &Value) -> Option<Value> {
+    let text = |value: &str| json!({"type":"text","text":value});
+    let rich_row = |elements: Vec<Value>| json!({"type":"rich_text","elements":[{"type":"rich_text_section","elements":elements}]});
+    let bound = |value: &str, limit| -> String {
+        if let Some((end, _)) = value.char_indices().nth(limit) {
+            format!("{}…", &value[..end])
+        } else {
+            value.to_owned()
+        }
+    };
+
+    let entry = |elements: &mut Vec<Value>, item: &Value| {
+        let label = field(item, "label")
+            .or_else(|| field(item, "tool"))
+            .unwrap_or("Tool");
+        let status = field(item, "status").unwrap_or("pending");
+        let icon = field(item, "icon").map_or(String::new(), |icon| format!("{icon} "));
+        let heading = bound(&format!("{icon}{label} — {status}"), 160);
+        elements.push(json!({"type":"text","text":heading,"style":{"bold":true}}));
+        if let Some(details) = field(item, "command").or_else(|| field(item, "arguments")) {
+            // Keep each summary within a line; complete output is a separate block.
+            let details = bound(
+                &details.split_whitespace().collect::<Vec<_>>().join(" "),
+                240,
+            );
+            elements.push(text("\n"));
+            elements.push(json!({"type":"text","text":details,"style":{"code":true}}));
+        }
+    };
+    match field(presentation, "kind")? {
+        "tool_page" => {
+            let entries = presentation["entries"].as_array()?;
+            // The presenter emits at most 20 rows. A title and a separate
+            // current row make at most 22 of Slack's 50 message blocks.
+            // Keep each row's inline elements in its own small section.
+            let mut blocks = vec![rich_row(vec![text(&tool_page_title(presentation))])];
+            if presentation["mode"] != "status" {
+                for item in entries {
+                    let mut row = Vec::new();
+                    entry(&mut row, item);
+                    blocks.push(rich_row(row));
+                }
+            }
+            let active = &presentation["active"];
+            if active.is_object() {
+                let mut row = vec![text("Current: ")];
+                entry(&mut row, active);
+                blocks.push(rich_row(row));
+            }
+            Some(json!(blocks))
+        }
+        "tool_call" => {
+            let mut row = Vec::new();
+            entry(&mut row, presentation);
+            Some(json!([rich_row(row)]))
+        }
+        "tool_output" => {
+            let tool = field(presentation, "tool").unwrap_or("Tool");
+            let output = field(presentation, "output")?;
+            Some(json!([{"type":"rich_text","elements":[
+                {"type":"rich_text_section","elements":[text(&bound(&format!("{tool} — output"), 160))]},
+                {"type":"rich_text_preformatted","elements":[text(&activity_text(output))]}
+            ]}]))
+        }
+        _ => None,
+    }
+}
+
+fn tool_activity_payload(
+    channel: &str,
+    presentation: &Value,
+    thread: &str,
+    existing: Option<&str>,
+) -> Value {
+    let fallback = field(presentation, "label")
+        .or_else(|| field(presentation, "tool"))
+        .unwrap_or("Tool activity");
+    let fallback = if presentation["kind"] == "tool_page" {
+        tool_page_title(presentation)
+    } else {
+        match field(presentation, "status") {
+            Some(status) => format!("{fallback} — {status}"),
+            None => fallback.to_owned(),
+        }
+    };
+    let mut body = json!({"channel":channel,"text":escape(&activity_text(&fallback)),
+        "blocks":tool_activity_blocks(presentation),"mrkdwn":false,"parse":"none"});
+    if let Some(ts) = existing {
+        body["ts"] = json!(ts);
+    } else {
+        if !thread.is_empty() {
+            body["thread_ts"] = json!(thread);
+        }
+        body["unfurl_links"] = json!(false);
+        body["unfurl_media"] = json!(false);
+    }
+    body
+}
+
+pub(super) async fn send_tool_activity(
+    platform: &Platform,
+    event: &Event,
+    presentation: &Value,
+    existing: Option<&str>,
+) -> Result<String> {
+    let body = tool_activity_payload(&event.room, presentation, &event.thread, existing);
+    if let Some(ts) = existing {
+        platform.api("POST", "chat.update", body).await?;
+        return Ok(ts.to_owned());
+    }
+    let posted = platform.api("POST", "chat.postMessage", body).await?;
+    Ok(field(&posted, "ts")
+        .filter(|ts| timestamp(ts))
+        .context("Slack post timestamp missing")?
+        .to_owned())
+}
+
 pub(super) async fn edit(platform: &Platform, event: &Event, ts: &str, text: &str) -> Result<()> {
     platform
         .api(
@@ -539,4 +671,227 @@ async fn load_files(platform: &Platform, files: &[Value]) -> Result<String> {
         )?;
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod activity_presentation_tests {
+    use super::*;
+
+    #[test]
+    fn renders_tool_activity_from_structured_presentation_as_literal_rich_text() {
+        let presentation = json!({
+            "kind": "tool_call",
+            "tool": "shell",
+            "status": "running",
+            "label": "Shell",
+            "icon": "⚙️",
+            "command": "echo <@here> & done"
+        });
+
+        let blocks = tool_activity_blocks(&presentation).expect("native tool activity");
+        let elements = &blocks[0]["elements"][0]["elements"];
+        assert_eq!(elements[0]["text"], "⚙️ Shell — running");
+        assert_eq!(elements[2]["text"], "echo <@here> & done");
+        assert_eq!(elements[2]["style"]["code"], true);
+        assert_eq!(elements[2]["type"], "text");
+    }
+
+    fn present_call(
+        presenter: &mut crate::tools::TurnPresenter,
+        id: &str,
+        status: &str,
+    ) -> Vec<Value> {
+        presenter.update(&json!({
+            "sessionUpdate":"tool_call", "toolCallId":id, "title":id, "status":status,
+            "rawInput":{"sample":"<b>literal</b>"},
+        }))
+    }
+
+    #[test]
+    fn renders_every_trace_entry_and_the_separate_active_call() {
+        let mut presenter = crate::tools::TurnPresenter::new(
+            json!({"mode":"trace", "showCalls":true, "showArguments":true}),
+            "slack",
+            Value::Null,
+        );
+        present_call(&mut presenter, "current-tool", "in_progress");
+        for n in 1..39 {
+            present_call(&mut presenter, &format!("tool-{n}"), "completed");
+        }
+        let events = present_call(&mut presenter, "tool-39", "completed");
+        let page = &events
+            .iter()
+            .find(|event| event["activityId"] == "trace:1")
+            .unwrap()["toolPresentation"];
+        assert_eq!(page["entries"].as_array().unwrap().len(), 20);
+        assert_eq!(page["active"]["tool"], "current-tool");
+        assert!(page.get("working").is_none());
+
+        let post = tool_activity_payload("C123", page, "1700.000001", None);
+        let edit = tool_activity_payload("C123", page, "1700.000001", Some("1700.000002"));
+        assert_eq!(edit["blocks"], post["blocks"]);
+        let elements: Vec<_> = post["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|block| block["elements"][0]["elements"].as_array().unwrap())
+            .collect();
+        let headings: Vec<_> = elements
+            .iter()
+            .filter(|item| item["style"]["bold"] == true)
+            .map(|item| item["text"].as_str().unwrap())
+            .collect();
+        let expected: Vec<_> = (20..40)
+            .map(|n| format!("tool-{n} — completed"))
+            .chain(["current-tool — running".to_owned()])
+            .collect();
+        assert_eq!(headings, expected);
+        assert!(elements.iter().any(|item| {
+            item["text"] == r#"{"sample":"<b>literal</b>"}"# && item["style"]["code"] == true
+        }));
+
+        let settled = presenter.update(&json!({
+            "sessionUpdate":"tool_call_update", "toolCallId":"current-tool", "status":"completed",
+        }));
+        let page = &settled
+            .iter()
+            .find(|event| event["activityId"] == "trace:1")
+            .unwrap()["toolPresentation"];
+        assert!(page["active"].is_null());
+        let blocks = tool_activity_blocks(page).unwrap();
+        assert!(!blocks.to_string().contains("current-tool"));
+    }
+
+    #[test]
+    fn full_trace_page_with_long_details_uses_bounded_rich_text_rows() {
+        let mut presenter = crate::tools::TurnPresenter::new(
+            json!({"mode":"trace", "showCalls":true, "showArguments":true}),
+            "slack",
+            Value::Null,
+        );
+        let long = "界".repeat(crate::tools::PRESENTATION_UTF16_LIMIT);
+        let update = |presenter: &mut crate::tools::TurnPresenter, n, status| {
+            presenter.update(&json!({
+                "sessionUpdate":"tool_call", "toolCallId":format!("call-{n}"),
+                "title":format!("tool-{n} {long}"), "status":status, "rawInput":{"sample":long},
+            }))
+        };
+        update(&mut presenter, 0, "in_progress");
+        for n in 1..39 {
+            update(&mut presenter, n, "completed");
+        }
+        let events = update(&mut presenter, 39, "completed");
+        let page = &events
+            .iter()
+            .find(|event| event["activityId"] == "trace:1")
+            .unwrap()["toolPresentation"];
+        assert_eq!(page["entries"].as_array().unwrap().len(), 20);
+        assert!(page["active"].is_object());
+        let post = tool_activity_payload("C123", page, "1700.000001", None);
+        let edit = tool_activity_payload("C123", page, "1700.000001", Some("1700.000002"));
+        assert_eq!(post["blocks"], edit["blocks"]);
+        let blocks = post["blocks"].as_array().unwrap();
+        assert_eq!(
+            blocks.len(),
+            22,
+            "title, 20 rows, and current tool each have a block"
+        );
+        assert!(blocks.len() <= 50);
+        let mut total = 0;
+        for row in blocks {
+            assert_eq!(row["type"], "rich_text");
+            let sections = row["elements"].as_array().unwrap();
+            assert_eq!(sections.len(), 1);
+            assert_eq!(sections[0]["type"], "rich_text_section");
+            let elements = sections[0]["elements"].as_array().unwrap();
+            assert!((1..=4).contains(&elements.len()));
+            let units: usize = elements
+                .iter()
+                .map(|item| item["text"].as_str().unwrap().encode_utf16().count())
+                .sum();
+            assert!(units < 1000);
+            total += units;
+        }
+        assert!(total < 40_000);
+        assert_eq!(
+            post["blocks"].to_string().matches(r#""code":true"#).count(),
+            21
+        );
+    }
+
+    #[test]
+    fn large_slack_trace_setting_uses_distinct_bounded_activity_pages() {
+        let mut presenter = crate::tools::TurnPresenter::new(
+            json!({"mode":"trace", "showCalls":true, "maxTraceEntries":1024}),
+            "slack",
+            Value::Null,
+        );
+        for n in 0..20 {
+            present_call(&mut presenter, &format!("tool-{n}"), "completed");
+        }
+        let events = present_call(&mut presenter, "current-tool", "in_progress");
+        let pages: Vec<_> = events
+            .iter()
+            .map(|event| (&event["activityId"], &event["toolPresentation"]))
+            .collect();
+        assert_eq!(
+            pages
+                .iter()
+                .map(|(id, _)| id.as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["trace:0", "trace:1"]
+        );
+        assert_eq!(pages[0].1["entries"].as_array().unwrap().len(), 20);
+        assert_eq!(pages[1].1["entries"][0]["tool"], "current-tool");
+        let blocks = tool_activity_blocks(pages[1].1).unwrap();
+        assert_eq!(blocks.to_string().matches("current-tool").count(), 1);
+    }
+
+    #[test]
+    fn slack_status_shows_current_tool_and_completed_count_without_trace_history() {
+        let mut presenter = crate::tools::TurnPresenter::new(
+            json!({"mode":"status", "showCalls":true, "maxTraceEntries":1}),
+            "slack",
+            Value::Null,
+        );
+        present_call(&mut presenter, "earlier-tool", "completed");
+        let running = present_call(&mut presenter, "current-tool", "in_progress");
+        let blocks = tool_activity_blocks(&running[0]["toolPresentation"])
+            .unwrap()
+            .to_string();
+        assert!(blocks.contains("current-tool — running"));
+        assert!(blocks.contains("Completed 1 tool"));
+        assert!(!blocks.contains("earlier-tool") && !blocks.contains("literal"));
+    }
+
+    #[test]
+    fn post_and_update_share_slack_block_payload_and_bound_visible_content() {
+        let presentation = json!({
+            "kind": "tool_call",
+            "tool": "shell",
+            "status": "running",
+            "command": "x".repeat(TEXT_LIMIT + 50)
+        });
+        let payload = tool_activity_payload("C123", &presentation, "1700.000001", None);
+        assert_eq!(payload["channel"], "C123");
+        assert_eq!(payload["thread_ts"], "1700.000001");
+        assert_eq!(payload["blocks"][0]["type"], "rich_text");
+        assert!(payload["blocks"][0].to_string().len() < 1024);
+        let edit = tool_activity_payload("C123", &presentation, "1700.000001", Some("1700.000002"));
+        assert_eq!(edit["ts"], "1700.000002");
+        assert!(edit.get("thread_ts").is_none());
+        assert_eq!(edit["blocks"], payload["blocks"]);
+        assert_eq!(edit["text"], payload["text"]);
+    }
+
+    #[test]
+    fn formats_visible_output_as_bounded_literal_preformatted_text() {
+        let output = "  <@here>\n  <b>not markup</b>";
+        let blocks =
+            tool_activity_blocks(&json!({"kind":"tool_output","tool":"Shell","output":output}))
+                .unwrap();
+        let node = &blocks[0]["elements"][1];
+        assert_eq!(node["type"], "rich_text_preformatted");
+        assert_eq!(node["elements"][0], json!({"type":"text","text":output}));
+    }
 }

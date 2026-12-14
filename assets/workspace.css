@@ -261,11 +261,12 @@ pre, .message { white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0
 [data-state=running] .tool-state { background: var(--brand-soft); color: var(--brand-strong); }
 [data-state=failed] .tool-state { background: #fff0ef; color: #9b3229; }
 #activity-summary { padding: .4rem .85rem; color: var(--muted); font-size: .8rem; }
-.tool-details, .tool-command { grid-column: 2 / -1; min-width: 0; }
+.tool-details { grid-column: 2 / -1; min-width: 0; }
 .tool-details summary { cursor: pointer; color: var(--brand-strong); }
 .tool-details[open] summary { margin-bottom: .35rem; }
 .tool-literal { max-height: 9rem; padding: .4rem .5rem; margin: 0; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--tint); border-radius: .35rem; font: .78rem/1.4 ui-monospace, monospace; }
 .tool-limit { color: var(--muted); font-size: .75rem; }
+.tool-copy { margin-block: .3rem; margin-inline-end: .45rem; }
 #streaming-reply { margin-top: .75rem; }
 .thread-footer { flex: none; padding: 0 var(--panel-inset) .6rem; background: var(--surface); border-end-start-radius: inherit; border-end-end-radius: inherit; }
 #approval-panel { border: 1px solid #d8b277; border-inline-start: 4px solid #a26216; border-radius: .85rem; padding: .75rem .85rem; margin-bottom: .5rem; background: #fff9ee; }

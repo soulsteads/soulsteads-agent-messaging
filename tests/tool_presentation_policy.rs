@@ -754,7 +754,61 @@ fn matrix_web_cli_preserve_page_and_output_contract_with_shared_labels() {
 }
 
 #[test]
-fn nontelegram_platforms_match_immutable_head_events_and_outputs_without_presentation_metadata() {
+fn slack_adds_presentation_without_bypassing_argument_or_output_selection() {
+    let command = "safe\n```\n**NOT_LITERAL**";
+    let call = json!({
+        "sessionUpdate":"tool_call", "toolCallId":"one", "title":"bash",
+        "status":"in_progress", "rawInput":{"command":command}
+    });
+    for arguments in [false, true] {
+        let mut events = TurnPresenter::new(
+            options("events", true, arguments, json!([]), 1),
+            "slack",
+            json!({"mode":"off"}),
+        )
+        .update(&call);
+        assert_eq!(events.len(), 1);
+        let event = events[0].as_object_mut().unwrap();
+        let presentation = event.remove("toolPresentation").unwrap();
+        assert_eq!(presentation["kind"], "tool_call");
+        assert_eq!(presentation["tool"], "bash");
+        assert_eq!(presentation["status"], "running");
+        if arguments {
+            assert!(
+                presentation["arguments"]
+                    .as_str()
+                    .unwrap()
+                    .contains("NOT_LITERAL")
+            );
+        } else {
+            assert!(presentation["arguments"].is_null());
+            assert!(!presentation.to_string().contains("NOT_LITERAL"));
+            assert_eq!(
+                events,
+                vec![json!({"type":"activity","activityId":"one","message":"[bash]"})]
+            );
+        }
+    }
+
+    let output = json!({
+        "sessionUpdate":"tool_call_update", "toolCallId":"one", "title":"bash",
+        "status":"completed", "rawOutput":{"output":command}
+    });
+    assert_eq!(
+        OutputPresenter::new(options("events", true, false, json!(["read"]), 1), "slack")
+            .update(&output),
+        None
+    );
+    assert_eq!(
+        OutputPresenter::new(options("events", true, false, json!(["bash"]), 1), "slack")
+            .update(&output),
+        Some(json!({"type":"response", "text":command,
+                    "toolPresentation":{"kind":"tool_output", "tool":"bash"}}))
+    );
+}
+
+#[test]
+fn legacy_platforms_match_immutable_head_events_and_outputs_without_presentation_metadata() {
     let call = json!({
         "sessionUpdate":"tool_call", "toolCallId":"one", "title":"bash",
         "status":"in_progress", "rawInput":{"command":"safe\n```\n**NOT_LITERAL**"}
@@ -763,15 +817,7 @@ fn nontelegram_platforms_match_immutable_head_events_and_outputs_without_present
         "sessionUpdate":"tool_call_update", "toolCallId":"one", "title":"bash",
         "status":"completed", "rawOutput":{"output":"safe\n```\n**NOT_LITERAL**"}
     });
-    for platform in [
-        "matrix",
-        "web",
-        "cli",
-        "discord",
-        "mattermost",
-        "slack",
-        "whatsapp",
-    ] {
+    for platform in ["matrix", "web", "cli", "discord", "mattermost", "whatsapp"] {
         let event = TurnPresenter::new(
             options("events", true, false, json!([]), 1),
             platform,
