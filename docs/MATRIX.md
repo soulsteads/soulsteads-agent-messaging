@@ -130,7 +130,89 @@ set `threadIsolation` to `false` and explicitly address the bot for each request
 unless you deliberately enable broader reply behavior. Do not enable
 `respondToAllMessages` in a shared room just for convenience.
 
-The [Matrix display options](SETUP.md#matrix-display-options) explain tool notices,
+The [Matrix display options](#matrix-display-options) explain tool notices,
 basename labels, and optional terminal activity threads. They change presentation,
 not harness permissions or authorization. For operation, backup, upgrade, and
 uninstall, return to the [service guide](MANUAL-SERVICE.md#operate-upgrade-and-remove).
+
+## Access, session storage, and approvals
+
+Matrix needs manual configuration and a build with `platform-sdks`. For an
+unencrypted setup, use `--no-default-features --features platform-sdks`; the
+default-feature build also includes encryption support, whose interoperability
+is not yet qualified.
+
+Put the secret in your environment file as `MATRIX_ACCESS_TOKEN` (or
+`MATRIX_PASSWORD`); `MATRIX_USER_ID` can also come from there.
+
+- **Rooms.** With `allowedRooms` set, the bot ignores every other room. Set
+  `strictAllowedRooms` to `true` to ignore all rooms when the list is empty.
+- **Invites.** `autoJoin` is on by default and joins rooms the bot is invited to.
+  Turn it off, or keep `allowedRooms` set, if strangers could invite the bot.
+- **Triggers.** Start a message with a pattern from `triggerPatterns` (`"!oc "` by
+  default) or mention the bot's user ID.
+- **Storage.** State and encryption keys live in `MATRIX_STORAGE_PATH`
+  (default `~/.local/share/opencode-matrix-bot`). Treat it as private.
+- **Approvals.** `interactivePermissions` lets you approve supported commands from Matrix.
+
+Encrypted replies are not yet qualified for interoperability. Check a real reply
+from your own account before relying on an encrypted room.
+
+## Matrix display options
+
+These settings change how tool activity looks in Matrix. None of them change what
+the agent does, its permissions, or its final replies.
+
+**Tool notices.** `toolMessages.mode` is `off`, `events` (the default), `status`,
+`trace` or `hermes`. `showCalls: false` or `mode: "off"` hides tool-call notices.
+`showArguments` and `showOutputFor` (default `["bash"]`) choose what else is shown.
+For compact Telegram notices, set `toolMessages.showSkillNames` to `true` to
+show short skill names without enabling `showArguments`. It is off by default.
+Recognized skill calls and structured skill-file reads show only the validated
+name, never the full path. If the name is missing or invalid, the notice says
+`Loading skill`.
+Recognized skill loads, reads, file searches and web searches use the same icons
+and action labels in messaging apps and web chat, including in `events` mode.
+
+**File labels.** Read, edit and write notices show only the file name by default,
+for example `🔧 Editing config.rs`, even when `showArguments` is `false`. File
+contents and replacements are not shown. To include directories:
+
+```json
+{ "matrix": { "showFullPaths": true } }
+```
+
+Only the boolean `true` turns this on. It relabels notices only; it is not a way
+to hide paths from the agent or from other output. If the agent supplies no file
+name, the notice stays generic. Read notices also show the requested line range
+when the agent gives a numeric `offset` and `limit`, such as
+`📖 Reading config.rs (requested lines 20–29)`. That is the range asked for, not
+proof those lines were returned.
+
+**Terminal activity threads.** Command-heavy requests can fill a room with
+notices. This optional setting moves terminal commands into a separate thread:
+
+```json
+{ "matrix": { "terminalThread": { "mode": "auto", "threshold": 3 } } }
+```
+
+- `off` (default): keep the usual combined tool notices.
+- `always`: use the activity thread from the first terminal call.
+- `auto`: switch after `threshold` distinct terminal calls in one request (default
+  `3`). Later updates to the same call do not count again, and other tools in
+  between do not reset the count. Invalid values fall back to the defaults.
+
+Only terminal call notices and output you already selected with
+`toolMessages.showOutputFor` move there, limited to 2,000 characters per excerpt.
+Replies, other tool notices, permission requests, questions and uploads stay in
+the original conversation. If a command fails, a brief alert in the original
+conversation links to the details. A terminal call is a `bash`, `terminal`,
+`shell` or `exec` tool, or an ACP `execute` tool with a `command`.
+
+Matrix has no nested threads, so the activity thread is a room-level notice that
+links back to your message. Notices already sent are not moved, so calls before
+`auto` switches stay where they were. Restarting the bridge does not resume an
+old request's activity thread.
+
+Tests cover this against a synthetic Matrix server, not a live rollout or an
+encrypted room.

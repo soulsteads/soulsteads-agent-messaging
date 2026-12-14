@@ -21,6 +21,21 @@ that for you.
 [setup prompt from the README](../README.md#the-easy-way-ask-your-agent) into
 Claude Code, Codex, OpenCode or Pi, and it follows this guide for you.
 
+## Find your platform
+
+- [Discord](DISCORD.md): create a bot, invite it to a server, and test a channel reply.
+- [Telegram](TELEGRAM.md): create a bot and start with a direct message.
+- [Slack](SLACK.md): install a Socket Mode app and test a DM or mention.
+- [Mattermost](MATTERMOST.md): create a bot account and add it to a channel.
+- [Matrix](MATRIX.md): choose an artifact and configure the bot account and room.
+- [WhatsApp](WHATSAPP.md): pair the gateway as a linked device.
+- [Web interface](WEB.md): open a browser chat without creating a bot app.
+
+If this is your first installation, continue with the prerequisites below
+before starting your connector. Use a test account or private test channel
+for the first reply, and allow only the users who should be able to run the
+agent. Store bot tokens outside version control.
+
 ## Before you start
 
 You need Rust/Cargo and Git to build the bridge from source. The Telegram helper
@@ -378,395 +393,35 @@ of `cargo test --locked`.
 
 ## Telegram
 
-Set `telegram.nativeCommands` to `true` to publish `/help`, `/status`,
-`/backend`, and `/model` in Telegram’s command menu. This defaults to `false`.
-Send a message in an authorized private chat to trigger registration. The
-gateway replaces the command list for that chat only; it does not change the
-bot-wide menu or group menus. This setting does not grant access or change how
-commands run. Turning it off stops synchronization but does not remove a menu
-already registered with Telegram.
-
-Set `toolMessages.showOpenCodeCommandPreview` to `true` to show supported
-read-only shell commands in native OpenCode tool notices. It defaults to `false`.
-This is separate from `showArguments`: you can leave general tool arguments off.
-Unsupported commands show status only.
-
-For optional Skillstore approval messages, see the [Telegram review inbox](SKILL-REVIEWS.md).
-
-The guided setup prepares a new bridge on Linux or macOS using Claude Code or
-Codex and configures the local user service.
-
-**You need:**
-
-- Python 3.11+, Git, Rust/Cargo, and a Linux systemd user session or macOS login session
-- Claude Code or Codex installed and signed in as the user running the bridge
-- A **dedicated Telegram bot** and its token. Do not share the bot with another app.
-- Your numeric Telegram user ID. Only the account you allow can use this setup.
-- A private file containing `TELEGRAM_BOT_TOKEN`, stored outside this repository with permissions `0600`
-
-The token lets the bridge control the bot. Keep it out of Git, screenshots, chat,
-and command arguments. Starting the bridge removes the bot's existing webhook
-and uses long polling instead; another app using that bot will conflict.
-
-Run these commands from this repository's directory.
-
-### 1. Build the bridge
-
-```sh
-mkdir -p .build-tmp
-cargo build --release --locked --no-default-features --bin soulsteads-messaging
-```
-
-This builds what the Telegram setup needs. It does not include the Matrix or
-WhatsApp SDKs.
-
-### 2. Save your bot token privately
-
-Create a file **outside this checkout**, readable only by you (`chmod 600`), with:
-
-```dotenv
-TELEGRAM_BOT_TOKEN=your_bot_token
-```
-
-> [!WARNING]
-> Do not put the real token in chat, Git, or command arguments.
-
-### 3. Set up and start
-
-Replace the user ID and credential-file path below. Use `--backend codex` instead
-of `--backend claude` if you want Codex.
-
-```sh
-python3 scripts/setup_gateway.py prepare \
-  --backend claude \
-  --telegram-user YOUR_NUMERIC_USER_ID \
-  --env-file /absolute/path/to/private-telegram.env \
-  --binary "$PWD/target/release/soulsteads-messaging"
-
-python3 scripts/setup_gateway.py install-service --start
-```
-
-1. **`prepare`** creates the private files and checks the local configuration. It
-   does not start the bridge or verify your Telegram token or agent login. Review
-   its output before continuing.
-2. **`install-service --start`** enables and starts the systemd user service on
-   Linux. On macOS it installs and loads
-   `~/Library/LaunchAgents/org.soulsteads.telegram-gateway.plist`.
-   Omit `--start` to install without enabling on Linux. On macOS, without
-   `--start` the plist stays in the private setup directory; it is not
-   registered to start at login.
-   Use `launchctl print "gui/$(id -u)/org.soulsteads.telegram-gateway"` to
-   inspect the macOS job and `launchctl bootout` with the same target to stop it.
-
-> [!IMPORTANT]
-> Starting switches the bot to long polling and removes its webhook, so **do not
-> use a bot already serving another app**. The helper sets up a new installation;
-> it does not overwrite or upgrade an existing one.
-
-For all setup options:
-
-```sh
-python3 scripts/setup_gateway.py prepare --help
-python3 scripts/setup_gateway.py install-service --help
-```
-
-### 4. Send a message
-
-From the Telegram account you allowed, send `/status`, then a harmless prompt.
-Check that your chosen agent replies and that you can send a follow-up. A running
-service alone does not confirm the bot or agent is connected.
-
-### Where are my files?
-
-By default, setup stores configuration, sessions, and the launcher in:
-
-```text
-~/.local/share/soulsteads-agent-messaging
-```
-
-If you set `XDG_DATA_HOME`, setup uses `$XDG_DATA_HOME/soulsteads-agent-messaging`
-instead. Treat this directory as private: it contains configuration and may
-contain credentials and conversation data.
-
-Want a different location? Add `--root /absolute/path` to **both** setup commands.
-If the agent executable is not on `PATH`, add
-`--harness-binary /absolute/path/to/executable` to `prepare`.
-
-### Check, stop, or restart the service
-
-Run these as the Linux user who installed the bridge:
-
-```sh
-# Check whether the bridge is running.
-systemctl --user status soulsteads-telegram-gateway.service
-
-# Read recent service logs. Keep any sensitive output private.
-journalctl --user -u soulsteads-telegram-gateway.service -n 50 --no-pager
-
-# Stop the bridge.
-systemctl --user stop soulsteads-telegram-gateway.service
-
-# Start it again, or restart it after a configuration change.
-systemctl --user restart soulsteads-telegram-gateway.service
-```
-
-Stopping the bridge or sending `/cancel` is not proof every agent action has
-stopped. Codex cancellation has a known case where an agent-started shell keeps
-running. Check for continuing work before assuming an operation is cancelled.
-
-### Agent-assisted setup
-
-The [setup skill](../.agents/skills/setup-soulsteads-messaging/SKILL.md) walks a
-coding agent through this same Telegram setup.
-
----
+Create a BotFather bot and verify a private reply. See the [Telegram setup guide](TELEGRAM.md).
 
 ## Matrix
 
-For a complete account-to-conversation walkthrough, follow the
-[Matrix guide](MATRIX.md) and [manual user-service guide](MANUAL-SERVICE.md).
-The settings below remain a connector reference.
-
-Matrix needs manual configuration and a build with `platform-sdks`. For an
-unencrypted setup, use `--no-default-features --features platform-sdks`; the
-default-feature build also includes encryption support, whose interoperability
-is not yet qualified.
-
-You need a Matrix account for the bot and its credentials: an access token (preferred) or a
-password. Add the following to `soulsteads-messaging.json`, replacing the placeholders:
-
-```json
-{
-  "matrix": {
-    "enabled": true,
-    "homeserver": "https://matrix.example.org",
-    "userId": "@your-bot:example.org",
-    "allowedUsers": ["@you:example.org"],
-    "allowedRooms": ["!roomid:example.org"]
-  }
-}
-```
-
-Put the secret in your environment file as `MATRIX_ACCESS_TOKEN` (or
-`MATRIX_PASSWORD`); `MATRIX_USER_ID` can also come from there.
-
-- **Rooms.** With `allowedRooms` set, the bot ignores every other room. Set
-  `strictAllowedRooms` to `true` to ignore all rooms when the list is empty.
-- **Invites.** `autoJoin` is on by default and joins rooms the bot is invited to.
-  Turn it off, or keep `allowedRooms` set, if strangers could invite the bot.
-- **Triggers.** Start a message with a pattern from `triggerPatterns` (`"!oc "` by
-  default) or mention the bot's user ID.
-- **Storage.** State and encryption keys live in `MATRIX_STORAGE_PATH`
-  (default `~/.local/share/opencode-matrix-bot`). Treat it as private.
-- **Approvals.** `interactivePermissions` lets you approve supported commands from Matrix.
-
-Encrypted replies are not yet qualified for interoperability. Check a real reply
-from your own account before relying on an encrypted room.
+Set up an account and room, then choose an artifact that supports your room. See the [Matrix setup guide](MATRIX.md).
 
 ### Matrix display options
 
-These settings change how tool activity looks in Matrix. None of them change what
-the agent does, its permissions, or its final replies.
-
-**Tool notices.** `toolMessages.mode` is `off`, `events` (the default), `status`,
-`trace` or `hermes`. `showCalls: false` or `mode: "off"` hides tool-call notices.
-`showArguments` and `showOutputFor` (default `["bash"]`) choose what else is shown.
-For compact Telegram notices, set `toolMessages.showSkillNames` to `true` to
-show short skill names without enabling `showArguments`. It is off by default.
-Recognized skill calls and structured skill-file reads show only the validated
-name, never the full path. If the name is missing or invalid, the notice says
-`Loading skill`.
-Recognized skill loads, reads, file searches and web searches use the same icons
-and action labels in messaging apps and web chat, including in `events` mode.
-
-**File labels.** Read, edit and write notices show only the file name by default,
-for example `🔧 Editing config.rs`, even when `showArguments` is `false`. File
-contents and replacements are not shown. To include directories:
-
-```json
-{ "matrix": { "showFullPaths": true } }
-```
-
-Only the boolean `true` turns this on. It relabels notices only; it is not a way
-to hide paths from the agent or from other output. If the agent supplies no file
-name, the notice stays generic. Read notices also show the requested line range
-when the agent gives a numeric `offset` and `limit`, such as
-`📖 Reading config.rs (requested lines 20–29)`. That is the range asked for, not
-proof those lines were returned.
-
-**Terminal activity threads.** Command-heavy requests can fill a room with
-notices. This optional setting moves terminal commands into a separate thread:
-
-```json
-{ "matrix": { "terminalThread": { "mode": "auto", "threshold": 3 } } }
-```
-
-- `off` (default): keep the usual combined tool notices.
-- `always`: use the activity thread from the first terminal call.
-- `auto`: switch after `threshold` distinct terminal calls in one request (default
-  `3`). Later updates to the same call do not count again, and other tools in
-  between do not reset the count. Invalid values fall back to the defaults.
-
-Only terminal call notices and output you already selected with
-`toolMessages.showOutputFor` move there, limited to 2,000 characters per excerpt.
-Replies, other tool notices, permission requests, questions and uploads stay in
-the original conversation. If a command fails, a brief alert in the original
-conversation links to the details. A terminal call is a `bash`, `terminal`,
-`shell` or `exec` tool, or an ACP `execute` tool with a `command`.
-
-Matrix has no nested threads, so the activity thread is a room-level notice that
-links back to your message. Notices already sent are not moved, so calls before
-`auto` switches stay where they were. Restarting the bridge does not resume an
-old request's activity thread.
-
-Tests cover this against a synthetic Matrix server, not a live rollout or an
-encrypted room.
-
----
+See [Matrix display options](MATRIX.md#matrix-display-options).
 
 ## Mattermost
 
-Follow the [Mattermost guide](MATTERMOST.md) for bot setup, thread commands,
-and a first conversation. Install it using the
-[manual user-service guide](MANUAL-SERVICE.md), not the Telegram helper.
-For restart and reply recovery, see
-[optional durable turn receipts](MATTERMOST.md#optional-durable-turn-receipts).
-
----
+Create a bot account, add it to a channel, and verify a reply. See the [Mattermost setup guide](MATTERMOST.md).
 
 ## Slack
 
-Slack uses [Socket Mode](https://docs.slack.dev/apis/events-api/using-socket-mode/). No public endpoint is needed. Use a separate Slack app for each bridge account.
-
-1. In [Slack's app console](https://api.slack.com/apps), create an app **From a manifest** and paste [the example manifest](examples/slack-app-manifest.json). It enables App Home messages, bot DMs, and channel mentions.
-2. Under **Basic Information → App-Level Tokens**, generate an `xapp-` token with `connections:write`. Install the app into the workspace and copy its `xoxb-` bot token from **OAuth & Permissions**. Add both to the bridge's environment file, not to source control:
-
-   ```dotenv
-   SLACK_BOT_TOKEN=xoxb-your-bot-token
-   SLACK_APP_TOKEN=xapp-your-app-token
-   ```
-
-3. In `soulsteads-messaging.json`, enable Slack and allowlist the people who may run the agent. Use Slack member IDs, not display names. `SLACK_ALLOWED_USERS` can override `allowedUsers` with a comma-separated list.
-
-   ```json
-   {
-     "slack": {
-       "enabled": true,
-       "allowedUsers": ["REPLACE_WITH_YOUR_MEMBER_ID"],
-       "allowedChannels": ["REPLACE_WITH_YOUR_CHANNEL_ID"],
-       "threadIsolation": true,
-       "respondToThreadReplies": true
-     }
-   }
-   ```
-
-4. Start the bridge. In the app's **Messages** tab, send `/help` as a message (not as a registered Slack slash command), or send `@YourBot help` in a channel the bot has joined. For a command in a channel, use `@YourBot /help` when composing the message. The channel response should land in the same thread. In a DM, unthreaded messages share one DM session; replies to an existing thread stay in that thread.
-
-### Optional channel traffic and files
-
-- The manifest subscribes only to DMs and mentions. To handle unmentioned thread follow-ups or prefix-triggered channel messages, add the `message.channels` bot event and `channels:history` scope for public channels; add `message.groups` and `groups:history` for private channels. Review these broader history permissions before granting them. Reinstall the app after changing scopes.
-- `allowedChannels` restricts non-DM traffic when nonempty; it does not grant Slack access or bypass `allowedUsers`. Unmentioned follow-ups need a known session in that thread and both `threadIsolation` and `respondToThreadReplies`. Set `respondToAllMessages` to `true` only if you want all messages from allowed users in admitted channels to trigger the bot. `SLACK_TRIGGER` overrides the shared trigger. With `threadIsolation` off, sessions are shared per channel or DM, but replies still follow the Slack thread.
-- To accept private text attachments, add `files:read`. Slack input supports up to four UTF-8 text, JSON, or XML attachments with a combined 256 KiB limit (the bridge's prompt length limit also applies). The files must be hosted by Slack. Slack binary/image input and native Slack slash commands or interactive forms are not supported.
-- To let the agent send files to the same conversation, add `files:write`. Outbound files are limited to 20 MiB each. Slack doesn't require a public upload endpoint.
-
-If the app can't connect, check the app-level token and that Socket Mode is on. If it can't reply in a channel, check `chat:write`, channel membership, and the bridge's user and channel allowlists. After changing event subscriptions or scopes, test a DM, a channel mention, and each optional path you enabled.
-
-If either Slack token is missing or blank at service startup, the bridge logs the missing variable and skips Slack. Other correctly configured connectors can still start. If Slack is the only enabled connector, startup fails. Set the missing token and restart the bridge to connect Slack.
-
----
+Create and install a Socket Mode app for DMs or channel mentions. See the [Slack setup guide](SLACK.md).
 
 ## Discord
 
-1. Create a Discord application with a bot and copy its token.
-2. In the developer portal, enable the **Message Content** intent. The bridge
-   needs it to read what people send.
-3. Invite the bot to your server with permission to read and send messages.
-4. Put the token in your environment file:
-
-   ```dotenv
-   DISCORD_BOT_TOKEN=your_bot_token
-   ```
-
-5. Enable the connector with your own Discord user ID:
-
-   ```json
-   {
-     "discord": {
-       "enabled": true,
-       "allowedUsers": ["REPLACE_WITH_YOUR_USER_ID"]
-     }
-   }
-   ```
-
-The bridge refuses to start with Discord enabled if the token is missing. Start a
-message with the trigger in a channel the bot can see, or send it a direct
-message, and check that a reply arrives.
-
----
+Create a bot in the Developer Portal, invite it, and check its reply. See the [Discord setup guide](DISCORD.md).
 
 ## WhatsApp
 
-WhatsApp needs the default-feature build and links to your account like a
-WhatsApp Web session.
-
-```json
-{
-  "whatsapp": {
-    "enabled": true,
-    "authFolder": "./.whatsapp-auth",
-    "allowedUsers": ["REPLACE_WITH_YOUR_NUMBER"],
-    "respondToOthers": false
-  }
-}
-```
-
-On first start, the bridge writes a pairing QR code to `pairing-qr.svg` inside
-`authFolder`. Open it and scan it from WhatsApp under **Linked devices**. The
-folder holds your WhatsApp session, so keep it private and out of Git.
-
-`respondToOthers` defaults to `true`. Set it to `false` (or
-`WHATSAPP_RESPOND_TO_OTHERS=false`) to ignore messages from other people.
-
----
+Pair the bridge as a linked device. See the [WhatsApp setup guide](WHATSAPP.md).
 
 ## Web interface
 
-For signed-in conversations across devices, use the separate [private workspace](PRIVATE-WORKSPACE.md).
-Enabling the widget does not enable the private workspace or grant access to its conversations.
-
-The built-in web chat page and widget are off by default.
-
-```json
-{
-  "web": {
-    "enabled": true,
-    "host": "127.0.0.1",
-    "port": 3420,
-    "allowedOrigins": ["http://127.0.0.1:3420", "http://localhost:3420"]
-  }
-}
-```
-
-Then open `http://127.0.0.1:3420/chat`. The page address must match an entry in `allowedOrigins`. `WEB_HOST`, `WEB_PORT`,
-`WEB_PUBLIC_URL` and `WEB_ALLOWED_ORIGINS` can set the same options from your
-environment file.
-
-**Reconnect** reopens an idle browser connection or retries immediately during
-reconnection backoff. You can keep editing your draft while offline. Sending is
-available after the relay is online, and reconnecting never sends the draft for you.
-**Clear browser transcript** clears the saved messages for this browser origin
-and thumbnails saved in this tab. It keeps the draft and does not reset the
-relay conversation. Close other chat tabs before clearing; they can have copies
-in memory. To also reset the relay conversation, use **Reset relay conversation**
-in the chat header while connected. Neither control grants access to other chat
-surfaces.
-
-> [!CAUTION]
-> The web interface has no login of its own, and the defaults listen on all
-> network interfaces and allow any origin. Keep `host` on `127.0.0.1` and list
-> specific `allowedOrigins` unless you put your own authentication in front of it.
-
----
+Configure the built-in browser chat. See the [Web interface setup guide](WEB.md).
 
 ## Something went wrong?
 

@@ -1,0 +1,177 @@
+# Connect Telegram to an agent
+
+Follow [shared setup](SETUP.md#before-you-start) to install Soulsteads Messaging and configure an agent backend.
+
+## Create the bot in Telegram
+
+1. Open the official [@BotFather](https://t.me/BotFather) account. Send `/newbot`, then
+   choose a display name and username as prompted.
+2. Set `TELEGRAM_BOT_TOKEN` in the bridge's environment to the token BotFather returns.
+   Treat the token like a password. Don't give it to a bot or site that offers to
+   identify your account.
+3. Open your new bot from the link BotFather provides and select **Start**. Begin with a
+   direct message so group privacy rules don't affect the test.
+
+## Configure an existing bridge
+
+For a fresh install, skip to [guided installation](#guided-installation).
+If the bridge is already installed, merge this block into `soulsteads-messaging.json`, using your numeric Telegram user ID, not your username or a group chat ID. In Telegram Desktop, open a chat's menu and choose **Export chat history**,
+then choose JSON. Find one of your own messages in the export and read its
+`from_id`. For example, use `123456` for `user123456`.
+
+```json
+{
+  "telegram": {
+    "enabled": true,
+    "allowedUsers": ["REPLACE_WITH_YOUR_USER_ID"]
+  }
+}
+```
+
+Start the bridge, send `/status` to the bot, and look for a reply. If the bot is silent, check the token and user ID, and confirm no other gateway is polling with the same token. This connector uses polling; don't share the token with a webhook-based integration. For groups, add the bot to a test group and send a command or mention first. Telegram's [privacy mode](https://core.telegram.org/bots/features#privacy-mode) may hide ordinary group messages.
+
+## Guided installation
+
+The guided setup prepares a new bridge on Linux or macOS using Claude Code or
+Codex and configures the local user service.
+
+**You need:**
+
+- Python 3.11+, Git, Rust/Cargo, and a Linux systemd user session or macOS login session
+- Claude Code or Codex installed and signed in as the user running the bridge
+- A **dedicated Telegram bot** and its token. Do not share the bot with another app.
+- Your numeric Telegram user ID. Only the account you allow can use this setup.
+- A private file containing `TELEGRAM_BOT_TOKEN`, stored outside this repository with
+  permissions `0600`
+
+The token lets the bridge control the bot. Keep it out of Git, screenshots, chat,
+and command arguments. Starting the bridge removes the bot's existing webhook
+and uses long polling instead; another app using that bot will conflict.
+
+Run these commands from this repository's directory.
+
+### 1. Build the bridge
+
+```sh
+mkdir -p .build-tmp
+cargo build --release --locked --no-default-features --bin soulsteads-messaging
+```
+
+This builds what the Telegram setup needs. It does not include the Matrix or
+WhatsApp SDKs.
+
+### 2. Save your bot token privately
+
+Create a file **outside this checkout**, readable only by you (`chmod 600`), with:
+
+```dotenv
+TELEGRAM_BOT_TOKEN=your_bot_token
+```
+
+> [!WARNING]
+> Do not put the real token in chat, Git, or command arguments.
+
+### 3. Set up and start
+
+Replace the user ID and credential-file path below. Use `--backend codex` instead
+of `--backend claude` if you want Codex.
+
+```sh
+python3 scripts/setup_gateway.py prepare \
+  --backend claude \
+  --telegram-user YOUR_NUMERIC_USER_ID \
+  --env-file /absolute/path/to/private-telegram.env \
+  --binary "$PWD/target/release/soulsteads-messaging"
+
+python3 scripts/setup_gateway.py install-service --start
+```
+
+1. **`prepare`** creates the private files and checks the local configuration. It
+   does not start the bridge or verify your Telegram token or agent login. Review
+   its output before continuing.
+2. **`install-service --start`** enables and starts the systemd user service on
+   Linux. On macOS it installs and loads
+   `~/Library/LaunchAgents/org.soulsteads.telegram-gateway.plist`.
+   Omit `--start` to install without enabling on Linux. On macOS, without
+   `--start` the plist stays in the private setup directory; it is not
+   registered to start at login.
+   Use `launchctl print "gui/$(id -u)/org.soulsteads.telegram-gateway"` to
+   inspect the macOS job and `launchctl bootout` with the same target to stop it.
+
+> [!IMPORTANT]
+> Starting switches the bot to long polling and removes its webhook, so **do not
+> use a bot already serving another app**. The helper sets up a new installation;
+> it does not overwrite or upgrade an existing one.
+
+For all setup options:
+
+```sh
+python3 scripts/setup_gateway.py prepare --help
+python3 scripts/setup_gateway.py install-service --help
+```
+
+### 4. Send a message
+
+From the Telegram account you allowed, send `/status`, then a harmless prompt.
+Check that your chosen agent replies and that you can send a follow-up. A running
+service alone does not confirm the bot or agent is connected.
+
+### Where are my files?
+
+By default, setup stores configuration, sessions, and the launcher in:
+
+```text
+~/.local/share/soulsteads-agent-messaging
+```
+
+If you set `XDG_DATA_HOME`, setup uses `$XDG_DATA_HOME/soulsteads-agent-messaging`
+instead. Treat this directory as private: it contains configuration and may
+contain credentials and conversation data.
+
+Want a different location? Add `--root /absolute/path` to **both** setup commands.
+If the agent executable is not on `PATH`, add
+`--harness-binary /absolute/path/to/executable` to `prepare`.
+
+### Check, stop, or restart the service
+
+Run these as the Linux user who installed the bridge:
+
+```sh
+# Check whether the bridge is running.
+systemctl --user status soulsteads-telegram-gateway.service
+
+# Read recent service logs. Keep any sensitive output private.
+journalctl --user -u soulsteads-telegram-gateway.service -n 50 --no-pager
+
+# Stop the bridge.
+systemctl --user stop soulsteads-telegram-gateway.service
+
+# Start it again, or restart it after a configuration change.
+systemctl --user restart soulsteads-telegram-gateway.service
+```
+
+Stopping the bridge or sending `/cancel` is not proof every agent action has
+stopped. Codex cancellation has a known case where an agent-started shell keeps
+running. Check for continuing work before assuming an operation is cancelled.
+
+### Agent-assisted setup
+
+The [setup skill](../.agents/skills/setup-soulsteads-messaging/SKILL.md) walks a
+coding agent through this same Telegram setup.
+
+## Optional Telegram settings
+
+Set `telegram.nativeCommands` to `true` to publish `/help`, `/status`,
+`/backend`, and `/model` in Telegram’s command menu. This defaults to `false`.
+Send a message in an authorized private chat to trigger registration. The
+gateway replaces the command list for that chat only; it does not change the
+bot-wide menu or group menus. This setting does not grant access or change how
+commands run. Turning it off stops synchronization but does not remove a menu
+already registered with Telegram.
+
+Set `toolMessages.showOpenCodeCommandPreview` to `true` to show supported
+read-only shell commands in native OpenCode tool notices. It defaults to `false`.
+This is separate from `showArguments`: you can leave general tool arguments off.
+Unsupported commands show status only.
+
+For optional Skillstore approval messages, see the [Telegram review inbox](SKILL-REVIEWS.md).
