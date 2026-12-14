@@ -144,6 +144,46 @@ fn user_install_creates_private_unit_once_and_refuses_conflicts() {
 }
 
 #[test]
+fn service_preview_without_config_names_the_required_flag() {
+    let temporary = temporary_directory("service-config-required-");
+    let work = temporary.path();
+    let home = work.join("home");
+    let xdg_config_home = work.join("xdg-config");
+    let output = messaging(
+        &["service", "install", "--user", "--dry-run"],
+        work,
+        &home,
+        &xdg_config_home,
+    );
+    assert!(!output.status.success(), "{}", output_text(&output));
+    assert!(output.stdout.is_empty(), "{}", output_text(&output));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("service install requires --config PATH"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Chat bridge failed"), "{stderr}");
+    assert!(!home.exists());
+    assert!(!xdg_config_home.exists());
+}
+
+#[test]
+fn service_install_help_explains_required_options() {
+    let temporary = temporary_directory("service-install-help-");
+    let work = temporary.path();
+    let output = messaging(
+        &["service", "install", "--help"],
+        work,
+        &work.join("home"),
+        &work.join("xdg-config"),
+    );
+    assert!(output.status.success(), "{}", output_text(&output));
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(help.contains("--config PATH is required"), "{help}");
+    assert!(help.contains("--system requires --run-as USER"), "{help}");
+}
+
+#[test]
 fn system_preview_requires_an_explicit_non_root_identity_without_writing() {
     let temporary = temporary_directory("service-system-preview-");
     let work = temporary.path().join("work");
@@ -164,7 +204,23 @@ fn system_preview_requires_an_explicit_non_root_identity_without_writing() {
         &home,
         &xdg_config_home,
     );
-    assert!(!missing_identity.status.success());
+    assert!(
+        !missing_identity.status.success(),
+        "{}",
+        output_text(&missing_identity)
+    );
+    assert!(
+        missing_identity.stdout.is_empty(),
+        "{}",
+        output_text(&missing_identity)
+    );
+    let stderr = String::from_utf8(missing_identity.stderr).unwrap();
+    assert!(
+        stderr.contains("--system requires --run-as USER"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Chat bridge failed"), "{stderr}");
+    assert!(!home.exists());
     assert!(!xdg_config_home.exists());
 
     let root_identity = messaging(
