@@ -298,6 +298,12 @@ pub trait Sink: Send + Sync {
     async fn finish_typing(&self) {}
 
     async fn emit(&self, event: Value) -> Result<()>;
+
+    /// Called for completed assistant text, not notices or partial responses.
+    async fn emit_final_answer(&self, text: &str) -> Result<()> {
+        self.emit(json!({"type":"response","text":text})).await
+    }
+
     /// Trusted in-process identity of the Mattermost server and authenticated bot.
     fn mattermost_receipt_identity(&self, _event: &Event) -> Option<String> {
         None
