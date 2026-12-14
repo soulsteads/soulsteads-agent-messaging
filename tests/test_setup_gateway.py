@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import plistlib
@@ -405,6 +407,19 @@ class LaunchdActivationTests(unittest.TestCase):
                 self.assertFalse(destination.parent.exists(), "install-only must not register a login job")
                 self.assertTrue(plistlib.loads(source.read_bytes())["RunAtLoad"])
 
+                manager.side_effect = [
+                    subprocess.CompletedProcess([], 1),
+                    subprocess.CompletedProcess([], 1),
+                ]
+                stderr, stdout = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(stdout):
+                    self.assertEqual(module.main([*arguments, "--start"]), 1)
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertEqual(destination.read_bytes(), source.read_bytes())
+                self.assertIn(f"remains installed at {destination}", stderr.getvalue())
+                self.assertIn("may start at a later login", stderr.getvalue())
+
+                manager.reset_mock()
                 manager.side_effect = [
                     subprocess.CompletedProcess([], 1),
                     subprocess.CompletedProcess([], 0),

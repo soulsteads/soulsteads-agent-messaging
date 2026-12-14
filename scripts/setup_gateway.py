@@ -311,7 +311,10 @@ def install_service(arguments: argparse.Namespace) -> None:
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20,
             ).returncode
         if launchctl("print", target) and launchctl("bootstrap", domain, str(destination)):
-            raise SetupError("launchctl could not load the LaunchAgent from this user session")
+            raise SetupError(
+                "launchctl could not load the LaunchAgent from this user session. "
+                f"It remains installed at {destination} and may start at a later login."
+            )
         print(f"Installed and loaded {name}.")
         return
     if systemctl(["show-environment"]).returncode:
