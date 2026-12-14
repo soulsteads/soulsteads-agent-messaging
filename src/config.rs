@@ -7,6 +7,10 @@ use std::{
     path::Path,
 };
 
+pub(crate) fn rate_limit_seconds(config: &Value) -> f64 {
+    config["rateLimitSeconds"].as_f64().unwrap_or(5.0).max(0.0)
+}
+
 pub fn defaults() -> Value {
     serde_json::from_str(include_str!("defaults.json")).expect("embedded default configuration")
 }

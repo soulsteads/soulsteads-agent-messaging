@@ -19,7 +19,7 @@ fn update(session: &str, kind: &str, content: Value) {
     );
 }
 // Keep the default fixture's fixed session and scripted replies unchanged.
-fn echo_prompt() {
+fn echo_prompt(prompt_log: Option<std::path::PathBuf>) {
     let mut sessions = std::collections::HashSet::new();
     let mut held = None;
     for line in io::stdin().lock().lines() {
@@ -51,6 +51,14 @@ fn echo_prompt() {
                 let session = request["params"]["sessionId"].as_str().unwrap();
                 assert!(sessions.contains(session));
                 let prompt = request["params"]["prompt"][0]["text"].as_str().unwrap();
+                if let Some(path) = &prompt_log {
+                    let mut file = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(path)
+                        .unwrap();
+                    writeln!(file, "{}", json!({"text": prompt, "session": session})).unwrap();
+                }
                 update(
                     session,
                     "agent_message_chunk",
@@ -91,7 +99,11 @@ fn echo_prompt() {
 }
 fn main() {
     if std::env::args().any(|arg| arg == "--echo-prompt") {
-        echo_prompt();
+        let prompt_log = std::env::args_os()
+            .skip_while(|arg| arg != "--echo-log")
+            .nth(1)
+            .map(std::path::PathBuf::from);
+        echo_prompt(prompt_log);
         return;
     }
     if std::env::args().any(|arg| arg == "--adapter-live-mcp") {

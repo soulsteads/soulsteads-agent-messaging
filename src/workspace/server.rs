@@ -35,6 +35,9 @@ use uuid::Uuid;
 #[path = "store.rs"]
 mod store;
 use store::{JOURNAL, Page, Store, Transaction};
+#[path = "turn_service.rs"]
+mod turn_service;
+use turn_service::{SubmitError, TurnService};
 
 const MAX_JOURNAL: usize = 32 * 1024 * 1024;
 const MAX_SESSIONS: usize = 128;
@@ -42,7 +45,6 @@ const LEGACY_MAX_TURNS: usize = 128;
 const MAX_PROMPT: usize = 24 * 1024;
 const MAX_REPLY: usize = 64 * 1024;
 const MAX_ACTIVE: usize = 4;
-const MAX_RECENT_ACTIVITY: usize = 8;
 const MAX_TOOL_OUTPUT: usize = 8 * 1024;
 const MAX_APPROVALS: usize = 32;
 const APPROVAL_LIFETIME: Duration = Duration::from_secs(45 * 60);
@@ -221,7 +223,7 @@ fn valid_transcript_char(c: char) -> bool {
 #[derive(Clone)]
 struct App {
     core: Arc<Core>,
-    workers: Arc<Mutex<tokio::task::JoinSet<()>>>,
+    turn_service: TurnService,
     stop: watch::Receiver<bool>,
 }
 
@@ -234,6 +236,16 @@ struct Core {
     stopping: AtomicBool,
     #[cfg(test)]
     write_fault: Arc<std::sync::atomic::AtomicU8>,
+}
+
+impl App {
+    fn new(core: Arc<Core>, stop: watch::Receiver<bool>) -> Self {
+        Self {
+            turn_service: TurnService::new(core.clone()),
+            core,
+            stop,
+        }
+    }
 }
 
 impl std::ops::Deref for App {
@@ -481,11 +493,7 @@ impl Workspace {
     }
 
     pub async fn serve(self, stop: watch::Receiver<bool>) -> Result<()> {
-        let app = App {
-            core: self.core,
-            workers: Arc::default(),
-            stop: stop.clone(),
-        };
+        let app = App::new(self.core, stop.clone());
         let router = Router::new()
             .route("/", get(page))
             .route("/login", get(login_page).post(sign_in))
@@ -548,7 +556,7 @@ impl Workspace {
                 }
             },
             tokio::time::timeout(Duration::from_secs(5), async {
-                app.workers.lock().await.shutdown().await;
+                app.turn_service.shutdown().await;
                 app.journal_transaction(true, |_, _| Ok(((), false))).await
             }),
         );
@@ -1323,52 +1331,26 @@ async fn send(
     State(app): State<App>,
     Path(agent): Path<String>,
     Json(input): Json<NewTurn>,
-) -> Api<(StatusCode, Json<Turn>)> {
-    let bridge = app.agents.get(&agent).ok_or(NOT_FOUND)?.clone();
-    let mut workers = app.workers.lock().await;
-    while let Some(result) = workers.try_join_next() {
-        if result.is_err() {
-            eprintln!("Private workspace turn task failed");
-        }
-    }
-    if *app.stop.borrow() || app.stop.has_changed().is_err() || workers.len() >= MAX_ACTIVE {
-        return Err((
+) -> Response {
+    match app.turn_service.submit(&app.stop, agent, input).await {
+        Ok(turn) => (StatusCode::ACCEPTED, Json(turn)).into_response(),
+        Err(SubmitError::Cooldown {
+            retry_after_seconds,
+        }) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            [("retry-after", retry_after_seconds.to_string())],
+            Json(json!({"code": "workspace_cooldown"})),
+        )
+            .into_response(),
+        Err(SubmitError::AgentNotFound) => NOT_FOUND.into_response(),
+        Err(SubmitError::Busy) => (
             StatusCode::SERVICE_UNAVAILABLE,
             "Workspace is stopping or busy",
-        ));
-    }
-    let core = app.core.clone();
-    let (ack, receipt) = tokio::sync::oneshot::channel();
-    // The owned worker, not a cancellable HTTP future, handles admission and dispatch.
-    workers.spawn(async move {
-        let turn_id = Uuid::new_v4();
-        let (cancel, receiver) = watch::channel(false);
-        let sink = Arc::new(TurnSink {
-            progress: Mutex::default(),
-            cancel,
-            approvals: Mutex::default(),
-        });
-        let worker = core.register(turn_id, sink.clone());
-        match reserve(
-            &core,
-            agent,
-            bridge.config["web"]["attachments"].clone(),
-            turn_id,
-            input,
         )
-        .await
-        {
-            Ok((turn, images)) => {
-                let _ = ack.send(Ok((StatusCode::ACCEPTED, Json(turn.clone()))));
-                run_turn(worker, turn, bridge, images, &sink, receiver).await;
-            }
-            Err(error) => {
-                let _ = ack.send(Err(error));
-            }
-        }
-    });
-    drop(workers);
-    receipt.await.map_err(|_| STORAGE)?
+            .into_response(),
+        Err(SubmitError::ReceiptUnavailable) => STORAGE.into_response(),
+        Err(SubmitError::Reservation(error)) => error.into_response(),
+    }
 }
 
 async fn reserve(
@@ -1452,79 +1434,6 @@ async fn reserve(
         Ok(((turn, images), true))
     })
     .await
-}
-
-async fn run_turn(
-    worker: Worker<'_>,
-    turn: Turn,
-    bridge: Arc<Bridge>,
-    images: Vec<Value>,
-    sink: &TurnSink,
-    cancel: watch::Receiver<bool>,
-) {
-    let turns = worker.core.turns.clone();
-    let id = worker.id;
-    let collected = Arc::new(move |text: &str, stop: Option<&str>| {
-        let state = match stop {
-            Some("end_turn") => TurnState::Completed,
-            Some("cancelled") => TurnState::Cancelled,
-            _ => TurnState::Stopped,
-        };
-        let text = text.to_owned();
-        let mut reply = String::new();
-        let reply_truncated = append_bounded(&mut reply, &text);
-        let mut turns = turns.lock().unwrap();
-        // Only the owning worker can publish a terminal result.
-        if turns.active.contains_key(&id) {
-            turns.pending.entry(id).or_insert(TerminalResult {
-                state,
-                reply,
-                reply_truncated,
-            });
-        }
-    });
-    let approval_sink = worker
-        .core
-        .config
-        .tool_approvals
-        .then_some(sink as &dyn WorkspaceToolApprovals);
-    let result = bridge
-        .workspace_prompt(
-            &worker.core.config.owner,
-            turn.conversation,
-            turn.id,
-            &turn.text,
-            images,
-            (sink, cancel, collected, approval_sink),
-        )
-        .await;
-    sink.cancel_approvals().await;
-    let activity = sink.progress.lock().await.activity.clone();
-    if !activity.notices.is_empty() || !activity.output.is_empty() || activity.incomplete {
-        let mut turns = worker.core.turns.lock().unwrap();
-        if turns.recent_activity.len() >= MAX_RECENT_ACTIVITY {
-            turns.recent_activity.pop_front();
-        }
-        turns.recent_activity.push_back((turn.id, activity));
-    }
-    if let Err(error) = result {
-        worker.record(TerminalResult {
-            state: if error.is::<crate::backend::PromptNotDispatched>() {
-                TurnState::Cancelled
-            } else {
-                TurnState::Interrupted
-            },
-            reply: String::new(),
-            reply_truncated: false,
-        });
-    }
-    let core = worker.core;
-    // Keep the durable turn running until this worker releases its transport
-    // fence. Shutdown also releases it, but only after disabling admission.
-    drop(worker);
-    if core.journal(|_| Ok(((), false))).await.is_err() {
-        eprintln!("Could not confirm private workspace turn completion");
-    }
 }
 
 impl Worker<'_> {
@@ -1672,11 +1581,7 @@ mod durability_tests {
     async fn settings_retry_observes_only_committed_revision() {
         let (_dir, workspace) = fixture();
         let core = workspace.core;
-        let app = App {
-            core: core.clone(),
-            workers: Arc::default(),
-            stop: watch::channel(false).1,
-        };
+        let app = App::new(core.clone(), watch::channel(false).1);
         let setting = |revision| {
             Json(Settings {
                 revision,
@@ -1710,11 +1615,7 @@ mod durability_tests {
         let core = workspace.core.clone();
         let before = fs::read(dir.path().join(JOURNAL)).unwrap();
         let (shutdown, stop) = watch::channel(false);
-        let admitted = App {
-            core: core.clone(),
-            workers: Arc::default(),
-            stop: stop.clone(),
-        };
+        let admitted = App::new(core.clone(), stop.clone());
         let settings = Json(Settings {
             revision: 1,
             default_agent: None,

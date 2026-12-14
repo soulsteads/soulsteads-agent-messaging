@@ -81,11 +81,12 @@ async function signIn(page, secret = accessKey) {
 }
 
 try {
-  for (const dir of ['work', 'agents', 'agents/research', 'agents/build', 'agents/operations', 'agents/history']) {
+  for (const dir of ['work', 'agents', 'agents/research', 'agents/build', 'agents/operations', 'agents/history', 'agents/cooldown']) {
     await mkdir(join(root, dir), {mode: 0o700});
   }
   await chmod(root, 0o700);
   const origin = `${proxyMode ? 'https' : 'http'}://${host}:${await port()}`;
+  const promptLog = join(root, 'cooldown-prompts.jsonl');
   const agent = {rateLimitSeconds: 0, acp: {command: backend, args: ['--echo-prompt']}};
   await writeFile(manifest, JSON.stringify({
     stateDir: join(root, 'agents'),
@@ -93,10 +94,12 @@ try {
       {id: 'research', config: {...agent, web: {attachments: {enabled: true, allowedMimeTypes: ['image/png']}}}},
       {id: 'build', config: agent},
       {id: 'history', config: agent},
+      {id: 'cooldown', config: {rateLimitSeconds: 10, acp: {command: backend, args: ['--echo-prompt', '--echo-log', promptLog]},
+        web: {attachments: {enabled: true, allowedMimeTypes: ['image/png']}}}},
       {id: 'operations', config: {rateLimitSeconds: 0, acp: {command: backend, args: []},
         toolMessages: {mode: 'events', showArguments: true, showOutputFor: ['bash']}}},
     ],
-    privateWorkspace: {directory: join(root, 'work'), owner, origin, browserLogin: true, agents: ['research', 'build', 'operations', 'history'], toolApprovals: true},
+    privateWorkspace: {directory: join(root, 'work'), owner, origin, browserLogin: true, agents: ['research', 'build', 'operations', 'history', 'cooldown'], toolApprovals: true},
   }), {mode: 0o600});
   run(binary, ['--check-config', '--config', manifest], {env: {}});
   const archiveId = randomUUID();
@@ -199,7 +202,7 @@ try {
   assert.equal(await page.getByRole('textbox', {name: 'Message', exact: true}).isVisible(), true,
     'A fresh workspace must have a message composer before any conversation exists');
   assert.equal((await (await context.request.get('/api/agents/research/chat')).json()).id, null);
-  assert.equal(await page.getByRole('list', {name: 'Direct chats'}).getByRole('button').count(), 4);
+  assert.equal(await page.getByRole('list', {name: 'Direct chats'}).getByRole('button').count(), 5);
   assert.equal(await page.getByRole('button', {name: 'New chat', exact: true}).count(), 0);
   const desktopToggle = page.getByRole('button', {name: 'Agents', exact: true});
   assert.equal(await desktopToggle.isVisible(), true, 'Desktop must have a sidebar toggle');
@@ -523,12 +526,12 @@ try {
   await mobile.getByRole('button', {name: 'Send message'}).click();
   const running = await waitFor(async () => (await narrow.request.get(path)).json(), row => Boolean(row.progress?.text), gateway);
   assert.equal(await mobile.locator('#progress').isVisible(), false);
-  await says(mobile, '#turn-state', 'Agent is working');
+  await says(mobile, '#turn-state', 'Turn in progress');
   const activity = mobile.locator('#turn-activity');
   assert.equal(await activity.isVisible(), true);
   assert.equal(await activity.textContent(), '...');
   assert.equal(await activity.getAttribute('aria-hidden'), 'true');
-  assert.equal(await mobile.getByText('Agent is working…').isVisible(), true);
+  assert.equal(await mobile.getByText('Turn in progress…').isVisible(), true);
   await mobile.emulateMedia({reducedMotion: 'no-preference'});
   await mobile.waitForFunction(() => document.getElementById('turn-activity').getAnimations({subtree: true}).length === 3);
   await mobile.emulateMedia({reducedMotion: 'reduce'});
@@ -538,7 +541,7 @@ try {
   const mobileMessage = mobile.getByLabel('Message', {exact: true});
   await mobileMessage.fill('/status');
   await mobileMessage.press('Enter');
-  await says(mobile, '#status', 'Agent is working');
+  await says(mobile, '#status', 'Turn in progress');
   await mobileMessage.fill('/cancel');
   await mobileMessage.press('Enter');
   await says(mobile, '#turn-state', 'Turn cancelled.');
@@ -564,7 +567,7 @@ try {
   await search.fill('  RESEARCH  ');
   assert.equal(await saved.getByRole('button').count(), 1);
   assert.equal(await saved.getByRole('button', {name: 'research', exact: true}).count(), 1);
-  await says(mobile, '#conversation-results', '1 of 4 agents');
+  await says(mobile, '#conversation-results', '1 of 5 agents');
   assert.equal(await mobile.getByLabel('Message', {exact: true}).inputValue(), 'Keep this unsent draft');
   await says(mobile, '#detail-heading', 'build');
   await search.fill('BUILD');
@@ -574,7 +577,7 @@ try {
   await says(mobile, '#conversation-results', 'No agents match your search.');
   assert.equal(await saved.getByRole('button').count(), 0);
   await search.fill('');
-  assert.equal(await saved.getByRole('button').count(), 4);
+  assert.equal(await saved.getByRole('button').count(), 5);
 
   await stop(gateway);
   assert.equal(gateway.exitCode, 0, gateway.diagnostic);
@@ -872,6 +875,71 @@ try {
     'Activity must not cross into a different agent’s conversation');
   assert.equal((await readFile(join(root, 'work', 'workspace.json'), 'utf8')).includes('release-checklist'), false,
     'Tool activity must not be written to the chat journal');
+  {
+    // A known local cooldown is a rejection, not a saved or interrupted turn.
+    await conversationsButton.click();
+    await mobile.getByRole('button', {name: 'cooldown', exact: true}).click();
+    const cooldownPath = '/api/agents/cooldown/chat';
+    const turnPath = cooldownPath + '/turns';
+    const draft = mobile.getByLabel('Message', {exact: true});
+    const cooldownSend = mobile.getByRole('button', {name: 'Send message', exact: true});
+    const readCooldown = async () => (await narrow.request.get(cooldownPath)).json();
+    const logged = async () => (await readFile(promptLog, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+    const invalid = await narrow.request.post(turnPath, {
+      headers: {Origin: origin}, data: {revision: 0, text: ''},
+    });
+    assert.equal(invalid.status(), 422);
+    assert.equal((await readCooldown()).revision, 0, 'Invalid input must not start a cooldown');
+    const posted = [];
+    mobile.on('request', request => {
+      if (request.method() === 'POST' && new URL(request.url()).pathname === turnPath) {
+        posted.push(request.postDataJSON().text);
+      }
+    });
+    const submitCooldown = async () => {
+      const response = mobile.waitForResponse(res => res.request().method() === 'POST' &&
+        new URL(res.url()).pathname === turnPath);
+      await cooldownSend.click();
+      return response;
+    };
+    const firstText = 'First cooldown fixture prompt';
+    const retained = 'Keep this draft during the cooldown';
+    await draft.fill(firstText);
+    assert.equal((await submitCooldown()).status(), 202);
+    await says(mobile, '#status', 'Message saved. Waiting for the agent.');
+    await says(mobile, '#turn-state', 'Turn completed.');
+    const initialLog = await logged();
+    assert.deepEqual(initialLog.map(row => row.text), [firstText]);
+    await draft.fill(retained);
+    const input = mobile.getByLabel('Attach images');
+    await input.setInputFiles(attachment);
+    const throttled = await submitCooldown();
+    assert.equal(throttled.status(), 429);
+    assert.deepEqual(await throttled.json(), {code: 'workspace_cooldown'});
+    const wait = Number(throttled.headers()['retry-after']);
+    assert.ok(wait >= 1 && wait <= 10);
+    await says(mobile, '#send-feedback', 'Not sent. This agent is on cooldown.');
+    assert.equal(await draft.inputValue(), retained);
+    assert.equal(await input.evaluate(node => node.files[0]?.name), attachment.name);
+    assert.equal(await mobile.locator('#draft-conflict').isVisible(), false);
+    const afterThrottle = await readCooldown();
+    assert.equal(afterThrottle.revision, 1);
+    assert.equal(afterThrottle.turns.length, 1);
+    assert.deepEqual(await logged(), initialLog, 'Cooldown must not dispatch to ACP');
+
+    // Allow for the rounded Retry-After. The turn may be sent only by an explicit click.
+    await new Promise(resolve => setTimeout(resolve, wait * 1000 + 50));
+    assert.deepEqual(posted, [firstText, retained], 'There is no automatic retry');
+    assert.equal((await submitCooldown()).status(), 202);
+    const recovered = await waitFor(readCooldown, row => row.turns.at(-1)?.text === retained &&
+      row.turns.at(-1)?.state === 'completed', gateway);
+    assert.equal(recovered.revision, 2);
+    assert.equal(recovered.turns.at(-1).attachments, 1);
+    assert.deepEqual(await logged(), [initialLog[0], {text: retained, session: initialLog[0].session}]);
+    assert.deepEqual(posted, [firstText, retained, retained]);
+    assert.equal(await draft.inputValue(), '');
+    assert.equal(await mobile.locator('#send-feedback').textContent(), '');
+  }
   const [mobileSession] = await narrow.cookies();
   assert.equal((await narrow.request.post('/logout', {headers: {Origin: 'https://other.example'}})).status(), 403);
   assert.equal((await narrow.request.get('/api/workspace')).status(), 200);
@@ -890,7 +958,7 @@ try {
   assert.equal((await signIn(mobile)).status(), 303);
   assert.equal((await narrow.request.get('/api/workspace')).status(), 200);
   assert.deepEqual(errors, []);
-  console.log(`Private workspace ${proxyMode ? 'HTTPS proxy' : 'loopback HTTP'} Chromium passed: form sign-in, denied access, sign-out and revocation, agent-first direct chats, lost send acknowledgement, desktop and narrow UI, slash commands and native pass-through, image input, settings, cancellation, read-only history, restart continuity, Markdown, file downloads, in-chat approvals and shared tool, skill and command presentation.`);
+  console.log(`Private workspace ${proxyMode ? 'HTTPS proxy' : 'loopback HTTP'} Chromium passed: form sign-in, denied access, sign-out and revocation, agent-first direct chats, lost send acknowledgement, desktop and narrow UI, slash commands and native pass-through, image input, settings, cancellation, cooldown/draft recovery, read-only history, restart continuity, Markdown, file downloads, in-chat approvals and shared tool, skill and command presentation.`);
 } finally {
   await browser?.close();
   for (const child of children.reverse()) await stop(child);

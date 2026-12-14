@@ -22,7 +22,7 @@ const narrowScreen = matchMedia('(max-width: 45rem)');
 const sidebarOpen = {desktop: true, mobile: false};
 const sidebarMode = () => narrowScreen.matches ? 'mobile' : 'desktop';
 const turnLabels = {
-  running: 'Agent is working…', completed: 'Turn completed.', cancelled: 'Turn cancelled.',
+  running: 'Turn in progress…', completed: 'Turn completed.', cancelled: 'Turn cancelled.',
   stopped: 'Agent stopped before completing the turn.',
   interrupted: 'Turn interrupted. Check the transcript before sending again.',
 };
@@ -40,6 +40,13 @@ async function api(url, method = 'GET', body) {
       : 'Workspace access denied. Sign in through the private proxy and reload.');
   }
   if (!response.ok) {
+    if (response.status === 429) {
+      const wait = Number(response.headers.get('Retry-After'));
+      const rejection = await response.json().catch(() => null);
+      if (rejection?.code === 'workspace_cooldown' && Number.isInteger(wait) && wait > 0 && wait <= 600) {
+        throw Object.assign(new Error(`Not sent. This agent is on cooldown. Try again in ${wait} ${wait === 1 ? 'second' : 'seconds'}.`), {httpStatus: 429, workspaceCooldown: true});
+      }
+    }
     const message = response.status === 409
       ? 'The workspace changed or a limit was reached. Reload before trying again.'
       : response.status === 413 ? 'This request exceeds the workspace size limit.'
@@ -474,7 +481,14 @@ function drawAttachmentLimits() {
   }
 }
 
+function sendFeedback(text = '') {
+  const notice = $('send-feedback');
+  notice.classList.toggle('sr-only', !text);
+  notice.textContent = text;
+}
+
 function clearDraft() {
+  sendFeedback();
   $('message').value = '';
   $('images').value = '';
   drawCommands();
@@ -805,11 +819,17 @@ $('prompt').addEventListener('submit', event => {
     return;
   }
   void perform(async () => {
+    sendFeedback();
     const images = await encodeFiles();
     const row = state.selected;
     let turn;
     try { turn = await api(`${chatEndpoint(row.agent)}/turns`, 'POST', {revision: row.revision, text, images}); }
     catch (error) {
+      if (error.workspaceCooldown) {
+        status('');
+        sendFeedback(error.message);
+        return;
+      }
       // A transport failure can follow admission; do not allow an automatic resend.
       if (!state.locked && (!error.httpStatus || error.httpStatus === 409 || error.httpStatus >= 500)) {
         if (guardDraft('Could not confirm the send. Refresh and check the transcript before trying again.')) {
@@ -830,7 +850,7 @@ $('prompt').addEventListener('submit', event => {
     state.follow = true;
     drawTranscript(true);
     drawProgress();
-    status('Message sent.', {quiet: true});
+    status('Message saved. Waiting for the agent.', {quiet: true});
   });
 });
 
