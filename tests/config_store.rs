@@ -134,6 +134,12 @@ fn source_defaults_merge_and_environment_substitution() {
 }
 
 #[test]
+fn telegram_native_commands_accepts_explicit_opt_in() {
+    let value = config::load(r#"{"telegram":{"nativeCommands":true}}"#, &BTreeMap::new()).unwrap();
+    assert_eq!(value["telegram"]["nativeCommands"], json!(true));
+}
+
+#[test]
 fn migrates_v1_without_overriding_legacy_backend() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("sessions.json");
@@ -236,6 +242,13 @@ fn all_source_configuration_oracles_match_without_panics() {
             assert_eq!(
                 mattermost.remove("respondToAllMessages"),
                 Some(serde_json::json!(false))
+            );
+        }
+        if let Some(telegram) = actual["telegram"].as_object_mut() {
+            assert_eq!(
+                telegram.remove("nativeCommands"),
+                Some(json!(false)),
+                "Telegram native command menus must be opt-in"
             );
         }
         // Explicit connector access (`allowAllUsers`, default closed) is a
