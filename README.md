@@ -118,13 +118,13 @@ Setup for every platform is in the **[setup guide](docs/SETUP.md)**.
 
 | Platform | How to set it up |
 |---|---|
-| Telegram | [Guided setup](docs/SETUP.md#telegram) for Claude Code or Codex on Linux and macOS |
+| Telegram | [Guided setup](docs/TELEGRAM.md) for Claude Code or Codex on Linux and macOS |
 | Matrix | [Account, configuration, and user-service walkthrough](docs/MATRIX.md) |
 | Mattermost | [Bot, configuration, and user-service walkthrough](docs/MATTERMOST.md) |
-| Slack | [Socket Mode setup](docs/SETUP.md#slack); DMs, mentions, and threaded replies |
-| Discord | [Manual setup](docs/SETUP.md#discord) |
-| WhatsApp | [Manual setup](docs/SETUP.md#whatsapp) |
-| Web chat and widget | [Manual setup](docs/SETUP.md#web-interface) |
+| Slack | [Socket Mode setup](docs/SLACK.md); DMs, mentions, and threaded replies |
+| Discord | [Manual setup](docs/DISCORD.md) |
+| WhatsApp | [Manual setup](docs/WHATSAPP.md) |
+| Web chat and widget | [Manual setup](docs/WEB.md) |
 | Private browser workspace | [Single-owner setup](docs/PRIVATE-WORKSPACE.md) |
 
 One service can [run several connectors for one agent](docs/MANUAL-SERVICE.md#multiple-connectors-one-agent)
