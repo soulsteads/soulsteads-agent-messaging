@@ -10,6 +10,6 @@
   "whatsapp":{"enabled":false,"authFolder":"./.whatsapp-auth","allowedUsers":[],"allowAllUsers":false,"respondToOthers":true},
   "slack":{"enabled":false,"allowedUsers":[],"allowAllUsers":false,"threadIsolation":true,"respondToThreadReplies":true},
   "discord":{"enabled":false,"allowedUsers":[],"allowAllUsers":false},
-  "telegram":{"enabled":false,"token":"","respondToMentions":true,"threadIsolation":true,"respondToImplicitTopicReplies":true,"respondToReplies":true,"attachments":{"enabled":true,"maxFileBytes":20971520,"maxFilesPerMessage":4},"ignoreChats":[],"ignoreUsers":[],"allowedUsers":[],"allowAllUsers":false},
+  "telegram":{"enabled":false,"token":"","nativeCommands":false,"respondToMentions":true,"threadIsolation":true,"respondToImplicitTopicReplies":true,"respondToReplies":true,"attachments":{"enabled":true,"maxFileBytes":20971520,"maxFilesPerMessage":4},"ignoreChats":[],"ignoreUsers":[],"allowedUsers":[],"allowAllUsers":false},
   "web":{"enabled":false,"port":3420,"host":"0.0.0.0","allowedOrigins":["*"],"publicUrl":"","attachments":{"enabled":false,"maxFileBytes":5242880,"maxFilesPerMessage":1,"maxWidth":4096,"maxHeight":4096,"maxPixels":20000000,"resizeMaxDimension":2048,"allowedMimeTypes":["image/jpeg","image/png","image/webp"]}}
 }

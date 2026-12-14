@@ -34,6 +34,13 @@ use tokio::sync::oneshot;
 #[cfg(feature = "agent-network")]
 use uuid::Uuid;
 
+pub(crate) const BRIDGE_CHAT_COMMANDS: &[(&str, &str)] = &[
+    ("help", "Show available commands"),
+    ("status", "Show current chat session info"),
+    ("backend", "Show or switch the backend"),
+    ("model", "Show or switch the model"),
+];
+
 /// Startup-only minutes policy for the seven platform connectors.
 /// Slack defaults to 30 minutes; the others disable expiry on invalid input.
 #[derive(Clone, Debug)]
