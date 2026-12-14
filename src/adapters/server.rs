@@ -32,7 +32,16 @@ pub(super) async fn serve<S: Handler>(state: Arc<S>) -> Result<()> {
                 }
                 let state = requests.clone();
                 tokio::spawn(async move {
-                    let result = state.request(message).await.map_err(protocol_error);
+                    let result = state.request(message).await.map_err(|error| {
+                        if error.is::<super::PiSessionMissing>() {
+                            agent_client_protocol::Error::new(
+                                super::PI_SESSION_MISSING,
+                                error.to_string(),
+                            )
+                        } else {
+                            protocol_error(error)
+                        }
+                    });
                     let _ = responder.respond_with_result(result);
                 });
                 Ok(())

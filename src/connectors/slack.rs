@@ -426,8 +426,24 @@ pub(super) fn activity_text(text: &str) -> String {
     end.map_or_else(|| text.to_owned(), |end| format!("{}…", &text[..end]))
 }
 
+fn tool_page_title(presentation: &Value) -> String {
+    if presentation["mode"] == "status" {
+        let count = presentation["completed"].as_u64().unwrap_or_default();
+        let plural = if count == 1 { "" } else { "s" };
+        return format!("Completed {count} tool{plural}");
+    }
+    match (
+        presentation["page"].as_u64(),
+        presentation["pages"].as_u64(),
+    ) {
+        (Some(page), Some(pages)) if pages > 1 => format!("Tool trace ({page}/{pages})"),
+        _ => "Tool trace".to_owned(),
+    }
+}
+
 fn tool_activity_blocks(presentation: &Value) -> Option<Value> {
     let text = |value: &str| json!({"type":"text","text":value});
+    let rich_row = |elements: Vec<Value>| json!({"type":"rich_text","elements":[{"type":"rich_text_section","elements":elements}]});
     let bound = |value: &str, limit| -> String {
         if let Some((end, _)) = value.char_indices().nth(limit) {
             format!("{}…", &value[..end])
@@ -435,8 +451,8 @@ fn tool_activity_blocks(presentation: &Value) -> Option<Value> {
             value.to_owned()
         }
     };
-    let mut elements = Vec::new();
-    let mut entry = |item: &Value| {
+
+    let entry = |elements: &mut Vec<Value>, item: &Value| {
         let label = field(item, "label")
             .or_else(|| field(item, "tool"))
             .unwrap_or("Tool");
@@ -450,49 +466,47 @@ fn tool_activity_blocks(presentation: &Value) -> Option<Value> {
                 &details.split_whitespace().collect::<Vec<_>>().join(" "),
                 240,
             );
+            elements.push(text("\n"));
             elements.push(json!({"type":"text","text":details,"style":{"code":true}}));
         }
     };
     match field(presentation, "kind")? {
         "tool_page" => {
             let entries = presentation["entries"].as_array()?;
-            let working = presentation["working"] == true;
-            let mut rows = vec![text(if working {
-                "Tool trace working"
-            } else {
-                "Tool trace"
-            })];
-            // Render the most recent entries in display order within one Slack message.
-            for item in entries.iter().skip(entries.len().saturating_sub(8)) {
-                entry(item);
+            // The presenter emits at most 20 rows. A title and a separate
+            // current row make at most 22 of Slack's 50 message blocks.
+            // Keep each row's inline elements in its own small section.
+            let mut blocks = vec![rich_row(vec![text(&tool_page_title(presentation))])];
+            if presentation["mode"] != "status" {
+                for item in entries {
+                    let mut row = Vec::new();
+                    entry(&mut row, item);
+                    blocks.push(rich_row(row));
+                }
             }
-            for item in elements {
-                rows.push(text(if item["style"]["code"] == true {
-                    "\n"
-                } else {
-                    "\n\n"
-                }));
-                rows.push(item);
+            let active = &presentation["active"];
+            if active.is_object() {
+                let mut row = vec![text("Current: ")];
+                entry(&mut row, active);
+                blocks.push(rich_row(row));
             }
-            elements = rows;
+            Some(json!(blocks))
         }
-        "tool_call" => entry(presentation),
+        "tool_call" => {
+            let mut row = Vec::new();
+            entry(&mut row, presentation);
+            Some(json!([rich_row(row)]))
+        }
         "tool_output" => {
             let tool = field(presentation, "tool").unwrap_or("Tool");
             let output = field(presentation, "output")?;
-            return Some(json!([{"type":"rich_text","elements":[
+            Some(json!([{"type":"rich_text","elements":[
                 {"type":"rich_text_section","elements":[text(&bound(&format!("{tool} — output"), 160))]},
                 {"type":"rich_text_preformatted","elements":[text(&activity_text(output))]}
-            ]}]));
+            ]}]))
         }
-        _ => return None,
+        _ => None,
     }
-    if field(presentation, "kind") == Some("tool_call") && elements.len() > 1 {
-        elements.insert(1, text("\n"));
-    }
-    Some(
-        json!([{"type":"rich_text","elements":[{"type":"rich_text_section","elements":elements}]}]),
-    )
 }
 
 fn tool_activity_payload(
@@ -504,9 +518,13 @@ fn tool_activity_payload(
     let fallback = field(presentation, "label")
         .or_else(|| field(presentation, "tool"))
         .unwrap_or("Tool activity");
-    let fallback = match field(presentation, "status") {
-        Some(status) => format!("{fallback} — {status}"),
-        None => fallback.to_owned(),
+    let fallback = if presentation["kind"] == "tool_page" {
+        tool_page_title(presentation)
+    } else {
+        match field(presentation, "status") {
+            Some(status) => format!("{fallback} — {status}"),
+            None => fallback.to_owned(),
+        }
     };
     let mut body = json!({"channel":channel,"text":escape(&activity_text(&fallback)),
         "blocks":tool_activity_blocks(presentation),"mrkdwn":false,"parse":"none"});
@@ -678,37 +696,172 @@ mod activity_presentation_tests {
         assert_eq!(elements[2]["type"], "text");
     }
 
-    #[test]
-    fn renders_activity_entries_and_status_without_parsing_transcript_text() {
-        let presentation = json!({
-            "kind": "tool_page",
-            "mode": "trace",
-            "working": true,
-            "pages": 1,
-            "entries": [{
-                "tool": "shell",
-                "status": "completed",
-                "label": "Shell",
-                "icon": "⚙️",
-                "command": "printf '<b>literal</b>'"
-            }]
-        });
+    fn present_call(
+        presenter: &mut crate::tools::TurnPresenter,
+        id: &str,
+        status: &str,
+    ) -> Vec<Value> {
+        presenter.update(&json!({
+            "sessionUpdate":"tool_call", "toolCallId":id, "title":id, "status":status,
+            "rawInput":{"sample":"<b>literal</b>"},
+        }))
+    }
 
-        let blocks = tool_activity_blocks(&presentation).expect("native tool page");
-        let elements = blocks[0]["elements"][0]["elements"].as_array().unwrap();
-        assert!(
-            elements
-                .iter()
-                .any(|element| element["text"] == "Tool trace working")
+    #[test]
+    fn renders_every_trace_entry_and_the_separate_active_call() {
+        let mut presenter = crate::tools::TurnPresenter::new(
+            json!({"mode":"trace", "showCalls":true, "showArguments":true}),
+            "slack",
+            Value::Null,
         );
-        assert!(
-            elements
-                .iter()
-                .any(|element| element["text"] == "⚙️ Shell — completed")
-        );
-        assert!(elements.iter().any(|element| {
-            element["text"] == "printf '<b>literal</b>'" && element["style"]["code"] == true
+        present_call(&mut presenter, "current-tool", "in_progress");
+        for n in 1..39 {
+            present_call(&mut presenter, &format!("tool-{n}"), "completed");
+        }
+        let events = present_call(&mut presenter, "tool-39", "completed");
+        let page = &events
+            .iter()
+            .find(|event| event["activityId"] == "trace:1")
+            .unwrap()["toolPresentation"];
+        assert_eq!(page["entries"].as_array().unwrap().len(), 20);
+        assert_eq!(page["active"]["tool"], "current-tool");
+        assert!(page.get("working").is_none());
+
+        let post = tool_activity_payload("C123", page, "1700.000001", None);
+        let edit = tool_activity_payload("C123", page, "1700.000001", Some("1700.000002"));
+        assert_eq!(edit["blocks"], post["blocks"]);
+        let elements: Vec<_> = post["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|block| block["elements"][0]["elements"].as_array().unwrap())
+            .collect();
+        let headings: Vec<_> = elements
+            .iter()
+            .filter(|item| item["style"]["bold"] == true)
+            .map(|item| item["text"].as_str().unwrap())
+            .collect();
+        let expected: Vec<_> = (20..40)
+            .map(|n| format!("tool-{n} — completed"))
+            .chain(["current-tool — running".to_owned()])
+            .collect();
+        assert_eq!(headings, expected);
+        assert!(elements.iter().any(|item| {
+            item["text"] == r#"{"sample":"<b>literal</b>"}"# && item["style"]["code"] == true
         }));
+
+        let settled = presenter.update(&json!({
+            "sessionUpdate":"tool_call_update", "toolCallId":"current-tool", "status":"completed",
+        }));
+        let page = &settled
+            .iter()
+            .find(|event| event["activityId"] == "trace:1")
+            .unwrap()["toolPresentation"];
+        assert!(page["active"].is_null());
+        let blocks = tool_activity_blocks(page).unwrap();
+        assert!(!blocks.to_string().contains("current-tool"));
+    }
+
+    #[test]
+    fn full_trace_page_with_long_details_uses_bounded_rich_text_rows() {
+        let mut presenter = crate::tools::TurnPresenter::new(
+            json!({"mode":"trace", "showCalls":true, "showArguments":true}),
+            "slack",
+            Value::Null,
+        );
+        let long = "界".repeat(crate::tools::PRESENTATION_UTF16_LIMIT);
+        let update = |presenter: &mut crate::tools::TurnPresenter, n, status| {
+            presenter.update(&json!({
+                "sessionUpdate":"tool_call", "toolCallId":format!("call-{n}"),
+                "title":format!("tool-{n} {long}"), "status":status, "rawInput":{"sample":long},
+            }))
+        };
+        update(&mut presenter, 0, "in_progress");
+        for n in 1..39 {
+            update(&mut presenter, n, "completed");
+        }
+        let events = update(&mut presenter, 39, "completed");
+        let page = &events
+            .iter()
+            .find(|event| event["activityId"] == "trace:1")
+            .unwrap()["toolPresentation"];
+        assert_eq!(page["entries"].as_array().unwrap().len(), 20);
+        assert!(page["active"].is_object());
+        let post = tool_activity_payload("C123", page, "1700.000001", None);
+        let edit = tool_activity_payload("C123", page, "1700.000001", Some("1700.000002"));
+        assert_eq!(post["blocks"], edit["blocks"]);
+        let blocks = post["blocks"].as_array().unwrap();
+        assert_eq!(
+            blocks.len(),
+            22,
+            "title, 20 rows, and current tool each have a block"
+        );
+        assert!(blocks.len() <= 50);
+        let mut total = 0;
+        for row in blocks {
+            assert_eq!(row["type"], "rich_text");
+            let sections = row["elements"].as_array().unwrap();
+            assert_eq!(sections.len(), 1);
+            assert_eq!(sections[0]["type"], "rich_text_section");
+            let elements = sections[0]["elements"].as_array().unwrap();
+            assert!((1..=4).contains(&elements.len()));
+            let units: usize = elements
+                .iter()
+                .map(|item| item["text"].as_str().unwrap().encode_utf16().count())
+                .sum();
+            assert!(units < 1000);
+            total += units;
+        }
+        assert!(total < 40_000);
+        assert_eq!(
+            post["blocks"].to_string().matches(r#""code":true"#).count(),
+            21
+        );
+    }
+
+    #[test]
+    fn large_slack_trace_setting_uses_distinct_bounded_activity_pages() {
+        let mut presenter = crate::tools::TurnPresenter::new(
+            json!({"mode":"trace", "showCalls":true, "maxTraceEntries":1024}),
+            "slack",
+            Value::Null,
+        );
+        for n in 0..20 {
+            present_call(&mut presenter, &format!("tool-{n}"), "completed");
+        }
+        let events = present_call(&mut presenter, "current-tool", "in_progress");
+        let pages: Vec<_> = events
+            .iter()
+            .map(|event| (&event["activityId"], &event["toolPresentation"]))
+            .collect();
+        assert_eq!(
+            pages
+                .iter()
+                .map(|(id, _)| id.as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["trace:0", "trace:1"]
+        );
+        assert_eq!(pages[0].1["entries"].as_array().unwrap().len(), 20);
+        assert_eq!(pages[1].1["entries"][0]["tool"], "current-tool");
+        let blocks = tool_activity_blocks(pages[1].1).unwrap();
+        assert_eq!(blocks.to_string().matches("current-tool").count(), 1);
+    }
+
+    #[test]
+    fn slack_status_shows_current_tool_and_completed_count_without_trace_history() {
+        let mut presenter = crate::tools::TurnPresenter::new(
+            json!({"mode":"status", "showCalls":true, "maxTraceEntries":1}),
+            "slack",
+            Value::Null,
+        );
+        present_call(&mut presenter, "earlier-tool", "completed");
+        let running = present_call(&mut presenter, "current-tool", "in_progress");
+        let blocks = tool_activity_blocks(&running[0]["toolPresentation"])
+            .unwrap()
+            .to_string();
+        assert!(blocks.contains("current-tool — running"));
+        assert!(blocks.contains("Completed 1 tool"));
+        assert!(!blocks.contains("earlier-tool") && !blocks.contains("literal"));
     }
 
     #[test]

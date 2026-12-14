@@ -179,7 +179,7 @@ pub(super) fn find(cwd: &Path, id: &str) -> Result<Entry> {
     list(cwd)?
         .into_iter()
         .find(|entry| entry.id == id)
-        .context("Pi session not found in this workspace")
+        .ok_or_else(|| super::super::PiSessionMissing.into())
 }
 pub(super) fn check_size(path: &Path) -> Result<()> {
     if std::fs::metadata(path)?.len() > FILE_LIMIT {

@@ -222,6 +222,7 @@ impl TurnPresenter {
         let mut calls = Presenter::new(options.clone())
             .with_connector_presentation(connector_presentation(platform));
         calls.workspace = platform == "workspace";
+        calls.slack = platform == "slack";
         calls.compact_tool_notices = platform == "telegram";
         calls.matrix_file_paths = (platform == "matrix").then_some(false);
         Self {
@@ -324,6 +325,7 @@ pub struct Presenter {
     matrix_file_paths: Option<bool>,
     connector_presentation: bool,
     workspace: bool,
+    slack: bool,
     entries: Vec<Value>,
     pages: std::collections::HashMap<usize, String>,
     event_states: std::collections::HashMap<String, String>,
@@ -341,6 +343,7 @@ impl Presenter {
             compact_tool_notices: false,
             telegram_repeats: Default::default(),
             workspace: false,
+            slack: false,
             entries: vec![],
             pages: Default::default(),
             event_states: Default::default(),
@@ -645,6 +648,9 @@ impl Presenter {
             .as_u64()
             .unwrap_or(20)
             .clamp(1, 1024) as usize;
+        // A Slack trace page is one editable message. Bound it before assigning
+        // page IDs so larger configured traces get more pages, not fewer rows.
+        let maximum = if self.slack { maximum.min(20) } else { maximum };
         let page_count = if mode == "status" {
             1
         } else {
@@ -746,12 +752,19 @@ impl Presenter {
             let mut event =
                 json!({"type":"activity","activityId":format!("trace:{page}"),"message":message});
             let key = if self.connector_presentation {
+                // Slack shows the current tool on the newest page if it is not
+                // already a row there. Don't copy it onto every historical page.
+                let page_active = if self.slack && mode != "status" {
+                    active.filter(|entry| page + 1 == page_count && !entries.contains(entry))
+                } else {
+                    active
+                };
                 let presentation = tool_page_presentation(
                     mode,
                     entries,
                     self.options["showArguments"] == true,
                     completed,
-                    active,
+                    page_active,
                     page,
                     page_count,
                     self.workspace,
@@ -763,7 +776,9 @@ impl Presenter {
                 if mode != "status" {
                     // Non-status pages use only whether work remains, not the
                     // arguments of an active tool on another page.
-                    visible["active"] = (!presentation["active"].is_null()).into();
+                    if !self.slack {
+                        visible["active"] = (!presentation["active"].is_null()).into();
+                    }
                     visible.as_object_mut().unwrap().remove("completed");
                 }
                 event["toolPresentation"] = presentation;

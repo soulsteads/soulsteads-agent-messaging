@@ -940,6 +940,10 @@ impl Client {
                         anyhow::Error::msg(reason)
                     } else if is_prompt_rate_limited(method, error.data.as_ref()) {
                         anyhow::Error::new(PromptRateLimited)
+                    } else if matches!(method, "session/load" | "session/resume")
+                        && error.code == crate::adapters::PI_SESSION_MISSING.into()
+                    {
+                        anyhow::Error::new(crate::adapters::PiSessionMissing)
                     } else {
                         anyhow::Error::from(error)
                     }
