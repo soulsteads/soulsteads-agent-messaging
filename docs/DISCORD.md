@@ -36,7 +36,10 @@ Set `DISCORD_BOT_TOKEN` in the environment that starts the bridge and merge this
 
 ## Verify a first reply
 
-Start the bridge. From the allowed Discord account, send `!oc Reply with OK.` in your test channel (replace `!oc` if you set a different `trigger`). You can also send the bot a DM. Look for a reply; seeing the bot online is not enough.
+Start the bridge. From the allowed Discord account, send `!oc Reply with OK.`
+in your test channel (replace `!oc` if you set a different `trigger`). You can
+also send the same trigger-prefixed message in a DM to the bot. A plain DM is
+ignored. Look for an agent reply; seeing the bot online is not enough.
 
 - **Bridge won't start:** Check that the bridge process has `DISCORD_BOT_TOKEN`.
 - **Online but silent in a channel:** Check Message Content Intent, channel permissions,

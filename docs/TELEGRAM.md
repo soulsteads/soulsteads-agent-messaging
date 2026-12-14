@@ -28,7 +28,16 @@ then choose JSON. Find one of your own messages in the export and read its
 }
 ```
 
-Start the bridge, send `/status` to the bot, and look for a reply. If the bot is silent, check the token and user ID, and confirm no other gateway is polling with the same token. This connector uses polling; don't share the token with a webhook-based integration. For groups, add the bot to a test group and send a command or mention first. Telegram's [privacy mode](https://core.telegram.org/bots/features#privacy-mode) may hide ordinary group messages.
+Start the bridge and send `/status` in the bot's direct chat. A status reply
+checks that the bot can receive and answer your messages, not the agent backend.
+Then send `Reply with OK.` and check for an agent reply.
+
+If the bot is silent, check the token and user ID, and confirm no other gateway
+is polling with the same token. This connector uses polling; don't share the
+token with a webhook-based integration. For groups, add the bot to a test group
+and send a command or mention first. Telegram's
+[privacy mode](https://core.telegram.org/bots/features#privacy-mode) may hide
+ordinary group messages.
 
 ## Guided installation
 

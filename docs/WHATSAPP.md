@@ -29,9 +29,11 @@ folder holds your WhatsApp session, so keep it private and out of Git.
 
 ## Verify a first reply
 
-Set `whatsapp.respondToOthers` to `true` for the test, then start or restart
-the bridge. Send a direct message to the linked account from a second account. Start the message with your
-configured trigger and ask the agent to reply with `OK`. Check for the reply
-in the conversation. If the account is linked but doesn't reply, confirm
-that `respondToOthers` is enabled and that the message starts with the
-configured trigger.
+Keep `respondToOthers` set to `false`. In `allowedUsers`, use the linked
+account's number with country code, digits only. Once the bridge is running,
+open **Message yourself** in WhatsApp on the linked account and send
+`Reply with OK.` Look for the agent's reply in that same chat.
+
+If the bridge is linked but silent, check that you're in the linked account's
+self-chat and that its sender ID is in the effective allowlist. A nonempty
+`WHATSAPP_ALLOWED_USERS` environment list overrides `whatsapp.allowedUsers`.
