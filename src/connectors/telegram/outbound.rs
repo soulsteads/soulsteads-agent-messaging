@@ -4,6 +4,7 @@ use crate::{
 };
 use anyhow::{Error, Result};
 use serde_json::{Value, json};
+use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TelegramApiRejectionKind {
@@ -113,10 +114,16 @@ struct ToolChunk {
 
 pub(crate) async fn send(platform: &Platform, event: &Event, text: &str) -> Result<String> {
     let mut last = String::new();
-    let rich = (text.len() <= 4096)
-        .then(|| crate::connectors::rich_text::render(text, crate::connectors::rich_text::Dialect::Telegram))
-        .flatten();
-    for (index, text) in split_lines(text, 4096).into_iter().enumerate() {
+    let chunks =
+        crate::connectors::rich_text::render(text, crate::connectors::rich_text::Dialect::Telegram)
+            .and_then(|html| split_rendered_html(&html, 4096))
+            .unwrap_or_else(|| {
+                split_lines(text, 4096)
+                    .into_iter()
+                    .map(|text| (text, None))
+                    .collect()
+            });
+    for (index, (text, rich)) in chunks.into_iter().enumerate() {
         let mut body = json!({"chat_id":event.room,"text":text});
         body["link_preview_options"] = json!({"is_disabled":true});
         if let Ok(thread) = event.thread.parse::<i64>() {
@@ -130,12 +137,16 @@ pub(crate) async fn send(platform: &Platform, event: &Event, text: &str) -> Resu
         {
             body["reply_to_message_id"] = parent.into();
         }
-        let first = if let Some(html) = rich.as_ref().filter(|_| index == 0) {
+        let first = if let Some(html) = rich.as_ref() {
             let mut formatted = body.clone();
             formatted["text"] = json!(html);
             formatted["parse_mode"] = json!("HTML");
             match platform.api("POST", "sendMessage", formatted).await {
-                Err(error) if error.downcast_ref::<TelegramApiRejection>().is_some_and(|r| r.kind == TelegramApiRejectionKind::InvalidFormatting) => {
+                Err(error)
+                    if error
+                        .downcast_ref::<TelegramApiRejection>()
+                        .is_some_and(|r| r.kind == TelegramApiRejectionKind::InvalidFormatting) =>
+                {
                     platform.api("POST", "sendMessage", body.clone()).await
                 }
                 result => result,
@@ -533,6 +544,93 @@ pub(crate) async fn upload(
         })
         .await?;
     Ok(())
+}
+
+// Consume only the escaped HTML emitted by rich_text::render, never user-supplied HTML.
+// Close/reopen formatting at each message boundary and keep a decoded plain-text fallback.
+fn split_rendered_html(mut input: &str, limit: usize) -> Option<Vec<(String, Option<String>)>> {
+    let mut tags: Vec<(&str, &str)> = Vec::new();
+    let mut chunks = Vec::new();
+    let mut html = String::new();
+    let mut plain = String::new();
+    let mut used = 0;
+    let limit = limit.max(2);
+    let mut append = |html: &mut String,
+                      plain: &mut String,
+                      tags: &[(&str, &str)],
+                      encoded: &str,
+                      decoded: &str| {
+        let width = decoded.encode_utf16().count();
+        if used + width > limit {
+            for (name, _) in tags.iter().rev() {
+                html.push_str("</");
+                html.push_str(name);
+                html.push('>');
+            }
+            chunks.push((std::mem::take(plain), Some(std::mem::take(html))));
+            for (_, start) in tags {
+                html.push_str(start);
+            }
+            used = 0;
+        }
+        html.push_str(encoded);
+        plain.push_str(decoded);
+        used += width;
+    };
+    while !input.is_empty() {
+        if input.starts_with('<') {
+            let end = input.find('>')? + 1;
+            let tag = &input[..end];
+            let syntax = &tag[1..end - 1];
+            if let Some(name) = syntax.strip_prefix('/') {
+                if tags.pop()?.0 != name {
+                    return None;
+                }
+            } else {
+                let name = syntax.split_ascii_whitespace().next()?;
+                if !matches!(name, "a" | "b" | "code" | "i" | "pre" | "s" | "u") {
+                    return None;
+                }
+                tags.push((name, tag));
+            }
+            html.push_str(tag);
+            input = &input[end..];
+            continue;
+        }
+        // Entities are single visible characters; never split the encoding itself.
+        if input.starts_with('&') {
+            let entity = &input[..input.find(';')? + 1];
+            let decoded = match entity {
+                "&amp;" => "&",
+                "&lt;" => "<",
+                "&gt;" => ">",
+                "&quot;" => "\"",
+                _ => return None,
+            };
+            append(&mut html, &mut plain, &tags, entity, decoded);
+            input = &input[entity.len()..];
+        } else {
+            let run = &input[..input.find(['<', '&']).unwrap_or(input.len())];
+            for cluster in run.graphemes(true) {
+                if cluster.encode_utf16().count() > limit {
+                    // A pathological grapheme can be larger than a whole message.
+                    for scalar in cluster.chars() {
+                        let mut buf = [0; 4];
+                        let scalar = scalar.encode_utf8(&mut buf);
+                        append(&mut html, &mut plain, &tags, scalar, scalar);
+                    }
+                } else {
+                    append(&mut html, &mut plain, &tags, cluster, cluster);
+                }
+            }
+            input = &input[run.len()..];
+        }
+    }
+    if !tags.is_empty() || plain.is_empty() {
+        return None;
+    }
+    chunks.push((plain, Some(html)));
+    Some(chunks)
 }
 
 fn split_lines(text: &str, limit: usize) -> Vec<String> {
