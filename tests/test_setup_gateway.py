@@ -438,6 +438,45 @@ class LaunchdActivationTests(unittest.TestCase):
                 manager.assert_not_called()
                 self.assertEqual(destination.read_text(), "unrelated service")
 
+    def test_launchctl_exception_reports_retained_login_job(self) -> None:
+        specification = importlib.util.spec_from_file_location("setup_gateway_launchd", HELPER)
+        module = importlib.util.module_from_spec(specification)
+        specification.loader.exec_module(module)
+        for operation in ("print", "bootstrap"):
+            for error in (
+                subprocess.TimeoutExpired(["/bin/launchctl", operation], 20),
+                OSError("simulated process launch error"),
+            ):
+                with self.subTest(operation=operation, error=type(error).__name__), \
+                     tempfile.TemporaryDirectory() as temporary:
+                    root = Path(temporary) / "gateway"
+                    home = Path(temporary) / "home"
+                    home.mkdir()
+                    name = "org.soulsteads.telegram-gateway.plist"
+                    source = root / "launchd" / name
+                    source.parent.mkdir(parents=True)
+                    source.write_text(module.launch_agent(root))
+                    destination = home / "Library/LaunchAgents" / name
+                    domain = f"gui/{os.getuid()}"
+                    commands = [["/bin/launchctl", "print", f"{domain}/{module.LAUNCHD_LABEL}"]]
+                    results = [error]
+                    if operation == "bootstrap":
+                        commands.append(["/bin/launchctl", "bootstrap", domain, str(destination)])
+                        results.insert(0, subprocess.CompletedProcess(commands[0], 1))
+                    stderr, stdout = io.StringIO(), io.StringIO()
+                    with mock.patch.object(module.sys, "platform", "darwin"), \
+                         mock.patch.dict(os.environ, {"HOME": str(home)}), \
+                         mock.patch.object(module.subprocess, "run", side_effect=results) as manager, \
+                         contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(stdout):
+                        self.assertEqual(module.main(["install-service", "--root", str(root), "--start"]), 1)
+                    self.assertEqual([call.args[0] for call in manager.call_args_list], commands)
+                    self.assertEqual(stdout.getvalue(), "")
+                    self.assertEqual(destination.read_bytes(), source.read_bytes())
+                    self.assertTrue(plistlib.loads(destination.read_bytes())["RunAtLoad"])
+                    self.assertIn(f"remains installed at {destination}", stderr.getvalue())
+                    self.assertIn("may start at a later login", stderr.getvalue())
+                    self.assertIn("could not confirm whether the LaunchAgent loaded", stderr.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
