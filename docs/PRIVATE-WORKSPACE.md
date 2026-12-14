@@ -1,6 +1,12 @@
 # Private Messaging workspace
 
-**Using the published v0.5.0 binary?** Follow the [v0.5.0 Workspace guide](https://github.com/soulsteads/soulsteads-agent-messaging/blob/v0.5.0/docs/PRIVATE-WORKSPACE.md) for its JSON store. This guide describes current `main`, including the move to SQLite.
+**Using the published v0.5.0 binary?** To resume an agent conversation after
+restoring the Workspace, separately back up and restore the backend's native
+session history using the backend's supported method. The Workspace files alone
+do not preserve that history. Follow the
+[v0.5.0 Workspace guide](https://github.com/soulsteads/soulsteads-agent-messaging/blob/v0.5.0/docs/PRIVATE-WORKSPACE.md)
+for its JSON store. This guide describes current `main`, including the move to
+SQLite.
 
 The private workspace is an opt-in browser app for one owner. Choose an agent in the sidebar and start typing. Each enabled agent has one direct chat, shared across your authorized devices. Messaging opens or resumes the backend session for you. Opening an unused chat does not start a session; sending the first message does. Reloading the same tab returns to the selected agent when it is still available. Your default agent and live-progress preference are saved on the server.
 
