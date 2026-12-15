@@ -417,8 +417,9 @@ stay separate and follow the configured thread routing.
 
 Short command previews are shown only for recognized safe forms. Set
 `toolMessages.showCommandPreview: false` to leave the status visible without
-the command. A command with no reported outcome is labeled **outcome
-unavailable** when the turn ends. The existing `showOutputFor` selector still
+the command. Telegram's OpenCode previews additionally require
+`toolMessages.showOpenCodeCommandPreview: true`. If a command's outcome isn't
+reported, it is labeled **outcome unavailable** when the turn ends. The existing `showOutputFor` selector still
 controls separately delivered tool output; a command preview never enables it.
 Explicit Matrix terminal-thread routing and non-default presentation modes
 keep their existing behavior.
