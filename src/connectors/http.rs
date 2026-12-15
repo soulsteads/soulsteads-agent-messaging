@@ -719,6 +719,7 @@ mod tls_tests {
 
 enum Activity {
     Single(String),
+    MattermostGroup(Option<String>),
     Telegram(crate::connectors::telegram::outbound::ToolActivity),
 }
 
@@ -960,6 +961,29 @@ impl Sink for PlatformSink {
             }
             "activity" | "activity_update" => {
                 let key = scalar(&value["activityId"]);
+                if self.platform.kind == "mattermost"
+                    && let Some(text) = super::mattermost_activity::render(&value["toolPresentation"])
+                {
+                    let mut activities = self.activities.lock().await;
+                    if let Some(activity) = activities.get(&key) {
+                        if let Activity::MattermostGroup(Some(id)) = activity {
+                            // An ambiguous edit failure must not create a duplicate post.
+                            self.platform.edit(&self.event, id, &text).await?;
+                        }
+                    } else {
+                        // Even an unacknowledged POST may have created a post.
+                        // Remember the attempt before awaiting the HTTP response.
+                        activities.insert(key.clone(), Activity::MattermostGroup(None));
+                        let id = self
+                            .platform
+                            .send_activity(&self.event, &text, self.activity_threaded)
+                            .await?;
+                        if !id.is_empty() {
+                            activities.insert(key, Activity::MattermostGroup(Some(id)));
+                        }
+                    }
+                    return Ok(());
+                }
                 let text = format!("> {}", value["message"].as_str().unwrap_or("tool"));
                 let presentation = if matches!(
                     value["toolPresentation"]["kind"].as_str(),
@@ -1019,7 +1043,7 @@ impl Sink for PlatformSink {
                                 *activity = Activity::Single(id);
                             }
                         }
-                        Activity::Telegram(_) => {
+                        Activity::Telegram(_) | Activity::MattermostGroup(_) => {
                             // A native activity remains native for its lifetime.
                         }
                     }

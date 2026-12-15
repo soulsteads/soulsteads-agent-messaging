@@ -519,7 +519,7 @@ impl Bridge {
                 }
                 drop(dispatch);
             }
-            let submission = self.resolve_human_prompt(&client, event, sink).await?;
+            let submission = self.resolve_human_prompt(&client, event, sink, &backend).await?;
             let (result, tool_results, had_activity, observation, delivery) = self
                 .prompt_attempt(&client, &submission, sink, None, None)
                 .await?;

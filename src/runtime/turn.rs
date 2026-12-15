@@ -14,6 +14,7 @@ impl Bridge {
         client: &'a Client,
         event: &'a Event,
         sink: &dyn Sink,
+        backend: &str,
     ) -> Result<ResolvedPrompt<'a>> {
         let session = client.session_id().await;
         let permissions = matches!(event.platform.as_str(), "matrix" | "telegram")
@@ -41,6 +42,8 @@ impl Bridge {
             platform: event.platform.clone(),
             terminal_thread: self.config["matrix"]["terminalThread"].clone(),
             matrix_full_paths: self.config["matrix"]["showFullPaths"] == true,
+            chat_tool_groups: matches!(event.platform.as_str(), "matrix" | "mattermost")
+                && matches!(backend, "pi" | "opencode"),
         };
         Ok(ResolvedPrompt::human(
             &event.text,
@@ -70,6 +73,7 @@ impl Bridge {
                 platform: "workspace".into(),
                 terminal_thread: Value::Null,
                 matrix_full_paths: false,
+                chat_tool_groups: false,
             },
         ))
     }
@@ -89,7 +93,8 @@ impl Bridge {
                 || submission.presentation.live_updates
                 || !submission.presentation.tool_messages.is_null()
                 || !submission.presentation.terminal_thread.is_null()
-                || submission.presentation.matrix_full_paths)
+                || submission.presentation.matrix_full_paths
+                || submission.presentation.chat_tool_groups)
         {
             bail!("non-human prompt retained human interaction or presentation authority");
         }
@@ -121,7 +126,8 @@ impl Bridge {
             &submission.presentation.platform,
             submission.presentation.terminal_thread.clone(),
         )
-        .with_matrix_full_paths(submission.presentation.matrix_full_paths);
+        .with_matrix_full_paths(submission.presentation.matrix_full_paths)
+        .with_chat_tool_groups(submission.presentation.chat_tool_groups);
         let result = {
             let (finish_presentation, mut prompt_finished) = tokio::sync::oneshot::channel();
             // Progress and broker notices can contend for the same connector send lock.

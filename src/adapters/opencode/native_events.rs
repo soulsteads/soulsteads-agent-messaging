@@ -196,3 +196,32 @@ pub fn durable_messages(snapshot: &Value, session: &str) -> Option<Vec<DurableMe
     result.sort_by_key(|(t, _)| *t);
     Some(result.into_iter().map(|(_, m)| m).collect())
 }
+
+/// Keep OpenCode's lifecycle completion distinct from the child's shell exit
+/// result. Legacy consumers still receive their original ACP status.
+pub(crate) fn settle_tool_notice(tool: &mut Value, kind: &str, data: &Value) {
+    let failed = kind == "session.tool.failed";
+    tool["status"] = (if failed { "failed" } else { "completed" }).into();
+    if tool["nativeOpenCodeShell"] == true {
+        let exit = data["structured"]["exit"].as_i64();
+        let outcome = if failed
+            || data["structured"]["timeout"] == true
+            || exit.is_some_and(|code| code != 0)
+        {
+            "failed"
+        } else if exit == Some(0) {
+            "completed"
+        } else {
+            "unreported"
+        };
+        tool["nativeOpenCodeShellOutcome"] = outcome.into();
+    }
+    let mut content: Vec<_> = data["content"].as_array().into_iter().flatten()
+        .filter(|part| part["type"] == "text")
+        .map(|part| serde_json::json!({"type":"content","content":{"type":"text","text":part["text"]}}))
+        .collect();
+    if failed {
+        content.push(serde_json::json!({"type":"content","content":{"type":"text","text":"Native tool execution failed"}}));
+    }
+    tool["content"] = content.into();
+}

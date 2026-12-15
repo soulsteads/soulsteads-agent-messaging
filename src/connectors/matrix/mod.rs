@@ -245,6 +245,82 @@ pub async fn connect(config: &Value, storage: &Path) -> Result<Client> {
     Ok(client)
 }
 
+fn native_activity_notice(event: &Value) -> Option<Value> {
+    let page = &event["toolPresentation"];
+    if page["kind"] != "chat_tool_activity" {
+        return None;
+    }
+    let entries = page["rows"].as_array()?;
+    if entries.is_empty() {
+        return None;
+    }
+    let mut plain = Vec::new();
+    let mut html = Vec::new();
+    for entry in entries {
+        let shell = entry["kind"] == "terminal";
+        let heading = if shell {
+            match entry["status"].as_str() {
+                Some("completed") => "💻 terminal · completed",
+                Some("failed") => "💻 terminal · failed",
+                Some("running") => "💻 terminal · running",
+                Some("unreported") => "💻 terminal · outcome unavailable",
+                _ => "💻 terminal",
+            }
+            .to_owned()
+        } else {
+            entry["text"].as_str().unwrap_or("Tool").to_owned()
+        };
+        let mut rich = crate::tools::escape(&heading).replace('\n', "<br>");
+        let mut fallback = heading;
+        // This is purpose-selected and sanitized by the shared presenter. Never
+        // inspect raw arguments or use a title as a substitute for a command.
+        if shell
+            && let Some(command) = entry["command"].as_str().filter(|text| !text.is_empty())
+        {
+            rich.push_str(&format!(
+                "<pre><code>{}</code></pre>",
+                crate::tools::escape(command)
+            ));
+            fallback.push('\n');
+            fallback.push_str(command);
+        }
+        plain.push(fallback);
+        html.push(rich);
+    }
+    Some(json!({
+        "msgtype":"m.notice", "body":plain.join("\n\n"),
+        "format":"org.matrix.custom.html", "formatted_body":html.join("<br>")
+    }))
+}
+
+#[cfg(test)]
+mod native_activity_tests {
+    use super::*;
+
+    #[test]
+    fn shell_notice_keeps_two_distinct_outcomes_and_escapes_code() {
+        let event = json!({"toolPresentation":{"kind":"chat_tool_activity","rows":[
+            {"kind":"terminal","command":"printf '<a>&'","status":"completed"},
+            {"kind":"terminal","command":"false","status":"failed"},
+            {"kind":"terminal","command":null,"status":"pending","arguments":"private"},
+            {"kind":"notice","text":"📖 Reading README.md"}
+        ]}});
+        let rendered = native_activity_notice(&event).unwrap();
+        assert_eq!(rendered["msgtype"], "m.notice");
+        assert_eq!(rendered["format"], "org.matrix.custom.html");
+        let html = rendered["formatted_body"].as_str().unwrap();
+        let plain = rendered["body"].as_str().unwrap();
+        assert!(html.contains("completed<pre><code>printf "));
+        assert!(html.contains("&lt;a&gt;&amp;"));
+        assert!(html.contains("failed<pre><code>false</code></pre>"));
+        assert!(!html.contains("<a>") && !html.contains("private"));
+        assert!(plain.contains("completed\nprintf '<a>&'"));
+        assert!(plain.contains("failed\nfalse"));
+        assert_eq!(plain.matches("completed").count(), 1);
+        assert!(plain.contains("📖 Reading README.md"));
+    }
+}
+
 struct MatrixReplyContext {
     events: tokio::sync::Mutex<HashMap<String, OwnedEventId>>,
     sends: [tokio::sync::Mutex<()>; 64],
@@ -617,7 +693,8 @@ impl Sink for MatrixSink {
         }
         if matches!(kind, "activity" | "activity_update") {
             let text = event["message"].as_str().unwrap_or("");
-            if text.is_empty() {
+            let native = native_activity_notice(&event);
+            if text.is_empty() && native.is_none() {
                 return Ok(());
             }
             let mut activities = self.activities.lock().await;
@@ -627,7 +704,9 @@ impl Sink for MatrixSink {
             } else {
                 self.terminal_destination(&event, &mut activities).await
             };
-            let mut notice = crate::tools::matrix_notice(text, self.rich_tools);
+            let native_edit = native.is_some();
+            let mut notice =
+                native.unwrap_or_else(|| crate::tools::matrix_notice(text, self.rich_tools));
             if event["terminalToolCallId"].is_string()
                 && let Some(root) = &destination
             {
@@ -640,7 +719,13 @@ impl Sink for MatrixSink {
                 edit["m.relates_to"] = json!({"rel_type":"m.replace","event_id":id});
                 #[cfg(not(feature = "matrix-encryption"))]
                 ensure_plaintext_room(&self.room).await?;
-                if self.room.send_raw("m.room.message", edit).await.is_ok() {
+                let result = self.room.send_raw("m.room.message", edit).await;
+                if native_edit {
+                    // Do not turn a failed or ambiguous edit into a second
+                    // activity bubble. A later update can still edit this ID.
+                    return result.map(|_| ()).context("Cannot update Matrix tool notice");
+                }
+                if result.is_ok() {
                     return Ok(());
                 }
             }
