@@ -187,11 +187,15 @@ fn main() {
 #[tokio::main]
 async fn run_bridge() {
     if let Err(error) = start().await {
-        // Only explicit CLI usage errors are safe to present here, not backend errors.
+        // Present only explicit CLI usage errors and allowlisted local diagnostics.
         if let Some(usage) = error.downcast_ref::<clap::Error>() {
             usage.exit();
         }
-        eprintln!("Chat bridge failed; verify local configuration and connector availability.");
+        if let Some(diagnostic) = error.downcast_ref::<config::Diagnostic>() {
+            eprintln!("{diagnostic}");
+        } else {
+            eprintln!("Chat bridge failed; verify local configuration and connector availability.");
+        }
         std::process::exit(1);
     }
 }
@@ -218,8 +222,11 @@ async fn start() -> Result<()> {
     let cwd = std::env::current_dir()?;
     let environment =
         config::project_environment(&cwd, std::env::vars().collect::<BTreeMap<_, _>>())?;
-    let mut configuration =
-        config::Loader::default().load(&cwd, arguments.config.as_deref(), &environment)?;
+    let mut configuration = if arguments.check_config {
+        config::load_for_check(&cwd, arguments.config.as_deref(), &environment)?
+    } else {
+        config::Loader::default().load(&cwd, arguments.config.as_deref(), &environment)?
+    };
     if configuration.get("agents").is_some() {
         if !arguments.serve && !arguments.check_config
             || !arguments.prompt.is_empty()
