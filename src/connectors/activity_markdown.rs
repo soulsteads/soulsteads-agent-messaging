@@ -1,38 +1,21 @@
 use serde_json::Value;
 
-/// Mattermost activity is Markdown, not a Telegram-style blockquote. Dynamic
-/// labels remain literal and commands are isolated inside a fenced block.
+use crate::tools::chat_activity::{DisplayRow, display_rows};
+
+/// Mattermost and Discord share Markdown code fences, not message envelopes.
 pub(super) fn render(presentation: &Value) -> Option<String> {
-    if presentation["kind"] != "chat_tool_activity" {
-        return None;
-    }
-    let parts = presentation["rows"]
-        .as_array()?
-        .iter()
-        .filter_map(|row| {
-            match row["kind"].as_str()? {
-                "terminal" => {
-                    let status = match row["status"].as_str() {
-                        Some("completed") => "completed",
-                        Some("failed") => "failed",
-                        Some("running") => "running",
-                        Some("unreported") => "outcome unavailable",
-                        _ => "pending",
-                    };
-                    let mut text = format!("💻 **terminal** · {status}");
-                    if let Some(command) = row["command"]
-                        .as_str()
-                        .filter(|command| !command.is_empty())
-                    {
-                        // Never let a line break or a fence delimiter escape code.
-                        let command = command.replace(['\r', '\n'], " ").replace('`', "ˋ");
-                        text.push_str(&format!("\n\n```sh\n{command}\n```"));
-                    }
-                    Some(text)
+    let parts = display_rows(presentation)?
+        .map(|row| match row {
+            DisplayRow::Terminal { status, command } => {
+                let mut text = format!("💻 **terminal** · {status}");
+                if let Some(command) = command {
+                    // Never let a line break or a fence delimiter escape code.
+                    let command = command.replace(['\r', '\n'], " ").replace('`', "ˋ");
+                    text.push_str(&format!("\n\n```sh\n{command}\n```"));
                 }
-                "notice" => Some(escape_notice(row["text"].as_str()?)),
-                _ => None,
+                text
             }
+            DisplayRow::Notice(text) => escape_notice(text),
         })
         .collect::<Vec<_>>();
     (!parts.is_empty()).then(|| parts.join("\n\n"))

@@ -407,16 +407,21 @@ See [Matrix display options](MATRIX.md#matrix-display-options).
 
 Create a bot account, add it to a channel, and verify a reply. See the [Mattermost setup guide](MATTERMOST.md).
 
-### Shell activity in Matrix and Mattermost
+### Shell activity across chat apps
 
 In the default `toolMessages.mode: "events"` mode, Pi, OpenCode, Codex, and
-Claude Code activity is grouped and edited in place. Shell rows distinguish running, completed, and
-failed calls and show a short command preview only for recognized safe forms.
-The preview is not a shell transcript: arbitrary arguments, paths, endpoints,
-and potentially sensitive commands are not copied into chat. If the tool
-doesn't report a result, the bridge does not mark it completed. Final replies
-remain separate. A configured Matrix terminal thread and other tool-message
-modes keep their existing behavior.
+Claude Code use the same grouped activity on Matrix, Mattermost, Telegram,
+Discord, and Slack. Each app formats its own post. The bridge edits each
+activity page rather than posting a new notice for every status. Final replies
+stay separate and follow the configured thread routing.
+
+Short command previews are shown only for recognized safe forms. Set
+`toolMessages.showCommandPreview: false` to leave the status visible without
+the command. A command with no reported outcome is labeled **outcome
+unavailable** when the turn ends. The existing `showOutputFor` selector still
+controls separately delivered tool output; a command preview never enables it.
+Explicit Matrix terminal-thread routing and non-default presentation modes
+keep their existing behavior.
 
 ## Slack
 

@@ -1,4 +1,4 @@
-mod chat_activity;
+pub(crate) mod chat_activity;
 
 use crate::config::string;
 use serde_json::{Value, json};
@@ -237,15 +237,17 @@ impl TurnPresenter {
             terminals: Default::default(),
         }
     }
-    pub(crate) fn with_chat_tool_groups(mut self, eligible: bool) -> Self {
-        if eligible
+    pub(crate) fn with_chat_tool_groups(mut self, show_preview: Option<bool>) -> Self {
+        if let Some(show_preview) = show_preview
             && self.policy.is_none()
             && self.options["mode"].as_str().unwrap_or("events") == "events"
             && self.options["showCalls"] != false
         {
             // Reuse the basename-only file notices in the mixed activity group.
             self.calls.matrix_file_paths.get_or_insert(false);
-            self.chat = Some(chat_activity::ChatActivity::default());
+            let mut group = chat_activity::ChatActivity::default();
+            group.hide_commands = !show_preview;
+            self.chat = Some(group);
         }
         self
     }

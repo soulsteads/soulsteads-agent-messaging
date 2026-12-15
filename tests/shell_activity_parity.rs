@@ -1,0 +1,292 @@
+//! Compare connector wire payloads from the same native-shell fixtures.
+#![cfg(unix)]
+#[path = "fixtures/chat_shell.rs"]
+mod chat_shell;
+
+use axum::{
+    Json, Router,
+    extract::{Request, State},
+    http::StatusCode,
+    routing::any,
+};
+use serde_json::{Value, json};
+use soulsteads_messaging::{
+    config,
+    connectors::http::{Platform, PlatformSink},
+    runtime::{Bridge, Event, Sink},
+};
+use std::{future::IntoFuture, sync::Arc};
+use tokio::sync::Mutex;
+
+type Requests = Arc<Mutex<Vec<Value>>>;
+
+fn is_edit(platform: &str, path: &str, method: &str) -> bool {
+    match platform {
+        "telegram" => path.ends_with("/editMessageText"),
+        "slack" => path.ends_with("/chat.update"),
+        _ => matches!(method, "PATCH" | "PUT"),
+    }
+}
+fn edit_endpoint(platform: &str, call: &Value) -> bool {
+    is_edit(
+        platform,
+        call["path"].as_str().unwrap(),
+        call["method"].as_str().unwrap(),
+    )
+}
+
+async fn transport(
+    State((platform, requests)): State<(&'static str, Requests)>,
+    request: Request,
+) -> (StatusCode, Json<Value>) {
+    let path = request.uri().path().to_owned();
+    let method = request.method().as_str().to_owned();
+    if path.ends_with("/typing") || path.ends_with("/sendChatAction") {
+        return (StatusCode::OK, Json(json!({"ok":true,"result":true})));
+    }
+    let bytes = axum::body::to_bytes(request.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    let mut recorded = requests.lock().await;
+    recorded.push(json!({"path":path,"method":method,"body":body}));
+    if is_edit(platform, &path, &method)
+        && recorded
+            .iter()
+            .filter(|r| edit_endpoint(platform, r))
+            .count()
+            == 1
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok":false,"error":"synthetic edit refusal","error_code":400})),
+        );
+    }
+    let reply = match platform {
+        "slack" => json!({"ok":true,"ts":"1600000000.000009"}),
+        "telegram" => json!({"ok":true, "result":{"message_id":9001}}),
+        "discord" => json!({"id":"9001"}),
+        _ => json!({"id":"activity-fixture"}),
+    };
+    (StatusCode::OK, Json(reply))
+}
+
+fn wire_text(platform: &str, body: &Value) -> String {
+    let key = match platform {
+        "mattermost" => "message",
+        "discord" => "content",
+        _ => "text",
+    };
+    body[key].as_str().unwrap_or_default().to_owned()
+}
+
+#[tokio::test]
+async fn all_http_connectors_group_native_backend_outcomes_and_never_duplicate_on_failed_edit() {
+    for (platform, room, root, trigger) in [
+        ("mattermost", "channel", "thread-root", "trigger"),
+        ("discord", "12345", "12345", "7001"),
+        (
+            "slack",
+            "CFIXTURE",
+            "1600000000.000001",
+            "1600000000.000005",
+        ),
+        ("telegram", "-1001234", "7002", "7001"),
+    ] {
+        let requests = Requests::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .fallback(any(transport))
+            .with_state((platform, requests.clone()));
+        let server = tokio::spawn(axum::serve(listener, app).into_future());
+        for backend in ["pi", "opencode", "codex", "claude"] {
+            let dir = tempfile::tempdir().unwrap();
+            requests.lock().await.clear();
+            let cfg = config::load(&json!({
+                "rateLimitSeconds":0,"toolMessages":{"showOutputFor":[]},"sessionStorePath":dir.path().join("store.json"),
+                "acp":chat_shell::acp(dir.path(), backend)
+            }).to_string(),&Default::default()).unwrap();
+            let bridge =
+                Bridge::new(cfg, Default::default(), dir.path().join("workspace")).unwrap();
+            let event = Event {
+                platform: platform.into(),
+                room: room.into(),
+                thread: root.into(),
+                id: trigger.into(),
+                user: "123".into(),
+                text: chat_shell::PROMPT.into(),
+                direct: false,
+                mentioned: true,
+                bot: false,
+                images: vec![],
+                reply_to: None,
+            };
+            let sink = PlatformSink::new(
+                Platform::new(platform, &base, "fixture", "bot", "bridge"),
+                event.clone(),
+            );
+            bridge
+                .handle(event, &sink)
+                .await
+                .unwrap_or_else(|error| panic!("{platform}/{backend}: {error}"));
+            bridge.shutdown().await.unwrap();
+            let sent = requests.lock().await;
+            let (edits, posts): (Vec<_>, Vec<_>) =
+                sent.iter().partition(|r| edit_endpoint(platform, r));
+            assert_eq!(posts.len(), 2, "{platform}/{backend}: {sent:?}");
+            assert!(edits.len() >= 4, "{platform}/{backend}: {sent:?}");
+            let initial = &posts[0]["body"];
+            let final_post = &posts[1]["body"];
+            let last = &edits.last().unwrap()["body"];
+            let text = wire_text(platform, last);
+            let answer = wire_text(platform, final_post);
+            assert!(
+                text.contains("printf hello") && text.contains("false"),
+                "{platform}/{backend}: {text}"
+            );
+            assert_eq!(
+                text.matches("completed").count(),
+                1,
+                "{platform}/{backend}: {text}"
+            );
+            assert_eq!(
+                text.matches("failed").count(),
+                1,
+                "{platform}/{backend}: {text}"
+            );
+            assert_eq!(
+                text.matches("outcome unavailable").count(),
+                1,
+                "{platform}/{backend}: {text}"
+            );
+            let success = text.find("completed").unwrap();
+            let failure = text.find("failed").unwrap();
+            assert!(
+                text[success..failure].contains("printf hello")
+                    && text[failure..].contains("false"),
+                "{platform}/{backend}: {text}"
+            );
+            assert!(
+                !answer.contains("terminal")
+                    && answer.contains(if backend == "opencode" {
+                        "reply:chat-shell-activity"
+                    } else {
+                        "final shell fixture answer"
+                    }),
+                "{platform}/{backend}: {answer}"
+            );
+            assert!(
+                !sent
+                    .iter()
+                    .any(|r| r.to_string().contains("fixture-literal-secret")
+                        || r.to_string().contains("fixture-private-metadata")
+                        || r.to_string().contains("/fixture/private"))
+            );
+            match platform {
+                "mattermost" => {
+                    assert!([initial, final_post].iter().all(|r| r["root_id"] == root));
+                    assert!(
+                        edits
+                            .iter()
+                            .all(|r| r["path"] == "/api/v4/posts/activity-fixture/patch")
+                    );
+                }
+                "discord" => {
+                    assert!(
+                        [initial, final_post]
+                            .iter()
+                            .all(|r| r["message_reference"]["message_id"] == trigger)
+                    );
+                    assert!(
+                        posts
+                            .iter()
+                            .all(|r| r["path"] == "/api/v10/channels/12345/messages")
+                    );
+                    assert!(
+                        edits
+                            .iter()
+                            .all(|r| r["path"] == "/api/v10/channels/12345/messages/9001")
+                    );
+                    assert_eq!(last["allowed_mentions"]["parse"], json!([]));
+                }
+                "slack" => {
+                    assert!([initial, final_post].iter().all(|r| r["thread_ts"] == root));
+                    assert!(edits.iter().all(|r| r["body"]["ts"] == "1600000000.000009"));
+                    let code = last["blocks"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|block| block["elements"].as_array().into_iter().flatten())
+                        .flat_map(|section| section["elements"].as_array().into_iter().flatten())
+                        .filter(|entry| entry["style"]["code"] == true)
+                        .filter_map(|entry| entry["text"].as_str())
+                        .collect::<Vec<_>>();
+                    assert_eq!(code, ["printf hello", "false"]);
+                }
+                "telegram" => {
+                    assert!(
+                        [initial, final_post]
+                            .iter()
+                            .all(|r| r["message_thread_id"] == 7002)
+                    );
+                    assert!(edits.iter().all(|r| r["body"]["message_id"] == 9001));
+                    let units: Vec<_> = text.encode_utf16().collect();
+                    let pre = last["entities"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|p| p["type"] == "pre")
+                        .map(|p| {
+                            let start = p["offset"].as_u64().unwrap() as usize;
+                            let end = start + p["length"].as_u64().unwrap() as usize;
+                            String::from_utf16(&units[start..end]).unwrap()
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(pre, ["printf hello", "false"]);
+                }
+                _ => unreachable!(),
+            }
+            if std::env::var_os("SHELL_ACTIVITY_FIXTURE_EVIDENCE").is_some() {
+                println!(
+                    "SHELL-PARITY {}",
+                    json!({"platform":platform,"backend":backend,"activity":last,"final":final_post})
+                );
+            }
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn discord_lost_initial_ack_does_not_create_a_second_group() {
+    let requests = Requests::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new()
+        .fallback(any(
+            |State(requests): State<Requests>, request: Request| async move {
+                requests
+                    .lock()
+                    .await
+                    .push(json!({"method":request.method().as_str(),"path":request.uri().path()}));
+                // The peer may have created the message, but omitted its ID.
+                Json(json!({}))
+            },
+        ))
+        .with_state(requests.clone());
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    let mut event = Event::web("12345", "");
+    event.id = "7001".into();
+    let sink = PlatformSink::new(
+        Platform::new("discord", &base, "fixture", "bot", "bridge"),
+        event,
+    );
+    for status in ["running", "completed"] {
+        sink.emit(json!({"type":"activity","activityId":"same-group","toolPresentation":{
+            "kind":"chat_tool_activity","rows":[{"kind":"terminal","status":status,"command":"printf hello"}]
+        }})).await.unwrap();
+    }
+    assert_eq!(requests.lock().await.len(), 1);
+    server.abort();
+}
