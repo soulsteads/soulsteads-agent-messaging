@@ -542,6 +542,108 @@ fn workspace_manifest_validates_before_binding_or_creating_state() {
     }
 }
 
+fn issue_fixture_key(f: &Fixture, directory: &Path) {
+    let status = Command::new(BINARY)
+        .current_dir(f.root.path())
+        .env_clear()
+        .args(["workspace", "issue-key", "--directory"])
+        .arg(directory)
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "test key issuance failed: {status}");
+}
+
+#[tokio::test]
+async fn workspace_preflight_matches_loopback_startup_readiness() {
+    let f = Fixture::new();
+    let mut manifest = f.manifest.clone();
+    let lease = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = lease.local_addr().unwrap().port();
+    let workspace_origin = format!("http://127.0.0.1:{port}");
+    manifest["privateWorkspace"]["origin"] = json!(workspace_origin);
+    manifest["privateWorkspace"]["browserLogin"] = json!(true);
+    // Reserve both fixture ports at once, then release them before serving.
+    let legacy_lease = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let legacy_port = legacy_lease.local_addr().unwrap().port();
+    let web = &mut manifest["agents"][1]["config"]["web"];
+    web["port"] = json!(legacy_port);
+    web["allowedOrigins"] = json!([format!("http://127.0.0.1:{legacy_port}")]);
+    fs::write(&f.config, manifest.to_string()).unwrap();
+
+    let check = f.check();
+    let diagnostic = String::from_utf8(check.stderr).unwrap();
+    assert_eq!(check.status.code(), Some(1), "{diagnostic}");
+    assert!(
+        diagnostic.contains("Missing workspace access key"),
+        "{diagnostic}"
+    );
+    assert!(diagnostic.contains("workspace issue-key"), "{diagnostic}");
+    assert!(check.stdout.is_empty());
+    assert_eq!(fs::read_dir(&f.dir).unwrap().count(), 0);
+    issue_fixture_key(&f, &f.dir);
+
+    manifest["agents"][1]["config"]["web"]["port"] = json!(port);
+    fs::write(&f.config, manifest.to_string()).unwrap();
+    drop(lease);
+    drop(legacy_lease);
+    for mode in ["--check-config", "--serve"] {
+        let output = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::process::Command::from(f.command(mode))
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let diagnostic = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{mode}: {diagnostic}");
+        assert!(
+            diagnostic.contains("privateWorkspace.origin") && diagnostic.contains("web.port"),
+            "{mode}: {diagnostic}"
+        );
+        assert!(output.stdout.is_empty());
+        assert_eq!(fs::read_dir(&f.dir).unwrap().count(), 1);
+    }
+
+    manifest["agents"][1]["config"]["web"]["port"] = json!(legacy_port);
+    fs::write(&f.config, manifest.to_string()).unwrap();
+    let check = f.check();
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    assert_eq!(fs::read_dir(&f.dir).unwrap().count(), 1);
+    let service = Service(f.command("--serve").stdout(Stdio::null()).spawn().unwrap());
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(1))
+        .build()
+        .unwrap();
+    for url in [
+        format!("{workspace_origin}/login"),
+        format!("http://127.0.0.1:{legacy_port}/chat"),
+    ] {
+        let mut ready = false;
+        for _ in 0..100 {
+            if client
+                .get(&url)
+                .send()
+                .await
+                .is_ok_and(|res| res.status() == StatusCode::OK)
+            {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(ready, "{url} did not return HTTP 200");
+    }
+    service.stop().await;
+}
+
 #[test]
 fn workspace_http_requires_an_exact_numeric_loopback_origin_and_native_login() {
     let f = Fixture::new();
@@ -552,6 +654,7 @@ fn workspace_http_requires_an_exact_numeric_loopback_origin_and_native_login() {
         .create(&long_directory)
         .unwrap();
     manifest["privateWorkspace"]["directory"] = json!(long_directory);
+    issue_fixture_key(&f, &long_directory);
     for (origin, login, valid) in [
         ("http://127.0.0.1:8787", true, true),
         ("http://127.0.0.1:8787", false, false),
@@ -572,7 +675,7 @@ fn workspace_http_requires_an_exact_numeric_loopback_origin_and_native_login() {
             "{origin} (login={login}): {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert_eq!(fs::read_dir(&long_directory).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&long_directory).unwrap().count(), 1);
     }
 }
 
