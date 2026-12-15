@@ -72,7 +72,7 @@ def run(session):
                 emit('session.tool.input.started', dict(ref, name='read'))
                 emit('session.tool.called', dict(ref, input=raw, executed=True))
                 emit('session.tool.success', dict(ref, content=[], executed=True))
-                for call, command in [('unresolved', 'printf fixture-literal-secret'), ('success', 'printf hello'), ('failure', 'false')]:
+                for call, command in [('unresolved', 'cargo publish --token fixture-literal-secret'), ('success', 'cargo test --locked'), ('failure', 'false')]:
                     ref = {'sessionID': sid, 'assistantMessageID': mid, 'id': call}
                     raw = {'command': command, 'description': 'fixture-private-metadata'}
                     emit('session.tool.input.started', dict(ref, name='bash'))
@@ -80,9 +80,10 @@ def run(session):
                     if call == 'unresolved':
                         tools.append({'type': 'tool', 'id': call, 'name': 'bash', 'state': {'status': 'running', 'input': raw}})
                         continue
-                    # Only the two predefined synthetic commands run.
-                    result = subprocess.run(['/bin/sh', '-c', command], capture_output=True, text=True, check=False)
-                    content = [{'type': 'text', 'text': result.stdout}]
+                    # Report the Cargo command but run only deterministic fixture children.
+                    executable = 'printf COMMANDSTDOUTSENTINEL; printf COMMANDSTDERRSENTINEL >&2' if call == 'success' else 'false'
+                    result = subprocess.run(['/bin/sh', '-c', executable], capture_output=True, text=True, check=False)
+                    content = [{'type': 'text', 'text': result.stdout + result.stderr}]
                     # The tool itself returns successfully even when the
                     # child process exits nonzero (OpenCode's native contract).
                     structured = {'exit': result.returncode}

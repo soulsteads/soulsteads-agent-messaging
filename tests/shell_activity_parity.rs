@@ -156,7 +156,8 @@ async fn all_http_connectors_group_native_backend_outcomes_and_never_duplicate_o
                 sent.iter().partition(|r| edit_endpoint(platform, r));
             assert_eq!(posts.len(), 2, "{platform}/{backend}: {sent:?}");
             assert!(
-                sent.iter().all(|call| wire_text(platform, &call["body"]).trim() != "hello"),
+                sent.iter()
+                    .all(|call| !call["body"].to_string().contains("COMMANDSTD")),
                 "omitting showOutputFor must not deliver a separate result on {platform}/{backend}"
             );
             assert!(edits.len() >= 4, "{platform}/{backend}: {sent:?}");
@@ -165,9 +166,10 @@ async fn all_http_connectors_group_native_backend_outcomes_and_never_duplicate_o
             let last = &edits.last().unwrap()["body"];
             let text = wire_text(platform, last);
             let answer = wire_text(platform, final_post);
-            for command in ["printf hello", "false"] {
+            for command in ["cargo test --locked", "false", "cargo publish [redacted]"] {
                 assert_eq!(
-                    sent.iter().any(|call| wire_text(platform, &call["body"]).contains(command)),
+                    sent.iter()
+                        .any(|call| wire_text(platform, &call["body"]).contains(command)),
                     preview,
                     "{platform}/{backend}, Telegram opt-in {telegram_preview:?}, global {global_preview:?}: {command}"
                 );
@@ -191,7 +193,7 @@ async fn all_http_connectors_group_native_backend_outcomes_and_never_duplicate_o
             let failure = text.find("failed").unwrap();
             if preview {
                 assert!(
-                    text[success..failure].contains("printf hello")
+                    text[success..failure].contains("cargo test --locked")
                         && text[failure..].contains("false"),
                     "{platform}/{backend}: {text}"
                 );
@@ -242,7 +244,7 @@ async fn all_http_connectors_group_native_backend_outcomes_and_never_duplicate_o
                 "slack" => {
                     assert!([initial, final_post].iter().all(|r| r["thread_ts"] == root));
                     assert!(edits.iter().all(|r| r["body"]["ts"] == "1600000000.000009"));
-                    let code = last["blocks"]
+                    let mut code = last["blocks"]
                         .as_array()
                         .into_iter()
                         .flatten()
@@ -251,7 +253,11 @@ async fn all_http_connectors_group_native_backend_outcomes_and_never_duplicate_o
                         .filter(|entry| entry["style"]["code"] == true)
                         .filter_map(|entry| entry["text"].as_str())
                         .collect::<Vec<_>>();
-                    assert_eq!(code, ["printf hello", "false"]);
+                    code.sort_unstable();
+                    assert_eq!(
+                        code,
+                        ["cargo publish [redacted]", "cargo test --locked", "false"]
+                    );
                 }
                 "telegram" => {
                     assert!(
@@ -261,7 +267,7 @@ async fn all_http_connectors_group_native_backend_outcomes_and_never_duplicate_o
                     );
                     assert!(edits.iter().all(|r| r["body"]["message_id"] == 9001));
                     let units: Vec<_> = text.encode_utf16().collect();
-                    let pre = last["entities"]
+                    let mut pre = last["entities"]
                         .as_array()
                         .into_iter()
                         .flatten()
@@ -273,7 +279,11 @@ async fn all_http_connectors_group_native_backend_outcomes_and_never_duplicate_o
                         })
                         .collect::<Vec<_>>();
                     if preview {
-                        assert_eq!(pre, ["printf hello", "false"]);
+                        pre.sort_unstable();
+                        assert_eq!(
+                            pre,
+                            ["cargo publish [redacted]", "cargo test --locked", "false"]
+                        );
                     } else {
                         assert!(pre.is_empty(), "no hidden-command code entity: {pre:?}");
                     }
