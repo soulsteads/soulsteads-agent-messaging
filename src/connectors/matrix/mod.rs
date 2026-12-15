@@ -247,36 +247,17 @@ pub async fn connect(config: &Value, storage: &Path) -> Result<Client> {
 
 fn native_activity_notice(event: &Value) -> Option<Value> {
     let page = &event["toolPresentation"];
-    if page["kind"] != "chat_tool_activity" {
-        return None;
-    }
-    let entries = page["rows"].as_array()?;
-    if entries.is_empty() {
-        return None;
-    }
+    use crate::tools::chat_activity::{DisplayRow, display_rows};
     let mut plain = Vec::new();
     let mut html = Vec::new();
-    for entry in entries {
-        let shell = entry["kind"] == "terminal";
-        let heading = if shell {
-            match entry["status"].as_str() {
-                Some("completed") => "💻 terminal · completed",
-                Some("failed") => "💻 terminal · failed",
-                Some("running") => "💻 terminal · running",
-                Some("unreported") => "💻 terminal · outcome unavailable",
-                _ => "💻 terminal",
-            }
-            .to_owned()
-        } else {
-            entry["text"].as_str().unwrap_or("Tool").to_owned()
+    for row in display_rows(page)? {
+        let (heading, command) = match row {
+            DisplayRow::Terminal { status, command } => (format!("💻 terminal · {status}"), command),
+            DisplayRow::Notice(text) => (text.to_owned(), None),
         };
         let mut rich = crate::tools::escape(&heading).replace('\n', "<br>");
         let mut fallback = heading;
-        // This is purpose-selected and sanitized by the shared presenter. Never
-        // inspect raw arguments or use a title as a substitute for a command.
-        if shell
-            && let Some(command) = entry["command"].as_str().filter(|text| !text.is_empty())
-        {
+        if let Some(command) = command {
             rich.push_str(&format!(
                 "<pre><code>{}</code></pre>",
                 crate::tools::escape(command)
@@ -286,6 +267,9 @@ fn native_activity_notice(event: &Value) -> Option<Value> {
         }
         plain.push(fallback);
         html.push(rich);
+    }
+    if plain.is_empty() {
+        return None;
     }
     Some(json!({
         "msgtype":"m.notice", "body":plain.join("\n\n"),
@@ -349,6 +333,7 @@ impl std::ops::Deref for MatrixReplyContext {
 #[derive(Default)]
 struct MatrixActivities {
     ids: HashMap<String, OwnedEventId>,
+    native_attempted: std::collections::HashSet<String>,
     destinations: HashMap<String, Option<OwnedEventId>>,
     terminal_calls: std::collections::HashSet<String>,
     terminal_destinations: HashMap<String, Option<OwnedEventId>>,
@@ -730,6 +715,11 @@ impl Sink for MatrixSink {
                 }
             }
             let content: RoomMessageEventContent = serde_json::from_value(notice)?;
+            // A request may have been delivered even when its acknowledgement
+            // is lost. Later updates must not post a second native group.
+            if native_edit && !activities.native_attempted.insert(key.clone()) {
+                return Ok(());
+            }
             let id = self.send_message_to(content, destination.as_ref()).await?;
             activities.destinations.insert(key.clone(), destination);
             activities.ids.insert(key, id);

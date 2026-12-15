@@ -1,6 +1,6 @@
 pub mod http;
 mod markdown_split;
-mod mattermost_activity;
+mod activity_markdown;
 #[cfg(feature = "platform-sdks")]
 pub mod matrix;
 #[cfg(feature = "platform-sdks")]

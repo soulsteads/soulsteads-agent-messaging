@@ -3,12 +3,15 @@ use serde_json::{Value, json};
 
 use super::{Presenter, is_console_tool, telegram_shell_preview, utf16_prefix};
 
-const ROWS_PER_POST: usize = 8;
+// The smallest platform limit is Discord's 2,000-character payload. Four
+// bounded rows fit even after Markdown escaping, including literal punctuation.
+const ROWS_PER_POST: usize = 4;
 const MAX_ROWS: usize = 64;
 const PREVIEW_LIMIT: usize = 144;
 
 #[derive(Default)]
 pub(super) struct ChatActivity {
+    pub(super) hide_commands: bool,
     rows: Vec<(String, Value)>,
 }
 
@@ -75,7 +78,9 @@ impl ChatActivity {
                 .find_map(|key| arguments[*key].as_str().filter(|text| !text.is_empty()));
             // Withheld input must not fall back to a raw adapter title or to an
             // earlier preview if new input explicitly supplied a different value.
-            let preview = if let Some(command) = command {
+            let preview = if self.hide_commands {
+                None
+            } else if let Some(command) = command {
                 safe_shell_preview(command)
             } else {
                 previous
@@ -88,7 +93,7 @@ impl ChatActivity {
             let Some(text) = notices.first().and_then(|event| event["message"].as_str()) else {
                 return vec![];
             };
-            let prefix = utf16_prefix(text, 160);
+            let prefix = utf16_prefix(text, 80);
             let text = if prefix.len() < text.len() {
                 format!("{prefix}…")
             } else {
@@ -140,6 +145,45 @@ impl ChatActivity {
             "toolPresentation":{"kind":"chat_tool_activity","rows":rows}
         })
     }
+}
+
+/// Only these fields are permitted to cross the grouped rendering boundary.
+pub(crate) enum DisplayRow<'a> {
+    Terminal {
+        status: &'static str,
+        command: Option<&'a str>,
+    },
+    Notice(&'a str),
+}
+
+pub(crate) fn display_rows(presentation: &Value) -> Option<impl Iterator<Item = DisplayRow<'_>>> {
+    if presentation["kind"] != "chat_tool_activity" {
+        return None;
+    }
+    Some(
+        presentation["rows"]
+            .as_array()?
+            .iter()
+            .take(ROWS_PER_POST)
+            .filter_map(|row| match row["kind"].as_str()? {
+                "terminal" => {
+                    let status = match row["status"].as_str() {
+                        Some("running") => "running",
+                        Some("completed") => "completed",
+                        Some("failed") => "failed",
+                        Some("unreported") => "outcome unavailable",
+                        _ => "pending",
+                    };
+                    let command = row["command"].as_str().filter(|text| !text.is_empty());
+                    Some(DisplayRow::Terminal { status, command })
+                }
+                "notice" => row["text"]
+                    .as_str()
+                    .filter(|text| !text.is_empty())
+                    .map(DisplayRow::Notice),
+                _ => None,
+            }),
+    )
 }
 
 /// Fail closed: shell text can carry a secret without a recognizable pattern.
@@ -230,7 +274,7 @@ mod tests {
                 "mattermost",
                 Value::Null,
             )
-            .with_chat_tool_groups(true);
+            .with_chat_tool_groups(Some(true));
             presenter.update(&json!({
                 "sessionUpdate":"tool_call","toolCallId":"fixture","title":"bash","kind":"execute",
                 "status":"in_progress","rawInput":{"command":"printf hello"}
@@ -253,6 +297,42 @@ mod tests {
                 == "chat_tool_activity"
                 && event.to_string().contains("selected stdout fixture")));
         }
+    }
+
+    #[test]
+    fn hidden_previews_stay_hidden_across_page_updates() {
+        let mut legacy = Presenter::new(json!({}));
+        let mut group = ChatActivity {
+            hide_commands: true,
+            ..Default::default()
+        };
+        for i in 0..5 {
+            let events = group.update(
+                &mut legacy,
+                &json!({
+                    "sessionUpdate":"tool_call","toolCallId":format!("id-{i}"),"kind":"execute",
+                    "status":"in_progress","rawInput":{"command":"printf hello"}
+                }),
+            );
+            assert_eq!(
+                events[0]["activityId"],
+                if i < 4 {
+                    "chat-tools:0"
+                } else {
+                    "chat-tools:1"
+                }
+            );
+            assert!(!events[0].to_string().contains("printf hello"));
+        }
+        let edits = group.finish();
+        assert_eq!(edits.len(), 2);
+        assert!(edits.iter().all(|event| {
+            event["toolPresentation"]["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["status"] == "unreported" && row["command"].is_null())
+        }));
     }
 
     #[test]

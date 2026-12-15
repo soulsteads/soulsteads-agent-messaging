@@ -725,7 +725,7 @@ mod tls_tests {
 
 enum Activity {
     Single(String),
-    MattermostGroup(Option<String>),
+    Group(Option<String>),
     Telegram(crate::connectors::telegram::outbound::ToolActivity),
 }
 
@@ -756,6 +756,55 @@ impl PlatformSink {
             event.thread.clear();
         }
         event
+    }
+    async fn sync_activity_group(&self, id: &str, presentation: &Value) -> Result<()> {
+        if id.is_empty() {
+            return Ok(());
+        }
+        let mut activities = self.activities.lock().await;
+        let existing = match activities.get(id) {
+            Some(Activity::Group(Some(id))) => Some(id.clone()),
+            Some(_) => return Ok(()),
+            None => {
+                // If acknowledgement is lost, the original POST may still
+                // have arrived. Never create another post for this group.
+                activities.insert(id.to_owned(), Activity::Group(None));
+                None
+            }
+        };
+        let event = self.reply_event();
+        let updated = match self.platform.kind.as_str() {
+            "telegram" => crate::connectors::telegram::outbound::sync_chat_tool_group(
+                &self.platform, &event, presentation, existing.as_deref(),
+            ).await?,
+            "slack" => slack::send_tool_activity(
+                &self.platform, &event, presentation, existing.as_deref(),
+            ).await?,
+            "mattermost" | "discord" => {
+                let text = super::activity_markdown::render(presentation)
+                    .context("Invalid Markdown activity group")?;
+                if self.platform.kind == "discord" && text.encode_utf16().count() > 1900 {
+                    bail!("Discord activity group exceeds message limit");
+                }
+                if let Some(existing) = existing {
+                    self.platform.edit(&event, &existing, &text).await?;
+                    existing
+                } else if self.platform.kind == "discord" {
+                    let posted = self.platform.api("POST", &format!("channels/{}/messages", segment(&event.room)),
+                        json!({"content":text,"flags":4,
+                            "message_reference":{"message_id":event.id,"fail_if_not_exists":false},
+                            "allowed_mentions":{"parse":[],"replied_user":false}})).await?;
+                    scalar(&posted["id"])
+                } else {
+                    self.platform.send_activity(&event, &text, self.activity_threaded).await?
+                }
+            }
+            _ => return Ok(()),
+        };
+        if !updated.is_empty() {
+            activities.insert(id.to_owned(), Activity::Group(Some(updated)));
+        }
+        Ok(())
     }
     async fn stop_typing(&self) {
         if let Some(task) = self.typing_task.lock().await.take() {
@@ -967,28 +1016,8 @@ impl Sink for PlatformSink {
             }
             "activity" | "activity_update" => {
                 let key = scalar(&value["activityId"]);
-                if self.platform.kind == "mattermost"
-                    && let Some(text) = super::mattermost_activity::render(&value["toolPresentation"])
-                {
-                    let mut activities = self.activities.lock().await;
-                    if let Some(activity) = activities.get(&key) {
-                        if let Activity::MattermostGroup(Some(id)) = activity {
-                            // An ambiguous edit failure must not create a duplicate post.
-                            self.platform.edit(&self.event, id, &text).await?;
-                        }
-                    } else {
-                        // Even an unacknowledged POST may have created a post.
-                        // Remember the attempt before awaiting the HTTP response.
-                        activities.insert(key.clone(), Activity::MattermostGroup(None));
-                        let id = self
-                            .platform
-                            .send_activity(&self.event, &text, self.activity_threaded)
-                            .await?;
-                        if !id.is_empty() {
-                            activities.insert(key, Activity::MattermostGroup(Some(id)));
-                        }
-                    }
-                    return Ok(());
+                if value["toolPresentation"]["kind"] == "chat_tool_activity" {
+                    return self.sync_activity_group(&key, &value["toolPresentation"]).await;
                 }
                 let text = format!("> {}", value["message"].as_str().unwrap_or("tool"));
                 let presentation = if matches!(
@@ -1049,7 +1078,7 @@ impl Sink for PlatformSink {
                                 *activity = Activity::Single(id);
                             }
                         }
-                        Activity::Telegram(_) | Activity::MattermostGroup(_) => {
+                        Activity::Telegram(_) | Activity::Group(_) => {
                             // A native activity remains native for its lifetime.
                         }
                     }
