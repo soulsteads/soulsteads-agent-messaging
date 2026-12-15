@@ -302,6 +302,104 @@ async fn all_http_connectors_group_native_backend_outcomes_and_never_duplicate_o
 }
 
 #[tokio::test]
+async fn operator_templates_are_exact_and_opt_out_keeps_status_on_real_wire() {
+    for (platform, room, root, trigger) in [
+        ("mattermost", "channel", "thread-root", "trigger"),
+        ("discord", "12345", "12345", "7001"),
+        (
+            "slack",
+            "CFIXTURE",
+            "1600000000.000001",
+            "1600000000.000005",
+        ),
+        ("telegram", "-1001234", "7002", "7001"),
+    ] {
+        let requests = Requests::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .fallback(any(transport))
+            .with_state((platform, requests.clone()));
+        let server = tokio::spawn(axum::serve(listener, app).into_future());
+
+        for (configured, enabled) in [(false, true), (true, true), (true, false)] {
+            requests.lock().await.clear();
+            let dir = tempfile::tempdir().unwrap();
+            let mut tools = json!({});
+            if configured {
+                tools["commandPreviewTemplates"] = json!([" rustc   --version ", "uname -a"]);
+            }
+            if !enabled {
+                tools["showCommandPreview"] = json!(false);
+            }
+            let cfg = config::load(
+                &json!({"rateLimitSeconds":0,"toolMessages":tools,"sessionStorePath":dir.path().join("store.json"),"acp":chat_shell::acp(dir.path(), "pi")}).to_string(),
+                &Default::default(),
+            ).unwrap();
+            let bridge =
+                Bridge::new(cfg, Default::default(), dir.path().join("workspace")).unwrap();
+            let event = Event {
+                platform: platform.into(),
+                room: room.into(),
+                thread: root.into(),
+                id: trigger.into(),
+                user: "123".into(),
+                text: "chat-shell-templates".into(),
+                direct: false,
+                mentioned: true,
+                bot: false,
+                images: vec![],
+                reply_to: None,
+            };
+            let sink = PlatformSink::new(
+                Platform::new(platform, &base, "fixture", "bot", "bridge"),
+                event.clone(),
+            );
+            bridge.handle(event, &sink).await.unwrap();
+            bridge.shutdown().await.unwrap();
+
+            let sent = requests.lock().await;
+            let all = serde_json::to_string(&*sent).unwrap();
+            for marker in [
+                "fixture-literal-secret",
+                "fixture-env-secret",
+                "COMMANDSTD",
+                "rustc  --version",
+            ] {
+                assert!(
+                    !all.contains(marker),
+                    "{platform}/{configured}/{enabled}: {all}"
+                );
+            }
+            let (edits, posts): (Vec<_>, Vec<_>) =
+                sent.iter().partition(|r| edit_endpoint(platform, r));
+            assert_eq!(posts.len(), 2, "{platform}: {sent:?}");
+            assert_eq!(
+                wire_text(platform, &posts[1]["body"]),
+                "shell templates fixture answer"
+            );
+            let last = &edits.last().unwrap()["body"];
+            let text = wire_text(platform, last);
+            assert_eq!(text.matches("completed").count(), 4, "{platform}: {text}");
+            for exact in ["rustc --version", "uname -a"] {
+                assert_eq!(
+                    text.matches(exact).count(),
+                    usize::from(configured && enabled),
+                    "{platform}/{configured}/{enabled}: {text}"
+                );
+            }
+            if std::env::var_os("SHELL_ACTIVITY_FIXTURE_EVIDENCE").is_some() {
+                println!(
+                    "TEMPLATE-PARITY {}",
+                    json!({"platform":platform,"configured":configured,"enabled":enabled,"activity":last})
+                );
+            }
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test]
 async fn discord_lost_initial_ack_does_not_create_a_second_group() {
     let requests = Requests::default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

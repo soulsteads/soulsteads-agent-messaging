@@ -1,5 +1,6 @@
 //! Bounded, per-turn tool activity shared by the Mattermost and Matrix renderers.
 use serde_json::{Value, json};
+use std::collections::HashSet;
 
 use super::{Presenter, is_console_tool, telegram_shell_preview, utf16_prefix};
 
@@ -8,14 +9,41 @@ use super::{Presenter, is_console_tool, telegram_shell_preview, utf16_prefix};
 const ROWS_PER_POST: usize = 4;
 const MAX_ROWS: usize = 64;
 const PREVIEW_LIMIT: usize = 144;
+const MAX_PREVIEW_TEMPLATES: usize = 32;
 
 #[derive(Default)]
 pub(super) struct ChatActivity {
     pub(super) hide_commands: bool,
+    templates: HashSet<String>,
     rows: Vec<(String, Value)>,
 }
 
 impl ChatActivity {
+    pub(super) fn new(show_preview: bool, configured: &Value) -> Self {
+        let templates = configured
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(MAX_PREVIEW_TEMPLATES)
+            .filter_map(|value| normalize_command_template(value.as_str()?))
+            .collect();
+        Self {
+            hide_commands: !show_preview,
+            templates,
+            ..Self::default()
+        }
+    }
+
+    fn matched_template(&self, command: &str) -> Option<String> {
+        if self.templates.is_empty() {
+            return None;
+        }
+        // Emit the validated operator text itself, never the runtime string.
+        self.templates
+            .get(&normalize_command_template(command)?)
+            .cloned()
+    }
+
     /// Update the activity notice without interpreting tool output as a preview.
     pub(super) fn update(&mut self, presenter: &mut Presenter, update: &Value) -> Vec<Value> {
         let label = update["name"]
@@ -81,7 +109,8 @@ impl ChatActivity {
             let preview = if self.hide_commands {
                 None
             } else if let Some(command) = command {
-                safe_shell_preview(command)
+                self.matched_template(command)
+                    .or_else(|| safe_shell_preview(command))
             } else {
                 previous
                     .and_then(|row| row["command"].as_str())
@@ -183,6 +212,29 @@ pub(crate) fn display_rows(presentation: &Value) -> Option<impl Iterator<Item = 
                     .map(DisplayRow::Notice),
                 _ => None,
             }),
+    )
+}
+
+/// Accept plain ASCII executable/argument words separated by spaces, not
+/// shell syntax or paths. Use the same lexical normalization for matching.
+fn normalize_command_template(text: &str) -> Option<String> {
+    if text.len() > PREVIEW_LIMIT
+        || !text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b' ' | b'_' | b'-'))
+    {
+        return None;
+    }
+    let mut words = text.split_ascii_whitespace();
+    let program = words.next()?;
+    if !program.as_bytes()[0].is_ascii_alphabetic() {
+        return None;
+    }
+    Some(
+        std::iter::once(program)
+            .chain(words)
+            .collect::<Vec<_>>()
+            .join(" "),
     )
 }
 
@@ -461,6 +513,58 @@ mod tests {
                 .iter()
                 .all(|row| row["status"] == "unreported" && row["command"].is_null())
         }));
+    }
+
+    #[test]
+    fn operator_templates_only_match_exact_safe_command_words() {
+        let configured = json!([
+            " rustc   --version ",
+            "uname -a",
+            "sh -c 'echo fixture-secret'",
+            "/private/tool",
+            "echo fixture-secret && uname -a",
+            "VAR=fixture-secret rustc --version"
+        ]);
+        let group = ChatActivity::new(true, &configured);
+        assert_eq!(group.templates.len(), 2);
+        assert_eq!(
+            group.matched_template("rustc  --version").as_deref(),
+            Some("rustc --version")
+        );
+        assert_eq!(
+            group.matched_template("uname -a").as_deref(),
+            Some("uname -a")
+        );
+        for untrusted in [
+            "rustc",
+            "rustc --version --token=fixture-secret",
+            "/private/rustc --version",
+            "uname -a && printf fixture-secret",
+            "uname -a\necho fixture-secret",
+            "uname\t-a",
+            "uname '-a'",
+            "VAR=fixture-secret rustc --version",
+            "sh -c 'echo fixture-secret'",
+            "fixture-secret --version",
+        ] {
+            assert_eq!(group.matched_template(untrusted), None, "{untrusted}");
+            assert_eq!(safe_shell_preview(untrusted), None, "{untrusted}");
+        }
+        assert_eq!(safe_shell_preview("rustc --version"), None);
+        assert_eq!(safe_shell_preview("uname -a"), None);
+        assert_eq!(
+            ChatActivity::new(true, &Value::Null).matched_template("uname -a"),
+            None
+        );
+        let excessive = json!(
+            std::iter::repeat_n("rustc --version", MAX_PREVIEW_TEMPLATES)
+                .chain(["uname -a"])
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            ChatActivity::new(true, &excessive).matched_template("uname -a"),
+            None
+        );
     }
 
     #[test]
