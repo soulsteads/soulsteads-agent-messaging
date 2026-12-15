@@ -21,10 +21,43 @@ writable by the mapped container user, mode `0700`, with suitable SELinux labeli
 (e.g. a private `:Z` label on Podman); do not make it world-writable. Don't mount
 a host home or the container-engine socket.
 
+## Optional OpenCode, Pi, and Codex image
+
+Build the separate `harnesses` target for a Linux amd64 or arm64 image with
+the pinned native CLIs and their matching adapter executables:
+
+```sh
+image=localhost/soulsteads-agent-messaging:harnesses
+"$engine" build --target harnesses --tag "$image" .
+sh scripts/smoke-harness-container.sh "$engine" "$image"
+```
+
+This image includes OpenCode 1.19.6, Pi 1.10.0, Codex 0.157.1, and the
+`opencode-acp-rust`, `pi-acp-rust`, and `codex-acp-rust` adapters built from
+the same source revision. Use that adapter executable as the
+configured ACP command; do not configure the native CLI as an ACP server
+unless it supports that mode. For example:
+
+```json
+{
+  "sessionStorePath": "/data/chat-sessions.json",
+  "acp": { "agentHome": "/data/workspace", "command": "pi-acp-rust", "args": [] }
+}
+```
+
+The image sets `HOME=/data/home` and the XDG config, data, and cache paths
+under it. The default UID owns these paths. When overriding the numeric UID,
+provision a dedicated private mount writable by the mapped UID with those
+directories and `/data/workspace` and `/data/sessions` pre-created. Do not
+use `/` as HOME, make the directory world-writable, or mount a host home.
+Keep authentication external to the build: log in under the runtime HOME
+or mount only the specific private harness state required. The offline smoke
+checks startup, not account login or model responses.
+
 ## Configure and check the bridge
 
-The image includes Messaging's default connectors and ACP adapters, **not** the
-native agent CLI or its login. An ACP backend is launched as a child process:
+The default image includes Messaging's default connectors, **not** the native
+agent CLIs, standalone adapter executables, or credentials. An ACP backend is launched as a child process:
 a host executable is not available just because the host runs it. For chat
 replies, use a derived image that installs a supported Linux harness (including
 its runtime dependencies) or a compatible ACP server, then set the backend
