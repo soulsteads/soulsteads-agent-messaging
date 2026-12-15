@@ -63,6 +63,10 @@ const STORAGE: Error = (
     "Workspace state is unavailable",
 );
 const STOPPING: Error = (StatusCode::SERVICE_UNAVAILABLE, "Workspace is stopping");
+const BACKEND_UNAVAILABLE: Error = (
+    StatusCode::FAILED_DEPENDENCY,
+    "Message not sent. The configured backend executable is unavailable. Check the agent configuration and try again.",
+);
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -1352,12 +1356,25 @@ async fn send(
             approvals: Mutex::default(),
         });
         let worker = core.register(turn_id, sink.clone());
+        let check_backend = bridge.clone();
         match reserve(
             &core,
             agent,
             bridge.config["web"]["attachments"].clone(),
             turn_id,
             input,
+            move |conversation| {
+                let backend = match conversation {
+                    Some(id) => check_backend
+                        .selected("workspace", &id.to_string())
+                        .map_err(storage)?,
+                    None => check_backend.default_backend().to_owned(),
+                };
+                if check_backend.absolute_backend_is_unavailable(&backend) {
+                    return Err(BACKEND_UNAVAILABLE);
+                }
+                Ok(())
+            },
         )
         .await
         {
@@ -1380,6 +1397,7 @@ async fn reserve(
     limits: Value,
     turn_id: Uuid,
     input: NewTurn,
+    check_backend: impl FnOnce(Option<Uuid>) -> Api<()> + Send + 'static,
 ) -> Api<(Turn, Vec<Value>)> {
     core.journal_with(move |doc, tx| {
         let existing = direct_chat(doc, &agent);
@@ -1419,6 +1437,9 @@ async fn reserve(
                 "Enter a message or attach an allowed image",
             ));
         }
+        // Fail before any durable admission or revision change. Other failures
+        // after admission retain their existing uncertain-delivery handling.
+        check_backend(id)?;
         let revision = input.revision.checked_add(1).ok_or(STORAGE)?;
         let id = if let Some(id) = id {
             doc.conversations
@@ -1804,7 +1825,11 @@ mod durability_tests {
             images: Value::Null,
         };
         let first = Uuid::new_v4();
-        let attempt = |turn| reserve(&core, "fixture".into(), Value::Null, turn, input());
+        let attempt = |turn| {
+            reserve(&core, "fixture".into(), Value::Null, turn, input(), |_| {
+                Ok(())
+            })
+        };
         core.write_fault.store(2, Ordering::SeqCst);
         assert_eq!(attempt(first).await.err(), Some(STORAGE));
         assert_eq!(attempt(Uuid::new_v4()).await.err(), Some(CONFLICT));
