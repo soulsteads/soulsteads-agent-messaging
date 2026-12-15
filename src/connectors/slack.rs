@@ -423,6 +423,41 @@ fn tool_page_title(presentation: &Value) -> String {
     }
 }
 
+/// Summarize a visible tool row for Slack notifications and screen readers.
+fn tool_page_fallback(presentation: &Value) -> String {
+    let title = tool_page_title(presentation);
+    let current = presentation.get("active").filter(|row| row.is_object());
+    let row = if presentation["mode"] == "status" {
+        // Status blocks intentionally omit history; keep the fallback in sync.
+        current
+    } else {
+        current.or_else(|| {
+            let entries = presentation["entries"].as_array()?;
+            entries
+                .iter()
+                .rev()
+                .find(|row| matches!(field(row, "status"), Some("pending" | "running")))
+                .or_else(|| entries.last())
+        })
+    };
+    let Some(row) = row else { return title };
+    let label = field(row, "label")
+        .or_else(|| {
+            // Unclassified ACP titles sometimes contain paths or commands,
+            // so only use compact identifiers when no normalized label exists.
+            field(row, "tool").filter(|tool| {
+                tool.len() <= 80
+                    && tool.bytes().next().is_some_and(|c| c.is_ascii_alphabetic())
+                    && tool
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+            })
+        })
+        .unwrap_or("Tool");
+    let status = field(row, "status").unwrap_or("pending");
+    format!("{title}. {label} — {status}")
+}
+
 fn tool_activity_blocks(presentation: &Value) -> Option<Value> {
     let text = |value: &str| json!({"type":"text","text":value});
     let rich_row = |elements: Vec<Value>| json!({"type":"rich_text","elements":[{"type":"rich_text_section","elements":elements}]});
@@ -501,7 +536,7 @@ fn tool_activity_payload(
         .or_else(|| field(presentation, "tool"))
         .unwrap_or("Tool activity");
     let fallback = if presentation["kind"] == "tool_page" {
-        tool_page_title(presentation)
+        tool_page_fallback(presentation)
     } else {
         match field(presentation, "status") {
             Some(status) => format!("{fallback} — {status}"),
@@ -844,6 +879,63 @@ mod activity_presentation_tests {
         assert!(blocks.contains("current-tool — running"));
         assert!(blocks.contains("Completed 1 tool"));
         assert!(!blocks.contains("earlier-tool") && !blocks.contains("literal"));
+    }
+
+    #[test]
+    fn tool_page_fallback_follows_running_and_completed_rows_without_arguments() {
+        for (mode, running, completed) in [
+            (
+                "trace",
+                "Tool trace. Reading — running",
+                "Tool trace. Reading — completed",
+            ),
+            (
+                "status",
+                "Completed 0 tools. Reading — running",
+                "Completed 1 tool",
+            ),
+        ] {
+            let mut presenter = crate::tools::TurnPresenter::new(
+                json!({"mode": mode, "showCalls": true, "showArguments": true}),
+                "slack",
+                Value::Null,
+            );
+            let present = |presenter: &mut crate::tools::TurnPresenter, kind, status| {
+                presenter.update(&json!({
+                    "sessionUpdate": kind, "toolCallId": "read-1", "title": "read",
+                    "rawInput": {"filePath": "private-sample.md"}, "status": status,
+                }))
+            };
+            let start = present(&mut presenter, "tool_call", "in_progress");
+            let done = present(&mut presenter, "tool_call_update", "completed");
+            for (event, expected, ts) in [
+                (&start[0], running, None),
+                (&done[0], completed, Some("1700.000002")),
+            ] {
+                let presentation = &event["toolPresentation"];
+                let body = tool_activity_payload("C123", presentation, "1700.000001", ts);
+                assert_eq!(body["text"], expected);
+                assert_eq!(body["blocks"], tool_activity_blocks(presentation).unwrap());
+                assert_eq!(body["mrkdwn"], false);
+            }
+        }
+    }
+
+    #[test]
+    fn trace_fallback_prioritizes_visible_current_row_and_escapes_mentions() {
+        let mut presentation = json!({
+            "kind": "tool_page", "mode": "trace", "page": 2, "pages": 3,
+            "entries": [{"tool": "previous", "status": "completed"}],
+            "active": {"label": "Check <@U123>", "status": "running", "output": "not in fallback"},
+        });
+        let payload = tool_activity_payload("C123", &presentation, "", None);
+        assert_eq!(
+            payload["text"],
+            "Tool trace (2/3). Check &lt;@U123&gt; — running"
+        );
+        presentation["active"] = json!({"tool": "read /private/sample.md", "status": "running"});
+        let payload = tool_activity_payload("C123", &presentation, "", None);
+        assert_eq!(payload["text"], "Tool trace (2/3). Tool — running");
     }
 
     #[test]
