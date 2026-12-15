@@ -32,6 +32,8 @@ use tokio::{
 };
 use uuid::Uuid;
 
+#[path = "help.rs"]
+mod help;
 #[path = "store.rs"]
 mod store;
 use store::{JOURNAL, Page, Store, Transaction};
@@ -488,6 +490,7 @@ impl Workspace {
         };
         let router = Router::new()
             .route("/", get(page))
+            .route("/help", get(help::page))
             .route("/login", get(login_page).post(sign_in))
             .route("/login.css", get(login_styles))
             .route("/logout", post(sign_out))
