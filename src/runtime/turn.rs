@@ -45,8 +45,8 @@ impl Bridge {
             chat_tool_groups: (matches!(event.platform.as_str(), "matrix" | "mattermost" | "telegram" | "discord" | "slack")
                 && matches!(backend, "pi" | "opencode" | "codex" | "claude")).then_some(
                 self.config["toolMessages"]["showCommandPreview"] != false
-                    && !(event.platform == "telegram" && backend == "opencode"
-                        && self.config["toolMessages"]["showOpenCodeCommandPreview"] == false),
+                    && (event.platform != "telegram" || backend != "opencode"
+                        || self.config["toolMessages"]["showOpenCodeCommandPreview"] == true),
             ),
         };
         Ok(ResolvedPrompt::human(
