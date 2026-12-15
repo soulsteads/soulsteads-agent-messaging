@@ -982,6 +982,11 @@ impl Bridge {
             review_queue,
         })
     }
+    /// Load the same local session document used when admitting a turn.
+    pub fn check_startup_session_store(&self) -> Result<()> {
+        self.store.check_readable()
+    }
+
     pub async fn prepare_agent_tools(self: &Arc<Self>) -> Result<()> {
         if self.config["agentMessaging"]["tools"]["enabled"] != true {
             return Ok(());
