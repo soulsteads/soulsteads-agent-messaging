@@ -34,10 +34,12 @@ async function api(url, method = 'GET', body) {
     ...(body === undefined ? {} : {headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)}),
   });
   if (response.status === 401 || response.status === 403) {
+    const discardedDraft = hasPromptDraft();
     clearWorkspace();
-    throw new Error(document.querySelector('.sign-out')
+    const message = document.querySelector('.sign-out')
       ? 'Workspace access denied. Reload this page to sign in again.'
-      : 'Workspace access denied. Sign in through the private proxy and reload.');
+      : 'Workspace access denied. Sign in through the private proxy and reload.';
+    throw new Error(discardedDraft ? message + ' Your unsent draft was cleared when access ended.' : message);
   }
   if (!response.ok) {
     const message = response.status === 409
@@ -481,10 +483,26 @@ function drawAttachmentLimits() {
 function clearDraft() {
   $('message').value = '';
   $('images').value = '';
+  syncDraftWarning();
   drawCommands();
 }
 
 function hasPromptDraft() { return Boolean($('message').value || $('images').files.length); }
+function warnBeforeDraftLoss(event) {
+  if (state.locked || !hasPromptDraft()) return;
+  event.preventDefault();
+  event.returnValue = true; // Older browsers require returnValue for the native confirmation.
+}
+
+function syncDraftWarning() {
+  if (!state.locked && hasPromptDraft()) window.addEventListener('beforeunload', warnBeforeDraftLoss);
+  else window.removeEventListener('beforeunload', warnBeforeDraftLoss);
+}
+
+// Signing out deliberately ends the session. Do not leave a private draft in a
+// cached page, or add a separate browser reload confirmation to that action.
+document.querySelector('.sign-out')?.addEventListener('submit', clearDraft);
+
 function mayLeave() {
   return !hasPromptDraft() || window.confirm('Discard the unsent message or attachments?');
 }
@@ -614,6 +632,7 @@ function drawAttachments() {
   const names = Array.from($('images').files, file => file.name);
   $('image-names').textContent = names.join(', ');
   $('image-selection').hidden = !names.length;
+  syncDraftWarning();
 }
 
 $('images').addEventListener('change', drawAttachments);
@@ -664,6 +683,7 @@ function drawCommands() {
 }
 
 function updateCommandInput() {
+  syncDraftWarning();
   state.commandsDismissed = false;
   drawCommands();
   syncSend();
@@ -697,7 +717,7 @@ for (const command of workspaceCommands) {
   $('command-options').append(button);
 }
 
-$('message').addEventListener('input', event => { if (!event.isComposing) updateCommandInput(); });
+$('message').addEventListener('input', event => { if (event.isComposing) syncDraftWarning(); else updateCommandInput(); });
 $('message').addEventListener('compositionend', updateCommandInput);
 $('message').addEventListener('focus', drawCommands);
 $('prompt').addEventListener('focusout', event => {
