@@ -180,8 +180,9 @@ already registered with Telegram.
 
 In the default grouped events view, supported safe command previews are shown
 alongside tool status. `toolMessages.showCommandPreview: false` hides previews
-without hiding activity; an explicitly disabled `showOpenCodeCommandPreview`
-also keeps previews hidden for OpenCode on Telegram. Neither setting exposes
-general tool arguments or output.
+without hiding activity. OpenCode previews in Telegram are off unless
+`toolMessages.showOpenCodeCommandPreview` is explicitly set to `true`; the
+global off switch still takes precedence. Neither setting exposes general
+tool arguments or output.
 
 For optional Skillstore approval messages, see the [Telegram review inbox](SKILL-REVIEWS.md).

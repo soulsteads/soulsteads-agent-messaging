@@ -100,11 +100,31 @@ async fn all_http_connectors_group_native_backend_outcomes_and_never_duplicate_o
             .fallback(any(transport))
             .with_state((platform, requests.clone()));
         let server = tokio::spawn(axum::serve(listener, app).into_future());
-        for backend in ["pi", "opencode", "codex", "claude"] {
+        let mut cases = vec![
+            ("pi", None, None, true),
+            ("opencode", None, None, platform != "telegram"),
+            ("codex", None, None, true),
+            ("claude", None, None, true),
+        ];
+        if platform == "telegram" {
+            cases.extend([
+                ("opencode", Some(false), None, false),
+                ("opencode", Some(true), None, true),
+                ("opencode", Some(true), Some(false), false),
+            ]);
+        }
+        for (backend, telegram_preview, global_preview, preview) in cases {
             let dir = tempfile::tempdir().unwrap();
             requests.lock().await.clear();
+            let mut tools = json!({"showOutputFor": []});
+            if let Some(enabled) = telegram_preview {
+                tools["showOpenCodeCommandPreview"] = json!(enabled);
+            }
+            if let Some(enabled) = global_preview {
+                tools["showCommandPreview"] = json!(enabled);
+            }
             let cfg = config::load(&json!({
-                "rateLimitSeconds":0,"toolMessages":{"showOutputFor":[]},"sessionStorePath":dir.path().join("store.json"),
+                "rateLimitSeconds":0,"toolMessages":tools,"sessionStorePath":dir.path().join("store.json"),
                 "acp":chat_shell::acp(dir.path(), backend)
             }).to_string(),&Default::default()).unwrap();
             let bridge =
@@ -141,10 +161,13 @@ async fn all_http_connectors_group_native_backend_outcomes_and_never_duplicate_o
             let last = &edits.last().unwrap()["body"];
             let text = wire_text(platform, last);
             let answer = wire_text(platform, final_post);
-            assert!(
-                text.contains("printf hello") && text.contains("false"),
-                "{platform}/{backend}: {text}"
-            );
+            for command in ["printf hello", "false"] {
+                assert_eq!(
+                    sent.iter().any(|call| wire_text(platform, &call["body"]).contains(command)),
+                    preview,
+                    "{platform}/{backend}, Telegram opt-in {telegram_preview:?}, global {global_preview:?}: {command}"
+                );
+            }
             assert_eq!(
                 text.matches("completed").count(),
                 1,
@@ -162,11 +185,13 @@ async fn all_http_connectors_group_native_backend_outcomes_and_never_duplicate_o
             );
             let success = text.find("completed").unwrap();
             let failure = text.find("failed").unwrap();
-            assert!(
-                text[success..failure].contains("printf hello")
-                    && text[failure..].contains("false"),
-                "{platform}/{backend}: {text}"
-            );
+            if preview {
+                assert!(
+                    text[success..failure].contains("printf hello")
+                        && text[failure..].contains("false"),
+                    "{platform}/{backend}: {text}"
+                );
+            }
             assert!(
                 !answer.contains("terminal")
                     && answer.contains(if backend == "opencode" {
@@ -243,7 +268,11 @@ async fn all_http_connectors_group_native_backend_outcomes_and_never_duplicate_o
                             String::from_utf16(&units[start..end]).unwrap()
                         })
                         .collect::<Vec<_>>();
-                    assert_eq!(pre, ["printf hello", "false"]);
+                    if preview {
+                        assert_eq!(pre, ["printf hello", "false"]);
+                    } else {
+                        assert!(pre.is_empty(), "no hidden-command code entity: {pre:?}");
+                    }
                 }
                 _ => unreachable!(),
             }
