@@ -166,7 +166,7 @@ pub fn run() {
                             notification(
                                 "item/completed",
                                 json!({"threadId":thread,"turnId":turn,
-                                "item":{"type":"commandExecution","id":item,"status":"completed",
+                                "item":{"type":"commandExecution","id":item,"command":command,"status":"completed",
                                         "exitCode":result.status.code(),"aggregatedOutput":String::from_utf8_lossy(&[&result.stdout[..], &result.stderr[..]].concat())}}),
                             );
                         }

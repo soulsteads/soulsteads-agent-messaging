@@ -253,7 +253,7 @@ fn native_activity_notice(event: &Value) -> Option<Value> {
     for row in display_rows(page)? {
         let (heading, command) = match row {
             DisplayRow::Terminal { status, command } => (format!("💻 terminal · {status}"), command),
-            DisplayRow::Notice(text) => (text.to_owned(), None),
+            DisplayRow::Notice { text, .. } => (text.to_owned(), None),
         };
         let mut rich = crate::tools::escape(&heading).replace('\n', "<br>");
         let mut fallback = heading;

@@ -414,6 +414,125 @@ async fn ordinary_command_previews_are_literal_and_opt_out_keeps_status_on_real_
 }
 
 #[tokio::test]
+async fn hidden_command_title_does_not_leak_when_only_selected_output_is_sent() {
+    const COMMAND: &str = "cargo test --locked";
+    const OUTPUT: &str = "COMMANDSTDOUTSENTINELCOMMANDSTDERRSENTINEL";
+    let mut unexpected_titles = Vec::new();
+    for (platform, room, root, trigger) in [
+        (
+            "slack",
+            "CFIXTURE",
+            "1600000000.000001",
+            "1600000000.000005",
+        ),
+        ("telegram", "-1001234", "7002", "7001"),
+    ] {
+        let requests = Requests::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .fallback(any(transport))
+            .with_state((platform, requests.clone()));
+        let server = tokio::spawn(axum::serve(listener, app).into_future());
+
+        for (preview, selected) in [(false, true), (true, true), (false, false)] {
+            requests.lock().await.clear();
+            let dir = tempfile::tempdir().unwrap();
+            let mut tools = json!({"showCalls":false,"showCommandPreview":preview});
+            if selected {
+                // Selection must still use the command-bearing native title.
+                tools["showOutputFor"] = json!([COMMAND]);
+            }
+            let cfg = config::load(
+                &json!({
+                    "rateLimitSeconds":0,"toolMessages":tools,"sessionStorePath":dir.path().join("store.json"),
+                    "acp":chat_shell::acp(dir.path(), "codex")
+                }).to_string(),
+                &Default::default(),
+            ).unwrap();
+            let bridge =
+                Bridge::new(cfg, Default::default(), dir.path().join("workspace")).unwrap();
+            let event = Event {
+                platform: platform.into(),
+                room: room.into(),
+                thread: root.into(),
+                id: trigger.into(),
+                user: "123".into(),
+                text: chat_shell::PROMPT.into(),
+                direct: false,
+                mentioned: true,
+                bot: false,
+                images: vec![],
+                reply_to: None,
+            };
+            let sink = PlatformSink::new(
+                Platform::new(platform, &base, "fixture", "bot", "bridge"),
+                event.clone(),
+            );
+            bridge.handle(event, &sink).await.unwrap();
+            bridge.shutdown().await.unwrap();
+
+            let sent = requests.lock().await;
+            assert!(
+                sent.iter().all(|req| !edit_endpoint(platform, req)),
+                "{sent:?}"
+            );
+            assert_eq!(sent.len(), 1 + usize::from(selected), "{sent:?}");
+            let all = serde_json::to_string(&*sent).unwrap();
+            if all.contains(COMMAND) != (selected && preview) {
+                unexpected_titles.push(format!("{platform}/{preview}/{selected}: {all}"));
+            }
+            assert_eq!(all.contains(OUTPUT), selected, "{platform}: {all}");
+            assert_eq!(
+                wire_text(platform, &sent.last().unwrap()["body"]),
+                "final shell fixture answer"
+            );
+            if selected {
+                let body = &sent[0]["body"];
+                let heading = if preview { COMMAND } else { "Command" };
+                match platform {
+                    "slack" => {
+                        let label = &body["blocks"][0]["elements"][0]["elements"][0]["text"];
+                        if label != &format!("{heading} — output") {
+                            unexpected_titles.push(format!("{platform}/{preview}: {label}"));
+                        }
+                        assert_eq!(
+                            body["blocks"][0]["elements"][1]["elements"][0]["text"],
+                            OUTPUT
+                        );
+                    }
+                    "telegram" => {
+                        let text = wire_text(platform, body);
+                        if !text.starts_with(&format!("⚙️ {heading} — output\n")) {
+                            unexpected_titles.push(format!("{platform}/{preview}: {text}"));
+                        }
+                        let pre = body["entities"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .find(|p| p["type"] == "pre")
+                            .unwrap();
+                        let units: Vec<_> = text.encode_utf16().collect();
+                        let start = pre["offset"].as_u64().unwrap() as usize;
+                        let end = start + pre["length"].as_u64().unwrap() as usize;
+                        assert_eq!(String::from_utf16(&units[start..end]).unwrap(), OUTPUT);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            if std::env::var_os("SHELL_ACTIVITY_FIXTURE_EVIDENCE").is_some() {
+                println!(
+                    "OUTPUT-ONLY-PARITY {}",
+                    json!({"platform":platform,"preview":preview,"selected":selected,"wire":&*sent})
+                );
+            }
+        }
+        server.abort();
+    }
+    assert!(unexpected_titles.is_empty(), "{unexpected_titles:#?}");
+}
+
+#[tokio::test]
 async fn discord_lost_initial_ack_does_not_create_a_second_group() {
     let requests = Requests::default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -443,5 +562,54 @@ async fn discord_lost_initial_ack_does_not_create_a_second_group() {
         }})).await.unwrap();
     }
     assert_eq!(requests.lock().await.len(), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn telegram_grouped_turn_preserves_correlated_mcp_status_alongside_distinct_shell_calls() {
+    let requests = Requests::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().fallback(any(transport)).with_state(("telegram", requests.clone()));
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    let dir = tempfile::tempdir().unwrap();
+    let config = config::load(&json!({
+        "rateLimitSeconds":0,"sessionStorePath":dir.path().join("store.json"),
+        "acp":{"defaultBackend":"codex","backends":{"codex":{"command":env!("CARGO_BIN_EXE_acp-fixture"),"args":[]}}}
+    }).to_string(),&Default::default()).unwrap();
+    let bridge = Bridge::new(config, Default::default(), dir.path().join("work")).unwrap();
+    let mut event = Event::web("123", "telegram-repeated-mcp-activity");
+    event.platform = "telegram".into();
+    event.room = "-1001234".into();
+    event.thread = "7002".into();
+    event.id = "7001".into();
+    event.direct = false;
+    event.mentioned = true;
+    let sink = PlatformSink::new(Platform::new("telegram", &base, "fixture", "bot", "bridge"), event.clone());
+    bridge.handle(event, &sink).await.unwrap();
+    bridge.shutdown().await.unwrap();
+    let sent = requests.lock().await;
+    let (edits, posts): (Vec<_>, Vec<_>) = sent.iter().partition(|r| edit_endpoint("telegram", r));
+    let last = &edits.last().expect("edited group")["body"];
+    if std::env::var_os("SHELL_ACTIVITY_FIXTURE_EVIDENCE").is_some() {
+        println!("TELEGRAM-REPEAT {}", json!({"activity":last, "initial":posts.first().map(|r| &r["body"]), "final":posts.last().map(|r| &r["body"])}));
+    }
+    let text = wire_text("telegram", last);
+    assert_eq!(posts.len(), 2, "{sent:?}");
+    assert!(posts.iter().all(|r| r["body"]["message_thread_id"] == 7002));
+    assert!(edits.iter().all(|r| r["body"]["message_id"] == 9001));
+    assert_eq!(text.matches("github.get_pr_info").count(), 1, "{text}");
+    assert!(text.contains("github.get_pr_info (2x) — completed"), "{text}");
+    let units = text.encode_utf16().collect::<Vec<_>>();
+    assert!(last["entities"].as_array().unwrap().iter().any(|entity| {
+        if entity["type"] != "bold" { return false; }
+        let start = entity["offset"].as_u64().unwrap() as usize;
+        let end = start + entity["length"].as_u64().unwrap() as usize;
+        String::from_utf16(&units[start..end]).unwrap() == "⚙️ github.get_pr_info (2x) — completed"
+    }), "correlated label and status must share one literal heading: {last}");
+    assert!(edits.iter().any(|r| wire_text("telegram", &r["body"]).contains("github.get_pr_info (2x) — running")));
+    assert_eq!(text.matches("printf hello").count(), 2, "shell calls must remain distinct: {text}");
+    assert!(text.contains("terminal · completed") && text.contains("terminal · failed"), "{text}");
+    assert_eq!(posts.last().unwrap()["body"]["text"], "Repeated activity fixture done.");
     server.abort();
 }

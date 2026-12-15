@@ -406,6 +406,28 @@ fn main() {
                 }
                 let text = params["prompt"][0]["text"].as_str().unwrap_or("");
                 match text {
+                    "telegram-repeated-mcp-activity" => {
+                        for id in ["mcp-a", "mcp-b"] {
+                            send(json!({"method":"session/update","params":{"sessionId":"fixture","update":{
+                                "sessionUpdate":"tool_call","toolCallId":id,"title":"github.get_pr_info",
+                                "kind":"other","status":"in_progress","rawInput":{"type":"mcpToolCall","server":"fixture","tool":"github.get_pr_info"}
+                            }}}));
+                        }
+                        // The native adapter puts MCP identity on start and can
+                        // omit both the title and raw input on completion.
+                        for id in ["mcp-a", "mcp-b"] {
+                            send(json!({"method":"session/update","params":{"sessionId":"fixture","update":{
+                                "sessionUpdate":"tool_call_update","toolCallId":id,"status":"completed"
+                            }}}));
+                        }
+                        for (id, status) in [("shell-a", "completed"), ("shell-b", "failed")] {
+                            send(json!({"method":"session/update","params":{"sessionId":"fixture","update":{
+                                "sessionUpdate":"tool_call","toolCallId":id,"title":"terminal",
+                                "kind":"execute","status":status,"rawInput":{"command":"printf hello"}
+                            }}}));
+                        }
+                        update("fixture", "agent_message_chunk", json!({"type":"text","text":"Repeated activity fixture done."}));
+                    }
                     "workspace-tool-presentation" => {
                         for notice in [
                             json!({"sessionUpdate":"tool_call","toolCallId":"skill-1","name":"skill_activate","title":"Load instructions","kind":"read","status":"in_progress","rawInput":{"name":"release-checklist"}}),
