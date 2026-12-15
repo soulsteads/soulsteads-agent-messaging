@@ -542,6 +542,7 @@ try {
   await mobileMessage.fill('/cancel');
   await mobileMessage.press('Enter');
   await says(mobile, '#turn-state', 'Turn cancelled.');
+  assert.equal(await mobile.locator('#status').textContent(), '', 'The cancelled turn clears its pending Stop notice');
   assert.equal(await activity.isVisible(), false);
   assert.equal(await mobile.locator('#turn-state').evaluate(el => getComputedStyle(el).clipPath), 'none');
   assert.equal(await conversationsButton.getAttribute('aria-expanded'), 'true');
@@ -884,6 +885,37 @@ try {
     'Activity must not cross into a different agent’s conversation');
   assert.equal((await readFile(join(root, 'work', 'workspace.json'), 'utf8')).includes('release-checklist'), false,
     'Tool activity must not be written to the chat journal');
+  // A backend may complete instead of cancelling after acknowledging Stop.
+  if (await conversationsButton.getAttribute('aria-expanded') === 'false') await conversationsButton.click();
+  await mobile.getByRole('button', {name: 'build', exact: true}).click();
+  const buildPath = '/api/agents/build/chat';
+  const readBuild = async () => (await narrow.request.get(buildPath)).json();
+  const completionPrompt = 'Finish despite cancellation';
+  const turnWrites = [];
+  const trackTurnWrite = request => {
+    const path = new URL(request.url()).pathname;
+    if (request.method() === 'POST' && path.includes('/turns')) turnWrites.push(path);
+  };
+  mobile.on('request', trackTurnWrite);
+  await mobile.getByLabel('Message', {exact: true}).fill(completionPrompt);
+  await mobile.getByRole('button', {name: 'Send message'}).click();
+  const pendingBuild = await waitFor(readBuild, row =>
+    row.turns.at(-1)?.state === 'running' && row.progress?.text?.includes(completionPrompt), gateway);
+  const pendingTurn = pendingBuild.turns.at(-1);
+  const cancelPath = `/api/conversations/${pendingBuild.id}/turns/${pendingTurn.id}/cancel`;
+  const stopAck = mobile.waitForResponse(response => new URL(response.url()).pathname === cancelPath
+    && response.request().method() === 'POST');
+  await mobile.getByRole('button', {name: 'Stop generation'}).click();
+  assert.equal((await stopAck).status(), 202);
+  await mobile.locator('#transcript .chat-agent').getByText(new RegExp(completionPrompt)).waitFor();
+  await says(mobile, '#turn-state', 'Turn completed.');
+  assert.equal(await mobile.locator('#status').textContent(), '', 'Completion winning the race also clears the pending Stop notice');
+  const finishedBuild = await readBuild();
+  assert.equal(finishedBuild.turns.at(-1).id, pendingTurn.id);
+  assert.equal(finishedBuild.turns.at(-1).state, 'completed');
+  assert.equal(finishedBuild.revision, pendingBuild.revision);
+  assert.deepEqual(turnWrites, [`${buildPath}/turns`, cancelPath], 'No turn is replayed during cancellation settlement');
+  mobile.off('request', trackTurnWrite);
   const [mobileSession] = await narrow.cookies();
   assert.equal((await narrow.request.post('/logout', {headers: {Origin: 'https://other.example'}})).status(), 403);
   assert.equal((await narrow.request.get('/api/workspace')).status(), 200);

@@ -7,13 +7,14 @@ const state = {
   selection: 0, writeUnconfirmed: false,
   activityKey: '', activityTurn: '', approvalKey: '', submittedApprovals: new Map(), liveUnavailable: false, streamText: '',
   history: historyWindow(null, null), latestTurns: [],
-  commandsDismissed: false,
+  commandsDismissed: false, cancellationNotice: null,
 };
 const sessions = '/api/conversations';
 const settingsPath = '/api/settings';
 const endpoint = id => `${sessions}/${encodeURIComponent(id)}`;
 const chatEndpoint = agent => `/api/agents/${encodeURIComponent(agent)}/chat`;
-const status = (text, {quiet = false} = {}) => {
+const status = (text, {quiet = false, cancellationNotice = null} = {}) => {
+  state.cancellationNotice = cancellationNotice;
   const notice = $('status');
   notice.classList.toggle('sr-only', !text || quiet);
   notice.textContent = text;
@@ -572,6 +573,13 @@ function updateTurn(row) {
   if (changed) advanceHistory(row.id, nextTurns, row.before ?? null);
   state.latestTurns = nextTurns;
   state.selected = {...row, revision: state.writeUnconfirmed ? previous.revision : row.revision};
+  const cancellationNotice = state.cancellationNotice;
+  if (cancellationNotice?.conversation === row.id
+    && nextTurns.some(turn => turn.id === cancellationNotice.turn && turn.state !== 'running')) {
+    // The turn's actual outcome is reported by drawProgress(). Clear only
+    // this cancellation notice; later status messages have their own owner.
+    status('');
+  }
   if (changed) drawTranscript();
   state.follow = Boolean(activeTurn());
   drawProgress();
@@ -864,12 +872,16 @@ function stopTurn() {
   const row = state.selected;
   const turn = activeTurn();
   if (!row || !turn) { status('No active turn to stop in this chat.'); return; }
-  if (row.progress?.cancellation) { status('Cancellation is already requested.'); return; }
+  const cancellationNotice = {conversation: row.id, turn: turn.id};
+  if (row.progress?.cancellation) {
+    status('Cancellation is already requested.', {cancellationNotice});
+    return;
+  }
   void perform(async () => {
     const result = await api(`${endpoint(row.id)}/turns/${encodeURIComponent(turn.id)}/cancel`, 'POST');
     state.selected = {...row, progress: {...row.progress, cancellation: result.cancellation}};
     drawProgress();
-    status('Cancellation requested. The turn is not yet confirmed stopped.');
+    status('Cancellation requested. The turn is not yet confirmed stopped.', {cancellationNotice});
   });
 }
 $('cancel-turn').addEventListener('click', stopTurn);
