@@ -270,6 +270,14 @@ pub fn validate_connector_access(config: &Value, env: &BTreeMap<String, String>)
     Ok(())
 }
 
+/// Resolve the same project-scoped Discord credential for preflight and live startup.
+pub fn discord_bot_token(env: &BTreeMap<String, String>) -> Result<&str> {
+    env.get("DISCORD_BOT_TOKEN")
+        .map(String::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Discord connector requires DISCORD_BOT_TOKEN"))
+}
+
 pub(crate) fn mattermost_receipt_dir(config: &Value) -> Result<Option<&std::path::Path>> {
     let Some(dir) = config["mattermost"].get("turnReceiptDir") else {
         return Ok(None);
