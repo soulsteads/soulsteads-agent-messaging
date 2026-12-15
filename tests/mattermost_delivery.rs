@@ -91,7 +91,13 @@ mod chat_shell;
 #[tokio::test]
 async fn backends_edit_one_shell_activity_post_in_the_originating_thread() {
     use soulsteads_messaging::{config, runtime::Bridge};
-    for backend in ["pi", "opencode", "codex", "claude"] {
+    for (backend, show_stdout) in [
+        ("pi", false),
+        ("opencode", false),
+        ("codex", false),
+        ("claude", false),
+        ("opencode", true),
+    ] {
         let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -123,7 +129,7 @@ async fn backends_edit_one_shell_activity_post_in_the_originating_thread() {
         let directory = tempfile::tempdir().unwrap();
         let config = config::load(
             &json!({
-                "rateLimitSeconds":0, "sessionStorePath":directory.path().join("sessions.json"),
+                "rateLimitSeconds":0, "toolMessages":{"showOutputFor":if show_stdout { json!(["bash"]) } else { json!([]) }}, "sessionStorePath":directory.path().join("sessions.json"),
                 "mattermost":{"respondToAllMessages":true, "allowedUsers":["human"]},
                 "acp":chat_shell::acp(directory.path(), backend)
             })
@@ -165,6 +171,19 @@ async fn backends_edit_one_shell_activity_post_in_the_originating_thread() {
             .iter()
             .filter(|r| r["method"] == "PUT")
             .collect::<Vec<_>>();
+        let (stdout, posts): (Vec<_>, Vec<_>) = posts
+            .into_iter()
+            .partition(|request| request["body"]["message"] == "hello");
+        assert_eq!(
+            stdout.len(),
+            usize::from(show_stdout),
+            "{backend}: {sent:?}"
+        );
+        assert!(
+            stdout
+                .iter()
+                .all(|request| request["body"]["root_id"] == "root")
+        );
         assert_eq!(posts.len(), 2, "{backend}: {sent:?}");
         assert!(posts.iter().all(|r| r["body"]["root_id"] == "root"));
         assert!(
@@ -205,7 +224,7 @@ async fn backends_edit_one_shell_activity_post_in_the_originating_thread() {
             "{backend}: {message}"
         );
         assert!(
-            message.contains("terminal** · running") || message.contains("terminal** · pending"),
+            message.contains("terminal** · outcome unavailable"),
             "{backend}: {sent:?}"
         );
         assert_eq!(message.matches("💻").count(), 3, "{backend}: {message}");

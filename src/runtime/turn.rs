@@ -224,6 +224,9 @@ impl Bridge {
         }
         if submission.presentation.live_updates {
             deliver_inline(client, sink, &mut delivery, usize::MAX).await;
+            for activity in presenter.finish() {
+                let _ = sink.emit(activity).await;
+            }
         }
         let (output, stop_reason, model) = client.prompt_observation().await;
         let partial = result
