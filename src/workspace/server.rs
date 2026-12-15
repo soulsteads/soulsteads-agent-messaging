@@ -10,13 +10,14 @@ use anyhow::{Context, Result, ensure};
 use axum::{
     Form, Json, Router,
     extract::{DefaultBodyLimit, Path, Query, Request, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
@@ -862,11 +863,15 @@ fn direct_chat<'a>(doc: &'a Document, agent: &str) -> Option<&'a Conversation> {
         .find(|row| row.agent == agent && !row.archived)
 }
 
-async fn chat(State(app): State<App>, Path(agent): Path<String>) -> Api<Json<Value>> {
+async fn chat(
+    State(app): State<App>,
+    Path(agent): Path<String>,
+    headers: HeaderMap,
+) -> Api<Response> {
     if !app.agents.contains_key(&agent) {
         return Err(NOT_FOUND);
     }
-    detail(&app, move |doc, tx| {
+    let Json(value) = detail(&app, move |doc, tx| {
         if let Some(row) = direct_chat(doc, &agent) {
             conversation_detail(tx, row)
         } else {
@@ -877,7 +882,30 @@ async fn chat(State(app): State<App>, Path(agent): Path<String>) -> Api<Json<Val
             ))
         }
     })
-    .await
+    .await?;
+
+    // Admission revisions can stay the same while a turn settles or its live
+    // progress, tools, cancellation, or approvals change. Validate the exact
+    // authenticated representation, not the revision. The guard keeps no-store.
+    let body = serde_json::to_vec(&value).map_err(|_| STORAGE)?;
+    let tag = format!("\"{:x}\"", Sha256::digest(&body));
+    let matches = headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .any(|value| value == "*" || value.strip_prefix("W/").unwrap_or(value) == tag);
+    let mut response = if matches {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+    };
+    response.headers_mut().insert(
+        header::ETAG,
+        HeaderValue::from_str(&tag).expect("a quoted hex digest is a valid header value"),
+    );
+    Ok(response)
 }
 
 async fn open(State(app): State<App>, Path(id): Path<Uuid>) -> Api<Json<Value>> {
