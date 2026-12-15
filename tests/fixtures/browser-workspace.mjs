@@ -593,8 +593,12 @@ try {
   await mobile.getByRole('button', {name: 'research', exact: true}).click();
   await says(mobile, '#transcript', 'Turn cancelled.');
   await mobileMessage.fill('/fixture-native resumed browser message');
-  await mobile.getByRole('button', {name: 'Send message'}).click();
+  await mobileMessage.press('Enter');
   await says(mobile, '#turn-state', 'Turn completed.');
+  assert.equal(await mobileMessage.evaluate(el => el === document.activeElement), true,
+    'Keyboard submission must leave the composer focused');
+  await mobile.keyboard.type('Unsent follow-up');
+  assert.equal(await mobileMessage.inputValue(), 'Unsent follow-up');
   const resumed = await (await context.request.get(path)).json();
   assert.deepEqual(resumed.turns.map(t => t.state), ['completed', 'cancelled', 'completed']);
   assert.equal(resumed.turns[2].text, '/fixture-native resumed browser message');
@@ -669,9 +673,17 @@ try {
     'Do not add a second visible banner for the prompt’s existing recovery guidance');
   const refreshDraft = page.getByRole('button', {name: 'Refresh chat before sending'});
   assert.equal(await refreshDraft.isVisible(), true);
-  await refreshDraft.click();
+  await guardedDraft.press('End');
+  await guardedDraft.press('Shift+ArrowLeft');
+  await guardedDraft.press('Shift+ArrowLeft');
+  const draftSelection = await guardedDraft.evaluate(el => [el.selectionStart, el.selectionEnd]);
+  await refreshDraft.focus();
+  await page.keyboard.press('Enter');
   await says(page, '#status', 'Chat refreshed. Check the transcript before resending.');
   assert.equal(await guardedDraft.inputValue(), 'Keep this draft until I refresh');
+  assert.equal(await guardedDraft.evaluate(el => el === document.activeElement), true,
+    'Inline recovery must return keyboard focus to the retained draft');
+  assert.deepEqual(await guardedDraft.evaluate(el => [el.selectionStart, el.selectionEnd]), draftSelection);
   assert.equal(await page.getByRole('button', {name: 'Send message'}).isDisabled(), false);
   assert.equal((await narrow.request.get(path).then(response => response.json())).turns.at(-1).text,
     guardUpdate.turns.at(-1).text, 'Refresh must not send or duplicate the retained draft');

@@ -495,7 +495,13 @@ function syncSend(active = Boolean(activeTurn())) {
 }
 
 function syncControls() {
-  $('workspace').querySelectorAll('button, input, select, textarea').forEach(el => { el.disabled = state.busy; });
+  $('workspace').querySelectorAll('button, input, select, textarea').forEach(el => {
+    // Temporarily block edits without evicting the keyboard from the composer.
+    if (el === $('message')) el.readOnly = state.busy;
+    // Inline recovery can keep its focus until the action hides it.
+    else if (el === $('draft-refresh')) el.setAttribute('aria-disabled', String(state.busy));
+    else el.disabled = state.busy;
+  });
   const active = Boolean(activeTurn());
   syncSend(active);
 
@@ -783,7 +789,8 @@ function refreshChat() {
     const row = await api(chatEndpoint(agent));
     const decisionStatus = reconcileApprovalDecisions(row);
     const uncertain = state.writeUnconfirmed;
-    show(row, {preservePrompt: true});
+    const focus = document.activeElement === $('draft-refresh') ? 'message' : undefined;
+    show(row, {preservePrompt: true, focus});
     status(decisionStatus ?? (uncertain ? 'Chat refreshed. Check the transcript before resending.' : 'Chat refreshed.'),
       {quiet: !uncertain && !decisionStatus});
   });
