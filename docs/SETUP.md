@@ -415,12 +415,15 @@ Discord, and Slack. Each app formats its own post. The bridge edits each
 activity page rather than posting a new notice for every status. Final replies
 stay separate and follow the configured thread routing.
 
-Short command previews are shown only for recognized safe forms. Set
-`toolMessages.showCommandPreview: false` to leave the status visible without
-the command. Telegram's OpenCode previews additionally require
-`toolMessages.showOpenCodeCommandPreview: true`. If a command's outcome isn't
-reported, it is labeled **outcome unavailable** when the turn ends. The existing `showOutputFor` selector still
-controls separately delivered tool output; a command preview never enables it.
+Short previews for recognized safe commands are on by default, including
+OpenCode on Telegram. Set `toolMessages.showCommandPreview: false` to hide
+previews while keeping status visible. To disable only Telegram OpenCode
+previews, set `toolMessages.showOpenCodeCommandPreview: false`. Commands with
+no reported result are labeled **outcome unavailable**.
+
+Separate tool output is off by default. To keep receiving selected results,
+set `toolMessages.showOutputFor` explicitly (for example, `["bash"]`). This
+does not change the preview settings or expose general tool arguments.
 Explicit Matrix terminal-thread routing and non-default presentation modes
 keep their existing behavior.
 

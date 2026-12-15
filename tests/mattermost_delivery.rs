@@ -91,12 +91,14 @@ mod chat_shell;
 #[tokio::test]
 async fn backends_edit_one_shell_activity_post_in_the_originating_thread() {
     use soulsteads_messaging::{config, runtime::Bridge};
-    for (backend, show_stdout) in [
-        ("pi", false),
-        ("opencode", false),
-        ("codex", false),
-        ("claude", false),
-        ("opencode", true),
+    for (backend, show_stdout, hide_preview) in [
+        ("pi", None, false),
+        ("opencode", None, false),
+        ("codex", None, false),
+        ("claude", None, false),
+        ("opencode", Some(false), false),
+        ("opencode", Some(true), false),
+        ("opencode", Some(true), true),
     ] {
         let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -127,9 +129,16 @@ async fn backends_edit_one_shell_activity_post_in_the_originating_thread() {
             .with_state(requests.clone());
         let server = tokio::spawn(axum::serve(listener, app).into_future());
         let directory = tempfile::tempdir().unwrap();
+        let mut tools = json!({});
+        if let Some(show_stdout) = show_stdout {
+            tools["showOutputFor"] = if show_stdout { json!(["bash"]) } else { json!([]) };
+        }
+        if hide_preview {
+            tools["showCommandPreview"] = json!(false);
+        }
         let config = config::load(
             &json!({
-                "rateLimitSeconds":0, "toolMessages":{"showOutputFor":if show_stdout { json!(["bash"]) } else { json!([]) }}, "sessionStorePath":directory.path().join("sessions.json"),
+                "rateLimitSeconds":0, "toolMessages":tools, "sessionStorePath":directory.path().join("sessions.json"),
                 "mattermost":{"respondToAllMessages":true, "allowedUsers":["human"]},
                 "acp":chat_shell::acp(directory.path(), backend)
             })
@@ -176,7 +185,7 @@ async fn backends_edit_one_shell_activity_post_in_the_originating_thread() {
             .partition(|request| request["body"]["message"] == "hello");
         assert_eq!(
             stdout.len(),
-            usize::from(show_stdout),
+            usize::from(show_stdout == Some(true)),
             "{backend}: {sent:?}"
         );
         assert!(
@@ -185,6 +194,11 @@ async fn backends_edit_one_shell_activity_post_in_the_originating_thread() {
                 .all(|request| request["body"]["root_id"] == "root")
         );
         assert_eq!(posts.len(), 2, "{backend}: {sent:?}");
+        if hide_preview {
+            assert!(sent.iter().all(|request| !request["body"]["message"]
+                .as_str().is_some_and(|message| message.contains("printf hello"))));
+        }
+
         assert!(posts.iter().all(|r| r["body"]["root_id"] == "root"));
         assert!(
             posts[0]["body"]["message"].as_str().is_some_and(|text| text
@@ -215,14 +229,12 @@ async fn backends_edit_one_shell_activity_post_in_the_originating_thread() {
                 .all(|r| r["path"] == "/api/v4/posts/existing-activity-post/patch")
         );
         let message = edits.last().unwrap()["body"]["message"].as_str().unwrap();
-        assert!(
-            message.contains("terminal** · completed\n\n```sh\nprintf hello\n```"),
-            "{backend}: {message}"
-        );
-        assert!(
-            message.contains("terminal** · failed\n\n```sh\nfalse\n```"),
-            "{backend}: {message}"
-        );
+        for (status, command) in [("completed", "printf hello"), ("failed", "false")] {
+            let label = format!("terminal** · {status}");
+            let preview = format!("{label}\n\n```sh\n{command}\n```");
+            assert!(message.contains(&label), "{backend}: {message}");
+            assert_eq!(message.contains(&preview), !hide_preview, "{backend}: {message}");
+        }
         assert!(
             message.contains("terminal** · outcome unavailable"),
             "{backend}: {sent:?}"
