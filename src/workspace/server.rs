@@ -37,7 +37,7 @@ use uuid::Uuid;
 mod help;
 #[path = "store.rs"]
 mod store;
-use store::{JOURNAL, Page, Store, Transaction};
+use store::{JOURNAL, Store, Transaction};
 
 const MAX_JOURNAL: usize = 32 * 1024 * 1024;
 const MAX_SESSIONS: usize = 128;
@@ -521,6 +521,7 @@ impl Workspace {
                 "/api/conversations/{id}/turns",
                 get(older_turns).fallback(|| async { StatusCode::NOT_FOUND }),
             )
+            .route("/api/conversations/{id}/turns/{turn}/activity", get(past_activity))
             .route("/api/conversations/{id}/turns/{turn}/cancel", post(cancel))
             .route(
                 "/api/conversations/{id}/turns/{turn}/approvals/{approval}",
@@ -981,23 +982,51 @@ async fn older_turns(
     State(app): State<App>,
     Path(id): Path<Uuid>,
     Query(query): Query<HistoryQuery>,
-) -> Api<Json<Page>> {
+) -> Api<Json<Value>> {
     let agents = app.agents.clone();
+    let mut value = app.journal_with(move |doc, tx| {
+        if !doc.conversations.iter().any(|row| row.id == id && agents.contains_key(&row.agent)) {
+            return Err(NOT_FOUND);
+        }
+        let page = tx.page(id, Some(query.before)).map_err(storage)?.ok_or(NOT_FOUND)?;
+        Ok((serde_json::to_value(page).map_err(|_| STORAGE)?, false))
+    }).await?;
+    let retained = app.turns.lock().unwrap().activity_turn_ids(id);
+    mark_recent_activity(&mut value, &retained);
+    Ok(Json(value))
+}
+
+async fn past_activity(
+    State(app): State<App>,
+    Path((id, turn)): Path<(Uuid, Uuid)>,
+) -> Api<Json<Value>> {
+    let agents = app.agents.clone();
+    // Verify the turn belongs to this enabled conversation before consulting
+    // the process-wide cache. No activity is stored in the journal.
     app.journal_with(move |doc, tx| {
-        if !doc
-            .conversations
-            .iter()
-            .any(|row| row.id == id && agents.contains_key(&row.agent))
+        if !doc.conversations.iter().any(|row| row.id == id && agents.contains_key(&row.agent))
+            || !tx.get(turn).map_err(storage)?.is_some_and(|row| row.conversation == id && row.state != TurnState::Running)
         {
             return Err(NOT_FOUND);
         }
-        let page = tx
-            .page(id, Some(query.before))
-            .map_err(storage)?
-            .ok_or(NOT_FOUND)?;
-        Ok((Json(page), false))
-    })
-    .await
+        Ok(((), false))
+    }).await?;
+    let turns = app.turns.lock().unwrap();
+    let activity = turns.recent_activity.iter()
+        .find(|entry| entry.conversation == id && entry.turn == turn)
+        .ok_or(NOT_FOUND)?;
+    Ok(Json(activity.log.view()))
+}
+
+fn mark_recent_activity(value: &mut Value, retained: &[Uuid]) {
+    let Some(rows) = value["turns"].as_array_mut() else { return; };
+    for row in rows {
+        if row["state"] == "running" { continue; }
+        let Some(id) = row["id"].as_str().and_then(|id| Uuid::parse_str(id).ok()) else { continue; };
+        if retained.contains(&id) {
+            row["activityAvailable"] = true.into();
+        }
+    }
 }
 
 fn conversation_detail(tx: &Transaction<'_>, row: &Conversation) -> Api<(Value, Option<Uuid>)> {
@@ -1022,14 +1051,22 @@ async fn detail(
     } else {
         Value::Null
     };
-    if value["progress"].is_null()
-        && let Some(latest) = latest
-    {
+    let conversation = value["id"].as_str().and_then(|id| Uuid::parse_str(id).ok());
+    let retained = if let Some(conversation) = conversation {
         let turns = app.turns.lock().unwrap();
-        if let Some((_, log)) = turns.recent_activity.iter().find(|(id, _)| *id == latest) {
-            value["recentActivity"] = log.view();
+        if value["progress"].is_null()
+            && let Some(latest) = latest
+            && let Some(entry) = turns.recent_activity.iter()
+                .find(|entry| entry.conversation == conversation && entry.turn == latest)
+        {
+            value["recentActivity"] = entry.log.view();
         }
-    }
+        turns.activity_turn_ids(conversation)
+    } else {
+        vec![]
+    };
+    mark_recent_activity(&mut value, &retained);
+    value["activityTurnIds"] = json!(retained);
     Ok(Json(value))
 }
 
@@ -1181,11 +1218,26 @@ struct TerminalResult {
     reply_truncated: bool,
 }
 
+struct CachedActivity {
+    conversation: Uuid,
+    turn: Uuid,
+    log: ActivityLog,
+}
+
 #[derive(Default)]
 struct Workers {
     active: BTreeMap<Uuid, Arc<TurnSink>>,
     pending: BTreeMap<Uuid, TerminalResult>,
-    recent_activity: VecDeque<(Uuid, ActivityLog)>,
+    recent_activity: VecDeque<CachedActivity>,
+}
+
+impl Workers {
+    fn activity_turn_ids(&self, conversation: Uuid) -> Vec<Uuid> {
+        self.recent_activity.iter()
+            .filter(|entry| entry.conversation == conversation)
+            .map(|entry| entry.turn)
+            .collect()
+    }
 }
 
 // Only the spawned turn task owns this registration. Dropping that task,
@@ -1628,7 +1680,11 @@ async fn run_turn(
         if turns.recent_activity.len() >= MAX_RECENT_ACTIVITY {
             turns.recent_activity.pop_front();
         }
-        turns.recent_activity.push_back((turn.id, activity));
+        turns.recent_activity.push_back(CachedActivity {
+            conversation: turn.conversation,
+            turn: turn.id,
+            log: activity,
+        });
     }
     if let Err(error) = result {
         worker.record(TerminalResult {
