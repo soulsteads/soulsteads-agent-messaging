@@ -102,7 +102,7 @@ async fn all_http_connectors_group_native_backend_outcomes_and_never_duplicate_o
         let server = tokio::spawn(axum::serve(listener, app).into_future());
         let mut cases = vec![
             ("pi", None, None, true),
-            ("opencode", None, None, platform != "telegram"),
+            ("opencode", None, None, true),
             ("codex", None, None, true),
             ("claude", None, None, true),
         ];
@@ -116,7 +116,7 @@ async fn all_http_connectors_group_native_backend_outcomes_and_never_duplicate_o
         for (backend, telegram_preview, global_preview, preview) in cases {
             let dir = tempfile::tempdir().unwrap();
             requests.lock().await.clear();
-            let mut tools = json!({"showOutputFor": []});
+            let mut tools = json!({});
             if let Some(enabled) = telegram_preview {
                 tools["showOpenCodeCommandPreview"] = json!(enabled);
             }
@@ -155,6 +155,10 @@ async fn all_http_connectors_group_native_backend_outcomes_and_never_duplicate_o
             let (edits, posts): (Vec<_>, Vec<_>) =
                 sent.iter().partition(|r| edit_endpoint(platform, r));
             assert_eq!(posts.len(), 2, "{platform}/{backend}: {sent:?}");
+            assert!(
+                sent.iter().all(|call| wire_text(platform, &call["body"]).trim() != "hello"),
+                "omitting showOutputFor must not deliver a separate result on {platform}/{backend}"
+            );
             assert!(edits.len() >= 4, "{platform}/{backend}: {sent:?}");
             let initial = &posts[0]["body"];
             let final_post = &posts[1]["body"];
