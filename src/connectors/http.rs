@@ -434,12 +434,23 @@ impl Platform {
                 "mattermost" => reqwest::multipart::Form::new()
                     .text("channel_id", event.room.clone())
                     .part("files", part),
-                "discord" => reqwest::multipart::Form::new()
-                    .text(
-                        "payload_json",
-                        json!({"allowed_mentions":{"parse":[]},"attachments":[{"id":0,"filename":name}]}).to_string(),
-                    )
-                    .part("files[0]", part),
+                "discord" => {
+                    let mut payload = json!({
+                        "allowed_mentions": {"parse": []},
+                        "attachments": [{"id": 0, "filename": name}],
+                    });
+                    if !event.id.is_empty() {
+                        // If the prompt was deleted before the file was ready,
+                        // Discord can still post the attachment without a reply.
+                        payload["message_reference"] = json!({
+                            "message_id": event.id,
+                            "fail_if_not_exists": false,
+                        });
+                    }
+                    reqwest::multipart::Form::new()
+                        .text("payload_json", payload.to_string())
+                        .part("files[0]", part)
+                }
                 _ => unreachable!("Telegram uploads dispatch before shared HTTP multipart"),
             })
             .await?;
