@@ -62,7 +62,8 @@ from `stateDir`, and list agents already configured in the manifest. Follow
 `soulsteads-messaging --serve --config "$CONFIG"` and open the exact origin in
 the browser on that computer. Local mode requires built-in login and a port
 of 1024 or higher. Use `127.0.0.1` rather than `localhost` in the URL.
-Choose a port not used by any enabled agent's legacy Web listener in the same manifest.
+Choose a different port if a legacy Web listener in the same manifest binds
+to the same loopback address or to all IPv4 addresses.
 
 Use this mode only on a trusted computer with trusted local services. HTTP
 is not encrypted, and browsers do not isolate cookies by port. Do not forward
