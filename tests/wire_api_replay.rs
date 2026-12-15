@@ -1323,6 +1323,28 @@ async fn slack_and_discord_wire_keep_long_code_blocks_and_links_renderable() -> 
 }
 
 #[tokio::test]
+async fn slack_wire_resolves_reference_links_before_splitting() -> Result<()> {
+    let reply = format!(
+        "[**Runbook**][guide] [Guide][] [Guide]\n\n{}\n\n[guide]: https://example.invalid/guide?a=1&amp;b=2\n\nPlain footer.",
+        "x".repeat(3900)
+    );
+    let posts = formatted_wire_reply("slack", &reply, "Plain footer.").await?;
+    assert!(posts.len() > 1);
+    assert!(
+        posts[0].contains("<https://example.invalid/guide?a=1&amp;b=2|*Runbook*>"),
+        "reference link lost its destination"
+    );
+    assert_eq!(
+        posts[0]
+            .matches("<https://example.invalid/guide?a=1&amp;b=2|Guide>")
+            .count(),
+        2
+    );
+    assert!(posts.last().unwrap().ends_with("Plain footer."));
+    Ok(())
+}
+
+#[tokio::test]
 async fn slack_wire_renders_single_post_with_multibyte_text() -> Result<()> {
     let reply = format!(
         "**Bold** [Example](https://example.invalid/)\n\n{}\n\nPlain footer.",

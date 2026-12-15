@@ -1,5 +1,5 @@
 //! Split long replies without cutting a fenced block or an in-budget link in two.
-use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, LinkType, Parser, Tag, TagEnd};
 use unicode_segmentation::UnicodeSegmentation;
 
 fn units(text: &str) -> usize {
@@ -42,12 +42,25 @@ pub(super) fn split_markdown(text: &str, limit: usize) -> Vec<String> {
                     cursor = range.end;
                 }
             }
-            Event::Start(Tag::Link { .. }) if range.start >= cursor => {
+            Event::Start(Tag::Link {
+                link_type,
+                dest_url,
+                ..
+            }) if range.start >= cursor => {
                 let link = &text[range.clone()];
+                let resolved = inline_reference(link, link_type, &dest_url);
+                let link = resolved.as_deref().unwrap_or(link);
                 if units(link) <= limit {
                     push_text(&text[cursor..range.start], limit, &mut push);
                     push(link);
                     cursor = range.end;
+                    // OffsetIter omits the empty suffix of a collapsed link.
+                    if resolved.is_some()
+                        && link_type == LinkType::Collapsed
+                        && text[cursor..].starts_with("[]")
+                    {
+                        cursor += 2;
+                    }
                 }
             }
             _ => (),
@@ -58,6 +71,38 @@ pub(super) fn split_markdown(text: &str, limit: usize) -> Vec<String> {
         pieces.push(chunk);
     }
     pieces
+}
+
+// A reference resolved by the whole-document parser may not resolve when the
+// destination definition is sent in another message. Keep the original label
+// markup, but give the link its resolved destination before measuring it.
+fn inline_reference(source: &str, kind: LinkType, destination: &str) -> Option<String> {
+    let label = match kind {
+        LinkType::Shortcut | LinkType::Collapsed => source,
+        LinkType::Reference => {
+            let end = source.rmatch_indices('[').find_map(|(i, _)| {
+                let escapes = source.as_bytes()[..i]
+                    .iter()
+                    .rev()
+                    .take_while(|&&b| b == b'\\')
+                    .count();
+                (escapes % 2 == 0).then_some(i)
+            })?;
+            &source[..end]
+        }
+        _ => return None,
+    };
+    if !label.starts_with('[') || !label.ends_with(']') {
+        return None;
+    }
+    // The parser already decoded character references and escapes. Serialize
+    // those characters for a fresh Markdown parse, without decoding twice.
+    let destination = destination
+        .replace('\\', "\\\\")
+        .replace('&', "&amp;")
+        .replace('<', "\\<")
+        .replace('>', "\\>");
+    Some(format!("{label}(<{destination}>)"))
 }
 
 fn push_text(text: &str, limit: usize, push: &mut impl FnMut(&str)) {
