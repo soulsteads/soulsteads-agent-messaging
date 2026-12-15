@@ -32,3 +32,7 @@ jobs:
         run: "$ENGINE build --tag $IMAGE ."
       - name: Check installed image
         run: sh scripts/smoke-container.sh "$ENGINE" "$IMAGE"
+      - name: Build optional agent image
+        run: "$ENGINE build --target harnesses --tag ${IMAGE}-harnesses ."
+      - name: Check agent image offline
+        run: sh scripts/smoke-harness-container.sh "$ENGINE" "${IMAGE}-harnesses"
