@@ -7,6 +7,24 @@ use soulsteads_messaging::{
     store::{Entry, Store},
 };
 
+#[test]
+fn command_preview_templates_never_interpolate_environment_values() {
+    let env = std::collections::BTreeMap::from([("SYNTHETIC".into(), "fixture-env-secret".into())]);
+    let value = config::load(
+        r#"{"botName":"{env:SYNTHETIC}","toolMessages":{"commandPreviewTemplates":["{env:SYNTHETIC} --version","uname -a"]}}"#,
+        &env,
+    ).unwrap();
+    assert_eq!(value["botName"], "fixture-env-secret");
+    assert_eq!(
+        value["toolMessages"]["commandPreviewTemplates"],
+        json!(["{env:SYNTHETIC} --version", "uname -a"])
+    );
+    assert_eq!(
+        config::load("{}", &env).unwrap()["toolMessages"]["commandPreviewTemplates"],
+        json!([])
+    );
+}
+
 #[cfg(feature = "reference-conformance")]
 #[test]
 fn mixed_actual_typescript_and_rust_writers_share_lock_and_preserve_all_entries() {
@@ -270,10 +288,18 @@ fn all_source_configuration_oracles_match_without_panics() {
             }
         }
         let mut expected = case["expected"].clone();
+        if let Some(tool_messages) = expected["toolMessages"].as_object_mut() {
+            // The Rust-only exact command template registry is empty by default.
+            tool_messages
+                .entry("commandPreviewTemplates")
+                .or_insert_with(|| json!([]));
+        }
         // The legacy source showed bash output by default. Rust now requires
         // explicit selection, but preserves supplied and migrated selectors.
         if expected["toolMessages"]["showOutputFor"] == json!(["bash"])
-            && case["input"].pointer("/toolMessages/showOutputFor").is_none()
+            && case["input"]
+                .pointer("/toolMessages/showOutputFor")
+                .is_none()
             && !case["input"]["streamTools"].is_array()
         {
             expected["toolMessages"]["showOutputFor"] = json!([]);

@@ -423,6 +423,22 @@ previews while keeping status visible. To disable only Telegram OpenCode
 previews, set `toolMessages.showOpenCodeCommandPreview: false`. Commands with
 no reported result are labeled **outcome unavailable**.
 
+To preview another exact command, add it to
+`toolMessages.commandPreviewTemplates` in the local operator configuration:
+
+```json
+{"toolMessages":{"commandPreviewTemplates":["rustc --version","uname -a"]}}
+```
+
+Only the first 32 entries are considered, with a maximum of 144 ASCII
+characters each. Entries are plain command words with letters, digits,
+underscores or hyphens separated by spaces. Matching ignores repeated/outer
+spaces, but not extra arguments, quotes, paths, assignments or shell operators.
+Only the configured text is shown; environment variables are not substituted.
+Don't put secrets in templates. Unmatched
+commands use the normal safe preview rules or show only status. Both preview
+switches above still apply.
+
 Separate tool output is off by default. To keep receiving selected results,
 set `toolMessages.showOutputFor` explicitly (for example, `["bash"]`). This
 does not change the preview settings or expose general tool arguments.

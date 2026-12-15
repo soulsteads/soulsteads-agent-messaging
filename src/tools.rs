@@ -245,9 +245,10 @@ impl TurnPresenter {
         {
             // Reuse the basename-only file notices in the mixed activity group.
             self.calls.matrix_file_paths.get_or_insert(false);
-            let mut group = chat_activity::ChatActivity::default();
-            group.hide_commands = !show_preview;
-            self.chat = Some(group);
+            self.chat = Some(chat_activity::ChatActivity::new(
+                show_preview,
+                &self.options["commandPreviewTemplates"],
+            ));
         }
         self
     }
