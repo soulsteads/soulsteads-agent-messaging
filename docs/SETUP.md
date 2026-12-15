@@ -407,6 +407,17 @@ See [Matrix display options](MATRIX.md#matrix-display-options).
 
 Create a bot account, add it to a channel, and verify a reply. See the [Mattermost setup guide](MATTERMOST.md).
 
+### Shell activity in Matrix and Mattermost
+
+In the default `toolMessages.mode: "events"` mode, Pi and OpenCode activity
+is grouped and edited in place. Shell rows distinguish running, completed, and
+failed calls and show a short command preview only for recognized safe forms.
+The preview is not a shell transcript: arbitrary arguments, paths, endpoints,
+and potentially sensitive commands are not copied into chat. If the tool
+doesn't report a result, the bridge does not mark it completed. Final replies
+remain separate. A configured Matrix terminal thread and other tool-message
+modes keep their existing behavior.
+
 ## Slack
 
 Create and install a Socket Mode app for DMs or channel mentions. See the [Slack setup guide](SLACK.md).

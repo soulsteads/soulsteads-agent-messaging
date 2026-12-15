@@ -499,3 +499,157 @@ async fn terminal_always_uses_new_unthreaded_root_and_preserves_original_convers
     assert_eq!(messages[3]["m.relates_to"]["event_id"], "$original");
     assert_eq!(sink.matrix_raw_thread().as_deref(), Some("$original"));
 }
+
+#[tokio::test]
+async fn native_tool_group_is_edited_in_place_and_final_response_stays_separate() {
+    let fixture = Fixture::start().await;
+    let directory = tempfile::tempdir().unwrap();
+    let sink = fixture.sink(&directory.path().join("sdk"), true).await;
+    let group = |first: &str, second: &str| {
+        json!({
+            "type":"activity", "activityId":"chat-tools:0",
+            "toolPresentation":{"kind":"chat_tool_activity","rows":[
+                {"kind":"terminal","command":"printf '<safe>&'","status":first},
+                {"kind":"terminal","command":"false","status":second},
+                {"kind":"terminal","command":null,"status":"pending","arguments":"private-fixture"},
+                {"kind":"notice","text":"📖 Reading README.md"}
+            ]}
+        })
+    };
+    sink.emit(group("running", "running")).await.unwrap();
+    // Force the edit request to fail: do not send a new activity post, and
+    // keep the original ID so a later update can still edit it.
+    fixture
+        .fail_at
+        .store(2, std::sync::atomic::Ordering::SeqCst);
+    assert!(sink.emit(group("completed", "running")).await.is_err());
+    assert_eq!(fixture.sent.lock().await.len(), 2);
+
+    sink.emit(group("completed", "failed")).await.unwrap();
+    sink.emit(json!({"type":"response","text":"Final fixture reply"}))
+        .await
+        .unwrap();
+    let sent = fixture.sent.lock().await;
+    assert_eq!(sent.len(), 4, "{sent:?}");
+    assert_eq!(sent[0]["m.relates_to"]["rel_type"], "m.thread");
+    assert_eq!(sent[0]["m.relates_to"]["event_id"], "$original");
+    for edit in &sent[1..3] {
+        assert_eq!(edit["m.relates_to"]["rel_type"], "m.replace");
+        assert_eq!(edit["m.relates_to"]["event_id"], "$sent-1");
+    }
+    let result = &sent[2]["m.new_content"];
+    let plain = result["body"].as_str().unwrap();
+    let html = result["formatted_body"].as_str().unwrap();
+    assert!(plain.contains("completed\nprintf '<safe>&'"), "{plain}");
+    assert!(plain.contains("failed\nfalse"), "{plain}");
+    assert!(plain.contains("📖 Reading README.md"), "{plain}");
+    assert!(!plain.contains("private-fixture"), "{plain}");
+    assert!(html.contains("&lt;safe&gt;&amp;"), "{html}");
+    assert_eq!(sent[3]["body"], "Final fixture reply");
+    assert_eq!(sent[3]["m.relates_to"]["rel_type"], "m.thread");
+    assert_eq!(sent[3]["m.relates_to"]["event_id"], "$original");
+}
+
+#[tokio::test]
+async fn default_events_show_one_group_with_command_outcomes_and_separate_final() {
+    for backend in ["pi", "opencode"] {
+        let fixture = Fixture::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let sink = fixture.sink(&dir.path().join("sdk"), true).await;
+        // Pi-style title vs. OpenCode's stable tool label + exit projection.
+        // The external ACP fixture emits those shapes; no Matrix/model account.
+        let success_title = if backend == "pi" {
+            "printf hello"
+        } else {
+            "bash"
+        };
+        let failure_title = if backend == "pi" { "false" } else { "bash" };
+        let failure = if backend == "pi" {
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"failed","status":"failed"})
+        } else {
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"failed","status":"completed","nativeOpenCodeShellOutcome":"failed"})
+        };
+        let updates = json!([
+            {"sessionUpdate":"tool_call","toolCallId":"successful","title":success_title,
+                "kind":"execute","status":"in_progress","rawInput":{"command":"printf hello"}},
+            {"sessionUpdate":"tool_call","toolCallId":"failed","title":failure_title,
+                "kind":"execute","status":"in_progress","rawInput":{"command":"false"}},
+            {"sessionUpdate":"tool_call_update","toolCallId":"successful","status":"completed"},
+            failure,
+            {"sessionUpdate":"tool_call","toolCallId":"read","title":"read","kind":"read",
+                "status":"in_progress","rawInput":{"filePath":"/fixture/private/path/fixture-file.txt"}},
+            {"sessionUpdate":"tool_call","toolCallId":"pending","title":"printf fixture-literal-secret","kind":"execute",
+                "status":"in_progress","rawInput":{"command":"printf fixture-literal-secret"}}
+        ]);
+        let command = json!({"command":"/usr/bin/python3",
+            "args":[concat!(env!("CARGO_MANIFEST_DIR"),"/tests/fixtures/matrix-terminal-peer.py")],
+            "env":{"TERMINAL_UPDATES":updates.to_string()}});
+        let cfg = crate::config::load(
+            &json!({
+                "rateLimitSeconds":0,"sessionStorePath":dir.path().join("store.json"),
+                "matrix":{"respondToAllMessages":true,"allowedUsers":["@human:local"]},
+                "acp":{"defaultBackend":backend,"backends":{(backend):command}}
+            })
+            .to_string(),
+            &Default::default(),
+        )
+        .unwrap();
+        let bridge = Bridge::new(cfg, Default::default(), dir.path().join("workspace")).unwrap();
+        let event = Event {
+            platform: "matrix".into(),
+            room: "!room:local".into(),
+            thread: "$original".into(),
+            id: "$input".into(),
+            user: "@human:local".into(),
+            text: "run fixture".into(),
+            direct: false,
+            mentioned: false,
+            bot: false,
+            images: vec![],
+            reply_to: None,
+        };
+        bridge.handle(event, &sink).await.unwrap();
+        bridge.shutdown().await.unwrap();
+        let sent = fixture.sent.lock().await;
+        let (edits, posts): (Vec<_>, Vec<_>) = sent
+            .iter()
+            .partition(|row| row["m.relates_to"]["rel_type"] == "m.replace");
+        assert_eq!(posts.len(), 2, "{backend}: {sent:?}");
+        assert!(
+            posts
+                .iter()
+                .all(|row| row["m.relates_to"]["event_id"] == "$original")
+        );
+        assert_eq!(posts[1]["body"], "Final fixture answer");
+        assert!(
+            edits
+                .iter()
+                .all(|row| row["m.relates_to"]["event_id"] == "$sent-1")
+        );
+        let content = &edits.last().unwrap()["m.new_content"];
+        let rich = content["formatted_body"].as_str().unwrap();
+        let plain = content["body"].as_str().unwrap();
+        assert!(
+            rich.contains("completed<pre><code>printf hello</code></pre>"),
+            "{backend}: {rich}"
+        );
+        assert!(
+            rich.contains("failed<pre><code>false</code></pre>"),
+            "{backend}: {rich}"
+        );
+        assert!(
+            plain.contains("📖 Reading fixture-file.txt") && plain.contains("terminal · running"),
+            "{backend}: {plain}"
+        );
+        assert!(
+            !sent
+                .iter()
+                .any(|row| row.to_string().contains("fixture-literal-secret")
+                    || row.to_string().contains("/fixture/private"))
+        );
+        if std::env::var_os("SHELL_ACTIVITY_FIXTURE_EVIDENCE").is_some() {
+            println!("MATRIX-{backend} {rich:?}");
+            println!("MATRIX-FINAL-{backend} {}", posts[1]["body"]);
+        }
+    }
+}

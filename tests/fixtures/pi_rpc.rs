@@ -198,6 +198,26 @@ pub fn run() {
                         reply(&path, "retried reply", true);
                         streaming = false;
                     }
+                    "chat-shell-activity" => {
+                        for (id, command) in [("success", "printf hello"), ("failure", "false")] {
+                            send(json!({"type":"tool_execution_start","toolCallId":id,
+                                "toolName":"bash","args":{"command":command,"description":"fixture-private-metadata"}}));
+                            let result = std::process::Command::new("/bin/sh").args(["-c", command]).output().unwrap();
+                            send(json!({"type":"tool_execution_end","toolCallId":id,"toolName":"bash",
+                                "result":{"content":[{"type":"text","text":String::from_utf8_lossy(&result.stdout)}]},
+                                "isError":!result.status.success()}));
+                        }
+                        send(json!({"type":"tool_execution_start","toolCallId":"read","toolName":"read",
+                            "args":{"path":"fixture-file.txt"}}));
+                        send(json!({"type":"tool_execution_end","toolCallId":"read","toolName":"read",
+                            "result":{"content":[]},"isError":false}));
+                        // An unrecognized credential-bearing input is only a
+                        // reported, unresolved event. Do not execute it.
+                        send(json!({"type":"tool_execution_start","toolCallId":"unresolved","toolName":"bash",
+                            "args":{"command":"printf fixture-literal-secret"}}));
+                        reply(&path, "final shell fixture answer", true);
+                        streaming = false;
+                    }
                     "tool" | "media" | "large" | "unknown-tool" => {
                         let name = if prompt == "unknown-tool" {
                             "future_extension_tool"

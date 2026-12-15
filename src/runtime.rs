@@ -223,6 +223,7 @@ struct PromptPresentation {
     platform: String,
     terminal_thread: Value,
     matrix_full_paths: bool,
+    chat_tool_groups: bool,
 }
 
 /// The common execution input after a human route has resolved its owned session.
@@ -266,6 +267,7 @@ impl<'a> ResolvedPrompt<'a> {
             presentation.tool_messages = Value::Null;
             presentation.terminal_thread = Value::Null;
             presentation.matrix_full_paths = false;
+            presentation.chat_tool_groups = false;
             PromptInteraction {
                 permissions: false,
                 forms: false,
@@ -1284,6 +1286,7 @@ impl Bridge {
                 platform: String::new(),
                 terminal_thread: Value::Null,
                 matrix_full_paths: false,
+                chat_tool_groups: false,
             },
         );
         let (response, _, _, _, _) = self
@@ -1533,6 +1536,7 @@ mod resolved_prompt_tests {
                 platform: "matrix".into(),
                 terminal_thread: json!(true),
                 matrix_full_paths: true,
+                chat_tool_groups: true,
             },
         );
 
@@ -1573,6 +1577,7 @@ mod resolved_prompt_tests {
                 platform: "matrix".into(),
                 terminal_thread: json!(true),
                 matrix_full_paths: true,
+                chat_tool_groups: true,
             },
         );
 
@@ -1584,5 +1589,6 @@ mod resolved_prompt_tests {
         assert_eq!(submission.presentation.tool_messages, Value::Null);
         assert_eq!(submission.presentation.terminal_thread, Value::Null);
         assert!(!submission.presentation.matrix_full_paths);
+        assert!(!submission.presentation.chat_tool_groups);
     }
 }

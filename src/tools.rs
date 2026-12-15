@@ -1,3 +1,5 @@
+mod chat_activity;
+
 use crate::config::string;
 use serde_json::{Value, json};
 use std::io::{self, Write};
@@ -210,6 +212,7 @@ impl OutputPresenter {
 /// per call so an aggregate trace never moves unrelated tools into its thread.
 pub struct TurnPresenter {
     calls: Presenter,
+    chat: Option<chat_activity::ChatActivity>,
     output: OutputPresenter,
     options: Value,
     policy: Option<Value>,
@@ -227,11 +230,24 @@ impl TurnPresenter {
         calls.matrix_file_paths = (platform == "matrix").then_some(false);
         Self {
             calls,
+            chat: None,
             output: OutputPresenter::new(options.clone(), platform),
             options,
             policy: enabled.then_some(policy),
             terminals: Default::default(),
         }
+    }
+    pub(crate) fn with_chat_tool_groups(mut self, eligible: bool) -> Self {
+        if eligible
+            && self.policy.is_none()
+            && self.options["mode"].as_str().unwrap_or("events") == "events"
+            && self.options["showCalls"] != false
+        {
+            // Reuse the basename-only file notices in the mixed activity group.
+            self.calls.matrix_file_paths.get_or_insert(false);
+            self.chat = Some(chat_activity::ChatActivity::default());
+        }
+        self
     }
     /// Matrix-only display preference; must be configured before the first update.
     pub fn with_matrix_full_paths(mut self, enabled: bool) -> Self {
@@ -241,6 +257,13 @@ impl TurnPresenter {
         self
     }
     pub fn update(&mut self, update: &Value) -> Vec<Value> {
+        if let Some(chat) = &mut self.chat {
+            let (mut events, terminal) = chat.update(&mut self.calls, update);
+            if !terminal {
+                events.extend(self.output.update(update));
+            }
+            return events;
+        }
         let Some(policy) = self.policy.clone() else {
             let mut events = self.calls.update(update);
             events.extend(self.output.update(update));
