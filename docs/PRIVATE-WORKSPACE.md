@@ -62,6 +62,8 @@ from `stateDir`, and list agents already configured in the manifest. Follow
 `soulsteads-messaging --serve --config "$CONFIG"` and open the exact origin in
 the browser on that computer. Local mode requires built-in login and a port
 of 1024 or higher. Use `127.0.0.1` rather than `localhost` in the URL.
+Choose a different port if a legacy Web listener in the same manifest binds
+to the same loopback address or to all IPv4 addresses.
 
 Use this mode only on a trusted computer with trusted local services. HTTP
 is not encrypted, and browsers do not isolate cookies by port. Do not forward
@@ -95,7 +97,7 @@ Set `"browserLogin": true` inside `privateWorkspace` for direct loopback HTTP or
 soulsteads-messaging workspace issue-key --directory /var/lib/messaging-workspace
 ```
 
-The command generates a random workspace access key and prints it once. Save it in your password manager; don't send the output to logs, put the key in a URL, or reuse an agent or connector token. Messaging stores only a mode-`0600` verifier, outside Git. To rotate, stop the gateway, run the same command with `--rotate`, save the new key, then restart. The old key no longer works. Startup refuses a missing, invalid, or insecure verifier.
+The command generates a random workspace access key and prints it once. Save it in your password manager; don't send the output to logs, put the key in a URL, or reuse an agent or connector token. Messaging stores only a mode-`0600` verifier, outside Git. To rotate, stop the gateway, run the same command with `--rotate`, save the new key, then restart. The old key no longer works. Run `--check-config` after issuing the key; the check reports a missing verifier without reading its contents. Startup also refuses an invalid or insecure verifier.
 
 For an HTTPS deployment with Nginx, use [the browser-login example](examples/private-workspace-login.nginx) **instead of** the Basic-auth location. Keep the dedicated private HTTPS origin and its protected Unix socket; don't run the two locations together. The proxy strips identity and Authorization headers, and Messaging ignores them in this mode. Without `browserLogin`, the existing HTTPS proxy-authenticated mode is unchanged. For Tailscale access, restrict the proxy's HTTPS listener to the private network and forward to the Unix socket, not the direct loopback port.
 

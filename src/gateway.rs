@@ -6,6 +6,7 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    net::{Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
 };
 
@@ -63,7 +64,7 @@ impl Gateway {
         let mut telegram_bots = BTreeSet::new();
         let mut matrix_tokens = BTreeSet::new();
         let mut mattermost_tokens = BTreeSet::new();
-        let mut web_ports = BTreeSet::new();
+        let mut web_ports = BTreeMap::new();
         let mut result = Vec::with_capacity(agents.len());
         for AgentConfig { id, config } in agents {
             ensure!(
@@ -124,8 +125,9 @@ impl Gateway {
                 );
             }
             if let Some(port) = config::enabled_web_port(&config)? {
+                let host = config::string(&config["web"], "host");
                 ensure!(
-                    port != 0 && !config::string(&config["web"], "host").is_empty(),
+                    port != 0 && !host.is_empty(),
                     "Web requires a host and a nonzero port"
                 );
                 // Check the effective values after interpolation. The legacy
@@ -138,12 +140,24 @@ impl Gateway {
                         ),
                     "Enabled gateway Web bindings require web.allowedOrigins to list exact HTTP(S) origins (no wildcard or path)"
                 );
-                ensure!(web_ports.insert(port), "Duplicate Web port");
+                ensure!(
+                    web_ports.insert(port, host.to_owned()).is_none(),
+                    "Duplicate Web port"
+                );
             }
             result.push(Agent { id, config, state });
         }
-        if let Some(workspace) = &private_workspace {
-            workspace.validate(&state_dir, &result)?;
+        if let Some(workspace) = &private_workspace
+            && let Some(port) = workspace.validate(&state_dir, &result)?
+        {
+            // Check literal bindings only; DNS and dual-stack OS defaults
+            // cannot be known from the manifest alone.
+            ensure!(
+                !web_ports
+                    .get(&port)
+                    .is_some_and(|host| binds_ipv4_loopback(host)),
+                "privateWorkspace.origin loopback port conflicts with an enabled agent's web.port; use different ports"
+            );
         }
         Ok(Self {
             state: state_dir,
@@ -151,6 +165,17 @@ impl Gateway {
             workspace: private_workspace,
         })
     }
+}
+
+fn binds_ipv4_loopback(host: &str) -> bool {
+    let address = host.parse::<Ipv4Addr>().ok().or_else(|| {
+        host.strip_prefix('[')?
+            .strip_suffix(']')?
+            .parse::<Ipv6Addr>()
+            .ok()?
+            .to_ipv4_mapped()
+    });
+    address.is_some_and(|ip| ip == Ipv4Addr::LOCALHOST || ip.is_unspecified())
 }
 
 fn exact_web_origin(value: &Value) -> bool {

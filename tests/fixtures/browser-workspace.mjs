@@ -98,7 +98,6 @@ try {
     ],
     privateWorkspace: {directory: join(root, 'work'), owner, origin, browserLogin: true, agents: ['research', 'build', 'operations', 'history'], toolApprovals: true},
   }), {mode: 0o600});
-  run(binary, ['--check-config', '--config', manifest], {env: {}});
   const archiveId = randomUUID();
   const longChatId = randomUUID();
   const deterministicId = index => {
@@ -126,6 +125,7 @@ try {
   const issueArgs = ['workspace', 'issue-key', '--directory', join(root, 'work')];
   accessKey = run(binary, issueArgs, {env: {}}).toString().trim();
   assert.ok(accessKey.startsWith('swk_') && accessKey.length === 47, 'Issuer must return a workspace key');
+  run(binary, ['--check-config', '--config', manifest], {env: {}});
   let gateway = start(binary, ['--serve', '--config', manifest], {});
   const proxy = proxyMode ? await startHttpsProxy(origin) : null;
   const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE;
