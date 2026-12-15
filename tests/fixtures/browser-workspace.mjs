@@ -249,7 +249,21 @@ try {
 
   assert.equal(await page.getByRole('textbox', {name: 'Message', exact: true}).isVisible(), true,
     'A fresh workspace must have a message composer before any conversation exists');
-  assert.equal((await (await context.request.get('/api/agents/research/chat')).json()).id, null);
+  const firstChatUrl = '/api/agents/research/chat';
+  const emptyChat = await context.request.get(firstChatUrl);
+  assert.equal((await emptyChat.json()).id, null);
+  const emptyTag = emptyChat.headers().etag;
+  assert.match(emptyTag, /^"[a-f0-9]{64}"$/);
+  const unchanged = await context.request.get(firstChatUrl, {headers: {'If-None-Match': emptyTag}});
+  assert.equal(unchanged.status(), 304);
+  assert.equal(unchanged.headers()['cache-control'], 'no-store');
+  assert.equal((await unchanged.body()).length, 0);
+  const unauthorized = await guest.request.get(firstChatUrl, {headers: {'If-None-Match': emptyTag}});
+  assert.equal(unauthorized.status(), 401, 'A known validator cannot bypass authentication');
+  assert.equal(unauthorized.headers().etag, undefined);
+  const idlePoll = await page.waitForResponse(response =>
+    new URL(response.url()).pathname === firstChatUrl && response.status() === 304);
+  assert.equal(idlePoll.request().headers()['if-none-match'], emptyTag, 'Idle polling reuses the initial authenticated validator');
   assert.equal(await page.getByRole('list', {name: 'Direct chats'}).getByRole('button').count(), 4);
   assert.equal(await page.getByRole('button', {name: 'New chat', exact: true}).count(), 0);
   const desktopToggle = page.getByRole('button', {name: 'Agents', exact: true});
@@ -653,7 +667,12 @@ try {
   await says(mobile, '#status', 'Settings saved.');
   await mobile.getByLabel('Message', {exact: true}).fill('Hold for cancellation');
   await mobile.getByRole('button', {name: 'Send message'}).click();
-  const running = await waitFor(async () => (await narrow.request.get(path)).json(), row => Boolean(row.progress?.text), gateway);
+  const runningResponse = await waitFor(async () => {
+    const response = await narrow.request.get(path);
+    const row = await response.json();
+    return {row, tag: response.headers().etag};
+  }, response => Boolean(response.row.progress?.text), gateway);
+  const running = runningResponse.row;
   assert.equal(await mobile.locator('#progress').isVisible(), false);
   await says(mobile, '#turn-state', 'Agent is working');
   const activity = mobile.locator('#turn-activity');
@@ -675,6 +694,12 @@ try {
   await mobileMessage.press('Enter');
   await says(mobile, '#turn-state', 'Turn cancelled.');
   assert.equal(await mobile.locator('#status').textContent(), '', 'The cancelled turn clears its pending Stop notice');
+  const settledResponse = await narrow.request.get(path, {headers: {'If-None-Match': runningResponse.tag}});
+  assert.equal(settledResponse.status(), 200, 'A terminal turn invalidates its running representation');
+  const settled = await settledResponse.json();
+  assert.equal(settled.revision, running.revision, 'Settlement must be observed without an admission revision bump');
+  assert.equal(settled.turns.at(-1).id, running.turns.at(-1).id);
+  assert.equal(settled.turns.at(-1).state, 'cancelled');
   assert.equal(await activity.isVisible(), false);
   assert.equal(await mobile.locator('#turn-state').evaluate(el => getComputedStyle(el).clipPath), 'none');
   assert.equal(await conversationsButton.getAttribute('aria-expanded'), 'true');
@@ -898,7 +923,11 @@ try {
       decisions.push([request.url(), request.postDataJSON().decision]);
     }
   });
-  const firstApproval = approvalUrl(await getApprovalDetail());
+  const pendingApproval = await narrow.request.get(approvalDetail);
+  const approvalTag = pendingApproval.headers().etag;
+  const approvalSnapshot = await pendingApproval.json();
+  const firstApproval = approvalUrl(approvalSnapshot);
+  assert.equal((await narrow.request.get(approvalDetail, {headers: {'If-None-Match': approvalTag}})).status(), 304);
   let heldRead;
   // Hold detail reads after a failed response so stale state cannot unlock the buttons.
   await mobile.route(approvalDetail, async route => {
@@ -935,6 +964,11 @@ try {
   await says(mobile, '#turn-state', 'Turn completed.');
   await says(mobile, '#transcript', 'approved once');
   assert.equal(await mobile.locator('#approval-panel').isVisible(), false);
+  const consumed = await narrow.request.get(approvalDetail, {headers: {'If-None-Match': approvalTag}});
+  assert.equal(consumed.status(), 200, 'A pending approval validator cannot hide its removal');
+  const consumedSnapshot = await consumed.json();
+  assert.equal(consumedSnapshot.revision, approvalSnapshot.revision);
+  assert.equal(consumedSnapshot.progress?.approvals.length ?? 0, 0);
   await mobile.getByLabel('Message', {exact: true}).fill('workspace-denial');
   await mobile.getByRole('button', {name: 'Send message'}).click();
   await says(mobile, '#turn-state', 'Waiting for your decision.');

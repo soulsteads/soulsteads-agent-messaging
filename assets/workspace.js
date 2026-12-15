@@ -7,8 +7,9 @@ const state = {
   selection: 0, writeUnconfirmed: false,
   activityKey: '', activityTurn: '', approvalKey: '', submittedApprovals: new Map(), liveUnavailable: false, streamText: '',
   history: historyWindow(null, null), latestTurns: [],
-  commandsDismissed: false, cancellationNotice: null,
+  commandsDismissed: false, cancellationNotice: null, pollValidator: null,
 };
+const chatTags = new WeakMap();
 const sessions = '/api/conversations';
 const settingsPath = '/api/settings';
 const endpoint = id => `${sessions}/${encodeURIComponent(id)}`;
@@ -28,11 +29,12 @@ const turnLabels = {
   interrupted: 'Turn interrupted. Check the transcript before sending again.',
 };
 
-async function api(url, method = 'GET', body) {
+async function api(url, method = 'GET', body, pollTag) {
   const response = await fetch(url, {
     method, redirect: 'error', cache: 'no-store', credentials: 'same-origin',
     signal: AbortSignal.timeout(20000),
     ...(body === undefined ? {} : {headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)}),
+    ...(pollTag ? {headers: {'If-None-Match': pollTag}} : {}),
   });
   if (response.status === 401 || response.status === 403) {
     const discardedDraft = hasPromptDraft();
@@ -42,6 +44,7 @@ async function api(url, method = 'GET', body) {
       : 'Workspace access denied. Sign in through the private proxy and reload.';
     throw new Error(discardedDraft ? message + ' Your unsent draft was cleared when access ended.' : message);
   }
+  if (pollTag && response.status === 304) return {row: null, tag: pollTag};
   if (!response.ok) {
     const message = response.status === 409
       ? 'The workspace changed or a limit was reached. Reload before trying again.'
@@ -52,7 +55,12 @@ async function api(url, method = 'GET', body) {
       : `Workspace request failed (${response.status}).`;
     throw Object.assign(new Error(message), {httpStatus: response.status});
   }
-  return response.json();
+  const row = await response.json();
+  const tag = response.headers.get('ETag');
+  if (pollTag !== undefined) return {row, tag};
+  if (row && typeof row === 'object' && tag && method === 'GET'
+    && url.startsWith('/api/agents/') && url.endsWith('/chat')) chatTags.set(row, tag);
+  return row;
 }
 
 function clearWorkspace() {
@@ -488,6 +496,8 @@ function show(row, {focus, preservePrompt = false, remember = true} = {}) {
   if (row && state.locked) return;
   const changedConversation = state.selected?.agent !== row?.agent || state.selected?.id !== row?.id;
   state.selection++;
+  const tag = row && chatTags.get(row);
+  state.pollValidator = tag ? {selection: state.selection, tag} : null;
   const nextTurns = [...(row?.turns ?? [])];
   if (changedConversation) state.history = historyWindow(row?.id ?? null, row?.before ?? null);
   else advanceHistory(row?.id ?? null, nextTurns, row?.before ?? null);
@@ -989,11 +999,15 @@ setInterval(async () => {
   const selection = state.selection;
   state.polling = true;
   try {
-    const row = await api(chatEndpoint(agent));
+    // A navigation or action changes selection, so never reuse a validator
+    // for a representation that may no longer be the one shown in this tab.
+    const priorTag = state.pollValidator?.selection === selection ? state.pollValidator.tag : null;
+    const {row, tag} = await api(chatEndpoint(agent), 'GET', undefined, priorTag);
     if (!state.busy && state.selection === selection) {
       if (state.liveUnavailable && $('status').textContent === 'Live updates unavailable. The turn may still be running.') status('Live updates restored.');
       state.liveUnavailable = false;
-      updateTurn(row);
+      if (row) updateTurn(row);
+      state.pollValidator = {selection, tag};
     }
   } catch (error) {
     if (state.locked) status(error.message);
