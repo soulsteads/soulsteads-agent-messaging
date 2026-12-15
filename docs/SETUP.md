@@ -414,10 +414,16 @@ Claude Code use the same grouped activity on Matrix, Mattermost, Telegram,
 Discord, and Slack. Each app formats its own post. The bridge edits each
 activity page rather than posting a new notice for every status. Final replies
 stay separate and follow the configured thread routing.
-Repeated MCP and dynamic tool calls with the same backend tool identity
-share one notice with a count and status. It stays running while any call is
-active, then shows failed if any call failed, or completed if all succeeded.
-Distinct shell invocations always keep their own rows.
+Repeated MCP calls from the same server, and repeated dynamic calls from
+the same namespace, share one notice per tool name with a count and status.
+It stays running while any call is active, then shows failed if any call
+failed, or completed if all succeeded. If the turn ends without every
+outcome, the notice says so and still shows any known failure. Distinct
+shell invocations always keep their own rows.
+Correlated notices show the tool name, count, and status without the
+individual calls’ arguments, even with `toolMessages.showArguments` enabled.
+Argument visibility for other notices and separately selected tool output
+are unchanged.
 
 Command previews are on by default, including OpenCode on Telegram. They show
 the first line of the command and its status, not the tool's output. Long
