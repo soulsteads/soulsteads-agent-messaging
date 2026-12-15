@@ -260,14 +260,17 @@ impl TurnPresenter {
         if let Some(show_preview) = show_preview
             && self.policy.is_none()
             && self.options["mode"].as_str().unwrap_or("events") == "events"
-            && self.options["showCalls"] != false
         {
-            // Reuse the basename-only file notices in the mixed activity group.
-            self.calls.matrix_file_paths.get_or_insert(false);
-            let mut group = chat_activity::ChatActivity::default();
-            group.hide_commands = !show_preview;
+            // Explicitly selected output can still be sent without activity
+            // rows. Its heading must honor the same preview policy.
             self.output.hide_grouped_output_labels = !show_preview;
-            self.chat = Some(group);
+            if self.options["showCalls"] != false {
+                // Reuse basename-only file notices in the mixed group.
+                self.calls.matrix_file_paths.get_or_insert(false);
+                let mut group = chat_activity::ChatActivity::default();
+                group.hide_commands = !show_preview;
+                self.chat = Some(group);
+            }
         }
         self
     }
@@ -399,6 +402,14 @@ impl Presenter {
             fallback_sequence: 0,
             last_fallback: None,
         }
+    }
+    fn is_correlated_telegram_notice(&self, id: &str, presentation: &Value) -> bool {
+        self.compact_tool_notices
+            && telegram_label_is_command(presentation)
+            && self.entries.iter().find(|entry| entry["id"] == id).is_some_and(|entry| {
+                matches!(entry["details"]["type"].as_str(), Some("mcpToolCall" | "dynamicToolCall"))
+                    && entry["details"]["tool"].is_string()
+            })
     }
     fn with_connector_presentation(mut self, enabled: bool) -> Self {
         self.connector_presentation = enabled;

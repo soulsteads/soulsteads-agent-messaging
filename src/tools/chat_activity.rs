@@ -9,10 +9,16 @@ const ROWS_PER_POST: usize = 4;
 const MAX_ROWS: usize = 64;
 const PREVIEW_LIMIT: usize = 144;
 
+#[derive(PartialEq)]
+enum RowKey {
+    Call(String),
+    TelegramNotice(String),
+}
+
 #[derive(Default)]
 pub(super) struct ChatActivity {
     pub(super) hide_commands: bool,
-    rows: Vec<(String, Value)>,
+    rows: Vec<(RowKey, Value)>,
 }
 
 impl ChatActivity {
@@ -30,12 +36,10 @@ impl ChatActivity {
         else {
             return vec![];
         };
-        let position = self.rows.iter().position(|(key, _)| key == id);
+        let mut key = RowKey::Call(id.to_owned());
+        let position = self.rows.iter().position(|(candidate, _)| *candidate == key);
         let previous = position.map(|index| &self.rows[index].1);
         let terminal = terminal || previous.is_some_and(|row| row["kind"] == "terminal");
-        if position.is_none() && self.rows.len() >= MAX_ROWS {
-            return vec![];
-        }
         let row = if terminal {
             let status = previous
                 .and_then(|row| row["status"].as_str())
@@ -90,25 +94,46 @@ impl ChatActivity {
             json!({"kind":"terminal","status":status,"command":preview})
         } else {
             let notices = presenter.update(update);
-            let Some(text) = notices.first().and_then(|event| event["message"].as_str()) else {
+            let Some(notice) = notices.first() else {
                 return vec![];
             };
-            let prefix = utf16_prefix(text, 80);
-            let text = if prefix.len() < text.len() {
-                format!("{prefix}…")
+            let presentation = &notice["toolPresentation"];
+            if presenter.is_correlated_telegram_notice(id, presentation)
+                && let Some(first) = notice["activityId"].as_str()
+                && let Some(label) = presentation["tool"].as_str()
+            {
+                key = RowKey::TelegramNotice(first.to_owned());
+                let status = match presentation["status"].as_str() {
+                    Some("completed") => "completed",
+                    Some("failed") => "failed",
+                    _ => "running",
+                };
+                // Keep the aggregate count attached even when the tool label
+                // needs shortening. Only the legacy label/status crosses here.
+                let (label, repeat) = label.rsplit_once(" (").filter(|(_, suffix)| {
+                    suffix.strip_suffix("x)").is_some_and(|count|
+                        !count.is_empty() && count.bytes().all(|byte| byte.is_ascii_digit()))
+                }).map_or((label, String::new()), |(label, count)| (label, format!(" ({count}")));
+                let header = format!("{}{}", bounded_notice(label), repeat);
+                json!({"kind":"notice","text":super::rich_tool_header(&header, status),"emphasized":true})
             } else {
-                prefix.to_owned()
-            };
-            json!({"kind":"notice","text":text})
+                let Some(text) = notice["message"].as_str() else {
+                    return vec![];
+                };
+                json!({"kind":"notice","text":bounded_notice(text)})
+            }
         };
-        if previous == Some(&row) {
+        let position = self.rows.iter().position(|(candidate, _)| *candidate == key);
+        if position.is_some_and(|index| self.rows[index].1 == row)
+            || (position.is_none() && self.rows.len() >= MAX_ROWS)
+        {
             return vec![];
         }
         let index = if let Some(index) = position {
             self.rows[index].1 = row;
             index
         } else {
-            self.rows.push((id.to_owned(), row));
+            self.rows.push((key, row));
             self.rows.len() - 1
         };
         vec![self.page(index / ROWS_PER_POST, "activity")]
@@ -147,13 +172,22 @@ impl ChatActivity {
     }
 }
 
+fn bounded_notice(text: &str) -> String {
+    let prefix = utf16_prefix(text, 80);
+    if prefix.len() < text.len() {
+        format!("{prefix}…")
+    } else {
+        prefix.to_owned()
+    }
+}
+
 /// Only these fields are permitted to cross the grouped rendering boundary.
 pub(crate) enum DisplayRow<'a> {
     Terminal {
         status: &'static str,
         command: Option<&'a str>,
     },
-    Notice(&'a str),
+    Notice { text: &'a str, emphasized: bool },
 }
 
 pub(crate) fn display_rows(presentation: &Value) -> Option<impl Iterator<Item = DisplayRow<'_>>> {
@@ -180,7 +214,7 @@ pub(crate) fn display_rows(presentation: &Value) -> Option<impl Iterator<Item = 
                 "notice" => row["text"]
                     .as_str()
                     .filter(|text| !text.is_empty())
-                    .map(DisplayRow::Notice),
+                    .map(|text| DisplayRow::Notice { text, emphasized: row["emphasized"] == true }),
                 _ => None,
             }),
     )
@@ -288,6 +322,30 @@ mod tests {
                 == "chat_tool_activity"
                 && event.to_string().contains("selected stdout fixture")));
         }
+    }
+
+    #[test]
+    fn telegram_repeat_can_update_an_existing_row_at_capacity() {
+        let mut presenter = Presenter::new(json!({})).with_connector_presentation(true);
+        presenter.compact_tool_notices = true;
+        let mut group = ChatActivity::default();
+        let call = |id, status| json!({"sessionUpdate":"tool_call","toolCallId":id,
+            "title":"github.get_pr_info","kind":"other","status":status,
+            "rawInput":{"type":"mcpToolCall","server":"fixture","tool":"github.get_pr_info"}});
+        group.update(&mut presenter, &call("a", "in_progress"));
+        for i in 1..MAX_ROWS {
+            group.update(&mut presenter, &json!({"sessionUpdate":"tool_call",
+                "toolCallId":format!("shell-{i}"), "kind":"execute","status":"completed"}));
+        }
+        assert_eq!(group.rows.len(), MAX_ROWS);
+        let repeated = group.update(&mut presenter, &call("b", "in_progress"));
+        assert!(repeated[0]["toolPresentation"]["rows"][0]["text"]
+            .as_str().unwrap().contains("(2x) — running"));
+        assert!(group.update(&mut presenter, &call("a", "completed")).is_empty());
+        let settled = group.update(&mut presenter, &call("b", "completed"));
+        assert!(settled[0]["toolPresentation"]["rows"][0]["text"]
+            .as_str().unwrap().contains("(2x) — completed"));
+        assert_eq!(group.rows.len(), MAX_ROWS);
     }
 
     #[test]

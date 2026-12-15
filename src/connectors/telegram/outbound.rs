@@ -469,7 +469,9 @@ fn rendered_chat_tool_group(presentation: &Value) -> Option<Rendered> {
         let next = match row {
             DisplayRow::Terminal { status, command } =>
                 rendered_tool_literal(format!("💻 terminal · {status}"), command),
-            DisplayRow::Notice(text) => Rendered {
+            DisplayRow::Notice { text, emphasized: true } =>
+                rendered_tool_literal(text.replace('@', "＠"), None),
+            DisplayRow::Notice { text, emphasized: false } => Rendered {
                 text: text.replace('@', "＠"), entities: vec![],
             }
         };

@@ -427,7 +427,7 @@ fn grouped_tool_rows(presentation: &Value) -> Option<impl Iterator<Item = (Strin
     use crate::tools::chat_activity::{DisplayRow, display_rows};
     Some(display_rows(presentation)?.map(|row| match row {
         DisplayRow::Terminal { status, command } => (format!("💻 terminal · {status}"), command),
-        DisplayRow::Notice(text) => (text.to_owned(), None),
+        DisplayRow::Notice { text, .. } => (text.to_owned(), None),
     }))
 }
 
