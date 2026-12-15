@@ -34,6 +34,7 @@ await writeFile(script, JSON.stringify([
   {text:'recovered after cancellation and error',stopReason:'end_turn'},
   {text:'same relay conversation after browser clear',stopReason:'end_turn'},
   {text:'reply to the deliberately sent draft',stopReason:'end_turn'},
+  {text:'reply to the floating widget draft',stopReason:'end_turn'},
 ]))
 const configuration = {
   rateLimitSeconds:0, sessionStorePath:path.join(directory,'store.json'),
@@ -504,6 +505,43 @@ try {
   assert.deepEqual(draftPrompts, ['keep this offline draft'])
   await firstChat.close()
   outcomes.push('offline or stalled relay registration preserves drafts and allows retry without sending')
+  const offlineWidget = await browser.newPage({viewport:{width:390,height:844}})
+  await offlineWidget.clock.install()
+  let widgetOnline = false
+  const widgetPrompts = []
+  await offlineWidget.routeWebSocket('**/ws?*', client => {
+    if (!widgetOnline) {
+      client.close({code:1013, reason:'fixture relay offline'})
+      return
+    }
+    const relay = client.connectToServer()
+    client.onMessage(message => {
+      const event = JSON.parse(String(message))
+      if (event.type === 'message') widgetPrompts.push(event.text)
+      relay.send(message)
+    })
+  })
+  await offlineWidget.goto(`${origin}/test`)
+  await offlineWidget.getByRole('button',{name:'Open chat'}).click()
+  await offlineWidget.waitForFunction(() => document.getElementById('oc-status').textContent.startsWith('Reconnecting in'))
+  const widgetDraft = offlineWidget.getByRole('textbox', {name:'Message'})
+  const widgetSend = offlineWidget.getByRole('button', {name:'Send message'})
+  const widgetText = 'keep the floating draft editable'
+  await widgetDraft.fill(widgetText)
+  await widgetDraft.press('Enter')
+  assert.equal(await widgetSend.isDisabled(), true)
+  assert.equal(await widgetDraft.inputValue(), widgetText)
+  assert.equal(await offlineWidget.locator('.oc-msg--user').count(), 0)
+  widgetOnline = true
+  await offlineWidget.clock.fastForward(1000)
+  await offlineWidget.waitForFunction(() => document.getElementById('oc-status').textContent === 'Online')
+  assert.equal(await widgetDraft.inputValue(), widgetText)
+  assert.deepEqual(widgetPrompts, [])
+  await widgetDraft.press('Enter')
+  await offlineWidget.getByText('reply to the floating widget draft', {exact:true}).waitFor()
+  assert.deepEqual(widgetPrompts, [widgetText])
+  await offlineWidget.close()
+  outcomes.push('floating widget keeps offline draft without a phantom send or automatic replay')
   await context.close()
   console.log(JSON.stringify({directory,binary,outcomes,passed:outcomes.length}))
 } finally {
