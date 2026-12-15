@@ -252,6 +252,7 @@ async fn start() -> Result<()> {
         sessions,
     )?);
     if arguments.check_config {
+        verify_backend_executable(&bridge, None)?;
         println!("Configuration loaded successfully; no connectors started.");
         return Ok(());
     }
@@ -300,6 +301,18 @@ async fn start() -> Result<()> {
     .await
 }
 
+fn verify_backend_executable(bridge: &Bridge, agent: Option<&str>) -> Result<()> {
+    if bridge.absolute_backend_is_unavailable(bridge.default_backend()) {
+        // Only validated gateway IDs and fixed guidance leave this boundary.
+        let agent = agent.map_or_else(String::new, |id| format!(" for agent {id}"));
+        eprintln!(
+            "Configured backend executable{agent} is unavailable; check the absolute command path in the agent's ACP configuration."
+        );
+        bail!("Configured backend executable is unavailable");
+    }
+    Ok(())
+}
+
 struct ServiceAgent {
     bridge: Arc<Bridge>,
     #[cfg(feature = "platform-sdks")]
@@ -329,6 +342,9 @@ async fn start_gateway(
         let mut bridge =
             Bridge::new_for_gateway(agent.config, env.clone(), agent.state.join("sessions"))
                 .with_context(|| format!("Invalid bridge configuration for agent {}", agent.id))?;
+        if check_only {
+            verify_backend_executable(&bridge, Some(&agent.id))?;
+        }
         let private = gateway
             .workspace
             .as_ref()

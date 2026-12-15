@@ -1842,3 +1842,143 @@ async fn workspace_script_loads_the_shared_message_renderer_first() {
     );
     service.stop().await;
 }
+
+#[tokio::test]
+async fn missing_absolute_backend_rejects_workspace_send_before_admission() {
+    let f = Fixture::new();
+    let missing = f.root.path().join("private-fixture-backend");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let mut manifest = f.manifest.clone();
+    manifest["privateWorkspace"]["origin"] = json!(origin);
+    manifest["privateWorkspace"]["browserLogin"] = json!(true);
+    manifest["agents"][0]["config"]["acp"]["command"] = json!(missing);
+    fs::write(&f.config, manifest.to_string()).unwrap();
+    let issued = Command::new(BINARY)
+        .current_dir(f.root.path())
+        .env_clear()
+        .args(["workspace", "issue-key", "--directory"])
+        .arg(&f.dir)
+        .output()
+        .unwrap();
+    assert!(issued.status.success());
+    let key = std::str::from_utf8(&issued.stdout).unwrap().trim();
+    let check = f.check();
+    let stderr = String::from_utf8(check.stderr).unwrap();
+    assert_eq!(check.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("backend executable for agent research"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("private-fixture-backend"), "{stderr}");
+    drop(listener);
+    let client = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+
+    async fn start_loopback(
+        f: &Fixture,
+        client: &Client,
+        origin: &str,
+        key: &str,
+    ) -> (Service, String) {
+        let mut service = Service(f.command("--serve").stdout(Stdio::null()).spawn().unwrap());
+        for _ in 0..100 {
+            assert!(service.0.try_wait().unwrap().is_none(), "gateway exited");
+            if client
+                .get(format!("{origin}/login"))
+                .send()
+                .await
+                .is_ok_and(|response| response.status() == StatusCode::OK)
+            {
+                let login = client
+                    .post(format!("{origin}/login"))
+                    .header("Origin", origin)
+                    .form(&[("access_key", key)])
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(login.status(), StatusCode::SEE_OTHER);
+                let cookie = login.headers()["set-cookie"]
+                    .to_str()
+                    .unwrap()
+                    .split(';')
+                    .next()
+                    .unwrap()
+                    .to_owned();
+                return (service, cookie);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("gateway did not start");
+    }
+
+    let snapshot = |cookie: String| {
+        client
+            .get(format!("{origin}{RESEARCH_CHAT}"))
+            .header("Cookie", cookie)
+    };
+    let post = |cookie: String, text| {
+        client
+            .post(format!("{origin}{RESEARCH_TURNS}"))
+            .header("Origin", &origin)
+            .header("Cookie", cookie)
+            .json(&json!({"revision":0,"text":text}))
+    };
+
+    let (service, cookie) = start_loopback(&f, &client, &origin, key).await;
+    let response = post(cookie.clone(), "unsent control").send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::FAILED_DEPENDENCY);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("Message not sent") && body.contains("agent configuration"));
+    assert!(!body.contains("private-fixture-backend"));
+    let row: Value = snapshot(cookie).send().await.unwrap().json().await.unwrap();
+    assert_eq!(row["revision"], 0);
+    assert_eq!(row["turns"], json!([]));
+    service.stop().await;
+
+    manifest["agents"][0]["config"]["acp"]["command"] = json!(env!("CARGO_BIN_EXE_acp-fixture"));
+    fs::write(&f.config, manifest.to_string()).unwrap();
+    assert!(f.check().status.success());
+    let (service, cookie) = start_loopback(&f, &client, &origin, key).await;
+    let row: Value = snapshot(cookie.clone())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(row["revision"], 0);
+    assert_eq!(row["turns"], json!([]));
+    let response = post(cookie.clone(), "explicit retry control")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    for _ in 0..100 {
+        let row: Value = snapshot(cookie.clone())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if row["turns"][0]["state"] == "completed" {
+            assert_eq!(row["revision"], 1);
+            assert_eq!(row["turns"].as_array().unwrap().len(), 1);
+            assert!(
+                row["turns"][0]["reply"]
+                    .as_str()
+                    .unwrap()
+                    .contains("explicit retry control")
+            );
+            service.stop().await;
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("explicit retry did not complete");
+}
