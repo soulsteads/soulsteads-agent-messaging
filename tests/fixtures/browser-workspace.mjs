@@ -114,6 +114,10 @@ try {
     identifiers.join(' · '),
     '(_intentional_) __strong__ ___both___ *asterisk* **bold**',
     '_See `prefix_` and [docs_name](https://example.com/foo_)_',
+    '_(https://example.com)_',
+    '_(See https://example.com/docs)_',
+    '__[https://example.com/a_b(c)]__',
+    'https://example.com/a_b(c)_ and https://example.com/path_',
     String.raw`\_literal\_ and _ not emphasis _; \__word_; \___bold__.`,
   ].join('\n\n');
   const archivedTurns = Array.from({length: 61}, (_, index) => ({
@@ -418,15 +422,22 @@ try {
     emphasis: [...node.querySelectorAll('em')].map(el => el.textContent),
     strong: [...node.querySelectorAll('strong')].map(el => el.textContent),
     code: node.querySelector('code')?.textContent,
-    link: node.querySelector('a')?.getAttribute('href'),
+    links: [...node.querySelectorAll('a')].map(el => [el.textContent, el.getAttribute('href')]),
     escaped: node.querySelector('p:last-child')?.textContent,
   }));
   assert.deepEqual(renderedUnderscores, {
     literal: identifiers.join(' · '),
-    emphasis: ['intentional', 'both', 'asterisk', 'See prefix_ and docs_name', 'word'],
-    strong: ['strong', 'both', 'bold', 'bold'],
+    emphasis: ['intentional', 'both', 'asterisk', 'See prefix_ and docs_name', '(https://example.com)', '(See https://example.com/docs)', 'word'],
+    strong: ['strong', 'both', 'bold', '[https://example.com/a_b(c)]', 'bold'],
     code: 'prefix_',
-    link: 'https://example.com/foo_',
+    links: [
+      ['docs_name', 'https://example.com/foo_'],
+      ['https://example.com', 'https://example.com'],
+      ['https://example.com/docs', 'https://example.com/docs'],
+      ['https://example.com/a_b(c)', 'https://example.com/a_b(c)'],
+      ['https://example.com/a_b(c)_', 'https://example.com/a_b(c)_'],
+      ['https://example.com/path_', 'https://example.com/path_'],
+    ],
     escaped: '_literal_ and _ not emphasis _; _word; _bold.',
   }, 'Read-only replies preserve underscores in identifiers without stripping real Markdown emphasis');
 

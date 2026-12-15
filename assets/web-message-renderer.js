@@ -125,7 +125,20 @@
         // Inline code, inert HTML, and links are opaque to outer delimiters.
         // Link labels are rendered recursively when the link is rendered.
         var link = match[0] === "[" ? markdownLinkAt(text, start) : plainUrlAt(text, start)
-        if (link) protectedUntil = start + link.length
+        if (link) {
+          protectedUntil = start + link.length
+          if (match[0] !== "[") {
+            // Let emphasis close after a URL's surrounding punctuation,
+            // without treating underscores inside the URL as delimiters.
+            var ending = /([)\]}])(_{1,3})$/.exec(link.url)
+            if (ending) {
+              var boundary = link.url.length - ending[2].length
+              if (trimTrailingPunctuation(link.url.slice(0, boundary)).suffix.endsWith(ending[1])) {
+                protectedUntil = start + boundary
+              }
+            }
+          }
+        }
         continue
       }
 
