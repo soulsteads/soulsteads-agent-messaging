@@ -54,9 +54,12 @@ USER 0:0
 COPY --from=harness-deps /usr/local/bin/node /usr/local/bin/node
 COPY --from=harness-deps /opt/harnesses/ /opt/harnesses/
 COPY --from=harness-adapters /src/target/release/opencode-acp-rust /src/target/release/pi-acp-rust /src/target/release/codex-acp-rust /usr/local/bin/
-RUN install -d -m 0700 -o 10001 -g 10001 /data/home/.config /data/home/.local/share /data/home/.cache
+# install -d does not apply its owner/mode to implicit parent directories.
+RUN install -d -m 0700 -o 10001 -g 10001 /data/home/.config /data/home/.local \
+    /data/home/.local/share /data/home/.local/state /data/home/.cache
 ENV PATH=/opt/harnesses/node_modules/.bin:$PATH \
-    XDG_CONFIG_HOME=/data/home/.config XDG_DATA_HOME=/data/home/.local/share XDG_CACHE_HOME=/data/home/.cache
+    XDG_CONFIG_HOME=/data/home/.config XDG_DATA_HOME=/data/home/.local/share \
+    XDG_STATE_HOME=/data/home/.local/state XDG_CACHE_HOME=/data/home/.cache
 USER 10001:10001
 
 FROM base AS runtime
