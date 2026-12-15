@@ -10,6 +10,78 @@ use unicode_segmentation::UnicodeSegmentation;
 
 const MATTERMOST_REPLY_LIMIT: usize = 3900;
 
+#[derive(Clone, Copy)]
+enum DiscordGatewayPhase {
+    Discovery,
+    Upgrade,
+    Hello,
+    Identify,
+    Resume,
+    Ready,
+}
+
+impl DiscordGatewayPhase {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Discovery => "discovery",
+            Self::Upgrade => "websocket_upgrade",
+            Self::Hello => "waiting_for_hello",
+            Self::Identify => "waiting_for_ready",
+            Self::Resume => "waiting_for_resumed",
+            Self::Ready => "ready",
+        }
+    }
+}
+
+fn discord_gateway_address(discovered: &str) -> Result<String> {
+    let mut url = url::Url::parse(discovered)
+        .map_err(|_| anyhow::anyhow!("Invalid Discord Gateway URL"))?;
+    if !matches!(url.scheme(), "ws" | "wss")
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        bail!("Invalid Discord Gateway URL");
+    }
+    // The WebSocket handshake requires an origin-form target. A query on a
+    // bare authority (without the slash) is rejected by Discord.
+    if url.path().is_empty() {
+        url.set_path("/");
+    }
+    let query: Vec<_> = url
+        .query_pairs()
+        .filter(|(key, _)| key != "v" && key != "encoding")
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    url.query_pairs_mut()
+        .clear()
+        .extend_pairs(query)
+        .append_pair("v", "10")
+        .append_pair("encoding", "json");
+    Ok(url.into())
+}
+
+#[derive(Debug)]
+enum SocketConnectFailure {
+    Http(u16),
+    Transport,
+    Tls,
+    Protocol,
+}
+
+impl std::fmt::Display for SocketConnectFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Http(status) => write!(f, "WebSocket upgrade rejected (HTTP {status})"),
+            Self::Transport => f.write_str("WebSocket transport connection failed"),
+            Self::Tls => f.write_str("WebSocket TLS handshake failed"),
+            Self::Protocol => f.write_str("WebSocket protocol handshake failed"),
+        }
+    }
+}
+impl std::error::Error for SocketConnectFailure {}
+
 #[derive(Clone)]
 pub struct Platform {
     pub kind: String,
@@ -180,6 +252,9 @@ impl Platform {
                 .await
                 .map_err(|_| anyhow::anyhow!("{} transport request failed", self.kind))?;
             let status = response.status();
+            if self.kind == "discord" && endpoint == "gateway/bot" {
+                eprintln!("Discord Gateway: discovery HTTP {}", status.as_u16());
+            }
             let retry_header = response
                 .headers()
                 .get("retry-after")
@@ -538,6 +613,7 @@ impl Platform {
                 if *shutdown.borrow() {
                     break;
                 }
+                let mut discord_phase = DiscordGatewayPhase::Discovery;
                 let result = self
                     .socket_once(
                         bridge.clone(),
@@ -546,10 +622,21 @@ impl Platform {
                         &mut tasks,
                         &mut session_id,
                         &mut sequence,
+                        &mut discord_phase,
                     )
                     .await;
                 if *shutdown.borrow() {
                     break;
+                }
+                if self.kind == "discord" && let Err(error) = &result {
+                    // Lower layers can contain remote response data. Only
+                    // display the locally classified upgrade error, if any.
+                    let phase = discord_phase.label();
+                    if let Some(failure) = error.downcast_ref::<SocketConnectFailure>() {
+                        eprintln!("Discord Gateway: stage={phase}; {failure}; retrying");
+                    } else {
+                        eprintln!("Discord Gateway: stage={phase}; session attempt failed; retrying");
+                    }
                 }
                 failures = if result.is_ok() {
                     0
@@ -570,6 +657,7 @@ impl Platform {
         tasks: &mut tokio::task::JoinSet<()>,
         session_id: &mut String,
         sequence: &mut Value,
+        discord_phase: &mut DiscordGatewayPhase,
     ) -> Result<()> {
         let address = match self.kind.as_str() {
             "mattermost" => {
@@ -585,16 +673,19 @@ impl Platform {
 
             "discord" => {
                 let result = self.api("GET", "gateway/bot", json!({})).await?;
-                format!(
-                    "{}?v=10&encoding=json",
-                    result["url"]
-                        .as_str()
-                        .context("Discord gateway URL missing")?
-                )
+                let address = discord_gateway_address(
+                    result["url"].as_str().context("Discord Gateway URL missing")?,
+                )?;
+                *discord_phase = DiscordGatewayPhase::Upgrade;
+                address
             }
             _ => bail!("Unknown socket connector"),
         };
         let mut socket = connect_socket(address, None).await?;
+        if self.kind == "discord" {
+            *discord_phase = DiscordGatewayPhase::Hello;
+            eprintln!("Discord Gateway: WebSocket upgraded (HTTP 101); waiting for HELLO");
+        }
         if self.kind == "mattermost" {
             socket.send(json!({"seq":1,"action":"authentication_challenge","data":{"token":self.token}}).to_string().into()).await?;
         }
@@ -614,8 +705,25 @@ impl Platform {
                     }else{socket.send(tokio_tungstenite::tungstenite::Message::Ping(vec![].into())).await?;}
                 },
                 message=socket.next()=>{
-                    let Some(message)=message else{return Ok(());}; let message=message?;
-                    if message.is_close(){return Ok(());}
+                    let Some(message)=message else{
+                        if self.kind == "discord" {
+                            eprintln!("Discord Gateway: stream ended at stage={}; reconnecting", discord_phase.label());
+                        }
+                        return Ok(());
+                    };
+                    let message=message?;
+                    if let tokio_tungstenite::tungstenite::Message::Close(frame) = &message {
+                        if self.kind == "discord" {
+                            let phase = discord_phase.label();
+                            if let Some(frame) = frame {
+                                let code: u16 = frame.code.into();
+                                eprintln!("Discord Gateway: close code={code} at stage={phase}; reconnecting");
+                            } else {
+                                eprintln!("Discord Gateway: close without code at stage={phase}; reconnecting");
+                            }
+                        }
+                        return Ok(());
+                    }
                     if !message.is_text(){continue;}
                     if message.len()>2*1024*1024{bail!("Platform event too large");}
                     let value:Value=serde_json::from_str(message.to_text()?)?;
@@ -624,17 +732,29 @@ impl Platform {
                         match value["op"].as_u64().unwrap_or(0) {
                             10=>{
                                 let interval=Duration::from_millis(value["d"]["heartbeat_interval"].as_u64().unwrap_or(30000).clamp(100,120000));heartbeat=tokio::time::interval_at(tokio::time::Instant::now()+interval,interval); awaiting_ack=false;hello_received=true;
-                                let payload=if session_id.is_empty(){json!({"op":2,"d":{"token":self.token,"intents":37377,"properties":{"os":"linux","browser":"soulsteads-messaging-rust","device":"soulsteads-messaging-rust"}}})}else{json!({"op":6,"d":{"token":self.token,"session_id":session_id,"seq":sequence}})};
+                                let identify = session_id.is_empty();
+                                *discord_phase = if identify { DiscordGatewayPhase::Identify } else { DiscordGatewayPhase::Resume };
+                                let action = if identify { "IDENTIFY" } else { "RESUME" };
+                                eprintln!("Discord Gateway: HELLO received; sending {action}");
+                                let payload=if identify{json!({"op":2,"d":{"token":self.token,"intents":37377,"properties":{"os":"linux","browser":"soulsteads-messaging-rust","device":"soulsteads-messaging-rust"}}})}else{json!({"op":6,"d":{"token":self.token,"session_id":session_id,"seq":sequence}})};
                                 socket.send(payload.to_string().into()).await?;
                             },
                             11=>awaiting_ack=false,
                             1=>{socket.send(json!({"op":1,"d":sequence}).to_string().into()).await?;awaiting_ack=true;},
-                            7=>return Ok(()),
-                            9=>{session_id.clear();return Ok(());},
+                            7=>{eprintln!("Discord Gateway: server requested reconnect");return Ok(());},
+                            9=>{eprintln!("Discord Gateway: invalid session; reconnecting");session_id.clear();return Ok(());},
                             _=>{}
                         }
                         if !value["s"].is_null(){*sequence=value["s"].clone();}
-                        if value["t"]=="READY"{*session_id=scalar(&value["d"]["session_id"]);}
+                        if value["t"]=="READY" {
+                            *session_id = value["d"]["session_id"].as_str()
+                                .filter(|id| !id.is_empty()).context("Discord READY missing session ID")?.to_owned();
+                            *discord_phase = DiscordGatewayPhase::Ready;
+                            eprintln!("Discord Gateway: READY; session established");
+                        } else if value["t"]=="RESUMED" {
+                            *discord_phase = DiscordGatewayPhase::Ready;
+                            eprintln!("Discord Gateway: RESUMED; session established");
+                        }
                     }
                     let event = self.prepare(&bridge, &value).await?;
                     if let Some(event)=event{spawn_event(self.clone(),bridge.clone(),event,capacity,tasks)?;}
@@ -668,8 +788,75 @@ pub(super) async fn connect_socket(
         Some(tokio_tungstenite::Connector::Rustls(Arc::new(tls))),
     )
     .await
-    .map_err(|_| anyhow::anyhow!("Platform WebSocket connection failed"))?;
+    .map_err(|error| match error {
+        tokio_tungstenite::tungstenite::Error::Http(response) => {
+            SocketConnectFailure::Http(response.status().as_u16())
+        }
+        tokio_tungstenite::tungstenite::Error::Io(_) => SocketConnectFailure::Transport,
+        tokio_tungstenite::tungstenite::Error::Tls(_) => SocketConnectFailure::Tls,
+        _ => SocketConnectFailure::Protocol,
+    })?;
     Ok(socket)
+}
+
+#[cfg(test)]
+mod discord_gateway_tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[test]
+    fn discord_gateway_url_keeps_path_and_other_parameters_without_duplicates() {
+        assert_eq!(
+            discord_gateway_address("wss://gateway.discord.gg").unwrap(),
+            "wss://gateway.discord.gg/?v=10&encoding=json"
+        );
+        assert_eq!(
+            discord_gateway_address("ws://localhost:9000/socket?keep=1&v=8&encoding=etf").unwrap(),
+            "ws://localhost:9000/socket?keep=1&v=10&encoding=json"
+        );
+        for value in ["https://example.invalid", "wss://user:fixture@example.invalid", "wss://example.invalid/#fixture"] {
+            assert!(discord_gateway_address(value).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn discord_gateway_sends_a_root_path_and_only_reports_sanitized_upgrade_status() {
+        for (normalized, expected_target, status) in [
+            (false, "?v=10&encoding=json", 400),
+            (true, "/?v=10&encoding=json", 503),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let bare = format!("ws://{}", listener.local_addr().unwrap());
+            let address = if normalized {
+                discord_gateway_address(&bare).unwrap()
+            } else {
+                format!("{bare}?v=10&encoding=json")
+            };
+            let simulator = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert_eq!(line, format!("GET {expected_target} HTTP/1.1\r\n"));
+                loop {
+                    line.clear();
+                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" { break; }
+                }
+                let private = "fixture-private-upgrade-body";
+                let reason = if status == 400 { "Bad Request" } else { "Service Unavailable" };
+                stream.get_mut().write_all(format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{private}", private.len()
+                ).as_bytes()).await.unwrap();
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(connect_socket(address, None), simulator)
+            }).await.unwrap();
+            let error = result.unwrap_err();
+            assert_eq!(error.to_string(), format!("WebSocket upgrade rejected (HTTP {status})"));
+            assert!(!format!("{error:?}").contains("fixture-private"));
+        }
+    }
 }
 
 #[cfg(all(test, feature = "platform-sdks"))]
@@ -694,6 +881,7 @@ mod tls_tests {
         let capacity = Arc::new(Semaphore::new(1));
         let mut session_id = String::new();
         let mut sequence = Value::Null;
+        let mut discord_phase = DiscordGatewayPhase::Discovery;
         let witness = async {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut header = [0; 6];
@@ -712,7 +900,8 @@ mod tls_tests {
                     &capacity,
                     &mut tasks,
                     &mut session_id,
-                    &mut sequence
+                    &mut sequence,
+                    &mut discord_phase,
                 ),
                 witness
             )
