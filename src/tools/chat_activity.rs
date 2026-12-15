@@ -13,13 +13,8 @@ pub(super) struct ChatActivity {
 }
 
 impl ChatActivity {
-    /// Returns the changed page and whether this was terminal activity. Shell
-    /// output is not part of this notice and is not sent as an extra chat reply.
-    pub(super) fn update(
-        &mut self,
-        presenter: &mut Presenter,
-        update: &Value,
-    ) -> (Vec<Value>, bool) {
+    /// Update the activity notice without interpreting tool output as a preview.
+    pub(super) fn update(&mut self, presenter: &mut Presenter, update: &Value) -> Vec<Value> {
         let label = update["name"]
             .as_str()
             .or_else(|| update["title"].as_str())
@@ -30,13 +25,13 @@ impl ChatActivity {
             .as_str()
             .filter(|id| !id.is_empty() && id.len() <= 1024 && !id.chars().any(char::is_control))
         else {
-            return (vec![], terminal);
+            return vec![];
         };
         let position = self.rows.iter().position(|(key, _)| key == id);
         let previous = position.map(|index| &self.rows[index].1);
         let terminal = terminal || previous.is_some_and(|row| row["kind"] == "terminal");
         if position.is_none() && self.rows.len() >= MAX_ROWS {
-            return (vec![], terminal);
+            return vec![];
         }
         let row = if terminal {
             let status = previous
@@ -91,7 +86,7 @@ impl ChatActivity {
         } else {
             let notices = presenter.update(update);
             let Some(text) = notices.first().and_then(|event| event["message"].as_str()) else {
-                return (vec![], false);
+                return vec![];
             };
             let prefix = utf16_prefix(text, 160);
             let text = if prefix.len() < text.len() {
@@ -102,7 +97,7 @@ impl ChatActivity {
             json!({"kind":"notice","text":text})
         };
         if previous == Some(&row) {
-            return (vec![], terminal);
+            return vec![];
         }
         let index = if let Some(index) = position {
             self.rows[index].1 = row;
@@ -111,7 +106,26 @@ impl ChatActivity {
             self.rows.push((id.to_owned(), row));
             self.rows.len() - 1
         };
-        let page = index / ROWS_PER_POST;
+        vec![self.page(index / ROWS_PER_POST, "activity")]
+    }
+
+    pub(super) fn finish(&mut self) -> Vec<Value> {
+        let mut changed = std::collections::BTreeSet::new();
+        for (index, (_, row)) in self.rows.iter_mut().enumerate() {
+            if row["kind"] == "terminal"
+                && matches!(row["status"].as_str(), Some("pending" | "running"))
+            {
+                row["status"] = "unreported".into();
+                changed.insert(index / ROWS_PER_POST);
+            }
+        }
+        changed
+            .into_iter()
+            .map(|page| self.page(page, "activity_update"))
+            .collect()
+    }
+
+    fn page(&self, page: usize, event_type: &str) -> Value {
         let rows = self
             .rows
             .iter()
@@ -119,15 +133,12 @@ impl ChatActivity {
             .take(ROWS_PER_POST)
             .map(|(_, row)| row)
             .collect::<Vec<_>>();
-        (
-            vec![json!({
-                "type":"activity",
-                "activityId":format!("chat-tools:{page}"),
-                "message":"Tool activity",
-                "toolPresentation":{"kind":"chat_tool_activity","rows":rows}
-            })],
-            terminal,
-        )
+        json!({
+            "type":event_type,
+            "activityId":format!("chat-tools:{page}"),
+            "message":"Tool activity",
+            "toolPresentation":{"kind":"chat_tool_activity","rows":rows}
+        })
     }
 }
 
@@ -183,7 +194,7 @@ mod tests {
         let b = json!({"sessionUpdate":"tool_call_update","toolCallId":"b","status":"completed",
             "nativeOpenCodeShellOutcome":"unreported"});
         group.update(&mut legacy, &a);
-        let (events, _) = group.update(&mut legacy, &b);
+        let events = group.update(&mut legacy, &b);
         let event = &events[0];
         assert_eq!(event["activityId"], "chat-tools:0");
         let rows = event["toolPresentation"]["rows"].as_array().unwrap();
@@ -195,7 +206,53 @@ mod tests {
         );
         assert!(rows.iter().all(|row| row["command"] == "false"));
         assert!(!event.to_string().contains("rawInput"));
-        assert!(group.update(&mut legacy, &a).0.is_empty());
+        assert!(group.update(&mut legacy, &a).is_empty());
+        let settled = group.finish();
+        assert_eq!(settled.len(), 1);
+        assert_eq!(settled[0]["activityId"], event["activityId"]);
+        assert_eq!(settled[0]["type"], "activity_update");
+        assert_eq!(
+            settled[0]["toolPresentation"]["rows"][0]["status"],
+            "failed"
+        );
+        assert_eq!(
+            settled[0]["toolPresentation"]["rows"][2]["status"],
+            "unreported"
+        );
+        assert!(group.finish().is_empty());
+    }
+
+    #[test]
+    fn grouped_shell_preserves_the_output_selector() {
+        for (selector, visible) in [("bash", true), ("read", false)] {
+            let mut presenter = super::super::TurnPresenter::new(
+                json!({"mode":"events","showOutputFor":[selector]}),
+                "mattermost",
+                Value::Null,
+            )
+            .with_chat_tool_groups(true);
+            presenter.update(&json!({
+                "sessionUpdate":"tool_call","toolCallId":"fixture","title":"bash","kind":"execute",
+                "status":"in_progress","rawInput":{"command":"printf hello"}
+            }));
+            let events = presenter.update(&json!({
+                "sessionUpdate":"tool_call_update","toolCallId":"fixture","title":"bash","status":"completed",
+                "rawOutput":{"output":"selected stdout fixture"}
+            }));
+            assert!(
+                events
+                    .iter()
+                    .any(|event| event["toolPresentation"]["rows"][0]["status"] == "completed")
+            );
+            assert_eq!(
+                events.iter().any(|event| event["type"] == "response"
+                    && event["text"] == "selected stdout fixture"),
+                visible
+            );
+            assert!(!events.iter().any(|event| event["toolPresentation"]["kind"]
+                == "chat_tool_activity"
+                && event.to_string().contains("selected stdout fixture")));
+        }
     }
 
     #[test]

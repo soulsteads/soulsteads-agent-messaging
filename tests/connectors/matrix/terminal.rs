@@ -644,7 +644,7 @@ async fn default_events_show_one_group_with_command_outcomes_and_separate_final(
             "{backend}: {rich}"
         );
         assert!(
-            plain.contains("📖 Reading fixture-file.txt") && plain.contains("terminal · running"),
+            plain.contains("📖 Reading fixture-file.txt") && plain.contains("terminal · outcome unavailable"),
             "{backend}: {plain}"
         );
         assert!(

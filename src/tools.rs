@@ -258,10 +258,8 @@ impl TurnPresenter {
     }
     pub fn update(&mut self, update: &Value) -> Vec<Value> {
         if let Some(chat) = &mut self.chat {
-            let (mut events, terminal) = chat.update(&mut self.calls, update);
-            if !terminal {
-                events.extend(self.output.update(update));
-            }
+            let mut events = chat.update(&mut self.calls, update);
+            events.extend(self.output.update(update));
             return events;
         }
         let Some(policy) = self.policy.clone() else {
@@ -338,6 +336,10 @@ impl TurnPresenter {
             events.extend(self.output.update(update));
         }
         events
+    }
+
+    pub(crate) fn finish(&mut self) -> Vec<Value> {
+        self.chat.as_mut().map_or_else(Vec::new, chat_activity::ChatActivity::finish)
     }
 }
 
