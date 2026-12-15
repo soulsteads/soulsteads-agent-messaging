@@ -1,5 +1,5 @@
 //! A small, safe CommonMark subset for outbound chat replies.
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::fmt::Write;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -127,10 +127,30 @@ pub(crate) fn render(source: &str, dialect: Dialect) -> Option<String> {
                     let _ = write!(out, "`{}`", escape(&text).replace('`', "′"));
                 }
             }
-            Event::Start(Tag::CodeBlock(_)) => {
+            Event::Start(Tag::CodeBlock(kind)) => {
                 changed = true;
                 code_block = true;
-                out.push_str(if html { "<pre><code>" } else { "```\n" });
+                if html {
+                    let language = match &kind {
+                        CodeBlockKind::Fenced(info) => info.split_ascii_whitespace().next(),
+                        CodeBlockKind::Indented => None,
+                    };
+                    // Only pass a short language token to Telegram, never the
+                    // rest of the fence info string or HTML attribute syntax.
+                    if let Some(language) = language.filter(|language| {
+                        language.len() <= 64
+                            && language.bytes().all(|b| {
+                                b.is_ascii_alphanumeric()
+                                    || matches!(b, b'_' | b'-' | b'+' | b'#' | b'.')
+                            })
+                    }) {
+                        let _ = write!(out, "<pre><code class=\"language-{language}\">");
+                    } else {
+                        out.push_str("<pre><code>");
+                    }
+                } else {
+                    out.push_str("```\n");
+                }
             }
             Event::End(TagEnd::CodeBlock) => {
                 code_block = false;
