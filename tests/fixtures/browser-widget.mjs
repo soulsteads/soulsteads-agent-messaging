@@ -17,7 +17,7 @@ await new Promise(resolve => reservation.close(resolve))
 const origin = `http://127.0.0.1:${port}`
 const script = path.join(directory, 'script.json')
 const audit = path.join(directory, 'audit.jsonl')
-const text = '## Browser answer\nhttps://maps.google.com/?q=1,2\n\n| Name | Value |\n| --- | --- |\n| safe | **bold** |\n\nMESSAGING_WORKSPACE_OK and _intentional_.\n\n<script>window.injected=true</script>'
+const text = '## Browser answer\nhttps://maps.google.com/?q=1,2\n\n| Name | Value |\n| --- | --- |\n| safe | **bold** |\n\nMESSAGING_WORKSPACE_OK and _intentional_; \\__word_.\n\n<script>window.injected=true</script>'
 await writeFile(script, JSON.stringify([
   { updates: [
     ...[
@@ -278,9 +278,9 @@ try {
   await page.waitForFunction(()=>window.fixtureWireEvents.some(event=>event.type==='done'))
   assert.equal(await page.locator('.oc-msg--bot').count(),1,'one completed prompt must render one bot bubble')
   assert.equal(await page.locator('.oc-msg--bot a').getAttribute('href'),'https://maps.google.com/?q=1,2')
-  assert.equal(await page.locator('.oc-msg--bot p').filter({hasText: 'and intentional.'}).textContent(),
-    'MESSAGING_WORKSPACE_OK and intentional.')
-  assert.deepEqual(await page.locator('.oc-msg--bot p em').allTextContents(), ['intentional'])
+  assert.equal(await page.locator('.oc-msg--bot p').filter({hasText: 'and intentional;'}).textContent(),
+    'MESSAGING_WORKSPACE_OK and intentional; _word.')
+  assert.deepEqual(await page.locator('.oc-msg--bot p em').allTextContents(), ['intentional', 'word'])
   assert.equal(await page.locator('.oc-msg--bot td strong').textContent(),'bold')
   assert.equal(await page.evaluate(()=>window.injected),undefined)
   for (const text of ['📚 Loading skill', '📖 Reading', '🔎 Searching files']) {

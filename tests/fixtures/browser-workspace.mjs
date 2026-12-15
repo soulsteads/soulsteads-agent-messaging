@@ -114,7 +114,7 @@ try {
     identifiers.join(' · '),
     '(_intentional_) __strong__ ___both___ *asterisk* **bold**',
     '_See `prefix_` and [docs_name](https://example.com/foo_)_',
-    String.raw`\_literal\_ and _ not emphasis _`,
+    String.raw`\_literal\_ and _ not emphasis _; \__word_; \___bold__.`,
   ].join('\n\n');
   const archivedTurns = Array.from({length: 61}, (_, index) => ({
     id: deterministicId(index), conversation: archiveId, state: 'completed',
@@ -423,11 +423,11 @@ try {
   }));
   assert.deepEqual(renderedUnderscores, {
     literal: identifiers.join(' · '),
-    emphasis: ['intentional', 'both', 'asterisk', 'See prefix_ and docs_name'],
-    strong: ['strong', 'both', 'bold'],
+    emphasis: ['intentional', 'both', 'asterisk', 'See prefix_ and docs_name', 'word'],
+    strong: ['strong', 'both', 'bold', 'bold'],
     code: 'prefix_',
     link: 'https://example.com/foo_',
-    escaped: '_literal_ and _ not emphasis _',
+    escaped: '_literal_ and _ not emphasis _; _word; _bold.',
   }, 'Read-only replies preserve underscores in identifiers without stripping real Markdown emphasis');
 
   assert.equal(await page.getByRole('button', {name: 'Load older messages', exact: true}).isVisible(), true);

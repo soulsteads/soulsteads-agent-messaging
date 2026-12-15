@@ -130,7 +130,13 @@
       }
 
       var length = match[0].length
-      if (length > 3 || isEscaped(text, start)) continue
+      // A backslash makes only the first underscore literal. Any remaining
+      // underscores can still delimit emphasis after that literal character.
+      if (isEscaped(text, start)) {
+        start++
+        length--
+      }
+      if (length === 0 || length > 3) continue
       var previous = start - 1
       if (text.charCodeAt(previous) >= 0xdc00 && text.charCodeAt(previous) <= 0xdfff
           && text.charCodeAt(previous - 1) >= 0xd800 && text.charCodeAt(previous - 1) <= 0xdbff) previous--
@@ -147,15 +153,19 @@
         closes: right && (!left || afterPunctuation) })
     }
 
-    // Precompute the next usable closer for each supported run length;
-    // repeatedly rescanning underscores in a long plain reply is unnecessary.
-    var nextCloser = []
-    for (var i = runs.length - 1; i >= 0; i--) {
-      var run = runs[i]
-      if (run.opens && nextCloser[run.length] > run.start + run.length) {
-        pairs.set(run.start, { end: nextCloser[run.length], length: run.length })
+    // Pair each closer with the nearest unmatched opener of the same
+    // length. Otherwise an earlier literal underscore can steal the closer
+    // from a valid opener immediately following an escaped underscore.
+    var openers = [[], [], [], []]
+    for (var run of runs) {
+      var pending = openers[run.length]
+      var opener = pending[pending.length - 1]
+      if (run.closes && opener && run.start > opener.start + opener.length) {
+        pending.pop()
+        pairs.set(opener.start, { end: run.start, length: run.length })
+      } else if (run.opens) {
+        pending.push(run)
       }
-      if (run.closes) nextCloser[run.length] = run.start
     }
     return pairs
   }
