@@ -578,14 +578,17 @@ async fn grouped_turn_correlates_mcp_status_on_all_http_connectors() {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let app = Router::new().fallback(any(transport)).with_state((platform, requests.clone()));
         let server = tokio::spawn(axum::serve(listener, app).into_future());
-        for (prompt, outcome) in [
-            ("telegram-repeated-mcp-activity", "completed"),
-            ("repeated-mcp-with-failure", "failed"),
+        for (prompt, outcome, show_arguments) in [
+            ("telegram-repeated-mcp-activity", "completed", false),
+            ("telegram-repeated-mcp-activity", "completed", true),
+            ("repeated-mcp-with-failure", "failed", false),
+            ("repeated-mcp-with-failure", "failed", true),
         ] {
             requests.lock().await.clear();
             let dir = tempfile::tempdir().unwrap();
             let config = config::load(&json!({
                 "rateLimitSeconds":0,"sessionStorePath":dir.path().join("store.json"),
+                "toolMessages":{"showArguments":show_arguments},
                 "acp":{"defaultBackend":"codex","backends":{"codex":{"command":env!("CARGO_BIN_EXE_acp-fixture"),"args":[]}}}
             }).to_string(), &Default::default()).unwrap();
             let bridge = Bridge::new(config, Default::default(), dir.path().join("work")).unwrap();
@@ -604,7 +607,7 @@ async fn grouped_turn_correlates_mcp_status_on_all_http_connectors() {
             let last = &edits.last().expect("edited group")["body"];
             if std::env::var_os("SHELL_ACTIVITY_FIXTURE_EVIDENCE").is_some() {
                 println!("REPEAT-ALL {}",
-                    json!({"platform":platform,"outcome":outcome,"activity":last}));
+                    json!({"platform":platform,"outcome":outcome,"showArguments":show_arguments,"activity":last}));
             }
             assert_eq!(posts.len(), 2, "{platform}: {sent:?}");
             let text = wire_text(platform, last).replace('\\', "");
@@ -654,6 +657,77 @@ async fn grouped_turn_correlates_mcp_status_on_all_http_connectors() {
             }
             assert_eq!(wire_text(platform, &posts.last().unwrap()["body"]), "Repeated activity fixture done.");
         }
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn cancelled_telegram_turn_settles_the_existing_repeated_tool_notice() {
+    for (prompt, expected) in [
+        ("cancel-repeated-mcp-completed", "outcome unavailable"),
+        ("cancel-repeated-mcp-failed", "failed; some outcomes unavailable"),
+    ] {
+        let requests = Requests::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().fallback(any(transport)).with_state(("telegram", requests.clone()));
+        let server = tokio::spawn(axum::serve(listener, app).into_future());
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config::load(&json!({
+            "rateLimitSeconds":0,"sessionStorePath":dir.path().join("store.json"),
+            "acp":{"defaultBackend":"codex","backends":{"codex":{"command":env!("CARGO_BIN_EXE_acp-fixture"),"args":[]}}}
+        }).to_string(), &Default::default()).unwrap();
+        let bridge = Arc::new(Bridge::new(cfg, Default::default(), dir.path().join("work")).unwrap());
+        let mut event = Event::web("123", prompt);
+        event.platform = "telegram".into();
+        event.room = "-1001234".into();
+        event.thread = "7002".into();
+        event.id = "7001".into();
+        event.direct = false;
+        event.mentioned = true;
+        let platform = Platform::new("telegram", &base, "fixture", "bot", "bridge");
+        let turn = {
+            let bridge = bridge.clone();
+            let event = event.clone();
+            let sink = PlatformSink::new(platform.clone(), event.clone());
+            tokio::spawn(async move { bridge.handle(event, &sink).await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if requests.lock().await.iter().any(|r| {
+                    let text = wire_text("telegram", &r["body"]);
+                    text.contains("fixture.lookup (2x) — running")
+                        && text.contains("printf fixture-barrier")
+                })
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.expect("both repeated calls are visible before cancellation");
+        event.text = "/cancel".into();
+        event.id = "7003".into();
+        let sink = PlatformSink::new(platform, event.clone());
+        bridge.handle(event, &sink).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), turn)
+            .await.expect("cancelled turn completes").unwrap().unwrap();
+        bridge.shutdown().await.unwrap();
+        let sent = requests.lock().await;
+        let (edits, posts): (Vec<_>, Vec<_>) = sent.iter().partition(|r| edit_endpoint("telegram", r));
+        assert_eq!(posts.iter().filter(|r| wire_text("telegram", &r["body"]).contains("fixture.lookup")).count(), 1, "{sent:?}");
+        assert!(sent.iter().any(|r| wire_text("telegram", &r["body"]) == "Cancellation requested."), "{sent:?}");
+        assert!(edits.iter().all(|r| r["body"]["message_id"] == 9001), "{edits:?}");
+        let last = &edits.last().expect("activity receives final in-place edit")["body"];
+        if std::env::var_os("SHELL_ACTIVITY_FIXTURE_EVIDENCE").is_some() {
+            println!("REPEAT-CANCELLED {}", json!({"expected":expected,"activity":last}));
+        }
+        let text = wire_text("telegram", last);
+        assert!(
+            text.lines().any(|line| line == format!("⚙️ fixture.lookup (2x) — {expected}")),
+            "{text}"
+        );
+        assert!(!text.contains("fixture.lookup (2x) — running"), "{text}");
+        assert!(text.contains("printf fixture-barrier"), "{text}");
         server.abort();
     }
 }

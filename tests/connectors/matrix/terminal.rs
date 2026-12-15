@@ -684,7 +684,9 @@ async fn default_events_show_one_group_with_command_outcomes_and_separate_final(
 
 #[tokio::test]
 async fn grouped_matrix_updates_one_repeated_tool_notice() {
-    for outcome in ["completed", "failed"] {
+    for (outcome, show_arguments) in [
+        ("completed", false), ("completed", true), ("failed", false), ("failed", true),
+    ] {
         let fixture = Fixture::start().await;
         let dir = tempfile::tempdir().unwrap();
         let sink = fixture.sink(&dir.path().join("sdk"), true).await;
@@ -708,6 +710,7 @@ async fn grouped_matrix_updates_one_repeated_tool_notice() {
             "env":{"TERMINAL_UPDATES":updates.to_string()}});
         let supplied = json!({
             "rateLimitSeconds":0,"sessionStorePath":dir.path().join("store.json"),
+            "toolMessages":{"showArguments":show_arguments},
             "matrix":{"respondToAllMessages":true,"allowedUsers":["@human:local"]},
             "acp":{"defaultBackend":"codex","backends":{"codex":command}}
         });
@@ -730,7 +733,7 @@ async fn grouped_matrix_updates_one_repeated_tool_notice() {
         assert!(edits.iter().all(|row| row["m.relates_to"]["event_id"] == "$sent-1"));
         let content = &edits.last().unwrap()["m.new_content"];
         if std::env::var_os("SHELL_ACTIVITY_FIXTURE_EVIDENCE").is_some() {
-            println!("REPEAT-ALL {}", json!({"platform":"matrix","outcome":outcome,"activity":content}));
+            println!("REPEAT-ALL {}", json!({"platform":"matrix","outcome":outcome,"showArguments":show_arguments,"activity":content}));
         }
         let rich = content["formatted_body"].as_str().unwrap();
         let plain = content["body"].as_str().unwrap();

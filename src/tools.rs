@@ -643,7 +643,8 @@ impl Presenter {
                 return vec![];
             }
             self.started.insert(id.clone());
-            let text_arguments_visible = text_arguments_visible && !compact_event && !telegram_shell;
+            let text_arguments_visible =
+                text_arguments_visible && !compact_event && !telegram_shell && !grouped_repeat;
             let message = if let Some(label) = &telegram_label {
                 label.clone()
             } else if !entry["action"].is_null() {
@@ -698,6 +699,7 @@ impl Presenter {
                     }
                     if grouped_repeat {
                         presentation["repeatCount"] = calls.len().into();
+                        presentation["repeatHasFailure"] = calls.values().any(|status| status == "failed").into();
                     } else if calls.len() > 1 {
                         let label = string(&presentation, "tool");
                         presentation["tool"] = format!("{label} ({}x)", calls.len()).into();
@@ -1276,11 +1278,13 @@ fn action_text(entry: &Value, arguments: bool) -> Option<String> {
 
 fn mcp_repeat_key(details: &Value) -> Option<String> {
     let kind = details["type"].as_str()?;
-    if !matches!(kind, "mcpToolCall" | "dynamicToolCall") {
-        return None;
-    }
+    let scope = match kind {
+        "mcpToolCall" => &details["server"],
+        "dynamicToolCall" => &details["namespace"],
+        _ => return None,
+    };
     let tool = details["tool"].as_str().filter(|tool| !tool.trim().is_empty())?;
-    Some(json!([kind, details["server"], tool]).to_string())
+    Some(json!([kind, scope, tool]).to_string())
 }
 
 fn telegram_label_is_command(presentation: &Value) -> bool {
