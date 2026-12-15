@@ -509,7 +509,12 @@ fn is_tool_activity(case: &ProtocolCase, request: &RecordedRequest) -> bool {
             && title["style"]["bold"] == true
             && title["text"] == "📖 Reading — running";
     }
-    request.path.ends_with(case.activity_path) && output_text(case, request) == Some("> 📖 Reading")
+    let expected = if case.kind == "mattermost" {
+        r"📖 Reading wire\.md"
+    } else {
+        "> 📖 Reading"
+    };
+    request.path.ends_with(case.activity_path) && output_text(case, request) == Some(expected)
 }
 
 fn assert_activity_routing(case: &ProtocolCase, request: &RecordedRequest) -> Result<()> {
