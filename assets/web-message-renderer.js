@@ -104,8 +104,65 @@
     parent.appendChild(link)
   }
 
+  // Underscores can delimit emphasis at a word boundary, not inside an
+  // identifier. Use Unicode neighbors so this also holds outside ASCII.
+  var PUNCTUATION = /[\p{P}\p{S}]/u
+
+  function codePointAt(text, index) {
+    return index < 0 || index >= text.length ? "" : String.fromCodePoint(text.codePointAt(index))
+  }
+
+  function underscorePairs(text) {
+    var pairs = new Map()
+    if (!text.includes("_")) return pairs
+    var runs = []
+    var protectedUntil = 0
+    var tokens = /`[^`]+`|<[^>]*(?:>|$)|\[|https?:\/\/|_+/gi
+    for (var match of text.matchAll(tokens)) {
+      var start = match.index
+      if (start < protectedUntil) continue
+      if (match[0].charAt(0) !== "_") {
+        // Inline code, inert HTML, and links are opaque to outer delimiters.
+        // Link labels are rendered recursively when the link is rendered.
+        var link = match[0] === "[" ? markdownLinkAt(text, start) : plainUrlAt(text, start)
+        if (link) protectedUntil = start + link.length
+        continue
+      }
+
+      var length = match[0].length
+      if (length > 3 || isEscaped(text, start)) continue
+      var previous = start - 1
+      if (text.charCodeAt(previous) >= 0xdc00 && text.charCodeAt(previous) <= 0xdfff
+          && text.charCodeAt(previous - 1) >= 0xd800 && text.charCodeAt(previous - 1) <= 0xdbff) previous--
+      var before = codePointAt(text, previous)
+      var after = codePointAt(text, start + length)
+      var beforeSpace = !before || /\s/.test(before)
+      var afterSpace = !after || /\s/.test(after)
+      var beforePunctuation = PUNCTUATION.test(before)
+      var afterPunctuation = PUNCTUATION.test(after)
+      var left = !afterSpace && (!afterPunctuation || beforeSpace || beforePunctuation)
+      var right = !beforeSpace && (!beforePunctuation || afterSpace || afterPunctuation)
+      runs.push({ start: start, length: length,
+        opens: left && (!right || beforePunctuation),
+        closes: right && (!left || afterPunctuation) })
+    }
+
+    // Precompute the next usable closer for each supported run length;
+    // repeatedly rescanning underscores in a long plain reply is unnecessary.
+    var nextCloser = []
+    for (var i = runs.length - 1; i >= 0; i--) {
+      var run = runs[i]
+      if (run.opens && nextCloser[run.length] > run.start + run.length) {
+        pairs.set(run.start, { end: nextCloser[run.length], length: run.length })
+      }
+      if (run.closes) nextCloser[run.length] = run.start
+    }
+    return pairs
+  }
+
   function appendInline(parent, text, documentRef) {
     var plain = ""
+    var underscores = underscorePairs(text)
 
     function flushPlain() {
       if (!plain) return
@@ -147,8 +204,29 @@
         continue
       }
 
+      if (text.charAt(index) === "\\" && text.charAt(index + 1) === "_" && !isEscaped(text, index)) {
+        plain += "_"
+        index += 2
+        continue
+      }
+
+      var underscore = underscores.get(index)
+      if (underscore) {
+        flushPlain()
+        var formatted = documentRef.createElement(underscore.length === 2 ? "strong" : "em")
+        var content = formatted
+        if (underscore.length === 3) {
+          content = documentRef.createElement("strong")
+          formatted.appendChild(content)
+        }
+        appendInline(content, text.slice(index + underscore.length, underscore.end), documentRef)
+        parent.appendChild(formatted)
+        index = underscore.end + underscore.length
+        continue
+      }
+
       var marker = text.slice(index, index + 2)
-      if (marker === "**" || marker === "__") {
+      if (marker === "**") {
         var strongEnd = text.indexOf(marker, index + 2)
         if (strongEnd > index + 2) {
           flushPlain()
@@ -161,7 +239,7 @@
       }
 
       var emphasisMarker = text.charAt(index)
-      if (emphasisMarker === "*" || emphasisMarker === "_") {
+      if (emphasisMarker === "*") {
         var emphasisEnd = text.indexOf(emphasisMarker, index + 1)
         if (emphasisEnd > index + 1) {
           flushPlain()

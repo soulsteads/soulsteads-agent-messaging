@@ -107,6 +107,15 @@ try {
     const hex = bytes.toString('hex');
     return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
   };
+  const identifiers = [
+    'MESSAGING_WORKSPACE_OK', 'one__two__three', 'café_déjà_vu', '𝒜_name_𝒵', 'src/my_module/file_name.rs',
+  ];
+  const underscoreSample = [
+    identifiers.join(' · '),
+    '(_intentional_) __strong__ ___both___ *asterisk* **bold**',
+    '_See `prefix_` and [docs_name](https://example.com/foo_)_',
+    String.raw`\_literal\_ and _ not emphasis _`,
+  ].join('\n\n');
   const archivedTurns = Array.from({length: 61}, (_, index) => ({
     id: deterministicId(index), conversation: archiveId, state: 'completed',
     text: `Legacy message ${String(index + 1).padStart(2, '0')}`, attachments: 0,
@@ -120,7 +129,8 @@ try {
       {id: archiveId, agent: 'research', title: 'Previous project', archived: true, revision: 2},
       {id: longChatId, agent: 'history', title: 'History fixture', archived: false, revision: 62},
     ],
-    turns: [...archivedTurns, ...archivedTurns.map((turn, index) => ({
+    turns: [...archivedTurns.map((turn, index) => index === 60
+      ? {...turn, reply: `${turn.reply}\n\n${underscoreSample}`} : turn), ...archivedTurns.map((turn, index) => ({
       ...turn, id: deterministicId(index + archivedTurns.length), conversation: longChatId,
       reply: turn.reply + (index === 37 ? '\n\n```file history-notes.txt\nFirst-page attachment.\n```' : ''),
     }))],
@@ -402,6 +412,24 @@ try {
     'Opaque cursor pages are older-only and remain chronologically ascending');
   assert.equal(firstOlderPage.before, deterministicId(13));
   await says(page, '#transcript', 'Legacy reply 61');
+  const archivedReply = page.locator(`#transcript [data-turn-id="${deterministicId(60)}"] .chat-agent .message`);
+  const renderedUnderscores = await archivedReply.evaluate(node => ({
+    literal: node.querySelectorAll('p')[1].textContent,
+    emphasis: [...node.querySelectorAll('em')].map(el => el.textContent),
+    strong: [...node.querySelectorAll('strong')].map(el => el.textContent),
+    code: node.querySelector('code')?.textContent,
+    link: node.querySelector('a')?.getAttribute('href'),
+    escaped: node.querySelector('p:last-child')?.textContent,
+  }));
+  assert.deepEqual(renderedUnderscores, {
+    literal: identifiers.join(' · '),
+    emphasis: ['intentional', 'both', 'asterisk', 'See prefix_ and docs_name'],
+    strong: ['strong', 'both', 'bold'],
+    code: 'prefix_',
+    link: 'https://example.com/foo_',
+    escaped: '_literal_ and _ not emphasis _',
+  }, 'Read-only replies preserve underscores in identifiers without stripping real Markdown emphasis');
+
   assert.equal(await page.getByRole('button', {name: 'Load older messages', exact: true}).isVisible(), true);
   assert.equal(await page.getByLabel('Message', {exact: true}).isVisible(), false);
   const older = page.getByRole('button', {name: 'Load older messages', exact: true});
