@@ -267,6 +267,7 @@ impl TurnPresenter {
             if self.options["showCalls"] != false {
                 // Reuse basename-only file notices in the mixed group.
                 self.calls.matrix_file_paths.get_or_insert(false);
+                self.calls.grouped_tool_repeats = true;
                 let mut group = chat_activity::ChatActivity::default();
                 group.hide_commands = !show_preview;
                 self.chat = Some(group);
@@ -370,7 +371,8 @@ impl TurnPresenter {
 
 pub struct Presenter {
     compact_tool_notices: bool,
-    telegram_repeats: std::collections::HashMap<String, (String, std::collections::HashMap<String, String>)>,
+    grouped_tool_repeats: bool,
+    tool_repeats: std::collections::HashMap<String, (String, std::collections::HashMap<String, String>)>,
     options: Value,
     matrix_file_paths: Option<bool>,
     connector_presentation: bool,
@@ -391,7 +393,8 @@ impl Presenter {
             matrix_file_paths: None,
             connector_presentation: false,
             compact_tool_notices: false,
-            telegram_repeats: Default::default(),
+            grouped_tool_repeats: false,
+            tool_repeats: Default::default(),
             workspace: false,
             slack: false,
             entries: vec![],
@@ -402,14 +405,6 @@ impl Presenter {
             fallback_sequence: 0,
             last_fallback: None,
         }
-    }
-    fn is_correlated_telegram_notice(&self, id: &str, presentation: &Value) -> bool {
-        self.compact_tool_notices
-            && telegram_label_is_command(presentation)
-            && self.entries.iter().find(|entry| entry["id"] == id).is_some_and(|entry| {
-                matches!(entry["details"]["type"].as_str(), Some("mcpToolCall" | "dynamicToolCall"))
-                    && entry["details"]["tool"].is_string()
-            })
     }
     fn with_connector_presentation(mut self, enabled: bool) -> Self {
         self.connector_presentation = enabled;
@@ -622,14 +617,24 @@ impl Presenter {
             && entry["nativeOpenCodeShell"] == true
             && !compact_event;
         if mode == "events" {
+            let details = &entry["details"];
+            // Only calls with an explicit backend tool identity can be
+            // correlated. Shell commands keep their own keyed rows.
+            let grouped_repeat_key = (self.grouped_tool_repeats
+                && entry["action"] != "skill"
+                && details["tool"].as_str().and_then(tool_action) != Some("skill"))
+                .then(|| mcp_repeat_key(details))
+                .flatten();
+            let grouped_repeat = grouped_repeat_key.is_some();
+            let structured = self.connector_presentation || grouped_repeat;
             let terminal = matches!(entry["status"].as_str(), Some("completed" | "failed"));
             // Matrix emits one notice per call. Wait for the filename instead
             // of letting an input-start update consume that notice.
             let waiting_for_matrix_read = self.matrix_file_paths.is_some()
                 && entry["action"] == "read"
                 && first_text_argument(&entry["details"], &FILE_ARGUMENTS).is_none();
-            if (!self.connector_presentation && self.started.contains(&id))
-                || (!terminal
+            if (!structured && self.started.contains(&id))
+                || (!grouped_repeat && !terminal
                     && (waiting_for_matrix_read
                         || (!self.workspace
                             && entry["action"].is_null()
@@ -652,15 +657,15 @@ impl Presenter {
             } else {
                 format!("[{}]", string(entry, "tool"))
             };
-            if !self.connector_presentation && self.last_event == message {
+            if !structured && self.last_event == message {
                 return vec![];
             }
             self.last_event = message.clone();
             let mut event = json!({"type":"activity","activityId":id,"message":message});
-            if self.connector_presentation {
+            if structured {
                 let mut presentation = tool_activity_presentation(
                     entry,
-                    arguments_visible && !compact_event && !telegram_shell,
+                    arguments_visible && !compact_event && !telegram_shell && !grouped_repeat,
                     self.workspace,
                 );
                 if let Some(label) = telegram_label {
@@ -672,20 +677,28 @@ impl Presenter {
                     presentation["command"] = command.into();
                 }
                 let mut notice_id = id.clone();
-                let details = &entry["details"];
-                let repeat_key = match details["type"].as_str() {
-                    Some("commandExecution") if telegram_label_is_command(&presentation) => details["command"].as_str().map(|command| format!("command:{command}")),
-                    Some("mcpToolCall" | "dynamicToolCall") if telegram_label_is_command(&presentation) => details["tool"].as_str().map(|tool| json!([details["type"],details["server"],tool]).to_string()),
-                    _ => None,
+                let repeat_key = if grouped_repeat {
+                    presentation["tool"] = bounded_presentation_text(details["tool"].as_str().unwrap()).into();
+                    grouped_repeat_key
+                } else if self.compact_tool_notices && telegram_label_is_command(&presentation) {
+                    if details["type"] == "commandExecution" {
+                        details["command"].as_str().map(|command| format!("command:{command}"))
+                    } else {
+                        mcp_repeat_key(details)
+                    }
+                } else {
+                    None
                 };
-                if self.compact_tool_notices && let Some(key) = repeat_key {
-                    let (first, calls) = self.telegram_repeats.entry(key).or_insert_with(|| (id.clone(), Default::default()));
+                if let Some(key) = repeat_key {
+                    let (first, calls) = self.tool_repeats.entry(key).or_insert_with(|| (id.clone(), Default::default()));
                     let status = string(&presentation, "status");
                     let previous = calls.entry(id.clone()).or_default();
                     if !matches!(previous.as_str(), "completed" | "failed") {
                         *previous = status.to_owned();
                     }
-                    if calls.len() > 1 {
+                    if grouped_repeat {
+                        presentation["repeatCount"] = calls.len().into();
+                    } else if calls.len() > 1 {
                         let label = string(&presentation, "tool");
                         presentation["tool"] = format!("{label} ({}x)", calls.len()).into();
                     }
@@ -1259,6 +1272,15 @@ fn action_text(entry: &Value, arguments: bool) -> Option<String> {
         text.push_str(&format!(" ({range})"));
     }
     Some(text)
+}
+
+fn mcp_repeat_key(details: &Value) -> Option<String> {
+    let kind = details["type"].as_str()?;
+    if !matches!(kind, "mcpToolCall" | "dynamicToolCall") {
+        return None;
+    }
+    let tool = details["tool"].as_str().filter(|tool| !tool.trim().is_empty())?;
+    Some(json!([kind, details["server"], tool]).to_string())
 }
 
 fn telegram_label_is_command(presentation: &Value) -> bool {

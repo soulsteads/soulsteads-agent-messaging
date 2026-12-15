@@ -251,11 +251,14 @@ fn native_activity_notice(event: &Value) -> Option<Value> {
     let mut plain = Vec::new();
     let mut html = Vec::new();
     for row in display_rows(page)? {
-        let (heading, command) = match row {
-            DisplayRow::Terminal { status, command } => (format!("💻 terminal · {status}"), command),
-            DisplayRow::Notice { text, .. } => (text.to_owned(), None),
+        let (heading, command, emphasized) = match row {
+            DisplayRow::Terminal { status, command } => (format!("💻 terminal · {status}"), command, false),
+            DisplayRow::Notice { text, emphasized } => (text.to_owned(), None, emphasized),
         };
         let mut rich = crate::tools::escape(&heading).replace('\n', "<br>");
+        if emphasized {
+            rich = format!("<strong>{rich}</strong>");
+        }
         let mut fallback = heading;
         if let Some(command) = command {
             rich.push_str(&format!(
