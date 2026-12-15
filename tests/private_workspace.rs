@@ -607,6 +607,23 @@ async fn workspace_preflight_matches_loopback_startup_readiness() {
         assert_eq!(fs::read_dir(&f.dir).unwrap().count(), 1);
     }
 
+    for (host, conflicts) in [
+        ("0.0.0.0", true),
+        ("[::ffff:127.0.0.1]", true),
+        ("127.0.0.2", false),
+    ] {
+        manifest["agents"][1]["config"]["web"]["host"] = json!(host);
+        fs::write(&f.config, manifest.to_string()).unwrap();
+        let check = f.check();
+        assert_eq!(
+            !check.status.success(),
+            conflicts,
+            "{host}: {}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+    }
+
+    manifest["agents"][1]["config"]["web"]["host"] = json!("127.0.0.1");
     manifest["agents"][1]["config"]["web"]["port"] = json!(legacy_port);
     fs::write(&f.config, manifest.to_string()).unwrap();
     let check = f.check();
