@@ -1035,6 +1035,30 @@ try {
   assert.equal((await narrow.request.get('/api/workspace')).status(), 401);
   assert.equal((await guest.request.get('/api/workspace', {headers: {Cookie: `${mobileSession.name}=${mobileSession.value}`}})).status(), 401, 'Sign-out revokes the old token server-side');
   assert.equal((await context.request.get('/api/workspace')).status(), 200, 'Signing out does not revoke other devices');
+  const draftPage = await context.newPage();
+  let draftPosts = 0;
+  let unloadWarnings = 0;
+  draftPage.on('request', request => {
+    if (request.method() === 'POST' && new URL(request.url()).pathname.endsWith('/turns')) draftPosts++;
+  });
+  draftPage.on('dialog', dialog => {
+    assert.equal(dialog.type(), 'beforeunload');
+    unloadWarnings++;
+    void dialog.dismiss();
+  });
+  await draftPage.goto('/');
+  const reloadGuardDraft = draftPage.getByRole('textbox', {name: 'Message', exact: true});
+  await reloadGuardDraft.click();
+  await reloadGuardDraft.pressSequentially('Unsent private draft');
+  await assert.rejects(draftPage.reload({timeout: 3000}), /ERR_ABORTED|Timeout/);
+  assert.equal(unloadWarnings, 1);
+  assert.equal(await reloadGuardDraft.inputValue(), 'Unsent private draft');
+  await reloadGuardDraft.fill('');
+  await draftPage.reload();
+  assert.equal(unloadWarnings, 1, 'a clean composer must not warn');
+  await reloadGuardDraft.click();
+  await reloadGuardDraft.fill('Clear private draft on authorization loss');
+
   // Rotation invalidates both the old key and the current browser session.
   await stop(gateway);
   accessKey = run(binary, [...issueArgs, '--rotate'], {env: {}}).toString().trim();
@@ -1042,6 +1066,18 @@ try {
   await waitFor(async () => (await guest.request.get('/login', {timeout: 750})).status(), code => code === 200, gateway);
   assert.equal((await context.request.get('/api/workspace')).status(), 401);
   assert.equal((await guest.request.post('/login', {form, headers: {Origin: origin}})).status(), 401);
+  await draftPage.bringToFront();
+  await says(draftPage, '#status', 'Your unsent draft was cleared when access ended.');
+  assert.equal(await reloadGuardDraft.isVisible(), false);
+  assert.equal(await draftPage.locator('#message').inputValue(), '');
+  await draftPage.reload();
+  assert.equal(new URL(draftPage.url()).pathname, '/login');
+  assert.equal((await signIn(draftPage)).status(), 303);
+  assert.equal(await reloadGuardDraft.inputValue(), '');
+  assert.equal(draftPosts, 0, 'draft recovery and access loss must never post a turn');
+  assert.equal(unloadWarnings, 1, 'revocation removed the draft warning');
+  await draftPage.close();
+
   assert.equal((await signIn(mobile)).status(), 303);
   assert.equal((await narrow.request.get('/api/workspace')).status(), 200);
   assert.deepEqual(errors, []);
