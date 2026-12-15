@@ -6,7 +6,7 @@ const state = {
   busy: false, locked: false, polling: false, follow: false,
   selection: 0, writeUnconfirmed: false,
   activityKey: '', activityTurn: '', approvalKey: '', submittedApprovals: new Map(), liveUnavailable: false, streamText: '',
-  history: historyWindow(null, null), latestTurns: [],
+  history: historyWindow(null, null), latestTurns: [], pastActivity: new Map(),
   commandsDismissed: false, cancellationNotice: null, pollValidator: null,
 };
 const chatTags = new WeakMap();
@@ -182,7 +182,22 @@ function drawTranscript(toLatest = false) {
   const previousTop = history.scrollTop;
   const focusedDownload = document.activeElement?.matches('button[data-download-identity]')
     ? document.activeElement.dataset.downloadIdentity : null;
+  const focusedControl = document.activeElement;
+  const focusedHistory = focusedControl?.closest('.turn-tool-history');
   const turns = [...state.history.turns, ...state.latestTurns];
+  // The latest server snapshot covers the whole conversation, including
+  // older pages whose transcript rows are no longer part of each poll.
+  const retained = new Set(state.selected?.activityTurnIds ?? []);
+  const inHistory = new Set(state.settings?.showLiveProgress
+    ? turns.filter(turn => turn.state !== 'running' && retained.has(turn.id)
+        && turn.id !== state.latestTurns.at(-1)?.id).map(turn => turn.id)
+    : []);
+  for (const [id, record] of state.pastActivity) {
+    if (!inHistory.has(id)) {
+      record.body.replaceChildren();
+      state.pastActivity.delete(id);
+    }
+  }
   const items = turns.map(turn => {
     const item = document.createElement('li');
     item.dataset.turnId = turn.id;
@@ -202,6 +217,7 @@ function drawTranscript(toLatest = false) {
     if (turn.reply) line('agent', 'Agent', turn.reply + (turn.reply_truncated ? '\n[Saved reply truncated]' : ''),
       turn.state === 'completed' && !turn.reply_truncated);
     if (turn.state !== 'running' && turn.state !== 'completed') line('status', 'Status', turnLabels[turn.state]);
+    if (inHistory.has(turn.id)) item.append(pastActivityRow(state.selected.id, turn.id));
     return item;
   });
   $('welcome').hidden = !state.selected || state.selected.readOnly || Boolean(items.length);
@@ -211,6 +227,10 @@ function drawTranscript(toLatest = false) {
     const replacement = [...$('transcript').querySelectorAll('button[data-download-identity]')]
       .find(button => button.dataset.downloadIdentity === focusedDownload);
     replacement?.focus({preventScroll: true});
+  }
+  if (focusedHistory) {
+    if (focusedControl.isConnected) focusedControl.focus({preventScroll: true});
+    else history.focus({preventScroll: true});
   }
   history.scrollTop = toLatest || atBottom ? history.scrollHeight : previousTop;
   syncHistoryControl();
@@ -337,32 +357,12 @@ function renderReply(host, text, files = false, turnId = '') {
   } : undefined);
 }
 
-function drawActivity(view, live, turnId) {
+function toolRows(view, live, turnId, open = new Set()) {
   const activity = view?.activity ?? [];
   const output = view?.toolOutput ?? [];
-  const completed = view?.completedTools;
-  const turnKey = JSON.stringify([state.selected?.agent, turnId]);
-  const key = JSON.stringify([turnKey, live, activity, output, completed, view?.activityIncomplete]);
-  if (key === state.activityKey) return;
-  state.activityKey = key;
-  const section = $('activity');
-  const drawer = $('activity-drawer');
-  const list = $('activity-items');
-  const focusedControl = list.contains(document.activeElement) ? document.activeElement : null;
-  const focusKey = focusedControl?.closest('details')?.dataset.key;
-  const copyFocused = focusedControl?.matches('button.tool-copy');
-  const sameTurn = state.activityTurn === turnKey;
-  state.activityTurn = turnKey;
-  if (!sameTurn) {
-    if (drawer.open && focusedControl) drawer.querySelector('summary').focus({preventScroll: true});
-    drawer.open = false;
-  }
-  const open = sameTurn
-    ? new Set([...list.querySelectorAll('details[open]')].map(el => el.dataset.key))
-    : new Set();
   const byId = new Map(output.map(item => [item.id, item]));
   const rows = [...activity, ...output.filter(item => !activity.some(tool => tool.id === item.id))];
-  list.replaceChildren(...rows.map(tool => {
+  const items = rows.map(tool => {
     const row = node('li', 'tool-row');
     const label = !live && ['running', 'pending'].includes(tool.status) ? 'Unfinished'
       : Object.hasOwn(toolLabels, tool.status) ? toolLabels[tool.status] : '';
@@ -386,7 +386,73 @@ function drawActivity(view, live, turnId) {
     if (tool.arguments && !tool.command && !tool.skill) addDetails('arguments', tool.arguments);
     if (excerpt) addDetails('output', excerpt.text, excerpt.truncated);
     return row;
-  }));
+  });
+  return {rows, items};
+}
+
+function pastActivityRow(conversation, turnId) {
+  const existing = state.pastActivity.get(turnId);
+  if (existing) return existing.drawer;
+  const drawer = node('details', 'turn-tool-history');
+  const body = node('div', 'tool-history-body');
+  const record = {drawer, body, read: 0};
+  drawer.append(node('summary', '', 'Tool activity'), body);
+  state.pastActivity.set(turnId, record);
+  drawer.addEventListener('toggle', async () => {
+    if (state.selected?.id !== conversation || state.pastActivity.get(turnId) !== record) return;
+    const read = ++record.read;
+    if (!drawer.open) {
+      body.replaceChildren();
+      return;
+    }
+    const stillOpen = () => drawer.open && record.read === read
+      && state.selected?.id === conversation && state.pastActivity.get(turnId) === record;
+    body.replaceChildren(node('p', 'tool-history-status', 'Loading tool activity…'));
+    try {
+      const view = await api(`${endpoint(conversation)}/turns/${encodeURIComponent(turnId)}/activity`);
+      if (!stillOpen()) return;
+      const list = node('ul', 'tool-history-items');
+      list.append(...toolRows(view, false, turnId).items);
+      const notes = [];
+      if (view.completedTools !== null && view.completedTools !== undefined) notes.push(`${view.completedTools} finished`);
+      if (view.activityIncomplete) notes.push('Some activity could not be shown.');
+      body.replaceChildren(list);
+      if (notes.length) body.append(node('p', 'tool-history-status', notes.join(' · ')));
+    } catch (error) {
+      if (!stillOpen()) return;
+      body.replaceChildren(node('p', 'tool-history-status', error.httpStatus === 404
+        ? 'This tool activity is no longer available.'
+        : 'Could not load tool activity. Close and reopen to retry.'));
+    }
+  });
+  return drawer;
+}
+
+function drawActivity(view, live, turnId) {
+  const activity = view?.activity ?? [];
+  const output = view?.toolOutput ?? [];
+  const completed = view?.completedTools;
+  const turnKey = JSON.stringify([state.selected?.agent, turnId]);
+  const key = JSON.stringify([turnKey, live, activity, output, completed, view?.activityIncomplete]);
+  if (key === state.activityKey) return;
+  state.activityKey = key;
+  const section = $('activity');
+  const drawer = $('activity-drawer');
+  const list = $('activity-items');
+  const focusedControl = list.contains(document.activeElement) ? document.activeElement : null;
+  const focusKey = focusedControl?.closest('details')?.dataset.key;
+  const copyFocused = focusedControl?.matches('button.tool-copy');
+  const sameTurn = state.activityTurn === turnKey;
+  state.activityTurn = turnKey;
+  if (!sameTurn) {
+    if (drawer.open && focusedControl) drawer.querySelector('summary').focus({preventScroll: true});
+    drawer.open = false;
+  }
+  const open = sameTurn
+    ? new Set([...list.querySelectorAll('details[open]')].map(el => el.dataset.key))
+    : new Set();
+  const {rows, items} = toolRows(view, live, turnId, open);
+  list.replaceChildren(...items);
   const notes = [];
   if (completed !== null && completed !== undefined) notes.push(`${completed} finished`);
   if (view?.activityIncomplete) notes.push('Some activity could not be shown.');
@@ -499,7 +565,10 @@ function show(row, {focus, preservePrompt = false, remember = true} = {}) {
   const tag = row && chatTags.get(row);
   state.pollValidator = tag ? {selection: state.selection, tag} : null;
   const nextTurns = [...(row?.turns ?? [])];
-  if (changedConversation) state.history = historyWindow(row?.id ?? null, row?.before ?? null);
+  if (changedConversation) {
+    state.history = historyWindow(row?.id ?? null, row?.before ?? null);
+    state.pastActivity.clear();
+  }
   else advanceHistory(row?.id ?? null, nextTurns, row?.before ?? null);
   state.selected = row;
   state.latestTurns = nextTurns;
@@ -669,7 +738,9 @@ function updateTurn(row) {
   }
   const nextTurns = row.turns ?? [];
   const changed = previous.id !== row.id || JSON.stringify(state.latestTurns) !== JSON.stringify(nextTurns);
+  const activityChanged = !sameActivityTurns(previous.activityTurnIds, row.activityTurnIds);
   const decisionStatus = reconcileApprovalDecisions(row);
+  if (previous.id !== row.id) state.pastActivity.clear();
   if (changed) advanceHistory(row.id, nextTurns, row.before ?? null);
   state.latestTurns = nextTurns;
   state.selected = {...row, revision: state.writeUnconfirmed ? previous.revision : row.revision};
@@ -681,7 +752,7 @@ function updateTurn(row) {
     status('');
   }
   if (JSON.stringify(previous.imageLimits) !== JSON.stringify(row.imageLimits)) drawAttachmentLimits();
-  if (changed) drawTranscript();
+  if (changed || activityChanged) drawTranscript();
   state.follow = Boolean(activeTurn());
   drawProgress();
   if (revealDraftConflict) revealDraftRecovery();
@@ -689,9 +760,11 @@ function updateTurn(row) {
 }
 
 function loadSettings(settings) {
+  const changedProgress = state.settings?.showLiveProgress !== settings.showLiveProgress;
   state.settings = settings;
   $('default-agent').value = state.agents.includes(settings.defaultAgent) ? settings.defaultAgent : '';
   $('live-progress').checked = settings.showLiveProgress;
+  if (changedProgress) drawTranscript();
 
   drawAttachmentLimits();
   drawProgress();
@@ -1011,6 +1084,10 @@ $('reload-settings').addEventListener('click', () => void perform(async () => {
   loadSettings(await api(settingsPath));
   status('Settings reloaded.');
 }));
+
+function sameActivityTurns(previous = [], next = []) {
+  return previous.length === next.length && previous.every((id, index) => id === next[index]);
+}
 
 let idleTicks = 0;
 setInterval(async () => {
