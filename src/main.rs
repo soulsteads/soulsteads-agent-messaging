@@ -328,6 +328,13 @@ async fn start_gateway(
         eprintln!("Gateway configuration: {error}");
         error
     })?;
+    #[cfg(unix)]
+    if check_only && let Some(workspace) = &gateway.workspace {
+        workspace.check_login_readiness().map_err(|error| {
+            eprintln!("Private workspace: {error}");
+            error
+        })?;
+    }
     let env = agent_environment(environment);
     let mut agents = Vec::new();
     let mut workspace_agents = BTreeMap::new();
