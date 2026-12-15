@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
     extract::{
-        Request, State, WebSocketUpgrade,
+        FromRequest, Multipart, Request, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
     response::{IntoResponse, Response},
@@ -192,10 +192,36 @@ impl WireReplayFixture {
 async fn endpoint(State(fixture): State<WireReplayFixture>, request: Request) -> Json<Value> {
     let method = request.method().to_string();
     let path = request.uri().path().to_owned();
-    let bytes = axum::body::to_bytes(request.into_body(), 1024 * 1024)
-        .await
-        .unwrap();
-    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let body = if fixture.kind == "discord"
+        && request
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("multipart/form-data;"))
+    {
+        let mut body = json!({"multipart": {}});
+        let mut parts = Multipart::from_request(request, &fixture).await.unwrap();
+        while let Some(field) = parts.next_field().await.unwrap() {
+            match field.name() {
+                Some("payload_json") => {
+                    body["multipart"]["payload_json"] =
+                        serde_json::from_str(&field.text().await.unwrap()).unwrap();
+                }
+                Some("files[0]") => {
+                    let name = field.file_name().unwrap().to_owned();
+                    body["multipart"]["file"] =
+                        json!({"name": name, "bytes": field.bytes().await.unwrap().as_ref()});
+                }
+                _ => panic!("unexpected Discord multipart field: {:?}", field.name()),
+            }
+        }
+        body
+    } else {
+        let bytes = axum::body::to_bytes(request.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    };
     {
         let mut requests = fixture.requests.lock().await;
         let ordinal = requests.len() + 1;
@@ -662,6 +688,7 @@ impl RunningReplay {
             "mattermost": {"allowedChannels": [ROOM]},
             "acp": {
                 "command": env!("CARGO_BIN_EXE_acp-fixture"),
+                "agentHome": root.path(),
                 "args": [],
                 "env": acp_env,
             },
@@ -1434,4 +1461,66 @@ async fn replay_cleanup_stops_server_after_platform_task_failure() {
     })
     .await
     .expect("cleanup must stop the replay server after platform failure");
+}
+
+#[tokio::test]
+async fn discord_generated_attachment_replies_to_originating_prompt() -> Result<()> {
+    let case = PROTOCOLS
+        .iter()
+        .find(|case| case.kind == "discord")
+        .unwrap();
+    let (mut running, root) = RunningReplay::start(case, true).await?;
+    let id = 100;
+    let bytes = b"An attachment from the agent.\n";
+    let result: Result<_> = async {
+        std::fs::write(root.path().join("notes.txt"), bytes)?;
+        std::fs::write(
+            root.path().join("held-script.json"),
+            json!([{"text": "Here are the notes. [DOCLIBRARY_DOC]notes.txt[/DOCLIBRARY_DOC]", "stopReason": "end_turn"}]).to_string(),
+        )?;
+        running.dispatch(case, "Generate the notes as a file.", id).await;
+        running.fixture.wait_for_request("Discord text reply", |request| {
+            request.body["content"].as_str().is_some_and(|value| value.contains("Here are the notes."))
+        }).await
+    }.await;
+    let captured = running.cleanup().await;
+    let reply = result?;
+    assert_routing(case, &reply, id)?;
+    let captured = captured?;
+    let uploads: Vec<_> = captured
+        .iter()
+        .filter(|request| request.body.get("multipart").is_some())
+        .collect();
+    assert_eq!(uploads.len(), 1, "{captured:?}");
+    let upload = uploads[0];
+    assert_eq!(upload.method, "POST");
+    assert_eq!(upload.path, reply.path);
+    assert!(upload.ordinal < reply.ordinal);
+    let multipart = &upload.body["multipart"];
+    assert_eq!(
+        multipart["file"],
+        json!({"name": "notes.txt", "bytes": bytes})
+    );
+    assert_eq!(
+        multipart["payload_json"]["attachments"],
+        json!([{"id": 0, "filename": "notes.txt"}])
+    );
+    assert_eq!(
+        multipart["payload_json"]["allowed_mentions"],
+        json!({"parse": []})
+    );
+    println!(
+        "DISCORD_CAPTURE {}",
+        json!({"attachment": multipart, "reply": reply.body})
+    );
+    let prompts = rpc_audit(&root.path().join("rpc-audit.jsonl"), false)?
+        .into_iter()
+        .filter(|request| request["method"] == "session/prompt")
+        .count();
+    assert_eq!(prompts, 1);
+    assert_eq!(
+        multipart["payload_json"]["message_reference"],
+        json!({"message_id": format!("discord-{id}"), "fail_if_not_exists": false})
+    );
+    Ok(())
 }
