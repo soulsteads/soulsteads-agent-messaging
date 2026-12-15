@@ -42,7 +42,7 @@ fn slack_event(id: u64, room: &str, kind: &str, user: &str) -> Value {
 async fn exercise(kind: &str, settings: Value, events: Vec<(Value, bool)>) -> Result<()> {
     let case = PROTOCOLS.iter().find(|case| case.kind == kind).unwrap();
     let (mut run, root) =
-        RunningReplay::start_with_fixture(case, false, false, None, Some(settings)).await?;
+        RunningReplay::start_with_fixture(case, false, false, None, Some((settings, 0))).await?;
     let mut expected_count = 0;
     let mut expected_destinations = Vec::new();
     let identity = if kind == "slack" { "UBOT" } else { "BOT" };
@@ -198,4 +198,72 @@ async fn discord_explicit_empty_list_denies_all_but_omitted_list_preserves_acces
         vec![(discord_event(2, DM, None, "human"), true)],
     )
     .await
+}
+
+#[tokio::test]
+async fn discord_rate_limited_prompt_gets_existing_reply_with_or_without_channel_policy()
+-> Result<()> {
+    let case = PROTOCOLS
+        .iter()
+        .find(|case| case.kind == "discord")
+        .unwrap();
+    for restricted in [false, true] {
+        let mut settings = json!({"enabled":true,"allowedUsers":["human"]});
+        if restricted {
+            settings["allowedChannels"] = json!([PARENT]);
+        }
+        let (mut run, root) =
+            RunningReplay::start_with_fixture(case, false, false, None, Some((settings, 60)))
+                .await?;
+        run.fixture
+            .enqueue_socket(discord_event(10, PARENT, Some(GUILD), "human"))
+            .await;
+        let first = run
+            .fixture
+            .wait_for_request("first Discord reply", |request| {
+                is_output(case, request) && output_text(case, request) == Some("hello world")
+            })
+            .await?;
+        assert_eq!(first.body["message_reference"]["message_id"], "discord-10");
+        if restricted {
+            run.fixture
+                .enqueue_socket(discord_event(11, OTHER, Some(GUILD), "human"))
+                .await;
+        }
+        run.fixture
+            .enqueue_socket(discord_event(12, PARENT, Some(GUILD), "human"))
+            .await;
+        let throttled = run
+            .fixture
+            .wait_for_request("Discord cooldown reply", |request| {
+                is_output(case, request)
+                    && output_text(case, request)
+                        == Some("Please wait a moment before sending again.")
+            })
+            .await?;
+        assert_eq!(
+            throttled.path,
+            format!("/api/v10/channels/{PARENT}/messages")
+        );
+        assert_eq!(
+            throttled.body["message_reference"]["message_id"],
+            "discord-12"
+        );
+        let output_count = run
+            .cleanup()
+            .await?
+            .iter()
+            .filter(|request| is_output(case, request))
+            .count();
+        assert_eq!(
+            output_count, 2,
+            "cooldown must not reply to the unlisted channel"
+        );
+        let prompts = rpc_audit(&root.path().join("rpc-audit.jsonl"), false)?
+            .iter()
+            .filter(|row| row["method"] == "session/prompt")
+            .count();
+        assert_eq!(prompts, 1, "cooldown must not invoke ACP again");
+    }
+    Ok(())
 }

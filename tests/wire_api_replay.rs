@@ -630,7 +630,7 @@ impl RunningReplay {
         held: bool,
         cancellable_hold: bool,
         config_options: Option<Value>,
-        connector_settings: Option<Value>,
+        connector_settings: Option<(Value, u64)>,
     ) -> Result<(Self, tempfile::TempDir)> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let base = format!("http://{}", listener.local_addr()?);
@@ -694,8 +694,9 @@ impl RunningReplay {
                 "env": acp_env,
             },
         });
-        if let Some(connector) = connector_settings {
+        if let Some((connector, cooldown)) = connector_settings {
             settings[case.kind] = connector;
+            settings["rateLimitSeconds"] = json!(cooldown);
         }
         let configuration = config::load(&settings.to_string(), &BTreeMap::new())?;
         let bridge = Arc::new(Bridge::new(
