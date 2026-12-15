@@ -742,6 +742,28 @@ impl ReplyChunk {
 
 fn split_rendered_html(html: &str) -> Option<Vec<(String, Option<String>)>> {
     let reply = RenderedReply::parse(html)?;
+    let chunks =
+        pack_rendered_reply(&reply, true).or_else(|| pack_rendered_reply(&reply, false))?;
+    Some(
+        chunks
+            .into_iter()
+            .map(|chunk| {
+                let rich = chunk.formatted.then(|| {
+                    reply.html_chunk(
+                        reply.scalars[chunk.scalars.start],
+                        reply.scalars[chunk.scalars.end - 1],
+                    )
+                });
+                (reply.text[chunk.decoded].to_owned(), rich)
+            })
+            .collect(),
+    )
+}
+
+fn pack_rendered_reply(
+    reply: &RenderedReply<'_>,
+    prefer_code_lines: bool,
+) -> Option<Vec<ReplyChunk>> {
     let mut chunks = Vec::new();
     let mut chunk = ReplyChunk::default();
     let mut append = |text: &str, width: usize| {
@@ -751,7 +773,7 @@ fn split_rendered_html(html: &str) -> Option<Vec<(String, Option<String>)>> {
             <= TELEGRAM_RAW_TEXT_LIMIT;
         if chunk.units != 0
             && (chunk.formatted != fits_html
-                || !chunk.fits(&reply, chunk.scalars.start, next_end, chunk.units + width))
+                || !chunk.fits(reply, chunk.scalars.start, next_end, chunk.units + width))
         {
             let decoded_end = chunk.decoded.end;
             chunks.push(std::mem::take(&mut chunk));
@@ -773,7 +795,8 @@ fn split_rendered_html(html: &str) -> Option<Vec<(String, Option<String>)>> {
         let width = line.encode_utf16().count();
         // Pack whole rendered code lines when they fit an empty message.
         // Keep the original grapheme/HTML budgeting for oversized lines and prose.
-        if first.tag == last.tag
+        if prefer_code_lines
+            && first.tag == last.tag
             && width <= TELEGRAM_VISIBLE_LIMIT
             && reply.tag_stack(first.tag).any(|tag| tag.name == "pre")
             && reply.html_bytes(first, last) <= TELEGRAM_RAW_TEXT_LIMIT
@@ -804,29 +827,29 @@ fn split_rendered_html(html: &str) -> Option<Vec<(String, Option<String>)>> {
     while let Some(chunk) = chunks.next() {
         if !reply.text[chunk.decoded.clone()].trim().is_empty() {
             nonblank.push(chunk);
-        } else if !nonblank
+            continue;
+        }
+        if nonblank
             .last_mut()
-            .is_some_and(|last| last.include_blank(&reply, &chunk))
-            && let Some(next) = chunks.peek_mut()
-            && !reply.text[next.decoded.clone()].trim().is_empty()
+            .is_some_and(|last| last.include_blank(reply, &chunk))
+            || chunks.peek_mut().is_some_and(|next| {
+                !reply.text[next.decoded.clone()].trim().is_empty()
+                    && next.include_blank(reply, &chunk)
+            })
         {
-            next.include_blank(&reply, &chunk);
+            continue;
+        }
+        // Whole-line packing can strand code whitespace between full messages.
+        // Retry the original grapheme packing before dropping that whitespace.
+        if prefer_code_lines
+            && reply.scalars[chunk.scalars]
+                .iter()
+                .any(|scalar| reply.tag_stack(scalar.tag).any(|tag| tag.name == "pre"))
+        {
+            return None;
         }
     }
-    Some(
-        nonblank
-            .into_iter()
-            .map(|chunk| {
-                let rich = chunk.formatted.then(|| {
-                    reply.html_chunk(
-                        reply.scalars[chunk.scalars.start],
-                        reply.scalars[chunk.scalars.end - 1],
-                    )
-                });
-                (reply.text[chunk.decoded].to_owned(), rich)
-            })
-            .collect(),
-    )
+    Some(nonblank)
 }
 
 fn split_lines(text: &str, limit: usize) -> Vec<String> {
