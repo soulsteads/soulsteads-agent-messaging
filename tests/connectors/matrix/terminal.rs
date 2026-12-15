@@ -552,7 +552,13 @@ async fn native_tool_group_is_edited_in_place_and_final_response_stays_separate(
 
 #[tokio::test]
 async fn default_events_show_one_group_with_command_outcomes_and_separate_final() {
-    for backend in ["pi", "opencode", "codex", "claude"] {
+    for (backend, enabled) in [
+        ("pi", true),
+        ("opencode", true),
+        ("codex", true),
+        ("claude", true),
+        ("pi", false),
+    ] {
         let fixture = Fixture::start().await;
         let dir = tempfile::tempdir().unwrap();
         let sink = fixture.sink(&dir.path().join("sdk"), true).await;
@@ -589,8 +595,8 @@ async fn default_events_show_one_group_with_command_outcomes_and_separate_final(
             failure,
             {"sessionUpdate":"tool_call","toolCallId":"read","title":"read","kind":"read",
                 "status":"in_progress","rawInput":{"filePath":"/fixture/private/path/fixture-file.txt"}},
-            {"sessionUpdate":"tool_call","toolCallId":"pending","title":"cargo publish --token fixture-literal-secret","kind":"execute",
-                "status":"in_progress","rawInput":{"command":"cargo publish --token fixture-literal-secret"}}
+            {"sessionUpdate":"tool_call","toolCallId":"pending","title":"printf \u{202e}fixture-literal-secret","kind":"execute",
+                "status":"in_progress","rawInput":{"command":"printf \u{202e}fixture-literal-secret"}}
         ]);
         let command = json!({"command":"/usr/bin/python3",
             "args":[concat!(env!("CARGO_MANIFEST_DIR"),"/tests/fixtures/matrix-terminal-peer.py")],
@@ -600,8 +606,8 @@ async fn default_events_show_one_group_with_command_outcomes_and_separate_final(
             "matrix":{"respondToAllMessages":true,"allowedUsers":["@human:local"]},
             "acp":{"defaultBackend":backend,"backends":{(backend):command}}
         });
-        if backend == "pi" {
-            supplied["toolMessages"]["commandPreviewTemplates"] = json!(["uname -a"]);
+        if !enabled {
+            supplied["toolMessages"]["showCommandPreview"] = json!(false);
         }
         let cfg = crate::config::load(&supplied.to_string(), &Default::default()).unwrap();
         let bridge = Bridge::new(cfg, Default::default(), dir.path().join("workspace")).unwrap();
@@ -639,20 +645,23 @@ async fn default_events_show_one_group_with_command_outcomes_and_separate_final(
         let content = &edits.last().unwrap()["m.new_content"];
         let rich = content["formatted_body"].as_str().unwrap();
         let plain = content["body"].as_str().unwrap();
-        assert!(
+        assert_eq!(content["m.mentions"], json!({}));
+        assert_eq!(
             rich.contains(&format!(
                 "completed<pre><code>{success_command}</code></pre>"
             )),
+            enabled,
             "{backend}: {rich}"
         );
-        assert!(
-            rich.contains("outcome unavailable<pre><code>cargo publish [redacted]</code></pre>"),
-            "{backend}: {rich}"
-        );
-        assert!(
+        assert_eq!(
             rich.contains("failed<pre><code>false</code></pre>"),
+            enabled,
             "{backend}: {rich}"
         );
+        assert!(rich.contains("terminal · completed") && rich.contains("terminal · failed"));
+        if !enabled {
+            assert!(!rich.contains("<code>") && !plain.contains(success_command));
+        }
         assert!(
             plain.contains("📖 Reading fixture-file.txt")
                 && plain.contains("terminal · outcome unavailable"),
@@ -666,8 +675,9 @@ async fn default_events_show_one_group_with_command_outcomes_and_separate_final(
                     || row.to_string().contains("COMMANDSTD"))
         );
         if std::env::var_os("SHELL_ACTIVITY_FIXTURE_EVIDENCE").is_some() {
-            println!("MATRIX-{backend} {rich:?}");
-            println!("MATRIX-FINAL-{backend} {}", posts[1]["body"]);
+            let qualifier = if enabled { "" } else { "OFF-" };
+            println!("MATRIX-{qualifier}{backend} {rich:?}");
+            println!("MATRIX-FINAL-{qualifier}{backend} {}", posts[1]["body"]);
         }
     }
 }

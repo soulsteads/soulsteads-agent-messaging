@@ -1,49 +1,21 @@
 //! Bounded, per-turn tool activity shared by the Mattermost and Matrix renderers.
 use serde_json::{Value, json};
-use std::collections::HashSet;
 
-use super::{Presenter, is_console_tool, telegram_shell_preview, utf16_prefix};
+use super::{Presenter, is_console_tool, utf16_prefix};
 
 // The smallest platform limit is Discord's 2,000-character payload. Four
 // bounded rows fit even after Markdown escaping, including literal punctuation.
 const ROWS_PER_POST: usize = 4;
 const MAX_ROWS: usize = 64;
 const PREVIEW_LIMIT: usize = 144;
-const MAX_PREVIEW_TEMPLATES: usize = 32;
 
 #[derive(Default)]
 pub(super) struct ChatActivity {
     pub(super) hide_commands: bool,
-    templates: HashSet<String>,
     rows: Vec<(String, Value)>,
 }
 
 impl ChatActivity {
-    pub(super) fn new(show_preview: bool, configured: &Value) -> Self {
-        let templates = configured
-            .as_array()
-            .into_iter()
-            .flatten()
-            .take(MAX_PREVIEW_TEMPLATES)
-            .filter_map(|value| normalize_command_template(value.as_str()?))
-            .collect();
-        Self {
-            hide_commands: !show_preview,
-            templates,
-            ..Self::default()
-        }
-    }
-
-    fn matched_template(&self, command: &str) -> Option<String> {
-        if self.templates.is_empty() {
-            return None;
-        }
-        // Emit the validated operator text itself, never the runtime string.
-        self.templates
-            .get(&normalize_command_template(command)?)
-            .cloned()
-    }
-
     /// Update the activity notice without interpreting tool output as a preview.
     pub(super) fn update(&mut self, presenter: &mut Presenter, update: &Value) -> Vec<Value> {
         let label = update["name"]
@@ -103,14 +75,13 @@ impl ChatActivity {
                 };
             let command = ["command", "cmd", "code"]
                 .iter()
-                .find_map(|key| arguments[*key].as_str().filter(|text| !text.is_empty()));
+                .find_map(|key| arguments[*key].as_str());
             // Withheld input must not fall back to a raw adapter title or to an
             // earlier preview if new input explicitly supplied a different value.
             let preview = if self.hide_commands {
                 None
             } else if let Some(command) = command {
-                self.matched_template(command)
-                    .or_else(|| safe_shell_preview(command))
+                literal_command_preview(command)
             } else {
                 previous
                     .and_then(|row| row["command"].as_str())
@@ -215,185 +186,25 @@ pub(crate) fn display_rows(presentation: &Value) -> Option<impl Iterator<Item = 
     )
 }
 
-/// Accept plain ASCII executable/argument words separated by spaces, not
-/// shell syntax or paths. Use the same lexical normalization for matching.
-fn normalize_command_template(text: &str) -> Option<String> {
-    if text.len() > PREVIEW_LIMIT
-        || !text
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b' ' | b'_' | b'-'))
+/// Grouped command previews intentionally show input, not tool results.
+/// Keep only the first display line and reject terminal/bidi control text.
+fn literal_command_preview(command: &str) -> Option<String> {
+    let split = ['\n', '\r', '\u{0085}', '\u{2028}', '\u{2029}'];
+    let line = command.split(split).next()?.trim_matches(' ');
+    if line.is_empty()
+        || line.chars().any(|ch| {
+            ch.is_control()
+                || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{206f}')
+        })
     {
         return None;
     }
-    let mut words = text.split_ascii_whitespace();
-    let program = words.next()?;
-    if !program.as_bytes()[0].is_ascii_alphabetic() {
-        return None;
-    }
-    Some(
-        std::iter::once(program)
-            .chain(words)
-            .collect::<Vec<_>>()
-            .join(" "),
-    )
-}
-
-/// A shell argument may be sensitive even without a recognizable secret
-/// pattern. Share only recognized command syntax, not arbitrary argument
-/// values, file paths, URLs, assignments, or shell expressions.
-fn safe_shell_preview(command: &str) -> Option<String> {
-    let line = command.split(['\n', '\r']).next()?.trim_matches(' ');
-    if line.len() > 4096 || !line.is_ascii() || line.chars().any(char::is_control) {
-        return None;
-    }
-    let mut words = line.split_ascii_whitespace();
-    let program = words.next()?;
-    let second = words.next();
-    let literal = match (program, second) {
-        ("true" | "false" | "pwd", None) => true,
-        ("printf", Some("hello" | "'hello'" | "\"hello\"")) => words.next().is_none(),
-        _ => telegram_shell_preview(line).is_some(),
-    };
-    let preview = if literal {
-        line.to_owned()
+    let bounded = utf16_prefix(line, PREVIEW_LIMIT);
+    Some(if bounded.len() < line.len() || command.contains(split) {
+        format!("{}…", bounded.trim_end())
     } else {
-        known_command_prefix(line)?
-    };
-    let bounded = utf16_prefix(&preview, PREVIEW_LIMIT);
-    Some(
-        if bounded.len() < preview.len() || command.contains(['\n', '\r']) {
-            format!("{}…", bounded.trim_end())
-        } else {
-            preview
-        },
-    )
-}
-
-/// Keep the longest prefix made entirely of known syntax. Redact the whole
-/// remainder from the first unknown word: a flag may take a value and shell
-/// quoting may make later words part of that same value.
-fn known_command_prefix(line: &str) -> Option<String> {
-    let mut words = line.split_ascii_whitespace().peekable();
-    let program = words.next()?;
-    let mut visible = program.to_owned();
-    let verbs: &[&str] = match program {
-        "cargo" => &[
-            "bench", "build", "check", "clean", "clippy", "doc", "fetch", "fmt", "install",
-            "metadata", "publish", "run", "test", "update",
-        ],
-        "git" => &[
-            "add",
-            "branch",
-            "checkout",
-            "clone",
-            "commit",
-            "diff",
-            "fetch",
-            "grep",
-            "log",
-            "merge",
-            "pull",
-            "push",
-            "rebase",
-            "remote",
-            "restore",
-            "rev-parse",
-            "show",
-            "status",
-            "switch",
-        ],
-        "npm" | "pnpm" | "yarn" => &[
-            "build",
-            "check",
-            "ci",
-            "exec",
-            "install",
-            "lint",
-            "run",
-            "test",
-            "typecheck",
-        ],
-        "go" => &["build", "fmt", "get", "list", "mod", "run", "test", "vet"],
-        "gh" => &["issue", "pr", "repo", "run", "workflow"],
-        "docker" | "podman" => &[
-            "build", "compose", "exec", "inspect", "logs", "ps", "pull", "run",
-        ],
-        "python" | "python3" | "node" | "pytest" | "make" | "cmake" | "curl" | "wget" | "ls"
-        | "rg" | "grep" | "find" | "cat" | "head" | "tail" | "wc" | "sed" | "awk" => &[],
-        _ => return None,
-    };
-    if words.peek().is_some_and(|word| verbs.contains(word)) {
-        let verb = words.next()?;
-        visible.push(' ');
-        visible.push_str(verb);
-        let modes: &[&str] = match (program, verb) {
-            ("git", "remote") => &["add", "get-url", "remove", "set-url", "show"],
-            ("npm" | "pnpm" | "yarn", "run") => &["build", "check", "lint", "test", "typecheck"],
-            ("go", "mod") => &["download", "tidy", "verify"],
-            ("gh", "issue" | "pr" | "repo" | "run" | "workflow") => {
-                &["create", "list", "status", "view"]
-            }
-            ("docker" | "podman", "compose") => &["build", "down", "logs", "ps", "up"],
-            _ => &[],
-        };
-        if words.peek().is_some_and(|word| modes.contains(word)) {
-            visible.push(' ');
-            visible.push_str(words.next()?);
-        }
-    }
-    for word in words {
-        if !matches!(
-            word,
-            "--help"
-                | "--version"
-                | "--verbose"
-                | "--quiet"
-                | "--locked"
-                | "--offline"
-                | "--frozen"
-                | "--release"
-                | "--workspace"
-                | "--all-targets"
-                | "--all-features"
-                | "--no-default-features"
-                | "--no-fail-fast"
-                | "--no-run"
-                | "--check"
-                | "--lib"
-                | "--bins"
-                | "--tests"
-                | "--examples"
-                | "--doc"
-                | "--short"
-                | "--branch"
-                | "--porcelain"
-                | "--porcelain=v1"
-                | "--porcelain=v2"
-                | "--stat"
-                | "--cached"
-                | "--staged"
-                | "--oneline"
-                | "--name-only"
-                | "--name-status"
-                | "--dry-run"
-                | "-h"
-                | "-V"
-                | "-v"
-                | "-q"
-                | "-s"
-                | "-b"
-                | "-a"
-                | "-l"
-                | "-la"
-                | "-al"
-        ) {
-            visible.push_str(" [redacted]");
-            break;
-        }
-        visible.push(' ');
-        visible.push_str(word);
-    }
-    Some(visible)
+        bounded.to_owned()
+    })
 }
 
 #[cfg(test)]
@@ -516,133 +327,105 @@ mod tests {
     }
 
     #[test]
-    fn operator_templates_only_match_exact_safe_command_words() {
-        let configured = json!([
-            " rustc   --version ",
-            "uname -a",
-            "sh -c 'echo fixture-secret'",
-            "/private/tool",
-            "echo fixture-secret && uname -a",
-            "VAR=fixture-secret rustc --version"
-        ]);
-        let group = ChatActivity::new(true, &configured);
-        assert_eq!(group.templates.len(), 2);
-        assert_eq!(
-            group.matched_template("rustc  --version").as_deref(),
-            Some("rustc --version")
-        );
-        assert_eq!(
-            group.matched_template("uname -a").as_deref(),
-            Some("uname -a")
-        );
-        for untrusted in [
-            "rustc",
-            "rustc --version --token=fixture-secret",
-            "/private/rustc --version",
-            "uname -a && printf fixture-secret",
-            "uname -a\necho fixture-secret",
-            "uname\t-a",
-            "uname '-a'",
-            "VAR=fixture-secret rustc --version",
-            "sh -c 'echo fixture-secret'",
-            "fixture-secret --version",
+    fn literal_preview_accepts_general_commands_and_rejects_control_text() {
+        for (input, expected) in [
+            ("cargo test --locked", "cargo test --locked"),
+            ("rustc  --version", "rustc  --version"),
+            ("uname -a", "uname -a"),
+            (
+                "custom-tool '日本語' --flag=value",
+                "custom-tool '日本語' --flag=value",
+            ),
+            ("/bin/bash -lc 'uname -a'", "/bin/bash -lc 'uname -a'"),
+            ("git status\nprivate-fixture-tail", "git status…"),
+            ("uname -a\r\nprivate-fixture-tail", "uname -a…"),
+            ("uname -a\u{2028}private-fixture-tail", "uname -a…"),
         ] {
-            assert_eq!(group.matched_template(untrusted), None, "{untrusted}");
-            assert_eq!(safe_shell_preview(untrusted), None, "{untrusted}");
+            assert_eq!(literal_command_preview(input).as_deref(), Some(expected));
         }
-        assert_eq!(safe_shell_preview("rustc --version"), None);
-        assert_eq!(safe_shell_preview("uname -a"), None);
-        assert_eq!(
-            ChatActivity::new(true, &Value::Null).matched_template("uname -a"),
-            None
-        );
-        let excessive = json!(
-            std::iter::repeat_n("rustc --version", MAX_PREVIEW_TEMPLATES)
-                .chain(["uname -a"])
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(
-            ChatActivity::new(true, &excessive).matched_template("uname -a"),
-            None
-        );
+        for invalid in [
+            "",
+            "   ",
+            "\nprivate-fixture-tail",
+            "printf \u{001b}fixture-control",
+            "printf \u{202e}fixture-bidi",
+            "run \u{2067}fixture-bidi",
+        ] {
+            assert_eq!(literal_command_preview(invalid), None);
+        }
+        let command = format!("echo {}", "😀".repeat(100));
+        let rendered = literal_command_preview(&command).unwrap();
+        assert!(rendered.ends_with('…'));
+        assert!(rendered.encode_utf16().count() <= PREVIEW_LIMIT + 1);
     }
 
     #[test]
-    fn command_preview_never_echoes_untrusted_values() {
-        for secret in [
-            "GH_TOKEN=fixture-secret gh pr list",
-            "echo fixture-secret",
-            "fixture-secret --help",
-            "printf `fixture-secret`",
-            "git status\u{001b}",
-        ] {
-            assert_eq!(safe_shell_preview(secret), None, "{secret}");
+    fn hidden_command_preview_uses_generic_selected_output_heading() {
+        const TITLE: &str = "example-tool --fixture-command";
+        for platform in ["slack", "telegram"] {
+            for (preview, kind, label) in [
+                (Some(false), "execute", "Command"),
+                (Some(false), "other", "Tool"),
+                (Some(true), "execute", TITLE),
+                (None, "execute", TITLE),
+            ] {
+                let mut presenter = super::super::TurnPresenter::new(
+                    json!({"mode":"events","showOutputFor":[TITLE]}),
+                    platform,
+                    Value::Null,
+                )
+                .with_chat_tool_groups(preview);
+                presenter.update(&json!({
+                    "sessionUpdate":"tool_call","toolCallId":"fixture","kind":kind,
+                    "title":TITLE,"status":"in_progress","rawInput":{"command":TITLE}
+                }));
+                // Native completion omits both the title and kind.
+                let events = presenter.update(&json!({
+                    "sessionUpdate":"tool_call_update","toolCallId":"fixture","status":"completed",
+                    "rawOutput":{"output":"selected harmless output"}
+                }));
+                let output = events
+                    .iter()
+                    .find(|event| event["type"] == "response")
+                    .unwrap();
+                assert_eq!(output["toolPresentation"]["tool"], label);
+                assert_eq!(output["text"], "selected harmless output");
+                if preview == Some(false) {
+                    assert!(!output.to_string().contains(TITLE));
+                }
+            }
         }
-        assert_eq!(
-            safe_shell_preview("printf hello").as_deref(),
-            Some("printf hello")
+    }
+
+    #[test]
+    fn missing_or_invalid_command_does_not_show_adapter_title_or_output() {
+        let mut group = ChatActivity::default();
+        let mut legacy = Presenter::new(json!({"mode":"events"}));
+        let event = group.update(
+            &mut legacy,
+            &json!({
+                "toolCallId":"opaque", "kind":"execute", "title":"fixture-title",
+                "status":"in_progress", "rawOutput":{"output":"fixture-output-marker"}
+            }),
         );
-        assert_eq!(safe_shell_preview("false").as_deref(), Some("false"));
-        assert_eq!(
-            safe_shell_preview("git status\necho fixture-secret").as_deref(),
-            Some("git status…")
+        assert!(event[0]["toolPresentation"]["rows"][0]["command"].is_null());
+        assert!(!event[0].to_string().contains("fixture-"));
+        let preview = group.update(
+            &mut legacy,
+            &json!({
+                "toolCallId":"opaque", "kind":"execute", "rawInput":{"command":"rustc --version"}
+            }),
         );
-        for (command, expected) in [
-            ("cargo test --locked", "cargo test --locked"),
-            (
-                "cargo clippy --locked --all-targets",
-                "cargo clippy --locked --all-targets",
-            ),
-            ("npm run build", "npm run build"),
-            ("git diff --stat", "git diff --stat"),
-            ("ls -la", "ls -la"),
-            ("gh pr list --limit 20", "gh pr list --limit 20"),
-            (
-                "gh pr list --repo https://example.invalid/private",
-                "gh pr list [redacted]",
-            ),
-            (
-                "curl -H 'Authorization: Bearer fixture-secret' https://example.invalid",
-                "curl [redacted]",
-            ),
-            (
-                "cargo publish --token fixture-secret --dry-run",
-                "cargo publish [redacted]",
-            ),
-            (
-                "cargo test --locked --token=fixture-secret",
-                "cargo test --locked [redacted]",
-            ),
-            (
-                "git clone https://fixture-secret@example.invalid",
-                "git clone [redacted]",
-            ),
-            (
-                "git remote add origin https://fixture-secret@example.invalid",
-                "git remote add [redacted]",
-            ),
-            (
-                "git status && printf fixture-secret",
-                "git status [redacted]",
-            ),
-            (
-                "cargo test --locked -- 'first fixture-secret --quiet'",
-                "cargo test --locked [redacted]",
-            ),
-            (
-                "cargo test --locked\"fixture-secret\"",
-                "cargo test [redacted]",
-            ),
-        ] {
-            assert_eq!(
-                safe_shell_preview(command).as_deref(),
-                Some(expected),
-                "{command}"
-            );
-        }
-        let long = format!("git status{}", " --short".repeat(45));
-        let bounded = safe_shell_preview(&long).unwrap();
-        assert_eq!(bounded.chars().filter(|ch| *ch == '…').count(), 1);
-        assert!(bounded.len() <= PREVIEW_LIMIT + '…'.len_utf8());
+        assert_eq!(
+            preview[0]["toolPresentation"]["rows"][0]["command"],
+            "rustc --version"
+        );
+        let explicit_empty = group.update(
+            &mut legacy,
+            &json!({
+                "toolCallId":"opaque", "kind":"execute", "rawInput":{"command":""}
+            }),
+        );
+        assert!(explicit_empty[0]["toolPresentation"]["rows"][0]["command"].is_null());
     }
 }

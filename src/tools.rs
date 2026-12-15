@@ -33,6 +33,7 @@ pub struct OutputPresenter {
     options: Value,
     platform: String,
     connector_presentation: bool,
+    hide_grouped_output_labels: bool,
     seen: std::collections::HashMap<String, usize>,
     sent: std::collections::HashSet<(String, String)>,
     connector_tools: std::collections::HashMap<String, (String, bool)>,
@@ -42,6 +43,7 @@ impl OutputPresenter {
         Self {
             options,
             connector_presentation: connector_presentation(platform),
+            hide_grouped_output_labels: false,
             platform: platform.into(),
             seen: Default::default(),
             sent: Default::default(),
@@ -85,7 +87,10 @@ impl OutputPresenter {
                     id.into(),
                     (
                         name.into(),
-                        self.platform == "workspace" && is_console_tool(&update["kind"], name),
+                        ((self.platform == "workspace" || self.hide_grouped_output_labels)
+                            && is_console_tool(&update["kind"], name))
+                            || (self.hide_grouped_output_labels
+                                && update["nativeOpenCodeShell"] == true),
                     ),
                 );
             }
@@ -196,9 +201,23 @@ impl OutputPresenter {
             }
             let mut event = json!({"type":"response","text":text});
             if self.connector_presentation {
+                // A sparse completion can retain a native command as its title.
+                // The original title still controls selection, not the heading.
+                let label = if self.hide_grouped_output_labels {
+                    if update["nativeOpenCodeShell"] == true
+                        || is_console_tool(&update["kind"], tool)
+                        || remembered.as_ref().is_some_and(|(_, console)| *console)
+                    {
+                        HIDDEN_COMMAND_LABEL.to_owned()
+                    } else {
+                        "Tool".to_owned()
+                    }
+                } else {
+                    bounded_presentation_text(tool)
+                };
                 event["toolPresentation"] = json!({
                     "kind":"tool_output",
-                    "tool":bounded_presentation_text(tool)
+                    "tool":label
                 });
             }
             Some(event)
@@ -245,10 +264,10 @@ impl TurnPresenter {
         {
             // Reuse the basename-only file notices in the mixed activity group.
             self.calls.matrix_file_paths.get_or_insert(false);
-            self.chat = Some(chat_activity::ChatActivity::new(
-                show_preview,
-                &self.options["commandPreviewTemplates"],
-            ));
+            let mut group = chat_activity::ChatActivity::default();
+            group.hide_commands = !show_preview;
+            self.output.hide_grouped_output_labels = !show_preview;
+            self.chat = Some(group);
         }
         self
     }

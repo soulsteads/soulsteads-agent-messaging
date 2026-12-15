@@ -72,7 +72,7 @@ def run(session):
                 emit('session.tool.input.started', dict(ref, name='read'))
                 emit('session.tool.called', dict(ref, input=raw, executed=True))
                 emit('session.tool.success', dict(ref, content=[], executed=True))
-                for call, command in [('unresolved', 'cargo publish --token fixture-literal-secret'), ('success', 'cargo test --locked'), ('failure', 'false')]:
+                for call, command in [('unresolved', 'printf \u202efixture-literal-secret'), ('success', 'cargo test --locked'), ('failure', 'false')]:
                     ref = {'sessionID': sid, 'assistantMessageID': mid, 'id': call}
                     raw = {'command': command, 'description': 'fixture-private-metadata'}
                     emit('session.tool.input.started', dict(ref, name='bash'))

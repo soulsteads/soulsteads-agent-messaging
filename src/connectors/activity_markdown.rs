@@ -10,7 +10,7 @@ pub(super) fn render(presentation: &Value) -> Option<String> {
                 let mut text = format!("💻 **terminal** · {status}");
                 if let Some(command) = command {
                     // Never let a line break or a fence delimiter escape code.
-                    let command = command.replace(['\r', '\n'], " ").replace('`', "ˋ");
+                    let command = command.replace(['\r', '\n'], " ").replace("```", "ˋˋˋ");
                     text.push_str(&format!("\n\n```sh\n{command}\n```"));
                 }
                 text
@@ -51,9 +51,9 @@ mod tests {
     fn notices_are_literal_and_commands_render_as_code() {
         let body = render(&json!({"kind":"chat_tool_activity","rows":[
             {"kind":"terminal","status":"completed","command":"printf hello"},
-            {"kind":"terminal","status":"failed","command":"false"},
+            {"kind":"terminal","status":"failed","command":"print-tool git@github.com:org/repo `uname` '@channel <strong> ```'"},
             {"kind":"terminal","status":"running","command":null},
-            {"kind":"notice","text":"📖 Reading [dev](https://example.invalid) <script> @channel"},
+            {"kind":"notice","text":"📖 Reading [dev](https://example.invalid) <script> @all"},
         ]}))
         .unwrap();
         let rendered = Parser::new(&body).collect::<Vec<_>>();
@@ -69,7 +69,24 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, Event::Start(Tag::Link { .. }) | Event::Html(_)))
         );
-        assert!(!body.contains("@channel"));
+        let mut inside_code = false;
+        let mut preserved = false;
+        for event in &rendered {
+            match event {
+                Event::Start(Tag::CodeBlock(_)) => inside_code = true,
+                Event::End(pulldown_cmark::TagEnd::CodeBlock) => inside_code = false,
+                Event::Text(text) if text.contains("@channel") => {
+                    assert!(inside_code, "command mention must stay fenced");
+                    assert!(text.contains("git@github.com:org/repo"));
+                    assert!(text.contains("`uname`"));
+                    assert!(!text.contains("```"));
+                    preserved = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(preserved);
+        assert!(!body.contains("@all"));
         assert_eq!(body.matches("💻").count(), 3);
         assert!(body.contains("terminal** · running"));
     }
