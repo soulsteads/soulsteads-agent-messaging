@@ -999,14 +999,15 @@ impl Bridge {
             event.room.clone()
         }
     }
+    pub fn default_backend(&self) -> &str {
+        self.config["acp"]["defaultBackend"]
+            .as_str()
+            .unwrap_or("opencode")
+    }
+
     pub fn selected(&self, platform: &str, context: &str) -> Result<String> {
-        self.store.selected(
-            platform,
-            context,
-            self.config["acp"]["defaultBackend"]
-                .as_str()
-                .unwrap_or("opencode"),
-        )
+        self.store
+            .selected(platform, context, self.default_backend())
     }
     pub fn has_persisted(&self, platform: &str, context: &str) -> Result<bool> {
         Ok(self

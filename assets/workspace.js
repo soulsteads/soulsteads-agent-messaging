@@ -47,6 +47,8 @@ async function api(url, method = 'GET', body) {
       ? 'The workspace changed or a limit was reached. Reload before trying again.'
       : response.status === 413 ? 'This request exceeds the workspace size limit.'
       : response.status === 422 ? 'Check the message or attachment limits and try again.'
+      : response.status === 424 && method === 'POST' && url.endsWith('/turns')
+        ? 'Message not sent. The configured backend executable is unavailable. Check the agent configuration and try again.'
       : `Workspace request failed (${response.status}).`;
     throw Object.assign(new Error(message), {httpStatus: response.status});
   }
