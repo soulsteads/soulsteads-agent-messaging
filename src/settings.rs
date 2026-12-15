@@ -236,14 +236,8 @@ impl Settings {
         runtime::normalize_agent_homes(&mut configuration, &self.environment).map_err(|_| error(
             "agent_home", "Check that configured ACP agent homes are existing absolute or ~/ directories and compatible with profileDir.",
         ))?;
-        if configuration["agentMessaging"]["tools"]["enabled"] == true
-            && !cfg!(feature = "agent-network")
-        {
-            return Err(error(
-                "agent_tools_feature",
-                "Enabled agentMessaging.tools requires the agent-network build feature.",
-            ));
-        }
+        config::validate_agent_network_support(&configuration)
+            .map_err(|_| error("agent_tools_feature", config::AGENT_NETWORK_GUIDANCE))?;
         AdmissionConfig::from_value(&configuration)
             .map_err(|_| error("agent_admission", "Check agentMessaging.agents for valid owners, unique targets, and allowed senders."))?;
         if let Some(path) = configuration

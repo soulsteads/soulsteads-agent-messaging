@@ -960,10 +960,7 @@ impl Bridge {
         crate::config::validate_connector_access(&config, &env)?;
         validate_agent_tools(&config)?;
         normalize_agent_homes(&mut config, &env)?;
-        if config["agentMessaging"]["tools"]["enabled"] == true {
-            #[cfg(not(feature = "agent-network"))]
-            bail!("agentMessaging.tools requires the agent-network build feature");
-        }
+        crate::config::validate_agent_network_support(&config)?;
         let owner_registry = AdmissionConfig::from_value(&config)?.map(|admission| {
             OwnerRegistry::new(
                 admission,
