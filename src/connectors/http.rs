@@ -303,7 +303,9 @@ impl Platform {
             _ => 3900,
         };
         let mut last = String::new();
-        let chunks = if self.kind == "mattermost" {
+        let chunks = if self.kind == "discord" {
+            super::markdown_split::split_markdown(text, limit)
+        } else if self.kind == "mattermost" {
             split_mattermost_reply(text)
         } else {
             split(text, limit)
