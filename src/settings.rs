@@ -212,6 +212,8 @@ impl Settings {
                 "receipt_directory",
                 "On Unix, use an existing absolute, non-symlink mattermost.turnReceiptDir owned by the bridge user with mode 0700, and set mattermost.threadIsolation to true.",
             ))?;
+        config::validate_connector_conversations(&self.normalized)
+            .map_err(|problem| error("connector_conversations", problem))?;
         config::validate_connector_access(&self.normalized, &self.environment).map_err(|_| error(
             "connector_access", "For each enabled remote connector, configure allowedUsers or explicitly set allowAllUsers to true.",
         ))?;

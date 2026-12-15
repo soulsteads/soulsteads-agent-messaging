@@ -611,18 +611,18 @@ struct RunningReplay {
 
 impl RunningReplay {
     async fn start(case: &ProtocolCase, held: bool) -> Result<(Self, tempfile::TempDir)> {
-        Self::start_with_fixture(case, held, false, None).await
+        Self::start_with_fixture(case, held, false, None, None).await
     }
 
     async fn start_with_controls(
         case: &ProtocolCase,
         config_options: Value,
     ) -> Result<(Self, tempfile::TempDir)> {
-        Self::start_with_fixture(case, false, false, Some(config_options)).await
+        Self::start_with_fixture(case, false, false, Some(config_options), None).await
     }
 
     async fn start_with_cancellable_hold(case: &ProtocolCase) -> Result<(Self, tempfile::TempDir)> {
-        Self::start_with_fixture(case, true, true, None).await
+        Self::start_with_fixture(case, true, true, None, None).await
     }
 
     async fn start_with_fixture(
@@ -630,6 +630,7 @@ impl RunningReplay {
         held: bool,
         cancellable_hold: bool,
         config_options: Option<Value>,
+        connector_settings: Option<Value>,
     ) -> Result<(Self, tempfile::TempDir)> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let base = format!("http://{}", listener.local_addr()?);
@@ -682,7 +683,7 @@ impl RunningReplay {
                     .to_string(),
             );
         }
-        let settings = json!({
+        let mut settings = json!({
             "rateLimitSeconds": 0,
             "sessionStorePath": root.path().join("store.json"),
             "mattermost": {"allowedChannels": [ROOM]},
@@ -693,6 +694,9 @@ impl RunningReplay {
                 "env": acp_env,
             },
         });
+        if let Some(connector) = connector_settings {
+            settings[case.kind] = connector;
+        }
         let configuration = config::load(&settings.to_string(), &BTreeMap::new())?;
         let bridge = Arc::new(Bridge::new(
             configuration,
@@ -1524,3 +1528,6 @@ async fn discord_generated_attachment_replies_to_originating_prompt() -> Result<
     );
     Ok(())
 }
+
+#[path = "connectors/conversation_access.rs"]
+mod conversation_access;

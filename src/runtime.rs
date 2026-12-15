@@ -845,6 +845,31 @@ impl Bridge {
             .agent_home(backend)?
             .is_none_or(|home| cwd == home.to_string_lossy()))
     }
+    pub(crate) fn conversation_allowed(&self, event: &Event) -> bool {
+        let config = &self.config[&event.platform];
+        match event.platform.as_str() {
+            "discord" => config.get("allowedChannels").is_none_or(|channels| {
+                !event.direct
+                    && crate::config::discord_channel_ids(channels).is_some_and(|ids| {
+                        ids.iter()
+                            .any(|id| id.as_str() == Some(event.room.as_str()))
+                    })
+            }),
+            "slack" if event.direct => config
+                .get("allowDirectMessages")
+                .is_none_or(|value| value == true),
+            "slack" => config.get("allowedChannels").is_none_or(|channels| {
+                // Omitted or empty preserves the existing channel behavior.
+                channels.as_array().is_some_and(|ids| {
+                    ids.iter()
+                        .all(|id| id.as_str().is_some_and(|id| !id.is_empty()))
+                        && (ids.is_empty() || ids.iter().any(|id| id == &event.room))
+                })
+            }),
+            _ => true,
+        }
+    }
+
     pub fn user_allowed(&self, event: &Event) -> bool {
         let config = &self.config[&event.platform];
         let allowed = self
@@ -853,7 +878,8 @@ impl Bridge {
             .map(|value| csv(value))
             .filter(|values| !values.is_empty())
             .unwrap_or_else(|| strings(config, "allowedUsers"));
-        (allowed.is_empty() || allowed.contains(&event.user))
+        self.conversation_allowed(event)
+            && (allowed.is_empty() || allowed.contains(&event.user))
             && !strings(config, "ignoreUsers").contains(&event.user)
             && !["ignoreRooms", "ignoreChannels", "ignoreChats"]
                 .iter()
