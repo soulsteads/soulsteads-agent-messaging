@@ -4,6 +4,8 @@ mod output;
 mod process;
 mod session;
 
+pub(crate) const STDIO_FRAME_MAX_BYTES: usize = 2 * 1024 * 1024;
+
 use output::collect_output;
 use process::terminate_owned_group;
 
@@ -486,7 +488,7 @@ impl Client {
                         }
                         let mut bytes = Vec::new();
                         let count = (&mut reader)
-                            .take(2 * 1024 * 1024 + 1)
+                            .take(STDIO_FRAME_MAX_BYTES as u64 + 1)
                             .read_until(b'\n', &mut bytes)
                             .await;
                         if matches!(count, Ok(0) | Err(_))
@@ -502,7 +504,7 @@ impl Client {
                                 .pop_front()
                                 .map(|line| (line, (reader, responses))));
                         }
-                        if bytes.len() > 2 * 1024 * 1024 {
+                        if bytes.len() > STDIO_FRAME_MAX_BYTES {
                             if let Some(inner) = weak.upgrade() {
                                 inner.close("ACP frame exceeded limit").await;
                             }
@@ -536,7 +538,7 @@ impl Client {
             move |stdin, mut line: String| {
                 let weak = wire_inner.clone();
                 async move {
-                    if line.len() > 2 * 1024 * 1024 {
+                    if line.len() > STDIO_FRAME_MAX_BYTES {
                         if let Some(inner) = weak.upgrade() {
                             inner.close("ACP frame exceeded limit").await;
                         }

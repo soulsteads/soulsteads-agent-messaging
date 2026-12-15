@@ -534,15 +534,24 @@ function show(row, {focus, preservePrompt = false, remember = true} = {}) {
 
 function draftAgent() { return state.selected?.readOnly ? undefined : state.selected?.agent; }
 
+function attachmentLimits() {
+  if (!draftAgent()) return null;
+  return state.selected?.imageLimits ?? state.agentOptions[draftAgent()]?.images;
+}
+
+function imageBytes(bytes) {
+  const mib = 1024 ** 2;
+  return bytes % mib === 0 ? `${(bytes / mib).toLocaleString()} MiB` : `${bytes.toLocaleString()} bytes`;
+}
+
 function drawAttachmentLimits() {
-  const images = state.agentOptions[draftAgent()]?.images;
+  const images = attachmentLimits();
   const canAttach = Boolean(images?.maxFiles && images.mimeTypes.length);
   $('attachments').hidden = $('image-limits').hidden = !canAttach;
   $('images').accept = images?.mimeTypes.join(',') ?? '';
   if (canAttach) {
-    const mib = 1024 ** 2;
-    const size = images.maxBytes % mib === 0 ? `${(images.maxBytes / mib).toLocaleString()} MiB` : `${images.maxBytes.toLocaleString()} bytes`;
-    $('image-limits').textContent = `Up to ${images.maxFiles} ${images.maxFiles === 1 ? 'image' : 'images'} · ${size} each`;
+    const total = images.maxFiles > 1 ? ` · ${imageBytes(images.maxTotalBytes)} total` : '';
+    $('image-limits').textContent = `Up to ${images.maxFiles} ${images.maxFiles === 1 ? 'image' : 'images'} · ${imageBytes(images.maxBytes)} each${total}`;
   } else {
     $('image-limits').textContent = '';
   }
@@ -671,6 +680,7 @@ function updateTurn(row) {
     // this cancellation notice; later status messages have their own owner.
     status('');
   }
+  if (JSON.stringify(previous.imageLimits) !== JSON.stringify(row.imageLimits)) drawAttachmentLimits();
   if (changed) drawTranscript();
   state.follow = Boolean(activeTurn());
   drawProgress();
@@ -690,10 +700,12 @@ function loadSettings(settings) {
 async function encodeFiles() {
   const files = [...$('images').files];
   if (!files.length) return [];
-  const limits = state.agentOptions[draftAgent()]?.images;
-  if (!limits || files.length > limits.maxFiles || files.some(file => !limits.mimeTypes.includes(file.type) || file.size > limits.maxBytes) ||
-      files.reduce((total, file) => total + Math.ceil(file.size / 3) * 4, 0) > 8 * 1024 * 1024 - 128 * 1024) {
-    throw new Error('These images exceed this agent’s workspace attachment limits.');
+  const limits = attachmentLimits();
+  if (!limits || files.length > limits.maxFiles || files.some(file => !limits.mimeTypes.includes(file.type) || file.size > limits.maxBytes)) {
+    throw new Error('Choose fewer images or replace images that exceed this agent’s per-image size or format limits. Your draft was kept.');
+  }
+  if (files.reduce((total, file) => total + file.size, 0) > limits.maxTotalBytes) {
+    throw new Error(`These images exceed the combined limit of ${imageBytes(limits.maxTotalBytes)}. Choose smaller or fewer images. Your draft was kept.`);
   }
   return Promise.all(files.map(file => new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -703,7 +715,15 @@ async function encodeFiles() {
   })));
 }
 
+function attachmentError(text = '') {
+  const error = $('image-error');
+  error.textContent = text;
+  error.hidden = !text;
+  if (text) error.scrollIntoView({block: 'nearest'});
+}
+
 function drawAttachments() {
+  attachmentError();
   const names = Array.from($('images').files, file => file.name);
   $('image-names').textContent = names.join(', ');
   $('image-selection').hidden = !names.length;
@@ -911,7 +931,9 @@ $('prompt').addEventListener('submit', event => {
     return;
   }
   void perform(async () => {
-    const images = await encodeFiles();
+    let images;
+    try { images = await encodeFiles(); }
+    catch (error) { attachmentError(error.message); return; }
     const row = state.selected;
     let turn;
     try { turn = await api(`${chatEndpoint(row.agent)}/turns`, 'POST', {revision: row.revision, text, images}); }

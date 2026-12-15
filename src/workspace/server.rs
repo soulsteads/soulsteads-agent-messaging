@@ -43,6 +43,12 @@ const MAX_JOURNAL: usize = 32 * 1024 * 1024;
 const MAX_SESSIONS: usize = 128;
 const LEGACY_MAX_TURNS: usize = 128;
 const MAX_PROMPT: usize = 24 * 1024;
+const MAX_TURN_BODY: usize = 8 * 1024 * 1024;
+const MAX_IMAGE_FILE_BYTES: usize = 5 * 1024 * 1024;
+const MAX_IMAGES: usize = 4;
+// Keep room for escaped prompt text (at most twice MAX_PROMPT), session ID,
+// fields, and framing. The ACP sender still enforces the serialized frame cap.
+const IMAGE_WIRE_HEADROOM: usize = 128 * 1024;
 const MAX_REPLY: usize = 64 * 1024;
 const MAX_ACTIVE: usize = 4;
 const MAX_RECENT_ACTIVITY: usize = 8;
@@ -216,7 +222,7 @@ fn valid_title(title: &str) -> bool {
 
 fn valid_prompt(text: &str, images: usize) -> bool {
     (!text.trim().is_empty() || images > 0)
-        && images <= 4
+        && images <= MAX_IMAGES
         && text.len() <= MAX_PROMPT
         && text.chars().all(valid_transcript_char)
 }
@@ -507,7 +513,7 @@ impl Workspace {
             .route("/api/agents/{agent}/chat", get(chat))
             .route(
                 "/api/agents/{agent}/chat/turns",
-                post(send).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+                post(send).layer(DefaultBodyLimit::max(MAX_TURN_BODY)),
             )
             .route("/api/conversations", get(list))
             .route("/api/conversations/{id}", get(open))
@@ -767,18 +773,62 @@ async fn styles() -> impl IntoResponse {
     )
 }
 
+struct ImageBudget {
+    max_file: usize,
+    max_total: usize,
+}
+
+fn image_budget(transport: crate::backend::Transport) -> ImageBudget {
+    use crate::backend::Transport;
+    let wire = match transport {
+        Transport::Acp => crate::acp::STDIO_FRAME_MAX_BYTES,
+        Transport::OpenCodeNative => MAX_TURN_BODY,
+    };
+    // Convert the available Base64 budget to source bytes. Each image can add
+    // up to two padding bytes, independently of the other images.
+    let max_total = ((wire - IMAGE_WIRE_HEADROOM) / 4 * 3) - (MAX_IMAGES * 2);
+    let max_file = match transport {
+        Transport::Acp => max_total,
+        Transport::OpenCodeNative => crate::native_client::IMAGE_BASE64_MAX_BYTES / 4 * 3,
+    };
+    ImageBudget {
+        max_file,
+        max_total,
+    }
+}
+
+fn workspace_image_budget(bridge: &Bridge, id: Option<Uuid>) -> ImageBudget {
+    // A backend lookup error must not cause us to advertise the looser budget.
+    image_budget(
+        bridge
+            .workspace_transport(id)
+            .unwrap_or(crate::backend::Transport::Acp),
+    )
+}
+
+fn image_options(bridge: &Bridge, id: Option<Uuid>) -> Value {
+    let limits = &bridge.config["web"]["attachments"];
+    if limits["enabled"] != true {
+        return Value::Null;
+    }
+    let budget = workspace_image_budget(bridge, id);
+    json!({
+        "maxFiles": limits["maxFilesPerMessage"].as_u64().unwrap_or(1).min(MAX_IMAGES as u64),
+        "maxBytes": limits["maxFileBytes"].as_u64().unwrap_or(MAX_IMAGE_FILE_BYTES as u64)
+            .min(MAX_IMAGE_FILE_BYTES as u64).min(budget.max_file as u64),
+        "maxTotalBytes": budget.max_total,
+        "mimeTypes": crate::config::strings(limits, "allowedMimeTypes").into_iter()
+            .filter(|mime| matches!(mime.as_str(), "image/jpeg" | "image/png" | "image/webp"))
+            .collect::<Vec<_>>(),
+    })
+}
+
 async fn workspace(State(app): State<App>) -> Json<Value> {
-    let agent_options: BTreeMap<_, _> = app.agents.iter().map(|(id, bridge)| {
-        let limits = &bridge.config["web"]["attachments"];
-        let images = if limits["enabled"] == true {
-            json!({
-                "maxFiles": limits["maxFilesPerMessage"].as_u64().unwrap_or(1).min(4),
-                "maxBytes": limits["maxFileBytes"].as_u64().unwrap_or(5 * 1024 * 1024).min(5 * 1024 * 1024),
-                "mimeTypes": crate::config::strings(limits, "allowedMimeTypes").into_iter().filter(|mime| matches!(mime.as_str(), "image/jpeg" | "image/png" | "image/webp")).collect::<Vec<_>>(),
-            })
-        } else { Value::Null };
-        (id, json!({"images": images}))
-    }).collect();
+    let agent_options: BTreeMap<_, _> = app
+        .agents
+        .iter()
+        .map(|(id, bridge)| (id, json!({"images": image_options(bridge, None)})))
+        .collect();
     Json(
         json!({"agents": app.agents.keys().collect::<Vec<_>>(), "agentOptions": agent_options, "scope":"private workspace"}),
     )
@@ -868,10 +918,8 @@ async fn chat(
     Path(agent): Path<String>,
     headers: HeaderMap,
 ) -> Api<Response> {
-    if !app.agents.contains_key(&agent) {
-        return Err(NOT_FOUND);
-    }
-    let Json(value) = detail(&app, move |doc, tx| {
+    let bridge = app.agents.get(&agent).ok_or(NOT_FOUND)?.clone();
+    let Json(mut row) = detail(&app, move |doc, tx| {
         if let Some(row) = direct_chat(doc, &agent) {
             conversation_detail(tx, row)
         } else {
@@ -883,11 +931,13 @@ async fn chat(
         }
     })
     .await?;
+    let id = row["id"].as_str().and_then(|id| Uuid::parse_str(id).ok());
+    row["imageLimits"] = image_options(&bridge, id);
 
     // Admission revisions can stay the same while a turn settles or its live
     // progress, tools, cancellation, or approvals change. Validate the exact
     // authenticated representation, not the revision. The guard keeps no-store.
-    let body = serde_json::to_vec(&value).map_err(|_| STORAGE)?;
+    let body = serde_json::to_vec(&row).map_err(|_| STORAGE)?;
     let tag = format!("\"{:x}\"", Sha256::digest(&body));
     let matches = headers
         .get_all(header::IF_NONE_MATCH)
@@ -1385,10 +1435,12 @@ async fn send(
         });
         let worker = core.register(turn_id, sink.clone());
         let check_backend = bridge.clone();
+        let budget_bridge = bridge.clone();
         match reserve(
             &core,
             agent,
             bridge.config["web"]["attachments"].clone(),
+            move |id| workspace_image_budget(&budget_bridge, id),
             turn_id,
             input,
             move |conversation| {
@@ -1423,6 +1475,7 @@ async fn reserve(
     core: &Core,
     agent: String,
     limits: Value,
+    image_budget_for: impl FnOnce(Option<Uuid>) -> ImageBudget + Send + 'static,
     turn_id: Uuid,
     input: NewTurn,
     check_backend: impl FnOnce(Option<Uuid>) -> Api<()> + Send + 'static,
@@ -1451,12 +1504,30 @@ async fn reserve(
                 Some("image/jpeg" | "image/png" | "image/webp")
             ) || img["data"]
                 .as_str()
-                .is_none_or(|data| data.len() > (5usize * 1024 * 1024).div_ceil(3) * 4)
+                .is_none_or(|data| data.len() > MAX_IMAGE_FILE_BYTES.div_ceil(3) * 4)
         }) {
             return Err((
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "Attachment exceeds the workspace format or size limit",
             ));
+        }
+        if !images.is_empty() {
+            let budget = image_budget_for(id);
+            let mut total = 0;
+            for img in &images {
+                // Already validated Base64: compute raw bytes without decoding again.
+                let data = img["data"].as_str().ok_or(STORAGE)?;
+                let bytes = data.len() / 4 * 3 - (data.len() - data.trim_end_matches('=').len());
+                if bytes > budget.max_file {
+                    return Err((StatusCode::UNPROCESSABLE_ENTITY,
+                        "An image exceeds this agent's per-image attachment budget; choose a smaller image"));
+                }
+                total += bytes;
+            }
+            if total > budget.max_total {
+                return Err((StatusCode::UNPROCESSABLE_ENTITY,
+                    "Images exceed this agent's combined attachment budget; choose smaller or fewer images"));
+            }
         }
         let text = input.text.trim().to_owned();
         if !valid_prompt(&text, images.len()) {
@@ -1705,6 +1776,27 @@ mod durability_tests {
         (dir, workspace)
     }
 
+    #[test]
+    fn workspace_image_budget_reserves_frame_and_http_headroom() {
+        use crate::backend::Transport;
+        let acp = image_budget(Transport::Acp);
+        let native = image_budget(Transport::OpenCodeNative);
+        assert_eq!(acp.max_file, acp.max_total);
+        assert_eq!(
+            native.max_file,
+            crate::native_client::IMAGE_BASE64_MAX_BYTES / 4 * 3
+        );
+        assert!(native.max_total > acp.max_total);
+        for (budget, wire) in [
+            (acp, crate::acp::STDIO_FRAME_MAX_BYTES),
+            (native, MAX_TURN_BODY),
+        ] {
+            assert!(
+                (budget.max_total + MAX_IMAGES * 2).div_ceil(3) * 4 + IMAGE_WIRE_HEADROOM <= wire
+            );
+        }
+    }
+
     #[tokio::test]
     async fn shutdown_reports_a_replaced_socket_path_without_removing_it() {
         let (dir, workspace) = fixture();
@@ -1854,9 +1946,15 @@ mod durability_tests {
         };
         let first = Uuid::new_v4();
         let attempt = |turn| {
-            reserve(&core, "fixture".into(), Value::Null, turn, input(), |_| {
-                Ok(())
-            })
+            reserve(
+                &core,
+                "fixture".into(),
+                Value::Null,
+                |_| image_budget(crate::backend::Transport::Acp),
+                turn,
+                input(),
+                |_| Ok(()),
+            )
         };
         core.write_fault.store(2, Ordering::SeqCst);
         assert_eq!(attempt(first).await.err(), Some(STORAGE));
