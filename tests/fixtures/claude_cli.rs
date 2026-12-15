@@ -120,7 +120,7 @@ pub fn run() {
                         for (id, command) in [
                             ("success", "cargo test --locked"),
                             ("failure", "false"),
-                            ("unresolved", "cargo publish --token fixture-literal-secret"),
+                            ("unresolved", "printf \u{202e}fixture-literal-secret"),
                         ] {
                             let tool = json!({"type":"tool_use","id":id,"name":"Bash",
                                 "input":{"command":command,"description":"fixture-private-metadata"}});
@@ -128,7 +128,7 @@ pub fn run() {
                                 json!({"type":"assistant","uuid":format!("shell-{id}"),"session_id":session,
                                 "message":{"id":format!("shell-{id}"),"content":[tool]}}),
                             );
-                            // The unresolved input is a redaction control and
+                            // The unresolved input is a control-character fixture and
                             // is never dispatched to a shell.
                             if id == "unresolved" {
                                 continue;

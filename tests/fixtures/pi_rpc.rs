@@ -198,15 +198,15 @@ pub fn run() {
                         reply(&path, "retried reply", true);
                         streaming = false;
                     }
-                    "chat-shell-templates" => {
+                    "chat-shell-command-preview" => {
                         for (id, command) in [
                             ("rustc", "rustc  --version"),
                             ("uname", "uname -a"),
-                            ("extra-argument", "uname -a --token=fixture-literal-secret"),
                             (
-                                "assignment",
-                                "CARGO_TOKEN=fixture-env-secret rustc --version",
+                                "literal",
+                                "print-tool '@channel <b> ```'\nfixture-hidden-tail",
                             ),
+                            ("assignment", "FIXTURE_COLOR=blue rustc --version"),
                         ] {
                             send(json!({"type":"tool_execution_start","toolCallId":id,
                                 "toolName":"bash","args":{"command":command}}));
@@ -217,7 +217,7 @@ pub fn run() {
                                 "isError":false}),
                             );
                         }
-                        reply(&path, "shell templates fixture answer", true);
+                        reply(&path, "shell command preview fixture answer", true);
                         streaming = false;
                     }
                     "chat-shell-activity" => {
@@ -251,11 +251,11 @@ pub fn run() {
                             json!({"type":"tool_execution_end","toolCallId":"read","toolName":"read",
                             "result":{"content":[]},"isError":false}),
                         );
-                        // An unrecognized credential-bearing input is only a
+                        // A bidirectional-control input is only a
                         // reported, unresolved event. Do not execute it.
                         send(
                             json!({"type":"tool_execution_start","toolCallId":"unresolved","toolName":"bash",
-                            "args":{"command":"cargo publish --token fixture-literal-secret"}}),
+                            "args":{"command":"printf \u{202e}fixture-literal-secret"}}),
                         );
                         reply(&path, "final shell fixture answer", true);
                         streaming = false;

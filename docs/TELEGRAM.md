@@ -178,14 +178,13 @@ bot-wide menu or group menus. This setting does not grant access or change how
 commands run. Turning it off stops synchronization but does not remove a menu
 already registered with Telegram.
 
-The default grouped events view shows short command previews (for example,
-`cargo test --locked`) alongside status, including OpenCode. Unverified
-arguments are redacted, and commands with no safe preview still show status. Existing OpenCode
-configurations that omit the setting now get those previews. Set
-`toolMessages.showOpenCodeCommandPreview: false` to hide just those previews,
-or `toolMessages.showCommandPreview: false` to hide all command previews.
+The default grouped events view shows a shortened first line of command text
+and status, including OpenCode. **Command text is not redacted and may contain
+credentials.** For shared or sensitive rooms, set
+`toolMessages.showCommandPreview: false` to hide commands while keeping status,
+or set `toolMessages.showOpenCodeCommandPreview: false` to hide only the
+Telegram OpenCode previews.
 Separate tool output is off unless selected with `toolMessages.showOutputFor`;
-previews do not enable it or expose general tool arguments. See the [setup
-guide](SETUP.md#shell-activity-across-chat-apps) to register exact safe command previews.
+previews do not enable it or expose general tool arguments.
 
 For optional Skillstore approval messages, see the [Telegram review inbox](SKILL-REVIEWS.md).

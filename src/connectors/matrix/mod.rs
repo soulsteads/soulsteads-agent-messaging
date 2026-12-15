@@ -272,7 +272,7 @@ fn native_activity_notice(event: &Value) -> Option<Value> {
         return None;
     }
     Some(json!({
-        "msgtype":"m.notice", "body":plain.join("\n\n"),
+        "msgtype":"m.notice", "body":plain.join("\n\n"), "m.mentions":{},
         "format":"org.matrix.custom.html", "formatted_body":html.join("<br>")
     }))
 }

@@ -415,29 +415,14 @@ Discord, and Slack. Each app formats its own post. The bridge edits each
 activity page rather than posting a new notice for every status. Final replies
 stay separate and follow the configured thread routing.
 
-Short command previews (for example, `cargo test --locked`) are on by default,
-including OpenCode on Telegram. They show recognized command syntax and
-replace unverified arguments with `[redacted]`. Commands with no safe preview
-still show status. Set `toolMessages.showCommandPreview: false` to hide
-previews while keeping status visible. To disable only Telegram OpenCode
-previews, set `toolMessages.showOpenCodeCommandPreview: false`. Commands with
-no reported result are labeled **outcome unavailable**.
-
-To preview another exact command, add it to
-`toolMessages.commandPreviewTemplates` in the local operator configuration:
-
-```json
-{"toolMessages":{"commandPreviewTemplates":["rustc --version","uname -a"]}}
-```
-
-Only the first 32 entries are considered, with a maximum of 144 ASCII
-characters each. Entries are plain command words with letters, digits,
-underscores or hyphens separated by spaces. Matching ignores repeated/outer
-spaces, but not extra arguments, quotes, paths, assignments or shell operators.
-Only the configured text is shown; environment variables are not substituted.
-Don't put secrets in templates. Unmatched
-commands use the normal safe preview rules or show only status. Both preview
-switches above still apply.
+Command previews are on by default, including OpenCode on Telegram. They show
+the first line of the command and its status, not the tool's output. Long
+previews are shortened. **Command text is not redacted and may include
+credentials, private paths or URLs.** Set `toolMessages.showCommandPreview: false`
+for shared or sensitive rooms to hide commands while keeping status visible.
+To disable only Telegram OpenCode previews, set
+`toolMessages.showOpenCodeCommandPreview: false`. Commands with no reported
+result are labeled **outcome unavailable**.
 
 Separate tool output is off by default. To keep receiving selected results,
 set `toolMessages.showOutputFor` explicitly (for example, `["bash"]`). This
