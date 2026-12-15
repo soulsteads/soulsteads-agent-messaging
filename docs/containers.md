@@ -45,7 +45,7 @@ unless it supports that mode. For example:
 }
 ```
 
-The image sets `HOME=/data/home` and the XDG config, data, and cache paths
+The image sets `HOME=/data/home` and the XDG config, data, state, and cache paths
 under it. The default UID owns these paths. When overriding the numeric UID,
 provision a dedicated private mount writable by the mapped UID with those
 directories and `/data/workspace` and `/data/sessions` pre-created. Do not

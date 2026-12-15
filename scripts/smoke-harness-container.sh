@@ -12,9 +12,10 @@ check() {
       test "$(id -u)" -eq "$1"
       umask 077
       test "$HOME" = /data/home
-      mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" /data/workspace
-      for directory in "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME"; do
+      mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" /data/workspace
+      for directory in "$HOME" "$HOME/.local" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"; do
         test -w "$directory"
+        test "$(stat -c "%u:%a" "$directory")" = "$1:700"
       done
       test "$(opencode --version)" = 1.19.6
       test "$(pi --version)" = 1.10.0
