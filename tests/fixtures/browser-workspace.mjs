@@ -107,6 +107,32 @@ try {
     const hex = bytes.toString('hex');
     return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
   };
+  const identifiers = [
+    'MESSAGING_WORKSPACE_OK', 'one__two__three', 'café_déjà_vu', '𝒜_name_𝒵', 'src/my_module/file_name.rs',
+  ];
+  const underscoreSample = [
+    identifiers.join(' · '),
+    '(_intentional_) __strong__ ___both___ *asterisk* **bold**',
+    '_See `prefix_` and [docs_name](https://example.com/foo_)_',
+    '_(https://example.com)_',
+    '_(See https://example.com/docs)_',
+    '_See https://example.com/docs_',
+    '_See https://example.com/docs_.',
+    '_[See https://example.com/a_]_',
+    '_Read https://example.com/a_b_.',
+    '__Read https://example.com/guide__!',
+    '_Outer __See https://example.com/path_ and finish__._',
+    'https://example.com/standalone_.',
+    'No opener: https://example.com/path_; _separate phrase_',
+    'Opaque: _`https://example.com/code_` and <x_> source_',
+    '_See (https://example.com/path_) for details_',
+    '_Read https://example.com/path_ for details_',
+    '_See https://example.com/docs_ and _another_',
+    '_See https://example.com/docs_ and _read https://example.com/guide_',
+    '__[https://example.com/a_b(c)]__',
+    'https://example.com/a_b(c)_ and https://example.com/path_',
+    String.raw`\_literal\_ and _ not emphasis _; \__word_; \___bold__.`,
+  ].join('\n\n');
   const archivedTurns = Array.from({length: 61}, (_, index) => ({
     id: deterministicId(index), conversation: archiveId, state: 'completed',
     text: `Legacy message ${String(index + 1).padStart(2, '0')}`, attachments: 0,
@@ -120,7 +146,8 @@ try {
       {id: archiveId, agent: 'research', title: 'Previous project', archived: true, revision: 2},
       {id: longChatId, agent: 'history', title: 'History fixture', archived: false, revision: 62},
     ],
-    turns: [...archivedTurns, ...archivedTurns.map((turn, index) => ({
+    turns: [...archivedTurns.map((turn, index) => index === 60
+      ? {...turn, reply: `${turn.reply}\n\n${underscoreSample}`} : turn), ...archivedTurns.map((turn, index) => ({
       ...turn, id: deterministicId(index + archivedTurns.length), conversation: longChatId,
       reply: turn.reply + (index === 37 ? '\n\n```file history-notes.txt\nFirst-page attachment.\n```' : ''),
     }))],
@@ -402,6 +429,48 @@ try {
     'Opaque cursor pages are older-only and remain chronologically ascending');
   assert.equal(firstOlderPage.before, deterministicId(13));
   await says(page, '#transcript', 'Legacy reply 61');
+  const archivedReply = page.locator(`#transcript [data-turn-id="${deterministicId(60)}"] .chat-agent .message`);
+  const renderedUnderscores = await archivedReply.evaluate(node => ({
+    literal: node.querySelectorAll('p')[1].textContent,
+    emphasis: [...node.querySelectorAll('em')].map(el => el.textContent),
+    strong: [...node.querySelectorAll('strong')].map(el => el.textContent),
+    code: [...node.querySelectorAll('code')].map(el => el.textContent),
+    links: [...node.querySelectorAll('a')].map(el => [el.textContent, el.getAttribute('href')]),
+    escaped: node.querySelector('p:last-child')?.textContent,
+  }));
+  assert.deepEqual(renderedUnderscores, {
+    literal: identifiers.join(' · '),
+    emphasis: ['intentional', 'both', 'asterisk', 'See prefix_ and docs_name', '(https://example.com)', '(See https://example.com/docs)',
+      'See https://example.com/docs', 'See https://example.com/docs', '[See https://example.com/a_]', 'Read https://example.com/a_b', 'Outer See https://example.com/path_ and finish.',
+      'separate phrase', 'https://example.com/code_ and <x_> source',
+      'See (https://example.com/path_) for details', 'Read https://example.com/path_ for details',
+      'See https://example.com/docs', 'another', 'See https://example.com/docs', 'read https://example.com/guide', 'word'],
+    strong: ['strong', 'both', 'bold', 'Read https://example.com/guide', 'See https://example.com/path_ and finish', '[https://example.com/a_b(c)]', 'bold'],
+    code: ['prefix_', 'https://example.com/code_'],
+    links: [
+      ['docs_name', 'https://example.com/foo_'],
+      ['https://example.com', 'https://example.com'],
+      ['https://example.com/docs', 'https://example.com/docs'],
+      ['https://example.com/docs', 'https://example.com/docs'],
+      ['https://example.com/docs', 'https://example.com/docs'],
+      ['https://example.com/a_', 'https://example.com/a_'],
+      ['https://example.com/a_b', 'https://example.com/a_b'],
+      ['https://example.com/guide', 'https://example.com/guide'],
+      ['https://example.com/path_', 'https://example.com/path_'],
+      ['https://example.com/standalone_', 'https://example.com/standalone_'],
+      ['https://example.com/path_', 'https://example.com/path_'],
+      ['https://example.com/path_', 'https://example.com/path_'],
+      ['https://example.com/path_', 'https://example.com/path_'],
+      ['https://example.com/docs', 'https://example.com/docs'],
+      ['https://example.com/docs', 'https://example.com/docs'],
+      ['https://example.com/guide', 'https://example.com/guide'],
+      ['https://example.com/a_b(c)', 'https://example.com/a_b(c)'],
+      ['https://example.com/a_b(c)_', 'https://example.com/a_b(c)_'],
+      ['https://example.com/path_', 'https://example.com/path_'],
+    ],
+    escaped: '_literal_ and _ not emphasis _; _word; _bold.',
+  }, 'Read-only replies preserve underscores in identifiers without stripping real Markdown emphasis');
+
   assert.equal(await page.getByRole('button', {name: 'Load older messages', exact: true}).isVisible(), true);
   assert.equal(await page.getByLabel('Message', {exact: true}).isVisible(), false);
   const older = page.getByRole('button', {name: 'Load older messages', exact: true});
