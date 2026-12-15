@@ -148,6 +148,7 @@ try {
   assert.equal(loginResponse.headers()['www-authenticate'], undefined);
   assert.equal(await guestPage.getByRole('heading', {name: 'Sign in'}).isVisible(), true);
   assert.equal((await guest.request.get('/workspace.js')).status(), 401);
+  assert.equal((await guest.request.get('/help')).status(), 401);
   assert.equal((await guest.request.get('/api/settings', {headers: {'X-Workspace-User': owner}})).status(), 401);
   assert.equal(await guestPage.getByLabel('Workspace access key').count(), 1);
   assert.equal(await guestPage.getByLabel('Username').count(), 0);
@@ -189,20 +190,32 @@ try {
       const agents = chatPage.getByRole('button', {name: 'Agents', exact: true});
       if (await agents.getAttribute('aria-expanded') !== 'true') await agents.click();
       const help = chatPage.getByRole('link', {name: /Workspace help/});
-      const helpUrl = await help.getAttribute('href');
+      const helpPath = await help.getAttribute('href');
+      assert.equal(helpPath, '/help');
+      let externalHelpRequests = 0;
+      await helpContext.route('**/*', route => {
+        if (new URL(route.request().url()).origin === origin) return route.continue();
+        externalHelpRequests++;
+        return route.abort();
+      });
       const chatUrl = chatPage.url();
       let turnPosts = 0;
       chatPage.on('request', request => {
         if (request.method() === 'POST' && new URL(request.url()).pathname.endsWith('/turns')) turnPosts++;
       });
-      // Stub GitHub only; the signed-in Workspace comes from the real gateway.
-      await helpContext.route(helpUrl, route => route.fulfill({body: 'Workspace help fixture'}));
       const [helpPage] = await Promise.all([
         chatPage.waitForEvent('popup'),
         help.click(),
       ]);
-      await helpPage.waitForURL(helpUrl);
-      assert.equal(await helpPage.locator('body').innerText(), 'Workspace help fixture');
+      await helpPage.waitForURL(new URL(helpPath, origin).href);
+      assert.equal(await helpPage.getByRole('heading', {name: 'Private Messaging workspace'}).count(), 1);
+      assert.equal(await helpPage.getByRole('heading', {name: 'Data and recovery'}).count(), 1);
+      assert.match(await helpPage.locator('main').innerText(), /embedded SQLite database[\s\S]*workspace-v1\.json/);
+      assert.equal(await helpPage.locator('#browser-sign-in').textContent(), 'Browser sign-in');
+      assert.match(await helpPage.getByRole('link', {name: "service guide's session notes"}).getAttribute('href'),
+        /^https:\/\/github\.com\/.+\/MANUAL-SERVICE\.md#/);
+      assert.equal(await helpPage.locator('script').count(), 0);
+      assert.equal(externalHelpRequests, 0);
       assert.equal(await helpPage.evaluate(() => window.opener), null);
       await helpPage.close();
       assert.equal(chatPage.url(), chatUrl);
