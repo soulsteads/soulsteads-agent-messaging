@@ -4,10 +4,41 @@ set -eu
 engine=${1:-docker}
 image=${2:-localhost/soulsteads-agent-messaging:harnesses}
 
+# Keep the container root filesystem read-only. Provision only a fresh,
+# disposable data volume without engine-specific tmpfs UID/GID options.
+volume_10001=
+volume_11001=
+cleanup() {
+  [ -z "$volume_10001" ] || "$engine" volume rm "$volume_10001" >/dev/null
+  [ -z "$volume_11001" ] || "$engine" volume rm "$volume_11001" >/dev/null
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM
+
+# Also verify the shipped image's ownership, not only the provisioned volumes.
+"$engine" run --rm --network none --read-only --entrypoint sh "$image" -ec '
+  test "$(id -u)" = 10001
+  for directory in "$HOME" "$HOME/.local" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"; do
+    test "$(stat -c "%u:%a" "$directory")" = 10001:700
+  done
+'
+
+prepare() {
+  uid=$1
+  volume=$2
+  "$engine" run --rm --network none --read-only --user 0:0 \
+    --mount "type=volume,source=$volume,target=/data" --entrypoint sh "$image" -ec '
+      uid=$1
+      install -d -m 0700 -o "$uid" -g "$uid" /data /data/home /data/home/.local \
+        "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" /data/workspace
+    ' sh "$uid"
+}
+
 check() {
   uid=$1
-  shift
-  "$engine" run --rm -i --network none --user "$uid:$uid" "$@" \
+  volume=$2
+  "$engine" run --rm -i --network none --read-only --user "$uid:$uid" \
+    --mount "type=volume,source=$volume,target=/data" --tmpfs /tmp \
     --entrypoint sh "$image" -ec '
       test "$(id -u)" -eq "$1"
       umask 077
@@ -74,6 +105,10 @@ async function check(command) {
 JS
 }
 
-check 10001
-# The mount models a private runtime volume owned by an arbitrary numeric UID.
-check 11001 --tmpfs /data:rw,uid=11001,gid=11001,mode=0700
+volume_10001=$("$engine" volume create)
+prepare 10001 "$volume_10001"
+check 10001 "$volume_10001"
+
+volume_11001=$("$engine" volume create)
+prepare 11001 "$volume_11001"
+check 11001 "$volume_11001"
