@@ -32,13 +32,19 @@ fn telegram_table_preserves_inline_markup_in_wrapping_rows() {
     let source = "| PR | Title | Status |\n|---|---|---|\n| [#103](https://example.com/103) | Store `SQLite` & notes | Open |";
     assert_eq!(
         render(source, Dialect::Telegram).as_deref(),
-        Some("<b>PR · Title · Status</b>\n• <a href=\"https://example.com/103\">#103</a> · Store <code>SQLite</code> &amp; notes · Open")
+        Some(
+            "<b>PR · Title · Status</b>\n• <a href=\"https://example.com/103\">#103</a> · Store <code>SQLite</code> &amp; notes · Open"
+        )
     );
     let fenced = format!("```\n{source}\n```");
     let rendered = render(&fenced, Dialect::Telegram).unwrap();
     assert!(rendered.contains("|---|---|---|"));
     assert!(!rendered.contains("• "));
-    assert!(render(source, Dialect::Slack).unwrap().contains("|---|---|---|"));
+    assert!(
+        render(source, Dialect::Slack)
+            .unwrap()
+            .contains("|---|---|---|")
+    );
 }
 
 pub(crate) fn render(source: &str, dialect: Dialect) -> Option<String> {
@@ -48,6 +54,8 @@ pub(crate) fn render(source: &str, dialect: Dialect) -> Option<String> {
     let mut code_block = false;
     let mut link = false;
     let mut list: Vec<Option<u64>> = Vec::new();
+    let mut quote_depth = 0;
+    let mut quote_start = 0;
     let mut options = Options::ENABLE_STRIKETHROUGH;
     if html {
         options.insert(Options::ENABLE_TABLES);
@@ -76,8 +84,42 @@ pub(crate) fn render(source: &str, dialect: Dialect) -> Option<String> {
                 changed = true;
                 out.push_str(if html { "<b>" } else { "*" });
             }
-            Event::End(TagEnd::Strong | TagEnd::Heading(_)) => {
-                out.push_str(if html { "</b>" } else { "*" })
+            Event::End(TagEnd::Strong) => out.push_str(if html { "</b>" } else { "*" }),
+            Event::End(TagEnd::Heading(_)) => {
+                out.push_str(if html { "</b>\n\n" } else { "*\n\n" });
+            }
+            Event::Start(Tag::BlockQuote(_)) => {
+                changed = true;
+                if quote_depth == 0 {
+                    if !out.is_empty() && !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    if html {
+                        out.push_str("<blockquote>");
+                    }
+                    quote_start = out.len();
+                }
+                quote_depth += 1;
+            }
+            Event::End(TagEnd::BlockQuote(_)) => {
+                quote_depth -= 1;
+                if quote_depth == 0 {
+                    let end = quote_start + out[quote_start..].trim_end_matches('\n').len();
+                    out.truncate(end);
+                    if html {
+                        out.push_str("</blockquote>");
+                    } else {
+                        let quoted = out.split_off(quote_start);
+                        for (line_no, line) in quoted.split('\n').enumerate() {
+                            if line_no != 0 {
+                                out.push('\n');
+                            }
+                            out.push_str("> ");
+                            out.push_str(line);
+                        }
+                    }
+                    out.push_str("\n\n");
+                }
             }
             Event::Start(Tag::Emphasis) => {
                 changed = true;
@@ -147,7 +189,7 @@ pub(crate) fn render(source: &str, dialect: Dialect) -> Option<String> {
                     out.push('\n');
                 }
             }
-            Event::End(TagEnd::Paragraph | TagEnd::Heading(_)) => out.push_str("\n\n"),
+            Event::End(TagEnd::Paragraph) => out.push_str("\n\n"),
             Event::SoftBreak | Event::HardBreak => out.push('\n'),
             Event::Rule => out.push_str("\n───\n"),
             Event::Text(text) | Event::Html(text) | Event::InlineHtml(text) => {
@@ -170,6 +212,18 @@ pub(crate) fn render(source: &str, dialect: Dialect) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slack_heading_and_quote_keep_their_block_boundaries() {
+        assert_eq!(
+            render(
+                "# Build check\n\n> **Result:** Passed.\n> Next line.\n\nOutside.",
+                Dialect::Slack
+            )
+            .as_deref(),
+            Some("*Build check*\n\n> *Result:* Passed.\n> Next line.\n\nOutside.")
+        );
+    }
 
     #[test]
     fn same_reply_uses_native_markup_and_blocks_raw_html() {
