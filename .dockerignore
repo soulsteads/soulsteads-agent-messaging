@@ -6,6 +6,7 @@
 !NOTICE
 !src/**
 !assets/**
+!docs/PRIVATE-WORKSPACE.md
 !tests/fixtures/acp.rs
 
 # Keep local credentials and Python artifacts out even under source directories.
