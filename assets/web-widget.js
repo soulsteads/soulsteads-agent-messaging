@@ -91,7 +91,6 @@
   var curBotEl = null // DOM element currently receiving streamed chunks
   var curBotText = "" // Raw streamed text; re-rendered after every chunk
   var curBotSupplementalText = "" // File labels previously included by textContent persistence
-  var pendingMessage = null // queued payload when sending while disconnected
   var selectedImages = [] // transient; image bytes are never persisted to localStorage
   var addingImages = false
   var imageSelectionGeneration = 0
@@ -533,11 +532,11 @@
     relayClear.title = "Reset relay conversation"
     relayClear.setAttribute("aria-label", relayClear.title)
     relayClear.onclick = function () {
-      if (isProcessing || pendingMessage || !relayConnected()) return
+      if (isProcessing || !relayConnected()) return
       if (window.confirm("Reset the relay conversation and clear this browser's transcript?") &&
           relayConnected()) clearChat()
     }
-    syncStandaloneControls()
+    syncControls()
     var controls = document.getElementById("ss-chat-controls")
     var dialog = document.getElementById("ss-chat-clear-dialog")
     var status = document.getElementById("ss-chat-connection-status")
@@ -555,7 +554,7 @@
     controls.hidden = false
     pageReconnect.onclick = function () {
       var recover = replyUnconfirmed && relayConnected()
-      if (!recover && (isProcessing || pendingMessage || !canReconnect())) return
+      if (!recover && (isProcessing || !canReconnect())) return
       if (recover && !window.confirm("The last reply is unconfirmed. Start a fresh relay conversation? The old request will not be resent or stopped. This keeps your draft and transcript, but the agent starts without the old conversation context.")) return
       var focusComposer = document.activeElement === pageReconnect
       var previous = ws
@@ -579,7 +578,7 @@
       if (focusComposer) inputEl.focus()
     }
     pageClear.onclick = function () {
-      if (isProcessing || pendingMessage || (supportsDialog && dialog.open)) return
+      if (isProcessing || (supportsDialog && dialog.open)) return
       pageFeedback.textContent = ""
       if (supportsDialog) {
         dialog.showModal()
@@ -598,7 +597,7 @@
       }
       dialog.addEventListener("close", function () { pageClear.focus() })
     }
-    syncStandaloneControls()
+    syncControls()
   }
 
   function relayConnected() {
@@ -610,9 +609,9 @@
     return !ws || relayConnected()
   }
 
-  function syncStandaloneControls() {
-    var busy = isProcessing || pendingMessage !== null
-    if (STANDALONE) sendBtn.disabled = busy || !relayConnected()
+  function syncControls() {
+    var busy = isProcessing
+    sendBtn.disabled = busy || !relayConnected()
     if (pageReconnect) {
       var recover = replyUnconfirmed && relayConnected()
       pageReconnect.textContent = recover ? "Start fresh relay conversation" : "Reconnect"
@@ -623,7 +622,7 @@
   }
 
   function clearBrowserTranscript() {
-    if (isProcessing || pendingMessage) {
+    if (isProcessing) {
       pageFeedback.textContent = "Wait for the current request to finish."
       return
     }
@@ -957,9 +956,9 @@
   }
 
   function doSend() {
-    // In the standalone chat, an unregistered relay cannot have accepted this draft.
-    // Keep it editable and never replay it automatically after reconnecting.
-    if (STANDALONE && !relayConnected()) return
+    // Keep the draft editable until the relay registers the socket.
+    // Reconnecting is not a send and must never replay an unsent draft.
+    if (!relayConnected()) return
     var text = inputEl.value.trim()
     if (addingImages) {
       showImageError("Wait for the image preview before sending.")
@@ -977,6 +976,20 @@
       displayText += (displayText ? "\n" : "") +
         "[Attached " + outgoingImages.length + " image" + (outgoingImages.length === 1 ? "" : "s") + "]"
     }
+    var payload = {
+      type: "message",
+      text: text,
+      images: outgoingImages.map(function (image) {
+        return { mimeType: image.mimeType, data: image.data }
+      }),
+    }
+    try {
+      ws.send(JSON.stringify(payload))
+    } catch (e) {
+      setStatus("Not sent. Reconnecting...")
+      ensureConnected()
+      return
+    }
     var messageId = uid()
     var thumbnailKeys = persistThumbnails(messageId, outgoingImages)
     var userBubble = addMsg("user", displayText, {
@@ -990,13 +1003,6 @@
       userBubble.appendChild(preview)
     })
 
-    var payload = {
-      type: "message",
-      text: text,
-      images: outgoingImages.map(function (image) {
-        return { mimeType: image.mimeType, data: image.data }
-      }),
-    }
     inputEl.value = ""
     inputEl.style.height = "auto"
     clearSelectedImages()
@@ -1004,16 +1010,10 @@
     showThinking()
     isProcessing = true
     sendBtn.disabled = true
-    syncStandaloneControls()
+    syncControls()
     armProcessingTimer()
 
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(payload))
-    } else {
-      // Queue one validated payload -- including transient image data -- until reconnect.
-      pendingMessage = payload
-      ensureConnected()
-    }
+
   }
 
   function addMsg(role, text, details) {
@@ -1091,7 +1091,7 @@
       pageStatus.textContent = t === "Online" && !relayConnected() ? "Connecting..." :
         t === "Online" && replyUnconfirmed ? "Online — previous reply unconfirmed" : t
     }
-    syncStandaloneControls()
+    syncControls()
   }
 
   function clearConnectTimer() {
@@ -1110,7 +1110,6 @@
     clearProcessingTimer()
     processingTimer = setTimeout(function () {
       processingTimer = null
-      pendingMessage = null
       hideThinking()
       curBotEl = null
       curBotText = ""
@@ -1128,7 +1127,7 @@
       if (relayConnected()) setStatus("Online")
     }
     sendBtn.disabled = false
-    syncStandaloneControls()
+    syncControls()
   }
 
   // ==========================================================================
@@ -1161,8 +1160,7 @@
     setStatus(reconnAttempts > 0 ? "Reconnecting..." : "Connecting...")
 
     connectTimer = setTimeout(function () {
-      if (ws !== socket) return
-      if (STANDALONE ? relayConnected() : socket.readyState !== WebSocket.CONNECTING) return
+      if (ws !== socket || relayConnected()) return
       ws = null
       setStatus("Connection timed out")
       try { socket.close() } catch (e) {}
@@ -1170,23 +1168,7 @@
     }, CONNECT_TIMEOUT_MS)
 
     socket.onopen = function () {
-      if (ws !== socket) {
-        socket.close()
-        return
-      }
-      // The standalone page cannot send until the relay registers the open socket.
-      if (STANDALONE) return
-      clearConnectTimer()
-      reconnAttempts = 0
-      setStatus("Online")
-      sendBtn.disabled = isProcessing
-
-      // Flush any message queued while disconnected
-      if (pendingMessage) {
-        socket.send(JSON.stringify(pendingMessage))
-        pendingMessage = null
-        armProcessingTimer()
-      }
+      if (ws !== socket) socket.close()
     }
 
     socket.onmessage = function (ev) {
@@ -1229,12 +1211,10 @@
 
       case "connected":
         clientId = d.clientId
-        if (STANDALONE) {
-          registeredSocket = ws
-          clearConnectTimer()
-          reconnAttempts = 0
-          setStatus("Online")
-        }
+        registeredSocket = ws
+        clearConnectTimer()
+        reconnAttempts = 0
+        setStatus("Online")
         // Connection state is informational. A bridge restart or unavailable
         // backend must never erase browser-local conversation history.
         saveState()
