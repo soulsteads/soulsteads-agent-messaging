@@ -559,7 +559,7 @@ async fn default_events_show_one_group_with_command_outcomes_and_separate_final(
         // Pi-style title vs. OpenCode's stable tool label + exit projection.
         // The external ACP fixture emits those shapes; no Matrix/model account.
         let success_title = if backend == "pi" {
-            "printf hello"
+            "cargo test --locked"
         } else {
             "bash"
         };
@@ -577,15 +577,15 @@ async fn default_events_show_one_group_with_command_outcomes_and_separate_final(
         };
         let updates = json!([
             {"sessionUpdate":"tool_call","toolCallId":"successful","title":success_title,
-                "kind":"execute","status":"in_progress","rawInput":{"command":"printf hello"}},
+                "kind":"execute","status":"in_progress","rawInput":{"command":"cargo test --locked"}},
             {"sessionUpdate":"tool_call","toolCallId":"failed","title":failure_title,
                 "kind":"execute","status":"in_progress","rawInput":{"command":"false"}},
-            {"sessionUpdate":"tool_call_update","toolCallId":"successful","status":"completed"},
+            {"sessionUpdate":"tool_call_update","toolCallId":"successful","status":"completed","rawOutput":{"output":"COMMANDSTDOUTSENTINEL COMMANDSTDERRSENTINEL"}},
             failure,
             {"sessionUpdate":"tool_call","toolCallId":"read","title":"read","kind":"read",
                 "status":"in_progress","rawInput":{"filePath":"/fixture/private/path/fixture-file.txt"}},
-            {"sessionUpdate":"tool_call","toolCallId":"pending","title":"printf fixture-literal-secret","kind":"execute",
-                "status":"in_progress","rawInput":{"command":"printf fixture-literal-secret"}}
+            {"sessionUpdate":"tool_call","toolCallId":"pending","title":"cargo publish --token fixture-literal-secret","kind":"execute",
+                "status":"in_progress","rawInput":{"command":"cargo publish --token fixture-literal-secret"}}
         ]);
         let command = json!({"command":"/usr/bin/python3",
             "args":[concat!(env!("CARGO_MANIFEST_DIR"),"/tests/fixtures/matrix-terminal-peer.py")],
@@ -636,7 +636,11 @@ async fn default_events_show_one_group_with_command_outcomes_and_separate_final(
         let rich = content["formatted_body"].as_str().unwrap();
         let plain = content["body"].as_str().unwrap();
         assert!(
-            rich.contains("completed<pre><code>printf hello</code></pre>"),
+            rich.contains("completed<pre><code>cargo test --locked</code></pre>"),
+            "{backend}: {rich}"
+        );
+        assert!(
+            rich.contains("outcome unavailable<pre><code>cargo publish [redacted]</code></pre>"),
             "{backend}: {rich}"
         );
         assert!(
@@ -644,14 +648,16 @@ async fn default_events_show_one_group_with_command_outcomes_and_separate_final(
             "{backend}: {rich}"
         );
         assert!(
-            plain.contains("📖 Reading fixture-file.txt") && plain.contains("terminal · outcome unavailable"),
+            plain.contains("📖 Reading fixture-file.txt")
+                && plain.contains("terminal · outcome unavailable"),
             "{backend}: {plain}"
         );
         assert!(
             !sent
                 .iter()
                 .any(|row| row.to_string().contains("fixture-literal-secret")
-                    || row.to_string().contains("/fixture/private"))
+                    || row.to_string().contains("/fixture/private")
+                    || row.to_string().contains("COMMANDSTD"))
         );
         if std::env::var_os("SHELL_ACTIVITY_FIXTURE_EVIDENCE").is_some() {
             println!("MATRIX-{backend} {rich:?}");

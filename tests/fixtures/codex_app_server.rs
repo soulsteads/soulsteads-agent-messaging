@@ -143,23 +143,50 @@ pub fn run() {
                 );
                 match params["input"][0]["text"].as_str().unwrap_or("image") {
                     "chat-shell-activity" => {
-                        for (item, command) in [("success", "printf hello"), ("failure", "false")] {
-                            notification("item/started", json!({"threadId":thread,"turnId":turn,
+                        for (item, command) in
+                            [("success", "cargo test --locked"), ("failure", "false")]
+                        {
+                            notification(
+                                "item/started",
+                                json!({"threadId":thread,"turnId":turn,
                                 "item":{"type":"commandExecution","id":item,"command":command,"status":"inProgress",
-                                        "cwd":"/fixture/private/path"}}));
-                            let result = std::process::Command::new("/bin/sh").args(["-c", command]).output().unwrap();
-                            notification("item/completed", json!({"threadId":thread,"turnId":turn,
+                                        "cwd":"/fixture/private/path"}}),
+                            );
+                            // Report an ordinary command, but do not run Cargo in
+                            // the adapter fixture; produce deterministic child output.
+                            let executable = if item == "success" {
+                                "printf COMMANDSTDOUTSENTINEL; printf COMMANDSTDERRSENTINEL >&2"
+                            } else {
+                                "false"
+                            };
+                            let result = std::process::Command::new("/bin/sh")
+                                .args(["-c", executable])
+                                .output()
+                                .unwrap();
+                            notification(
+                                "item/completed",
+                                json!({"threadId":thread,"turnId":turn,
                                 "item":{"type":"commandExecution","id":item,"status":"completed",
-                                        "exitCode":result.status.code(),"aggregatedOutput":String::from_utf8_lossy(&result.stdout)}}));
+                                        "exitCode":result.status.code(),"aggregatedOutput":String::from_utf8_lossy(&[&result.stdout[..], &result.stderr[..]].concat())}}),
+                            );
                         }
-                        notification("item/started", json!({"threadId":thread,"turnId":turn,
-                            "item":{"type":"imageView","id":"read","path":"fixture-file.txt"}}));
-                        notification("item/completed", json!({"threadId":thread,"turnId":turn,
-                            "item":{"type":"imageView","id":"read","status":"completed"}}));
+                        notification(
+                            "item/started",
+                            json!({"threadId":thread,"turnId":turn,
+                            "item":{"type":"imageView","id":"read","path":"fixture-file.txt"}}),
+                        );
+                        notification(
+                            "item/completed",
+                            json!({"threadId":thread,"turnId":turn,
+                            "item":{"type":"imageView","id":"read","status":"completed"}}),
+                        );
                         // Never execute the unresolved credential-bearing test input.
-                        notification("item/started", json!({"threadId":thread,"turnId":turn,
-                            "item":{"type":"commandExecution","id":"unresolved","command":"printf fixture-literal-secret",
-                                    "status":"inProgress"}}));
+                        notification(
+                            "item/started",
+                            json!({"threadId":thread,"turnId":turn,
+                            "item":{"type":"commandExecution","id":"unresolved","command":"cargo publish --token fixture-literal-secret",
+                                    "status":"inProgress"}}),
+                        );
                         finish(thread, &turn, "final shell fixture answer", "completed");
                         current.remove(thread);
                     }
