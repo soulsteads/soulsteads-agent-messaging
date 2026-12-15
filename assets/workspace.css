@@ -385,3 +385,13 @@ pre, .message { white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0
 .sidebar-shell button.primary:not(:disabled):hover { background: #305b52; }
 .sidebar-shell details { border-color: var(--rail-border); }
 .sidebar-shell :focus-visible { outline-color: #aee6ff; }
+
+/* Bundled Workspace guide; not part of the chat layout. */
+.workspace-help { width: min(52rem, 100%); margin-inline: auto; padding: clamp(1rem, 4vw, 3rem); }
+.workspace-help h1 { font-size: clamp(1.5rem, 4vw, 2.25rem); margin-block: 1.2rem; }
+.workspace-help :is(h2, h3) { margin-block: 1.5rem .65rem; }
+.workspace-help p { margin-block: .7rem; }
+.workspace-help li { line-height: 1.55; overflow-wrap: anywhere; }
+.workspace-help a { color: var(--brand-strong); }
+.workspace-help pre { overflow-x: auto; padding: .85rem; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
+.workspace-help .help-intro { color: var(--muted); font-size: .875rem; }
