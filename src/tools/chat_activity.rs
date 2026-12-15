@@ -52,6 +52,15 @@ impl ChatActivity {
                 status
             } else {
                 match update["status"].as_str() {
+                    // ACP adapters such as Codex and Pi can report the
+                    // process exit separately from the tool item lifecycle.
+                    Some("completed")
+                        if update["rawOutput"]["exitCode"]
+                            .as_i64()
+                            .is_some_and(|exit| exit != 0) =>
+                    {
+                        "failed"
+                    }
                     Some("completed") => "completed",
                     Some("failed") => "failed",
                     Some("running" | "in_progress") => "running",

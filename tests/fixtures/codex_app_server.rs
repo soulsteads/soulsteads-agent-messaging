@@ -142,6 +142,27 @@ pub fn run() {
                     json!({"threadId":thread,"turn":{"id":turn,"status":"inProgress"}}),
                 );
                 match params["input"][0]["text"].as_str().unwrap_or("image") {
+                    "chat-shell-activity" => {
+                        for (item, command) in [("success", "printf hello"), ("failure", "false")] {
+                            notification("item/started", json!({"threadId":thread,"turnId":turn,
+                                "item":{"type":"commandExecution","id":item,"command":command,"status":"inProgress",
+                                        "cwd":"/fixture/private/path"}}));
+                            let result = std::process::Command::new("/bin/sh").args(["-c", command]).output().unwrap();
+                            notification("item/completed", json!({"threadId":thread,"turnId":turn,
+                                "item":{"type":"commandExecution","id":item,"status":"completed",
+                                        "exitCode":result.status.code(),"aggregatedOutput":String::from_utf8_lossy(&result.stdout)}}));
+                        }
+                        notification("item/started", json!({"threadId":thread,"turnId":turn,
+                            "item":{"type":"imageView","id":"read","path":"fixture-file.txt"}}));
+                        notification("item/completed", json!({"threadId":thread,"turnId":turn,
+                            "item":{"type":"imageView","id":"read","status":"completed"}}));
+                        // Never execute the unresolved credential-bearing test input.
+                        notification("item/started", json!({"threadId":thread,"turnId":turn,
+                            "item":{"type":"commandExecution","id":"unresolved","command":"printf fixture-literal-secret",
+                                    "status":"inProgress"}}));
+                        finish(thread, &turn, "final shell fixture answer", "completed");
+                        current.remove(thread);
+                    }
                     "future-tool" => {
                         notification(
                             "item/completed",

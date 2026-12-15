@@ -116,6 +116,30 @@ pub fn run() {
                     .as_str()
                     .unwrap_or("image");
                 match prompt {
+                    "chat-shell-activity" => {
+                        for (id, command) in [("success", "printf hello"), ("failure", "false"), ("unresolved", "printf fixture-literal-secret")] {
+                            let tool = json!({"type":"tool_use","id":id,"name":"Bash",
+                                "input":{"command":command,"description":"fixture-private-metadata"}});
+                            send(json!({"type":"assistant","uuid":format!("shell-{id}"),"session_id":session,
+                                "message":{"id":format!("shell-{id}"),"content":[tool]}}));
+                            // The unresolved input is a redaction control and
+                            // is never dispatched to a shell.
+                            if id == "unresolved" { continue; }
+                            let outcome = std::process::Command::new("/bin/sh").args(["-c", command]).output().unwrap();
+                            send(json!({"type":"user","session_id":session,"message":{"content":[{
+                                "type":"tool_result","tool_use_id":id,"is_error":!outcome.status.success(),
+                                "content":[{"type":"text","text":String::from_utf8_lossy(&outcome.stdout)}]
+                            }]}}));
+                        }
+                        send(json!({"type":"assistant","uuid":"shell-read","session_id":session,
+                            "message":{"id":"shell-read","content":[{"type":"tool_use","id":"read",
+                            "name":"Read","input":{"file_path":"fixture-file.txt"}}]}}));
+                        send(json!({"type":"user","session_id":session,"message":{"content":[{
+                            "type":"tool_result","tool_use_id":"read","is_error":false,"content":""
+                        }]}}));
+                        reply(&session, &active, "final shell fixture answer");
+                        active.clear();
+                    }
                     "hold" => {}
                     "crash" => return,
                     "fail" => {

@@ -552,7 +552,7 @@ async fn native_tool_group_is_edited_in_place_and_final_response_stays_separate(
 
 #[tokio::test]
 async fn default_events_show_one_group_with_command_outcomes_and_separate_final() {
-    for backend in ["pi", "opencode"] {
+    for backend in ["pi", "opencode", "codex", "claude"] {
         let fixture = Fixture::start().await;
         let dir = tempfile::tempdir().unwrap();
         let sink = fixture.sink(&dir.path().join("sdk"), true).await;
@@ -564,10 +564,16 @@ async fn default_events_show_one_group_with_command_outcomes_and_separate_final(
             "bash"
         };
         let failure_title = if backend == "pi" { "false" } else { "bash" };
-        let failure = if backend == "pi" {
-            json!({"sessionUpdate":"tool_call_update","toolCallId":"failed","status":"failed"})
-        } else {
-            json!({"sessionUpdate":"tool_call_update","toolCallId":"failed","status":"completed","nativeOpenCodeShellOutcome":"failed"})
+        let failure = match backend {
+            "opencode" => {
+                json!({"sessionUpdate":"tool_call_update","toolCallId":"failed","status":"completed","nativeOpenCodeShellOutcome":"failed"})
+            }
+            "codex" => {
+                json!({"sessionUpdate":"tool_call_update","toolCallId":"failed","status":"completed","rawOutput":{"exitCode":1}})
+            }
+            _ => {
+                json!({"sessionUpdate":"tool_call_update","toolCallId":"failed","status":"failed"})
+            }
         };
         let updates = json!([
             {"sessionUpdate":"tool_call","toolCallId":"successful","title":success_title,

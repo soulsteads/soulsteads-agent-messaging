@@ -43,7 +43,7 @@ impl Bridge {
             terminal_thread: self.config["matrix"]["terminalThread"].clone(),
             matrix_full_paths: self.config["matrix"]["showFullPaths"] == true,
             chat_tool_groups: matches!(event.platform.as_str(), "matrix" | "mattermost")
-                && matches!(backend, "pi" | "opencode"),
+                && matches!(backend, "pi" | "opencode" | "codex" | "claude"),
         };
         Ok(ResolvedPrompt::human(
             &event.text,
