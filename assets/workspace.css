@@ -321,6 +321,14 @@ pre, .message { white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0
 #clear-images { color: var(--brand-strong); }
 .draft-conflict { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem 1rem; padding: .65rem .75rem; border: 1px solid var(--warning, #a65b00); border-radius: .65rem; color: var(--text); background: var(--surface); font-size: .85rem; }
 .draft-conflict[hidden] { display: none; }
+.send-feedback {
+  padding: .45rem .65rem;
+  border-inline-start: 3px solid var(--warning, #a65b00);
+  color: var(--text);
+  font-size: .85rem;
+}
+.send-feedback.sr-only { padding: 0; border: 0; }
+
 .draft-conflict p { margin: 0; }
 .draft-conflict button { flex: 0 0 auto; }
 

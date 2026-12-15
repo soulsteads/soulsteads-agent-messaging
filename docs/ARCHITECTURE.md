@@ -46,6 +46,16 @@ Admission checks reject ignored users or rooms, bots, duplicates, oversized text
 
 For a prompt, the bridge opens the selected backend session or resumes its binding. It presents backend text and configured tool activity, and brokers supported approvals or questions only for an admitted human-root turn. On completion it uploads supported media, sanitizes reply text, emits the terminal response, and records an observation. Cancellation is a backend request, not a guarantee that every agent-started process has stopped.
 
+### Private Workspace turn admission
+
+The authenticated Workspace route hands the parsed submission to its
+[turn service](../src/workspace/turn_service.rs). That service owns the worker
+through admission, the backend attempt, and settlement; disconnecting an HTTP
+caller does not cancel or replay it. An accepted receipt means the turn was
+saved, not that the backend received it. A local cooldown rejects the
+submission before saving it and reports the remaining wait. The browser keeps
+the unsent text and attachments and never retries automatically.
+
 ## Sessions, state, and work
 
 A **session** is a durable bridge binding from `(connector, conversation context, backend)` to a backend session ID, identity, and working directory. [`Store`](../src/store.rs) persists it in versioned JSON with locking, symlink rejection, atomic replacement, and private file modes. A changed backend identity or agent home prevents silent resume under a different identity. `/detach` closes the bridge attachment without deleting backend history; `/clear` removes a binding and can request deletion of the native session.

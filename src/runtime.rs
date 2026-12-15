@@ -907,10 +907,7 @@ impl Bridge {
             return true;
         }
         let rate = format!("{}\0{}", event.platform, event.user);
-        let seconds = self.config["rateLimitSeconds"]
-            .as_f64()
-            .unwrap_or(5.0)
-            .max(0.0);
+        let seconds = crate::config::rate_limit_seconds(&self.config);
         !self
             .rates
             .lock()
@@ -1376,9 +1373,6 @@ impl Bridge {
         event.room = context.clone();
         event.id = turn_id.to_string();
         event.images = images;
-        if !self.take_rate(&event, sink).await? {
-            bail!("Workspace rate limit");
-        }
         let conversation = self.conversation(&event.platform, &context).await?;
         let _workspace = conversation.workspace_gate.lock().await;
         conversation.matrix_admission.lock().unwrap().requests += 1;
@@ -1457,10 +1451,7 @@ impl Bridge {
         let mut rates = self.rates.lock().await;
         rates.retain(|_, time| time.elapsed() < Duration::from_secs(600));
         let rate_key = format!("{}\0{}", event.platform, event.user);
-        let seconds = self.config["rateLimitSeconds"]
-            .as_f64()
-            .unwrap_or(5.0)
-            .max(0.0);
+        let seconds = crate::config::rate_limit_seconds(&self.config);
         if rates
             .get(&rate_key)
             .is_some_and(|last| last.elapsed().as_secs_f64() < seconds)
