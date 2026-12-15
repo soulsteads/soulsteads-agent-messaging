@@ -1009,6 +1009,21 @@ impl Bridge {
         self.store
             .selected(platform, context, self.default_backend())
     }
+    #[cfg(unix)]
+    pub(crate) fn workspace_transport(
+        &self,
+        conversation: Option<uuid::Uuid>,
+    ) -> Result<crate::backend::Transport> {
+        let backend = match conversation {
+            Some(id) => self.selected("workspace", &id.to_string())?,
+            None => self.config["acp"]["defaultBackend"]
+                .as_str()
+                .unwrap_or("opencode")
+                .to_owned(),
+        };
+        crate::backend::Transport::select(&backend, self.backend_config(&backend)?)
+    }
+
     pub fn has_persisted(&self, platform: &str, context: &str) -> Result<bool> {
         Ok(self
             .store
