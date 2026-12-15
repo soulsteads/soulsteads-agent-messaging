@@ -361,6 +361,30 @@ async fn telegram_rendered_code_prefers_complete_lines() {
 }
 
 #[tokio::test]
+async fn telegram_rendered_code_preserves_blank_line_between_full_messages() {
+    let code = format!("{}\n\n{}\n", "a".repeat(4095), "b".repeat(4095));
+    let calls = rendered_reply_requests(&format!("```\n{code}```\n\nFooter.")).await;
+    let visible: Vec<_> = calls.iter().map(visible_text).collect();
+    assert!(visible.iter().all(|text| !text.trim().is_empty()));
+    assert!(
+        visible
+            .iter()
+            .all(|text| text.encode_utf16().count() <= 4096)
+    );
+    assert!(calls.iter().all(|call| call["parse_mode"] == "HTML"));
+    let rendered_code: String = calls
+        .iter()
+        .filter_map(|call| {
+            let (_, after_open) = call["text"].as_str().unwrap().split_once("<pre><code>")?;
+            Some(after_open.split_once("</code></pre>").unwrap().0)
+        })
+        .collect();
+    assert!(rendered_code.contains("a\n\nb"), "blank code line was lost");
+    assert_eq!(rendered_code, code);
+    assert_eq!(visible.concat(), format!("{code}\n\nFooter."));
+}
+
+#[tokio::test]
 async fn telegram_rendered_reply_budgets_html_bytes_and_reopened_links() {
     let labels: Vec<_> = (0..90).map(|index| format!("entry {index}")).collect();
     let links: Vec<_> = labels
