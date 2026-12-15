@@ -242,6 +242,13 @@ async fn start() -> Result<()> {
         .get("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| cwd.clone());
+    if (arguments.check_config || arguments.serve) && boolean(&configuration["discord"], "enabled")
+    {
+        config::discord_bot_token(&environment).map_err(|error| {
+            eprintln!("Connector credential configuration: {error}");
+            error
+        })?;
+    }
     let sessions = environment
         .get("SESSION_BASE_DIR")
         .map(PathBuf::from)
@@ -413,10 +420,7 @@ async fn prepare_agent_tasks(
             }
             _ => (
                 "https://discord.com".into(),
-                environment
-                    .get("DISCORD_BOT_TOKEN")
-                    .cloned()
-                    .unwrap_or_default(),
+                config::discord_bot_token(environment)?.to_owned(),
             ),
         };
         if token.is_empty() {
