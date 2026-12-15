@@ -71,8 +71,9 @@ impl Config {
         self.directory.join("workspace.sock")
     }
 
-    pub(crate) fn validate(&self, state_dir: &Path, agents: &[Agent]) -> Result<()> {
-        self.listener_address()?;
+    /// Return the reserved loopback port, if any, after validating the manifest.
+    pub(crate) fn validate(&self, state_dir: &Path, agents: &[Agent]) -> Result<Option<u16>> {
+        let http_port = self.listener_address()?.map(|address| address.port());
         ensure!(
             !self.directory.starts_with(state_dir) && !state_dir.starts_with(&self.directory),
             "privateWorkspace.directory must be separate from stateDir"
@@ -106,6 +107,15 @@ impl Config {
                     && !denied.contains(&self.owner),
                 "Workspace owner must meet the selected agent's Web admission settings"
             );
+        }
+        Ok(http_port)
+    }
+
+    /// Requires only verifier metadata; preflight never opens the verifier or journal.
+    #[cfg(unix)]
+    pub fn check_login_readiness(&self) -> Result<()> {
+        if self.browser_login {
+            login::check_verifier_metadata(&self.directory)?;
         }
         Ok(())
     }
