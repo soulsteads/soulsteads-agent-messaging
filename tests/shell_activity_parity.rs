@@ -166,7 +166,7 @@ async fn all_http_connectors_group_native_backend_outcomes_and_never_duplicate_o
             let last = &edits.last().unwrap()["body"];
             let text = wire_text(platform, last);
             let answer = wire_text(platform, final_post);
-            for command in ["cargo test --locked", "false", "cargo publish [redacted]"] {
+            for command in ["cargo test --locked", "false"] {
                 assert_eq!(
                     sent.iter()
                         .any(|call| wire_text(platform, &call["body"]).contains(command)),
@@ -254,10 +254,7 @@ async fn all_http_connectors_group_native_backend_outcomes_and_never_duplicate_o
                         .filter_map(|entry| entry["text"].as_str())
                         .collect::<Vec<_>>();
                     code.sort_unstable();
-                    assert_eq!(
-                        code,
-                        ["cargo publish [redacted]", "cargo test --locked", "false"]
-                    );
+                    assert_eq!(code, ["cargo test --locked", "false"]);
                 }
                 "telegram" => {
                     assert!(
@@ -280,10 +277,7 @@ async fn all_http_connectors_group_native_backend_outcomes_and_never_duplicate_o
                         .collect::<Vec<_>>();
                     if preview {
                         pre.sort_unstable();
-                        assert_eq!(
-                            pre,
-                            ["cargo publish [redacted]", "cargo test --locked", "false"]
-                        );
+                        assert_eq!(pre, ["cargo test --locked", "false"]);
                     } else {
                         assert!(pre.is_empty(), "no hidden-command code entity: {pre:?}");
                     }
@@ -302,7 +296,7 @@ async fn all_http_connectors_group_native_backend_outcomes_and_never_duplicate_o
 }
 
 #[tokio::test]
-async fn operator_templates_are_exact_and_opt_out_keeps_status_on_real_wire() {
+async fn ordinary_command_previews_are_literal_and_opt_out_keeps_status_on_real_wire() {
     for (platform, room, root, trigger) in [
         ("mattermost", "channel", "thread-root", "trigger"),
         ("discord", "12345", "12345", "7001"),
@@ -322,13 +316,10 @@ async fn operator_templates_are_exact_and_opt_out_keeps_status_on_real_wire() {
             .with_state((platform, requests.clone()));
         let server = tokio::spawn(axum::serve(listener, app).into_future());
 
-        for (configured, enabled) in [(false, true), (true, true), (true, false)] {
+        for enabled in [true, false] {
             requests.lock().await.clear();
             let dir = tempfile::tempdir().unwrap();
             let mut tools = json!({});
-            if configured {
-                tools["commandPreviewTemplates"] = json!([" rustc   --version ", "uname -a"]);
-            }
             if !enabled {
                 tools["showCommandPreview"] = json!(false);
             }
@@ -344,7 +335,7 @@ async fn operator_templates_are_exact_and_opt_out_keeps_status_on_real_wire() {
                 thread: root.into(),
                 id: trigger.into(),
                 user: "123".into(),
-                text: "chat-shell-templates".into(),
+                text: "chat-shell-command-preview".into(),
                 direct: false,
                 mentioned: true,
                 bot: false,
@@ -360,38 +351,61 @@ async fn operator_templates_are_exact_and_opt_out_keeps_status_on_real_wire() {
 
             let sent = requests.lock().await;
             let all = serde_json::to_string(&*sent).unwrap();
-            for marker in [
-                "fixture-literal-secret",
-                "fixture-env-secret",
-                "COMMANDSTD",
-                "rustc  --version",
-            ] {
-                assert!(
-                    !all.contains(marker),
-                    "{platform}/{configured}/{enabled}: {all}"
-                );
+            for marker in ["fixture-hidden-tail", "COMMANDSTD"] {
+                assert!(!all.contains(marker), "{platform}/{enabled}: {all}");
             }
             let (edits, posts): (Vec<_>, Vec<_>) =
                 sent.iter().partition(|r| edit_endpoint(platform, r));
             assert_eq!(posts.len(), 2, "{platform}: {sent:?}");
             assert_eq!(
                 wire_text(platform, &posts[1]["body"]),
-                "shell templates fixture answer"
+                "shell command preview fixture answer"
             );
             let last = &edits.last().unwrap()["body"];
             let text = wire_text(platform, last);
             assert_eq!(text.matches("completed").count(), 4, "{platform}: {text}");
-            for exact in ["rustc --version", "uname -a"] {
+            for exact in [
+                "rustc  --version",
+                "uname -a",
+                "print-tool",
+                "FIXTURE_COLOR=blue rustc --version",
+            ] {
                 assert_eq!(
                     text.matches(exact).count(),
-                    usize::from(configured && enabled),
-                    "{platform}/{configured}/{enabled}: {text}"
+                    usize::from(enabled),
+                    "{platform}/{enabled}: {text}"
                 );
+            }
+            match platform {
+                "mattermost" if enabled => {
+                    assert!(
+                        text.contains("```sh\nprint-tool '@channel <b> ˋˋˋ'…\n```"),
+                        "{text}"
+                    );
+                }
+                "mattermost" => assert!(!text.contains("@channel")),
+                "discord" => assert_eq!(last["allowed_mentions"]["parse"], json!([])),
+                "slack" => {
+                    assert_eq!(last["mrkdwn"], false);
+                    assert_eq!(last["parse"], "none");
+                }
+                "telegram" => {
+                    let entities = last["entities"].as_array().unwrap();
+                    assert!(!entities.iter().any(|entity| entity["type"] == "mention"));
+                    assert_eq!(
+                        entities
+                            .iter()
+                            .filter(|entity| entity["type"] == "pre")
+                            .count(),
+                        if enabled { 4 } else { 0 }
+                    );
+                }
+                _ => unreachable!(),
             }
             if std::env::var_os("SHELL_ACTIVITY_FIXTURE_EVIDENCE").is_some() {
                 println!(
-                    "TEMPLATE-PARITY {}",
-                    json!({"platform":platform,"configured":configured,"enabled":enabled,"activity":last})
+                    "LITERAL-PREVIEW-PARITY {}",
+                    json!({"platform":platform,"enabled":enabled,"activity":last})
                 );
             }
         }

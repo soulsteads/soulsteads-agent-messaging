@@ -180,11 +180,11 @@ pub fn run() {
                             json!({"threadId":thread,"turnId":turn,
                             "item":{"type":"imageView","id":"read","status":"completed"}}),
                         );
-                        // Never execute the unresolved credential-bearing test input.
+                        // Never execute the unresolved control-character fixture.
                         notification(
                             "item/started",
                             json!({"threadId":thread,"turnId":turn,
-                            "item":{"type":"commandExecution","id":"unresolved","command":"cargo publish --token fixture-literal-secret",
+                            "item":{"type":"commandExecution","id":"unresolved","command":"printf \u{202e}fixture-literal-secret",
                                     "status":"inProgress"}}),
                         );
                         finish(thread, &turn, "final shell fixture answer", "completed");
