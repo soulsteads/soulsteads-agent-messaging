@@ -493,12 +493,14 @@ fn assert_routing(case: &ProtocolCase, request: &RecordedRequest, id: u64) -> Re
 }
 
 fn is_tool_activity(case: &ProtocolCase, request: &RecordedRequest) -> bool {
+    if case.kind == "discord" {
+        return request.path.ends_with(case.activity_path)
+            && output_text(case, request) == Some(r"📖 Reading wire\.md");
+    }
     if case.kind == "telegram" {
         return request.path.ends_with(case.activity_path)
-            && output_text(case, request).is_some_and(|text| text == "📖 Reading — running")
-            && request.body["entities"]
-                .as_array()
-                .is_some_and(|entities| entities.iter().any(|entity| entity["type"] == "bold"));
+            && output_text(case, request) == Some("📖 Reading wire.md")
+            && request.body["entities"].as_array().is_none_or(Vec::is_empty);
     }
     if case.kind == "slack" {
         let block = &request.body["blocks"][0];
@@ -506,8 +508,8 @@ fn is_tool_activity(case: &ProtocolCase, request: &RecordedRequest) -> bool {
         return request.path.ends_with(case.activity_path)
             && block["type"] == "rich_text"
             && title["type"] == "text"
-            && title["style"]["bold"] == true
-            && title["text"] == "📖 Reading — running";
+            && title["style"]["bold"] != true
+            && title["text"] == "📖 Reading wire.md";
     }
     let expected = if case.kind == "mattermost" {
         r"📖 Reading wire\.md"
@@ -517,7 +519,11 @@ fn is_tool_activity(case: &ProtocolCase, request: &RecordedRequest) -> bool {
     request.path.ends_with(case.activity_path) && output_text(case, request) == Some(expected)
 }
 
-fn assert_activity_routing(case: &ProtocolCase, request: &RecordedRequest) -> Result<()> {
+fn assert_activity_routing(
+    case: &ProtocolCase,
+    request: &RecordedRequest,
+    message_id: u64,
+) -> Result<()> {
     ensure!(
         request.method == "POST",
         "{} activity was not POST: {request:?}",
@@ -547,10 +553,14 @@ fn assert_activity_routing(case: &ProtocolCase, request: &RecordedRequest) -> Re
             );
         }
         "discord" => {
-            ensure!(request.path.ends_with("/messages"), "{request:?}");
+            ensure!(
+                request.path == format!("/api/v10/channels/{ROOM}/messages"),
+                "{request:?}"
+            );
             ensure!(request.body["content"].is_string(), "{request:?}");
             ensure!(
-                request.body.get("message_reference").is_none(),
+                request.body["message_reference"]["message_id"] == format!("discord-{message_id}")
+                    && request.body["allowed_mentions"]["replied_user"] == false,
                 "{request:?}"
             );
         }
@@ -1068,7 +1078,7 @@ async fn held_turn_cancellation(case: &ProtocolCase) -> Result<()> {
                 is_tool_activity(case, request)
             })
             .await?;
-        assert_activity_routing(case, &activity)?;
+        assert_activity_routing(case, &activity, prompt_id)?;
         running.dispatch(case, "/cancel", cancel_id).await;
         let cancellation = running
             .fixture
@@ -1154,7 +1164,7 @@ async fn held_tool_activity(case: &ProtocolCase) -> Result<()> {
                 request.ordinal > prior && is_tool_activity(case, request)
             })
             .await?;
-        assert_activity_routing(case, &activity)?;
+        assert_activity_routing(case, &activity, id)?;
         ensure!(
             running
                 .fixture
