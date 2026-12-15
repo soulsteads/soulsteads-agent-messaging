@@ -59,3 +59,25 @@ also send the same trigger-prefixed message in a DM to the bot if
   numeric ID in `discord.allowedUsers`.
 - **Can't DM the bot:** An explicit `allowedChannels` policy disables DMs.
   If it is omitted, check your Discord DM settings.
+
+## Diagnose a bot that stays offline
+
+A running bridge process and a successful REST identity check do not mean
+the Discord Gateway session is ready. Look for `Discord Gateway: READY`
+(or `RESUMED`) in the bridge log. Before that, the log distinguishes discovery
+HTTP status, WebSocket upgrade, and whether HELLO led to IDENTIFY or RESUME.
+Failed attempts report the stage, HTTP upgrade status when available, or
+WebSocket close code. These diagnostics do not include the bot token, URLs,
+server response bodies, close reason text, or chat content.
+
+For a local end-to-end smoke test, start a fresh loopback [Fauxcord](https://github.com/tomacheese/fauxcord/tree/435ffcc474398225a4cdf9ab80dc76760c8c4bff)
+instance with `BASE_URL` pointing to that same loopback server, then run:
+
+```sh
+SOULSTEADS_FAUXCORD_URL=http://127.0.0.1:41978 cargo test --locked \
+  --test socket_lifecycle native_discord_replies_to_fauxcord_human_message \
+  -- --ignored --nocapture
+```
+
+The test creates its own fixture users and checks for a bot reply via the real
+connector. Use a disposable simulator database; no live account is needed.
