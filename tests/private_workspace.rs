@@ -158,6 +158,115 @@ async fn call(
 }
 
 #[tokio::test]
+async fn workspace_bounds_attachments_before_reserving_an_acp_turn() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+
+    fn png_attachment(width: u32, height: u32) -> (usize, Value) {
+        let mut random = 17u32;
+        let pixels: Vec<u8> = (0..width * height * 3)
+            .map(|_| {
+                random ^= random << 13;
+                random ^= random >> 17;
+                random ^= random << 5;
+                random as u8
+            })
+            .collect();
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(&pixels, width, height, ExtendedColorType::Rgb8)
+            .unwrap();
+        (
+            png.len(),
+            json!({"mimeType":"image/png","data":STANDARD.encode(png)}),
+        )
+    }
+
+    let mut f = Fixture::new();
+    f.manifest["agents"][0]["config"]["web"]["attachments"] = json!({
+        "enabled":true, "allowedMimeTypes":["image/png"],
+        "maxFileBytes":5242880, "maxFilesPerMessage":4,
+    });
+    fs::write(&f.config, f.manifest.to_string()).unwrap();
+    let (service, client) = f.start().await;
+    let options: Value = call(
+        &client,
+        Method::GET,
+        "/api/workspace",
+        Some(OWNER),
+        None,
+        None,
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let images = &options["agentOptions"]["research"]["images"];
+    let budget = images["maxTotalBytes"].as_u64().unwrap() as usize;
+    assert_eq!(images["maxBytes"], budget);
+    assert!(budget < 1_600_000);
+    let (small_bytes, small) = png_attachment(640, 480);
+    let (large_bytes, large) = png_attachment(900, 700);
+    assert!(small_bytes < budget && small_bytes * 2 > budget && large_bytes > budget);
+    for (attachments, reason) in [
+        (vec![large], "per-image"),
+        (vec![small.clone(), small.clone()], "combined"),
+    ] {
+        let response = call(
+            &client,
+            Method::POST,
+            RESEARCH_TURNS,
+            Some(OWNER),
+            Some(ORIGIN),
+            Some(json!({"text":"Image draft", "revision":0, "images":attachments})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            response
+                .text()
+                .await
+                .unwrap()
+                .contains(&format!("{reason} attachment budget"))
+        );
+        let detail: Value = call(&client, Method::GET, RESEARCH_CHAT, Some(OWNER), None, None)
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(detail["revision"], 0);
+        assert!(detail["id"].is_null() && detail["turns"].as_array().unwrap().is_empty());
+        assert_eq!(detail["imageLimits"], images.clone());
+    }
+    let accepted = call(
+        &client,
+        Method::POST,
+        RESEARCH_TURNS,
+        Some(OWNER),
+        Some(ORIGIN),
+        Some(json!({"text":"Image draft", "revision":0, "images":[small]})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(accepted.status(), StatusCode::ACCEPTED);
+    let detail = wait_for_detail(&client, RESEARCH_CHAT, |doc| {
+        doc["turns"][0]["state"] == "completed"
+    })
+    .await;
+    assert_eq!(detail["turns"][0]["attachments"], 1);
+    assert!(
+        detail["turns"][0]["reply"]
+            .as_str()
+            .unwrap()
+            .starts_with("Image draft")
+    );
+    service.stop().await;
+}
+
+#[tokio::test]
 async fn full_legacy_journal_migrates_and_keeps_growing_with_paged_history() {
     let f = Fixture::new();
     let conversation = uuid::Uuid::new_v4();

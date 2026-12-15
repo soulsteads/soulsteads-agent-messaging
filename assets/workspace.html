@@ -127,7 +127,7 @@
                 <label id="attachments" class="attachment-button" hidden>
                   <span class="sr-only">Attach images</span>
                   <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m20 11-7.7 7.7a4 4 0 0 1-5.7-5.7l8.4-8.4a2.8 2.8 0 0 1 4 4l-8.5 8.5a1.4 1.4 0 0 1-2-2l7.2-7.2"/></svg>
-                  <input id="images" type="file" multiple aria-describedby="image-limits">
+                  <input id="images" type="file" multiple aria-describedby="image-limits image-error">
                 </label>
                 <label class="sr-only" for="message">Message</label>
                 <textarea id="message" rows="2" maxlength="24576" placeholder="Message your agent…" aria-describedby="composer-help recipient" aria-controls="workspace-commands"></textarea>
@@ -137,6 +137,7 @@
                 <p id="image-names" role="status"></p>
                 <button id="clear-images" type="button">Clear attachments</button>
               </div>
+              <p id="image-error" class="draft-conflict" role="status" hidden></p>
               <div class="composer-notes">
                 <p id="composer-help">Type <kbd>/</kbd> for commands · Shift+Enter for a new line</p>
                 <p id="image-limits" hidden></p>

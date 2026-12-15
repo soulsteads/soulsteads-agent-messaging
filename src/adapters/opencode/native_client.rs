@@ -1807,6 +1807,8 @@ fn model_name(model: &Value) -> String {
         _ => String::new(),
     }
 }
+pub(crate) const IMAGE_BASE64_MAX_BYTES: usize = 2 * 1024 * 1024;
+
 fn image_files(images: Vec<Value>) -> Result<Vec<Value>> {
     use base64::Engine;
     if images.len() > 4 {
@@ -1821,7 +1823,7 @@ fn image_files(images: Vec<Value>) -> Result<Vec<Value>> {
             let data = content["data"]
                 .as_str()
                 .context("Missing native image data")?;
-            if data.len() > 2 * 1024 * 1024 {
+            if data.len() > IMAGE_BASE64_MAX_BYTES {
                 bail!("Native image input exceeds limit");
             }
             let bytes = base64::engine::general_purpose::STANDARD
