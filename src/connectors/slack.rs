@@ -423,11 +423,11 @@ fn tool_page_title(presentation: &Value) -> String {
     }
 }
 
-fn grouped_tool_rows(presentation: &Value) -> Option<impl Iterator<Item = (String, Option<&str>)>> {
+fn grouped_tool_rows(presentation: &Value) -> Option<impl Iterator<Item = (String, Option<&str>, bool)>> {
     use crate::tools::chat_activity::{DisplayRow, display_rows};
     Some(display_rows(presentation)?.map(|row| match row {
-        DisplayRow::Terminal { status, command } => (format!("💻 terminal · {status}"), command),
-        DisplayRow::Notice { text, .. } => (text.to_owned(), None),
+        DisplayRow::Terminal { status, command } => (format!("💻 terminal · {status}"), command, false),
+        DisplayRow::Notice { text, emphasized } => (text.to_owned(), None, emphasized),
     }))
 }
 
@@ -497,8 +497,14 @@ fn tool_activity_blocks(presentation: &Value) -> Option<Value> {
     };
     match field(presentation, "kind")? {
         "chat_tool_activity" => {
-            let blocks = grouped_tool_rows(presentation)?.map(|(label, command)| {
-                let mut row = vec![text(&bound(&label, 160))];
+            let blocks = grouped_tool_rows(presentation)?.map(|(label, command, emphasized)| {
+                let label = bound(&label, 160);
+                let heading = if emphasized {
+                    json!({"type":"text","text":label,"style":{"bold":true}})
+                } else {
+                    text(&label)
+                };
+                let mut row = vec![heading];
                 if let Some(command) = command {
                     row.push(text("\n"));
                     row.push(json!({"type":"text","text":bound(command, 145),"style":{"code":true}}));
@@ -555,7 +561,7 @@ fn tool_activity_payload(
         .or_else(|| field(presentation, "tool"))
         .unwrap_or("Tool activity");
     let fallback = if let Some(rows) = grouped_tool_rows(presentation) {
-        let summary = rows.map(|(label, command)| {
+        let summary = rows.map(|(label, command, _)| {
             if let Some(command) = command { format!("{label}\n{command}") } else { label }
         }).collect::<Vec<_>>().join("\n");
         if summary.is_empty() { fallback.to_owned() } else { summary }

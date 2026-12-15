@@ -566,50 +566,94 @@ async fn discord_lost_initial_ack_does_not_create_a_second_group() {
 }
 
 #[tokio::test]
-async fn telegram_grouped_turn_preserves_correlated_mcp_status_alongside_distinct_shell_calls() {
-    let requests = Requests::default();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let app = Router::new().fallback(any(transport)).with_state(("telegram", requests.clone()));
-    let server = tokio::spawn(axum::serve(listener, app).into_future());
-    let dir = tempfile::tempdir().unwrap();
-    let config = config::load(&json!({
-        "rateLimitSeconds":0,"sessionStorePath":dir.path().join("store.json"),
-        "acp":{"defaultBackend":"codex","backends":{"codex":{"command":env!("CARGO_BIN_EXE_acp-fixture"),"args":[]}}}
-    }).to_string(),&Default::default()).unwrap();
-    let bridge = Bridge::new(config, Default::default(), dir.path().join("work")).unwrap();
-    let mut event = Event::web("123", "telegram-repeated-mcp-activity");
-    event.platform = "telegram".into();
-    event.room = "-1001234".into();
-    event.thread = "7002".into();
-    event.id = "7001".into();
-    event.direct = false;
-    event.mentioned = true;
-    let sink = PlatformSink::new(Platform::new("telegram", &base, "fixture", "bot", "bridge"), event.clone());
-    bridge.handle(event, &sink).await.unwrap();
-    bridge.shutdown().await.unwrap();
-    let sent = requests.lock().await;
-    let (edits, posts): (Vec<_>, Vec<_>) = sent.iter().partition(|r| edit_endpoint("telegram", r));
-    let last = &edits.last().expect("edited group")["body"];
-    if std::env::var_os("SHELL_ACTIVITY_FIXTURE_EVIDENCE").is_some() {
-        println!("TELEGRAM-REPEAT {}", json!({"activity":last, "initial":posts.first().map(|r| &r["body"]), "final":posts.last().map(|r| &r["body"])}));
+async fn grouped_turn_correlates_mcp_status_on_all_http_connectors() {
+    for (platform, room, root, trigger) in [
+        ("mattermost", "channel", "thread-root", "trigger"),
+        ("discord", "12345", "12345", "7001"),
+        ("slack", "CFIXTURE", "1600000000.000001", "1600000000.000005"),
+        ("telegram", "-1001234", "7002", "7001"),
+    ] {
+        let requests = Requests::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().fallback(any(transport)).with_state((platform, requests.clone()));
+        let server = tokio::spawn(axum::serve(listener, app).into_future());
+        for (prompt, outcome) in [
+            ("telegram-repeated-mcp-activity", "completed"),
+            ("repeated-mcp-with-failure", "failed"),
+        ] {
+            requests.lock().await.clear();
+            let dir = tempfile::tempdir().unwrap();
+            let config = config::load(&json!({
+                "rateLimitSeconds":0,"sessionStorePath":dir.path().join("store.json"),
+                "acp":{"defaultBackend":"codex","backends":{"codex":{"command":env!("CARGO_BIN_EXE_acp-fixture"),"args":[]}}}
+            }).to_string(), &Default::default()).unwrap();
+            let bridge = Bridge::new(config, Default::default(), dir.path().join("work")).unwrap();
+            let mut event = Event::web("123", prompt);
+            event.platform = platform.into();
+            event.room = room.into();
+            event.thread = root.into();
+            event.id = trigger.into();
+            event.direct = false;
+            event.mentioned = true;
+            let sink = PlatformSink::new(Platform::new(platform, &base, "fixture", "bot", "bridge"), event.clone());
+            bridge.handle(event, &sink).await.unwrap();
+            bridge.shutdown().await.unwrap();
+            let sent = requests.lock().await;
+            let (edits, posts): (Vec<_>, Vec<_>) = sent.iter().partition(|r| edit_endpoint(platform, r));
+            let last = &edits.last().expect("edited group")["body"];
+            if std::env::var_os("SHELL_ACTIVITY_FIXTURE_EVIDENCE").is_some() {
+                println!("REPEAT-ALL {}",
+                    json!({"platform":platform,"outcome":outcome,"activity":last}));
+            }
+            assert_eq!(posts.len(), 2, "{platform}: {sent:?}");
+            let text = wire_text(platform, last).replace('\\', "");
+            let heading = format!("⚙️ github.get_pr_info (2x) — {outcome}");
+            assert_eq!(text.matches("github.get_pr_info").count(), 1, "{platform}: {text}");
+            assert!(text.contains(&heading), "{platform}: {text}");
+            assert!(edits.iter().any(|r| wire_text(platform, &r["body"]).replace('\\', "")
+                .contains("github.get_pr_info (2x) — running")));
+            assert_eq!(text.matches("printf hello").count(), 2, "{text}");
+            assert!(text.contains("terminal") && text.contains("completed") && text.contains("failed"));
+            assert!(!sent.iter().any(|r| r.to_string().contains("private-mcp-argument")));
+            match platform {
+                "telegram" => {
+                    assert!(posts.iter().all(|r| r["body"]["message_thread_id"] == 7002));
+                    assert!(edits.iter().all(|r| r["body"]["message_id"] == 9001));
+                    let units = text.encode_utf16().collect::<Vec<_>>();
+                    assert!(last["entities"].as_array().unwrap().iter().any(|entity| {
+                        if entity["type"] != "bold" { return false; }
+                        let start = entity["offset"].as_u64().unwrap() as usize;
+                        let end = start + entity["length"].as_u64().unwrap() as usize;
+                        String::from_utf16(&units[start..end]).unwrap() == heading
+                    }), "{last}");
+                }
+                "slack" => {
+                    assert!(edits.iter().all(|r| r["body"]["ts"] == "1600000000.000009"));
+                    assert_eq!(last["blocks"][0]["elements"][0]["elements"][0],
+                        json!({"type":"text","text":heading,"style":{"bold":true}}));
+                }
+                _ => {
+                    use pulldown_cmark::{Event as MarkdownEvent, Parser, TagEnd};
+                    let raw = wire_text(platform, last);
+                    let mut bold = false;
+                    let mut labels = Vec::new();
+                    for event in Parser::new(&raw) {
+                        match event {
+                            MarkdownEvent::Start(pulldown_cmark::Tag::Strong) => {
+                                bold = true;
+                                labels.push(String::new());
+                            }
+                            MarkdownEvent::End(TagEnd::Strong) => bold = false,
+                            MarkdownEvent::Text(text) if bold => labels.last_mut().unwrap().push_str(&text),
+                            _ => {}
+                        }
+                    }
+                    assert!(labels.contains(&heading), "{platform}: {raw}");
+                }
+            }
+            assert_eq!(wire_text(platform, &posts.last().unwrap()["body"]), "Repeated activity fixture done.");
+        }
+        server.abort();
     }
-    let text = wire_text("telegram", last);
-    assert_eq!(posts.len(), 2, "{sent:?}");
-    assert!(posts.iter().all(|r| r["body"]["message_thread_id"] == 7002));
-    assert!(edits.iter().all(|r| r["body"]["message_id"] == 9001));
-    assert_eq!(text.matches("github.get_pr_info").count(), 1, "{text}");
-    assert!(text.contains("github.get_pr_info (2x) — completed"), "{text}");
-    let units = text.encode_utf16().collect::<Vec<_>>();
-    assert!(last["entities"].as_array().unwrap().iter().any(|entity| {
-        if entity["type"] != "bold" { return false; }
-        let start = entity["offset"].as_u64().unwrap() as usize;
-        let end = start + entity["length"].as_u64().unwrap() as usize;
-        String::from_utf16(&units[start..end]).unwrap() == "⚙️ github.get_pr_info (2x) — completed"
-    }), "correlated label and status must share one literal heading: {last}");
-    assert!(edits.iter().any(|r| wire_text("telegram", &r["body"]).contains("github.get_pr_info (2x) — running")));
-    assert_eq!(text.matches("printf hello").count(), 2, "shell calls must remain distinct: {text}");
-    assert!(text.contains("terminal · completed") && text.contains("terminal · failed"), "{text}");
-    assert_eq!(posts.last().unwrap()["body"]["text"], "Repeated activity fixture done.");
-    server.abort();
 }

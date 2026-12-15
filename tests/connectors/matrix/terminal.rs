@@ -681,3 +681,66 @@ async fn default_events_show_one_group_with_command_outcomes_and_separate_final(
         }
     }
 }
+
+#[tokio::test]
+async fn grouped_matrix_updates_one_repeated_tool_notice() {
+    for outcome in ["completed", "failed"] {
+        let fixture = Fixture::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let sink = fixture.sink(&dir.path().join("sdk"), true).await;
+        let call = |id| {
+            json!({"sessionUpdate":"tool_call","toolCallId":id,"title":"github.get_pr_info",
+                "kind":"other","status":"in_progress","rawInput":{
+                    "type":"mcpToolCall","server":"fixture","tool":"github.get_pr_info",
+                    "arguments":{"query":"private-mcp-argument"}
+                }})
+        };
+        let updates = json!([
+            call("mcp-a"),
+            call("mcp-b"),
+            {"sessionUpdate":"tool_call_update","toolCallId":"mcp-a","status":"completed"},
+            {"sessionUpdate":"tool_call_update","toolCallId":"mcp-b","status":outcome},
+            {"sessionUpdate":"tool_call","toolCallId":"shell-a","kind":"execute","status":"completed","rawInput":{"command":"printf hello"}},
+            {"sessionUpdate":"tool_call","toolCallId":"shell-b","kind":"execute","status":"failed","rawInput":{"command":"printf hello"}}
+        ]);
+        let command = json!({"command":"/usr/bin/python3",
+            "args":[concat!(env!("CARGO_MANIFEST_DIR"),"/tests/fixtures/matrix-terminal-peer.py")],
+            "env":{"TERMINAL_UPDATES":updates.to_string()}});
+        let supplied = json!({
+            "rateLimitSeconds":0,"sessionStorePath":dir.path().join("store.json"),
+            "matrix":{"respondToAllMessages":true,"allowedUsers":["@human:local"]},
+            "acp":{"defaultBackend":"codex","backends":{"codex":command}}
+        });
+        let cfg = crate::config::load(&supplied.to_string(), &Default::default()).unwrap();
+        let bridge = Bridge::new(cfg, Default::default(), dir.path().join("workspace")).unwrap();
+        let mut event = Event::web("@human:local", "run fixture");
+        event.platform = "matrix".into();
+        event.room = "!room:local".into();
+        event.thread = "$original".into();
+        event.id = "$input".into();
+        event.direct = false;
+        bridge.handle(event, &sink).await.unwrap();
+        bridge.shutdown().await.unwrap();
+        let sent = fixture.sent.lock().await;
+        let (edits, posts): (Vec<_>, Vec<_>) = sent
+            .iter()
+            .partition(|row| row["m.relates_to"]["rel_type"] == "m.replace");
+        assert_eq!(posts.len(), 2, "{outcome}: {sent:?}");
+        assert_eq!(posts[1]["body"], "Final fixture answer");
+        assert!(edits.iter().all(|row| row["m.relates_to"]["event_id"] == "$sent-1"));
+        let content = &edits.last().unwrap()["m.new_content"];
+        if std::env::var_os("SHELL_ACTIVITY_FIXTURE_EVIDENCE").is_some() {
+            println!("REPEAT-ALL {}", json!({"platform":"matrix","outcome":outcome,"activity":content}));
+        }
+        let rich = content["formatted_body"].as_str().unwrap();
+        let plain = content["body"].as_str().unwrap();
+        let heading = format!("⚙️ github.get_pr_info (2x) — {outcome}");
+        assert_eq!(plain.matches("github.get_pr_info").count(), 1, "{plain}");
+        assert!(plain.contains(&heading));
+        assert!(rich.contains(&format!("<strong>{heading}</strong>")), "{rich}");
+        assert_eq!(rich.matches("<code>printf hello</code>").count(), 2, "{rich}");
+        assert!(edits.iter().any(|row| row["m.new_content"]["body"].as_str()
+            .is_some_and(|body| body.contains("github.get_pr_info (2x) — running"))));
+        assert!(!sent.iter().any(|row| row.to_string().contains("private-mcp-argument")));
+    }
+}
