@@ -1063,6 +1063,83 @@ try {
     'Activity must not cross into a different agent’s conversation');
   assert.equal((await readFile(join(root, 'work', 'workspace.json'), 'utf8')).includes('release-checklist'), false,
     'Tool activity must not be written to the chat journal');
+  // A second prompt must not replace the first turn's selected activity.
+  const toolChat = await getApprovalDetail();
+  const toolTurn = toolChat.turns.at(-1);
+  assert.equal(toolTurn.activityAvailable, true);
+  const priorTool = mobile.locator(`#transcript [data-turn-id="${toolTurn.id}"]`);
+  const replay = `/api/conversations/${toolChat.id}/turns/${toolTurn.id}/activity`;
+  let historicalReads = 0;
+  mobile.on('request', request => { if (new URL(request.url()).pathname === replay) historicalReads++; });
+  await mobile.getByLabel('Message', {exact: true}).fill('follow-up after tools');
+  await mobile.getByRole('button', {name: 'Send message'}).click();
+  const historySummary = priorTool.locator('.turn-tool-history > summary');
+  await historySummary.waitFor();
+  assert.equal(historicalReads, 0, 'Historical excerpts are fetched only on disclosure');
+  assert.equal(await priorTool.getByText('Activity demo done.', {exact:true}).count(), 1);
+  await historySummary.click();
+  await priorTool.getByText('Loading skill release-checklist', {exact:true}).waitFor();
+  assert.equal(historicalReads, 1);
+  await priorTool.getByText('Show command', {exact:true}).click();
+  assert.equal(await priorTool.locator('pre:visible').filter({hasText: /printf 'workspace demo'/}).textContent(), "printf 'workspace demo'");
+  await mobile.reload();
+  await historySummary.waitFor();
+  assert.equal(await priorTool.locator('.turn-tool-history').evaluate(el => el.open), false);
+  await historySummary.click();
+  await priorTool.getByText('Loading skill release-checklist', {exact:true}).waitFor();
+  const storedActivity = await narrow.request.get(replay);
+  assert.equal(storedActivity.status(), 200);
+  assert.match(storedActivity.headers()['cache-control'], /no-store/);
+  assert.equal((await guest.request.get(replay)).status(), 401);
+  const otherChat = await (await narrow.request.get(path)).json();
+  if (otherChat.id && otherChat.id !== toolChat.id) {
+    assert.equal((await narrow.request.get(`/api/conversations/${otherChat.id}/turns/${toolTurn.id}/activity`)).status(), 404);
+  }
+  // Move this turn beyond the latest page while leaving its log retained.
+  // Only tool-bearing turns count against the process's eight-log cache.
+  async function appendFixtureTurn(text) {
+    const {revision} = await getApprovalDetail();
+    const response = await narrow.request.post(`${approvalDetail}/turns`, {
+      headers: {Origin: origin}, data: {revision, text},
+    });
+    assert.equal(response.status(), 202);
+    return waitFor(getApprovalDetail,
+      detail => detail.turns.at(-1)?.text === text && detail.turns.at(-1)?.state === 'completed',
+      gateway);
+  }
+  for (let i = 1; i <= 24; i++) await appendFixtureTurn(`Retention fixture filler ${i}`);
+  await mobile.reload();
+  await says(mobile, '#transcript', 'Retention fixture filler 24');
+  assert.equal(await priorTool.count(), 0, 'Original tool turn is now outside the latest page');
+  await mobile.getByRole('button', {name: 'Load older messages', exact: true}).click();
+  await historySummary.waitFor();
+  await historySummary.click();
+  await priorTool.getByText('Loading skill release-checklist', {exact: true}).waitFor();
+  const originalCommand = priorTool.getByText('Show command', {exact: true});
+  await originalCommand.click();
+  assert.equal(await priorTool.locator('pre:visible').filter({hasText: /printf 'workspace demo'/}).count(), 1);
+
+  for (let i = 1; i <= 8; i++) await appendFixtureTurn('workspace-tool-presentation');
+  assert.equal((await narrow.request.get(replay)).status(), 404, 'Server evicted the original log');
+  await historySummary.waitFor({state: 'detached'});
+  assert.equal(await priorTool.count(), 1, 'Eviction leaves its older transcript turn intact');
+  assert.equal(await priorTool.getByText('Activity demo done.', {exact: true}).count(), 1);
+  assert.equal(await priorTool.locator('pre').count(), 0, 'Evicted command and output are removed from the DOM');
+  const retainedDetail = await getApprovalDetail();
+  const retained = retainedDetail.activityTurnIds;
+  assert.equal(retained.length, 8, 'Only the eight retained tool logs are advertised');
+  assert.equal(retained.includes(toolTurn.id), false);
+  assert.equal((await narrow.request.get(`${approvalControls}/turns/${retained[0]}/activity`)).status(), 200,
+    'Newer retained activity is still available');
+  const availability = await narrow.request.get(`${approvalControls}`);
+  assert.equal(availability.status(), 200);
+  assert.match(availability.headers()['cache-control'], /no-store/);
+  assert.deepEqual((await availability.json()).activityTurnIds, retained);
+  assert.equal((await guest.request.get(`${approvalControls}`)).status(), 401);
+  const otherAvailability = await (await narrow.request.get(`/api/conversations/${otherChat.id}`)).json();
+  assert.equal(otherAvailability.activityTurnIds.some(id => retained.includes(id)), false,
+    'Availability does not disclose another conversation’s retained IDs');
+
   // A backend may complete instead of cancelling after acknowledging Stop.
   if (await conversationsButton.getAttribute('aria-expanded') === 'false') await conversationsButton.click();
   await mobile.getByRole('button', {name: 'build', exact: true}).click();
