@@ -120,6 +120,49 @@ function activeTurn() {
   if (!state.selected?.readOnly) return state.selected?.turns?.find(turn => turn.state === 'running');
 }
 
+// Remember the visible turn before responsive reflow moves it. Scroll events
+// caused by reflow must not replace the previous viewport's anchor.
+const transcript = $('transcript');
+const transcriptScroller = transcript.parentElement;
+const viewportSize = () => `${window.innerWidth}:${window.innerHeight}`;
+let measuredViewport = viewportSize();
+let readingPosition;
+function rememberReadingPosition() {
+  if (viewportSize() !== measuredViewport) return;
+  const top = transcriptScroller.getBoundingClientRect().top;
+  const latest = transcriptScroller.scrollHeight - transcriptScroller.scrollTop - transcriptScroller.clientHeight < 24;
+  let anchor;
+  if (!latest) {
+    for (const item of transcript.children) {
+      const rect = item.getBoundingClientRect();
+      if (rect.bottom > top + 1 && item.dataset.turnId) {
+        anchor = {id: item.dataset.turnId, offset: rect.top - top};
+        break;
+      }
+    }
+  }
+  readingPosition = {scope: state.selected?.id, latest, anchor};
+}
+transcriptScroller.addEventListener('scroll', rememberReadingPosition, {passive: true});
+window.addEventListener('resize', () => requestAnimationFrame(() => {
+  if (viewportSize() === measuredViewport) return;
+  measuredViewport = viewportSize();
+  if (readingPosition?.scope === state.selected?.id && readingPosition) {
+    if (readingPosition.latest) transcriptScroller.scrollTop = transcriptScroller.scrollHeight;
+    else if (readingPosition.anchor) {
+      const {id, offset} = readingPosition.anchor;
+      const item = [...transcript.children].find(row => row.dataset.turnId === id);
+      if (item) {
+        const rect = item.getBoundingClientRect();
+        const top = transcriptScroller.getBoundingClientRect().top;
+        const boundedOffset = Math.max(offset, 2 - rect.height);
+        transcriptScroller.scrollTop += rect.top - top - boundedOffset;
+      }
+    }
+  }
+  rememberReadingPosition();
+}));
+
 function drawTranscript(toLatest = false) {
   const history = $('transcript').parentElement;
   const atBottom = history.scrollHeight - history.scrollTop - history.clientHeight < 24;
@@ -158,6 +201,7 @@ function drawTranscript(toLatest = false) {
   }
   history.scrollTop = toLatest || atBottom ? history.scrollHeight : previousTop;
   syncHistoryControl();
+  rememberReadingPosition();
 }
 
 const transcriptPageSize = 24;
