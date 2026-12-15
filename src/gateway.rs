@@ -142,8 +142,16 @@ impl Gateway {
             }
             result.push(Agent { id, config, state });
         }
-        if let Some(workspace) = &private_workspace {
-            workspace.validate(&state_dir, &result)?;
+        if let Some(workspace) = &private_workspace
+            && let Some(port) = workspace.validate(&state_dir, &result)?
+        {
+            // Gateway Web listeners already reserve ports regardless of host.
+            // Apply the same manifest-level rule without resolving hostnames
+            // or probing the network during config checks.
+            ensure!(
+                !web_ports.contains(&port),
+                "privateWorkspace.origin loopback port conflicts with an enabled agent's web.port; use different ports"
+            );
         }
         Ok(Self {
             state: state_dir,
