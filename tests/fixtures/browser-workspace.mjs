@@ -120,6 +120,7 @@ try {
     ],
     turns: [...archivedTurns, ...archivedTurns.map((turn, index) => ({
       ...turn, id: deterministicId(index + archivedTurns.length), conversation: longChatId,
+      reply: turn.reply + (index === 37 ? '\n\n```file history-notes.txt\nFirst-page attachment.\n```' : ''),
     }))],
   }), {mode: 0o600});
   const issueArgs = ['workspace', 'issue-key', '--directory', join(root, 'work')];
@@ -447,6 +448,36 @@ try {
   assert.ok(Math.abs(afterRefresh.top - beforeRefresh.top) < 1, 'Refreshing keeps the row at the same offset');
   assert.equal(await message.inputValue(), draft, 'Refreshing retains the unsent draft');
   await message.fill('');
+  // Three fresh readers have not loaded an older page. Keep the first turn's
+  // focused attachment on both layouts, without pinning a follower at the end.
+  const pagingReaders = await Promise.all([
+    {width: 1280, height: 800}, {width: 390, height: 844}, {width: 1280, height: 800},
+  ].map(async (viewport, index) => {
+    const context = await browser.newContext({baseURL: origin, ignoreHTTPSErrors: proxyMode, viewport});
+    context.setDefaultTimeout(7500);
+    const reader = await context.newPage();
+    await reader.goto('/');
+    assert.equal((await signIn(reader)).status(), 303);
+    const history = reader.getByRole('button', {name: 'history', exact: true});
+    await reader.getByLabel('Message', {exact: true}).waitFor();
+    if (!(await history.isVisible())) await reader.getByRole('button', {name: 'Agents', exact: true}).click();
+    await history.click();
+    await says(reader, '#transcript', 'Legacy reply 61');
+    assert.equal(await reader.locator('#transcript > li').count(), 24);
+    const button = reader.getByRole('button', {name: 'Download history-notes.txt', exact: true});
+    const offset = () => button.evaluate(node => node.getBoundingClientRect().top
+      - node.closest('.transcript-scroll').getBoundingClientRect().top);
+    if (index < 2) {
+      await button.focus();
+      await button.scrollIntoViewIfNeeded();
+      assert.equal(await button.evaluate(node => node === document.activeElement), true);
+    }
+    let posts = 0;
+    reader.on('request', request => {
+      if (request.method() === 'POST' && new URL(request.url()).pathname.startsWith('/api/')) posts++;
+    });
+    return {context, reader, button, offset, before: index < 2 ? await offset() : null, posts: () => posts};
+  }));
   const appendedText = 'A new turn while reading older messages';
   const queued = await context.request.post(`${historyPath}/turns`, {
     headers: {Origin: origin}, data: {revision: 62, text: appendedText},
@@ -459,6 +490,26 @@ try {
   await says(page, '#transcript', 'Legacy reply 01');
   assert.equal(await page.locator('#transcript > li').count(), 62,
     'After live polling, the older cursor still continues from the oldest loaded turn');
+  for (const {context, reader, button, offset, before, posts} of pagingReaders) {
+    await says(reader, '#transcript', appendedText);
+    if (before === null) {
+      assert.equal(await reader.locator('#transcript > li').count(), 24,
+        'A reader following the latest turns retains a bounded transcript');
+      assert.equal(await button.count(), 0);
+    } else {
+      assert.equal(await reader.locator('#transcript > li').count(), 25);
+      assert.equal(await button.evaluate(node => node === document.activeElement), true,
+        'Live polling cannot evict the focused action when the first page rolls over');
+      assert.ok(Math.abs(await offset() - before) < 1, 'The focused attachment stays at the same reading offset');
+      const downloadStarted = reader.waitForEvent('download');
+      await button.click();
+      const file = await downloadStarted;
+      assert.equal(file.suggestedFilename(), 'history-notes.txt');
+      assert.equal(await readFile(await file.path(), 'utf8'), 'First-page attachment.\n');
+    }
+    assert.equal(posts(), 0, 'Observing an update and downloading the attachment do not POST a turn');
+    await context.close();
+  }
   await page.getByRole('button', {name: 'research', exact: true}).click();
   await says(page, '#transcript', first.turns[0].reply);
   assert.equal((await guest.request.get(path)).status(), 401);
