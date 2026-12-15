@@ -164,21 +164,31 @@ function drawTranscript(toLatest = false) {
 const transcriptPageSize = 24;
 
 function historyWindow(scope, before) {
-  return {scope, before, turns: [], loading: false};
+  return {scope, before, turns: [], loading: false, pinned: false};
 }
 
-// When a live update slides the latest page forward, keep the boundary of
-// previously loaded history. An in-flight page still belongs to that boundary.
+// Preserve a contiguous history boundary for loaded pages and any pending read.
+// The initial page can also temporarily pin an outgoing row's focused download.
 function advanceHistory(scope, nextTurns, before) {
   const history = state.history;
-  if (scope === history.scope && (history.loading || history.turns.length)) {
+  if (scope === history.scope) {
     const firstShared = state.latestTurns.findIndex(turn => turn.id === nextTurns[0]?.id);
     if (firstShared >= 0 && state.latestTurns.slice(firstShared).every((turn, i) => turn.id === nextTurns[i]?.id)) {
-      history.turns.push(...state.latestTurns.slice(0, firstShared));
-      return;
+      const outgoing = state.latestTurns.slice(0, firstShared);
+      const focus = document.activeElement?.closest('button[data-download-identity]');
+      const focusedTurn = focus?.closest('[data-turn-id]')?.dataset.turnId;
+      const scroll = $('transcript').parentElement;
+      const reading = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight >= 24;
+      const pin = outgoing.some(turn => turn.id === focusedTurn)
+        || (history.pinned && (reading || history.turns.some(turn => turn.id === focusedTurn)));
+      if (history.loading || (history.turns.length && !history.pinned) || pin) {
+        if (!history.turns.length && !history.loading) history.pinned = true;
+        history.turns.push(...outgoing);
+        return;
+      }
     }
-    // The latest window no longer overlaps. Drop detached pages and invalidate
-    // their in-flight reads rather than showing history with a silent gap.
+    // Drop detached pages when there is no overlap. Once a temporary reader
+    // returns to the latest messages, keep only the bounded live page again.
   }
   state.history = historyWindow(scope, before);
 }
@@ -214,6 +224,7 @@ async function loadOlder() {
     const anchor = visible && {id: visible.dataset.turnId, top: visible.getBoundingClientRect().top};
     page.turns = [...additions, ...page.turns];
     page.before = result.before ?? null;
+    page.pinned = false;
     drawTranscript();
     if (anchor) {
       const replacement = [...$('transcript').children].find(item => item.dataset.turnId === anchor.id);
