@@ -117,6 +117,7 @@
     if (!text.includes("_")) return pairs
     var runs = []
     var protectedUntil = 0
+    var urlCloser = -1
     var tokens = /`[^`]+`|<[^>]*(?:>|$)|\[|https?:\/\/|_+/gi
     for (var match of text.matchAll(tokens)) {
       var start = match.index
@@ -128,14 +129,12 @@
         if (link) {
           protectedUntil = start + link.length
           if (match[0] !== "[") {
-            // Let emphasis close after a URL's surrounding punctuation,
-            // without treating underscores inside the URL as delimiters.
-            var ending = /([)\]}])(_{1,3})$/.exec(link.url)
-            if (ending) {
-              var boundary = link.url.length - ending[2].length
-              if (trimTrailingPunctuation(link.url.slice(0, boundary)).suffix.endsWith(ending[1])) {
-                protectedUntil = start + boundary
-              }
+            // A terminal run in a bare URL is only a possible closer. It
+            // stays part of the URL unless paired with an outer opener;
+            // the actual URL parser remains unchanged.
+            var ending = /_+$/.exec(link.url)
+            if (ending && ending[0].length <= 3 && !isEscaped(text, start + ending.index)) {
+              urlCloser = protectedUntil = start + ending.index
             }
           }
         }
@@ -161,8 +160,8 @@
       var afterPunctuation = PUNCTUATION.test(after)
       var left = !afterSpace && (!afterPunctuation || beforeSpace || beforePunctuation)
       var right = !beforeSpace && (!beforePunctuation || afterSpace || afterPunctuation)
-      runs.push({ start: start, length: length,
-        opens: left && (!right || beforePunctuation),
+      runs.push({ start: start, length: length, urlCloser: start === urlCloser,
+        opens: start !== urlCloser && left && (!right || beforePunctuation),
         closes: right && (!left || afterPunctuation) })
     }
 
@@ -173,11 +172,28 @@
     for (var run of runs) {
       var pending = openers[run.length]
       var opener = pending[pending.length - 1]
-      if (run.closes && opener && run.start > opener.start + opener.length) {
-        pending.pop()
-        pairs.set(opener.start, { end: run.start, length: run.length })
+      // Do not close outer emphasis through a different inner opener
+      // just because the URL happens to end in underscores.
+      var crossesInner = run.urlCloser && opener && openers.some(function (other) {
+        return other.length && other[other.length - 1].start > opener.start
+      })
+      if (run.closes && opener && !crossesInner && run.start > opener.start + opener.length) {
+        var pair = { end: run.start, length: run.length }
+        if (run.urlCloser) {
+          // Prefer a later explicit closer over chopping the URL's own
+          // underscore (e.g. _See a URL ending in /docs_ for details_).
+          if (!opener.fallback) opener.fallback = pair
+        } else {
+          pending.pop()
+          pairs.set(opener.start, pair)
+        }
       } else if (run.opens) {
         pending.push(run)
+      }
+    }
+    for (var stack of openers) {
+      for (var unmatched of stack) {
+        if (unmatched.fallback) pairs.set(unmatched.start, unmatched.fallback)
       }
     }
     return pairs
