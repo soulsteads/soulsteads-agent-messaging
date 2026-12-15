@@ -24,12 +24,15 @@ use cli_images::Console;
     after_help = "Read-only settings: soulsteads-messaging --settings <list|validate|get> --help"
 )]
 struct Arguments {
-    #[arg(long, value_enum, conflicts_with_all = ["config", "check_config", "serve", "no_images", "prompt"])]
+    #[arg(long, value_enum, conflicts_with_all = ["config", "check_config", "check_session_paths", "serve", "no_images", "prompt"])]
     acp_adapter: Option<soulsteads_messaging::adapters::Kind>,
     #[arg(long, global = true)]
     config: Option<PathBuf>,
     #[arg(long, visible_alias = "check")]
     check_config: bool,
+    /// Audit saved session working directories without launching a backend.
+    #[arg(long, conflicts_with_all = ["check_config", "serve", "no_images", "prompt"])]
+    check_session_paths: bool,
     #[arg(long)]
     serve: bool,
     #[arg(long)]
@@ -191,7 +194,9 @@ async fn run_bridge() {
         if let Some(usage) = error.downcast_ref::<clap::Error>() {
             usage.exit();
         }
-        eprintln!("Chat bridge failed; verify local configuration and connector availability.");
+        if !error.is::<SavedSessionAuditFailed>() {
+            eprintln!("Chat bridge failed; verify local configuration and connector availability.");
+        }
         std::process::exit(1);
     }
 }
@@ -204,6 +209,7 @@ async fn start() -> Result<()> {
     if let Some(command) = arguments.command {
         if arguments.acp_adapter.is_some()
             || arguments.check_config
+            || arguments.check_session_paths
             || arguments.serve
             || arguments.no_images
             || !arguments.prompt.is_empty()
@@ -220,6 +226,14 @@ async fn start() -> Result<()> {
         config::project_environment(&cwd, std::env::vars().collect::<BTreeMap<_, _>>())?;
     let mut configuration =
         config::Loader::default().load(&cwd, arguments.config.as_deref(), &environment)?;
+    if arguments.check_session_paths {
+        return check_saved_session_paths(configuration, &environment).map_err(|error| {
+            if !error.is::<SavedSessionAuditFailed>() {
+                eprintln!("Saved session path audit could not load configuration.");
+            }
+            SavedSessionAuditFailed.into()
+        });
+    }
     if configuration.get("agents").is_some() {
         if !arguments.serve && !arguments.check_config
             || !arguments.prompt.is_empty()
@@ -298,6 +312,74 @@ async fn start() -> Result<()> {
         None,
     )
     .await
+}
+
+#[derive(Debug)]
+struct SavedSessionAuditFailed;
+
+impl std::fmt::Display for SavedSessionAuditFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Saved session path audit failed")
+    }
+}
+impl std::error::Error for SavedSessionAuditFailed {}
+
+fn check_saved_session_paths(
+    mut configuration: serde_json::Value,
+    environment: &BTreeMap<String, String>,
+) -> Result<()> {
+    use soulsteads_messaging::{gateway::Gateway, store::Store};
+    let stores = if configuration.get("agents").is_some() {
+        Gateway::load(configuration, environment)
+            .map_err(|error| {
+                eprintln!("Gateway configuration: {error}");
+                SavedSessionAuditFailed
+            })?
+            .agents
+            .into_iter()
+            .map(|agent| (agent.id, agent.state.join("sessions.json")))
+            .collect::<Vec<_>>()
+    } else {
+        config::apply_runtime_overrides(&mut configuration, environment)?;
+        let path = string(&configuration, "sessionStorePath");
+        if path.is_empty() || configuration.get("privateWorkspace").is_some() {
+            eprintln!("Saved session path audit: invalid session-store configuration");
+            return Err(SavedSessionAuditFailed.into());
+        }
+        vec![("bridge".to_owned(), PathBuf::from(path))]
+    };
+
+    let mut failed = false;
+    for (label, path) in stores {
+        match Store::new(path).audit_working_directories() {
+            Ok(audit) => {
+                let count = audit.issues.len();
+                println!(
+                    "{label}: {} saved session(s) checked; {count} working directory issue(s).",
+                    audit.checked
+                );
+                for (entry, issue) in audit.issues.iter().take(20) {
+                    eprintln!("{label}: sessions[{entry}].cwd: {issue}");
+                }
+                if count > 20 {
+                    eprintln!(
+                        "{label}: {} additional working directory issue(s).",
+                        count - 20
+                    );
+                }
+                failed |= count != 0;
+            }
+            Err(_) => {
+                eprintln!("{label}: saved session store could not be read or validated.");
+                failed = true;
+            }
+        }
+    }
+    if failed {
+        return Err(SavedSessionAuditFailed.into());
+    }
+    println!("Saved session working directories passed; no connectors or backends started.");
+    Ok(())
 }
 
 struct ServiceAgent {

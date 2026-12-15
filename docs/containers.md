@@ -125,6 +125,42 @@ state; check the replacement image with `--check-config`. Keep the previous imag
 and a compatible backup for rollback. Do not remove the volume to replace the
 container.
 
+### Keep native conversation history when moving into a container
+
+Back up the session store **and** the backend's own profile/session data first.
+An entry's `cwd` is the original absolute workspace path, not the configured
+default. Changing the default or editing the recorded path alone can break
+history lookup. Instead, mount the relocated workspace at the **same absolute
+path inside the container**. Keep the original backend identity and mounted
+native profile as well. Do not mount your entire host home directory.
+
+For example, if the saved path is `/home/operator/project` and the project
+has moved to `/srv/migrated/project` on the host, add the same extra mount to
+the preflight and serving commands:
+
+```sh
+"$engine" run --rm --network none --env-file "$GATEWAY_ENV" \
+  -v soulsteads-agent-messaging-data:/data \
+  --mount type=bind,source=/srv/migrated/project,target=/home/operator/project \
+  "$image" --config /data/bridge.json --check-session-paths
+```
+
+Use a disposable copy of the installation for qualification. Run the audit
+with the same mounts, runtime UID and environment as production. This
+read-only audit does not start connectors or authenticate to providers. It
+reports missing, inaccessible and relocated paths separately; diagnostics
+identify the zero-based position in the saved `sessions` array without
+printing paths, thread IDs or native session IDs. Run `--check-config`
+separately. For a manifest, the audit checks each agent's `sessions.json`.
+
+A passing audit checks filesystem access, not backend identity, authentication
+or the presence of native history. On a copy of the installation, verify that
+both a turn in an existing thread and an explicit backend switch load the
+original session and can see prior history. A fresh reply alone is not proof:
+some adapters can start a new session when an old one is missing. Keep the old
+installation offline but intact for rollback; never run both consumers for
+the same bot.
+
 To stop and remove just the container (the named volume remains):
 
 ```sh
