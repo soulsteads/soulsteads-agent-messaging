@@ -88,37 +88,25 @@ pub(crate) fn render(source: &str, dialect: Dialect) -> Option<String> {
             Event::End(TagEnd::Heading(_)) => {
                 out.push_str(if html { "</b>\n\n" } else { "*\n\n" });
             }
-            Event::Start(Tag::BlockQuote(_)) => {
+            // Telegram has a blockquote tag; don't rewrite Slack's rendered
+            // lines with quote markers that would become literal inside fences.
+            Event::Start(Tag::BlockQuote(_)) if html => {
                 changed = true;
                 if quote_depth == 0 {
                     if !out.is_empty() && !out.ends_with('\n') {
                         out.push('\n');
                     }
-                    if html {
-                        out.push_str("<blockquote>");
-                    }
+                    out.push_str("<blockquote>");
                     quote_start = out.len();
                 }
                 quote_depth += 1;
             }
-            Event::End(TagEnd::BlockQuote(_)) => {
+            Event::End(TagEnd::BlockQuote(_)) if html => {
                 quote_depth -= 1;
                 if quote_depth == 0 {
                     let end = quote_start + out[quote_start..].trim_end_matches('\n').len();
                     out.truncate(end);
-                    if html {
-                        out.push_str("</blockquote>");
-                    } else {
-                        let quoted = out.split_off(quote_start);
-                        for (line_no, line) in quoted.split('\n').enumerate() {
-                            if line_no != 0 {
-                                out.push('\n');
-                            }
-                            out.push_str("> ");
-                            out.push_str(line);
-                        }
-                    }
-                    out.push_str("\n\n");
+                    out.push_str("</blockquote>\n\n");
                 }
             }
             Event::Start(Tag::Emphasis) => {
@@ -214,14 +202,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn slack_heading_and_quote_keep_their_block_boundaries() {
+    fn slack_fenced_code_inside_a_markdown_quote_stays_literal() {
+        let source =
+            "> Example:\n>\n> ```rust\n>     let n = 1;\n>\n>     let m = 2;\n> ```\n\nFooter";
         assert_eq!(
-            render(
-                "# Build check\n\n> **Result:** Passed.\n> Next line.\n\nOutside.",
-                Dialect::Slack
-            )
-            .as_deref(),
-            Some("*Build check*\n\n> *Result:* Passed.\n> Next line.\n\nOutside.")
+            render(source, Dialect::Slack).as_deref(),
+            Some("Example:\n\n```\n    let n = 1;\n\n    let m = 2;\n\n```\n\nFooter")
         );
     }
 
