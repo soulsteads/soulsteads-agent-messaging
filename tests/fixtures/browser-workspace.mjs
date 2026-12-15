@@ -176,6 +176,41 @@ try {
     const denied = await context.request.get('/api/workspace', {headers: {Host: 'untrusted.example.org'}});
     assert.equal(denied.status(), 403, 'A valid session cannot authorize a different Host');
   }
+  // Help must leave the active chat and its unsent draft in the original tab.
+  for (const viewport of [{width: 1280, height: 800}, {width: 390, height: 844}]) {
+    const helpContext = await browser.newContext({baseURL: origin, ignoreHTTPSErrors: proxyMode, viewport});
+    try {
+      const chatPage = await helpContext.newPage();
+      await chatPage.goto('/');
+      assert.equal((await signIn(chatPage)).status(), 303);
+      const composer = chatPage.getByRole('textbox', {name: 'Message', exact: true});
+      await composer.fill('Unsent Workspace help draft');
+      const agents = chatPage.getByRole('button', {name: 'Agents', exact: true});
+      if (await agents.getAttribute('aria-expanded') !== 'true') await agents.click();
+      const help = chatPage.getByRole('link', {name: /Workspace help/});
+      const helpUrl = await help.getAttribute('href');
+      const chatUrl = chatPage.url();
+      let turnPosts = 0;
+      chatPage.on('request', request => {
+        if (request.method() === 'POST' && new URL(request.url()).pathname.endsWith('/turns')) turnPosts++;
+      });
+      // Stub GitHub only; the signed-in Workspace comes from the real gateway.
+      await helpContext.route(helpUrl, route => route.fulfill({body: 'Workspace help fixture'}));
+      const [helpPage] = await Promise.all([
+        chatPage.waitForEvent('popup'),
+        help.click(),
+      ]);
+      await helpPage.waitForURL(helpUrl);
+      assert.equal(await helpPage.locator('body').innerText(), 'Workspace help fixture');
+      assert.equal(await helpPage.evaluate(() => window.opener), null);
+      await helpPage.close();
+      assert.equal(chatPage.url(), chatUrl);
+      assert.equal(await composer.inputValue(), 'Unsent Workspace help draft');
+      assert.equal(turnPosts, 0);
+    } finally {
+      await helpContext.close();
+    }
+  }
   // Keep the navigation and primary action aligned with the Gateway console.
   assert.equal(await page.locator('.sidebar-shell').evaluate(el => getComputedStyle(el).backgroundColor), 'rgb(19, 33, 49)');
   await page.waitForFunction(() => !document.querySelector('#prompt').hidden && !document.querySelector('#conversation').hidden);
