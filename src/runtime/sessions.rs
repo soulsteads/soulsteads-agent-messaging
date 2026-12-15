@@ -478,6 +478,26 @@ impl Bridge {
         );
         sink.emit(json!({"type":"response","text":text})).await
     }
+    /// Check the literal configured command using file metadata only. A bare
+    /// name, relative path, or built-in adapter cannot be checked without its
+    /// launch environment. Other metadata errors also leave availability unknown.
+    pub fn absolute_backend_is_unavailable(&self, backend: &str) -> bool {
+        let Ok(config) = self.backend_config(backend) else {
+            return false;
+        };
+        let path = Path::new(string(config, "command"));
+        if !path.is_absolute() {
+            return false;
+        }
+        match std::fs::metadata(path) {
+            Ok(metadata) => !metadata.is_file(),
+            Err(error) => matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ),
+        }
+    }
+
     pub(super) fn backend_config(&self, backend: &str) -> Result<&Value> {
         if !["opencode", "codex", "claude", "pi", "copilot", "soulsteads"].contains(&backend) {
             bail!("Unknown or unconfigured backend");
