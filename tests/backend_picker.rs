@@ -280,7 +280,7 @@ async fn restored_absolute_paths_resume_the_old_thread_and_backend() {
     assert_eq!(std::fs::read(&store_path).unwrap(), original);
     let bridge = make_bridge();
     let sink = Recorder::default();
-    for input in ["existing turn", "/backend codex", "/p", "/p 1"] {
+    for input in ["existing turn", "/backend codex", "/p", "/p 1", "/m 1"] {
         bridge.handle(event(input), &sink).await.unwrap();
     }
     for (backend, audit) in [("opencode", first_audit), ("codex", second_audit)] {
