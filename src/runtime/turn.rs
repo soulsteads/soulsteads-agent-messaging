@@ -42,8 +42,12 @@ impl Bridge {
             platform: event.platform.clone(),
             terminal_thread: self.config["matrix"]["terminalThread"].clone(),
             matrix_full_paths: self.config["matrix"]["showFullPaths"] == true,
-            chat_tool_groups: matches!(event.platform.as_str(), "matrix" | "mattermost")
-                && matches!(backend, "pi" | "opencode" | "codex" | "claude"),
+            chat_tool_groups: (matches!(event.platform.as_str(), "matrix" | "mattermost" | "telegram" | "discord" | "slack")
+                && matches!(backend, "pi" | "opencode" | "codex" | "claude")).then_some(
+                self.config["toolMessages"]["showCommandPreview"] != false
+                    && !(event.platform == "telegram" && backend == "opencode"
+                        && self.config["toolMessages"]["showOpenCodeCommandPreview"] == false),
+            ),
         };
         Ok(ResolvedPrompt::human(
             &event.text,
@@ -73,7 +77,7 @@ impl Bridge {
                 platform: "workspace".into(),
                 terminal_thread: Value::Null,
                 matrix_full_paths: false,
-                chat_tool_groups: false,
+                chat_tool_groups: None,
             },
         ))
     }
@@ -94,7 +98,7 @@ impl Bridge {
                 || !submission.presentation.tool_messages.is_null()
                 || !submission.presentation.terminal_thread.is_null()
                 || submission.presentation.matrix_full_paths
-                || submission.presentation.chat_tool_groups)
+                || submission.presentation.chat_tool_groups.is_some())
         {
             bail!("non-human prompt retained human interaction or presentation authority");
         }

@@ -178,9 +178,10 @@ bot-wide menu or group menus. This setting does not grant access or change how
 commands run. Turning it off stops synchronization but does not remove a menu
 already registered with Telegram.
 
-Set `toolMessages.showOpenCodeCommandPreview` to `true` to show supported
-read-only shell commands in native OpenCode tool notices. It defaults to `false`.
-This is separate from `showArguments`: you can leave general tool arguments off.
-Unsupported commands show status only.
+In the default grouped events view, supported safe command previews are shown
+alongside tool status. `toolMessages.showCommandPreview: false` hides previews
+without hiding activity; an explicitly disabled `showOpenCodeCommandPreview`
+also keeps previews hidden for OpenCode on Telegram. Neither setting exposes
+general tool arguments or output.
 
 For optional Skillstore approval messages, see the [Telegram review inbox](SKILL-REVIEWS.md).

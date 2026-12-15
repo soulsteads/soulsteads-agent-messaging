@@ -423,6 +423,14 @@ fn tool_page_title(presentation: &Value) -> String {
     }
 }
 
+fn grouped_tool_rows(presentation: &Value) -> Option<impl Iterator<Item = (String, Option<&str>)>> {
+    use crate::tools::chat_activity::{DisplayRow, display_rows};
+    Some(display_rows(presentation)?.map(|row| match row {
+        DisplayRow::Terminal { status, command } => (format!("💻 terminal · {status}"), command),
+        DisplayRow::Notice(text) => (text.to_owned(), None),
+    }))
+}
+
 /// Summarize a visible tool row for Slack notifications and screen readers.
 fn tool_page_fallback(presentation: &Value) -> String {
     let title = tool_page_title(presentation);
@@ -488,6 +496,17 @@ fn tool_activity_blocks(presentation: &Value) -> Option<Value> {
         }
     };
     match field(presentation, "kind")? {
+        "chat_tool_activity" => {
+            let blocks = grouped_tool_rows(presentation)?.map(|(label, command)| {
+                let mut row = vec![text(&bound(&label, 160))];
+                if let Some(command) = command {
+                    row.push(text("\n"));
+                    row.push(json!({"type":"text","text":bound(command, 145),"style":{"code":true}}));
+                }
+                rich_row(row)
+            }).collect::<Vec<_>>();
+            (!blocks.is_empty()).then(|| json!(blocks))
+        }
         "tool_page" => {
             let entries = presentation["entries"].as_array()?;
             // The presenter emits at most 20 rows. A title and a separate
@@ -535,7 +554,12 @@ fn tool_activity_payload(
     let fallback = field(presentation, "label")
         .or_else(|| field(presentation, "tool"))
         .unwrap_or("Tool activity");
-    let fallback = if presentation["kind"] == "tool_page" {
+    let fallback = if let Some(rows) = grouped_tool_rows(presentation) {
+        let summary = rows.map(|(label, command)| {
+            if let Some(command) = command { format!("{label}\n{command}") } else { label }
+        }).collect::<Vec<_>>().join("\n");
+        if summary.is_empty() { fallback.to_owned() } else { summary }
+    } else if presentation["kind"] == "tool_page" {
         tool_page_fallback(presentation)
     } else {
         match field(presentation, "status") {
@@ -693,6 +717,32 @@ async fn load_files(platform: &Platform, files: &[Value]) -> Result<String> {
 #[cfg(test)]
 mod activity_presentation_tests {
     use super::*;
+
+    #[test]
+    fn grouped_activity_keeps_literal_blocks_and_original_slack_destination() {
+        let page = json!({"kind":"chat_tool_activity","rows":[
+            {"kind":"terminal","status":"completed","command":"printf hello"},
+            {"kind":"terminal","status":"failed","command":"false"},
+            {"kind":"terminal","status":"unreported","command":null,"arguments":"fixture-secret"},
+            {"kind":"notice","text":"<@fixture> & README.md"}
+        ]});
+        let post = tool_activity_payload("channel", &page, "123.000001", None);
+        let edit = tool_activity_payload("channel", &page, "123.000001", Some("123.000002"));
+        assert_eq!(post["thread_ts"], "123.000001");
+        assert_eq!(edit["ts"], "123.000002");
+        assert!(edit.get("thread_ts").is_none());
+        assert_eq!(post["blocks"], edit["blocks"]);
+        let elems = |i: usize| &post["blocks"][i]["elements"][0]["elements"];
+        assert_eq!(elems(0)[2]["text"], "printf hello");
+        assert_eq!(elems(0)[2]["style"]["code"], true);
+        assert_eq!(elems(1)[0]["text"], "💻 terminal · failed");
+        assert_eq!(elems(2)[0]["text"], "💻 terminal · outcome unavailable");
+        assert_eq!(elems(3)[0]["text"], "<@fixture> & README.md");
+        assert_eq!(elems(3)[0]["type"], "text");
+        assert!(post["text"].as_str().unwrap().contains("&lt;@fixture&gt; &amp;"));
+        assert!(!post.to_string().contains("fixture-secret"));
+    }
+
 
     #[test]
     fn renders_tool_activity_from_structured_presentation_as_literal_rich_text() {
