@@ -7,6 +7,7 @@ RUN apt-get update \
 COPY Cargo.toml Cargo.lock ./
 COPY src/ src/
 COPY assets/ assets/
+COPY docs/PRIVATE-WORKSPACE.md docs/
 COPY tests/fixtures/acp.rs tests/fixtures/acp.rs
 RUN cargo build --release --locked --bin soulsteads-messaging
 
