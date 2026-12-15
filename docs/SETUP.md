@@ -409,8 +409,8 @@ Create a bot account, add it to a channel, and verify a reply. See the [Mattermo
 
 ### Shell activity in Matrix and Mattermost
 
-In the default `toolMessages.mode: "events"` mode, Pi and OpenCode activity
-is grouped and edited in place. Shell rows distinguish running, completed, and
+In the default `toolMessages.mode: "events"` mode, Pi, OpenCode, Codex, and
+Claude Code activity is grouped and edited in place. Shell rows distinguish running, completed, and
 failed calls and show a short command preview only for recognized safe forms.
 The preview is not a shell transcript: arbitrary arguments, paths, endpoints,
 and potentially sensitive commands are not copied into chat. If the tool

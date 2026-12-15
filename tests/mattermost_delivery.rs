@@ -89,9 +89,9 @@ mod chat_shell;
 
 #[cfg(unix)]
 #[tokio::test]
-async fn pi_and_opencode_edit_one_shell_activity_post_in_the_originating_thread() {
+async fn backends_edit_one_shell_activity_post_in_the_originating_thread() {
     use soulsteads_messaging::{config, runtime::Bridge};
-    for backend in ["pi", "opencode"] {
+    for backend in ["pi", "opencode", "codex", "claude"] {
         let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -183,7 +183,7 @@ async fn pi_and_opencode_edit_one_shell_activity_post_in_the_originating_thread(
             posts[1]["body"]["message"]
                 .as_str()
                 .unwrap()
-                .contains(if backend == "pi" {
+                .contains(if backend != "opencode" {
                     "final shell fixture answer"
                 } else {
                     "reply:chat-shell-activity"
@@ -221,7 +221,8 @@ async fn pi_and_opencode_edit_one_shell_activity_post_in_the_originating_thread(
             !sent
                 .iter()
                 .any(|r| r.to_string().contains("fixture-literal-secret")
-                    || r.to_string().contains("fixture-private-metadata"))
+                    || r.to_string().contains("fixture-private-metadata")
+                    || r.to_string().contains("/fixture/private"))
         );
         server.abort();
     }
