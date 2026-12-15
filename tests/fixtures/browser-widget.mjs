@@ -35,6 +35,10 @@ await writeFile(script, JSON.stringify([
   {text:'same relay conversation after browser clear',stopReason:'end_turn'},
   {text:'reply to the deliberately sent draft',stopReason:'end_turn'},
   {text:'reply to the floating widget draft',stopReason:'end_turn'},
+  {updates:[{update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'Partial before gateway crash'}}}],
+    startedFile:path.join(directory,'started'),releaseFile:path.join(directory,'release'),stopReason:'end_turn'},
+  {text:'reply after explicit recovery',stopReason:'end_turn'},
+
 ]))
 const configuration = {
   rateLimitSeconds:0, sessionStorePath:path.join(directory,'store.json'),
@@ -542,9 +546,44 @@ try {
   assert.deepEqual(widgetPrompts, [widgetText])
   await offlineWidget.close()
   outcomes.push('floating widget keeps offline draft without a phantom send or automatic replay')
+  const crashChat = await browser.newPage({viewport:{width:390,height:844}})
+  await crashChat.goto(`${origin}/chat`)
+  const crashStatus = crashChat.locator('#ss-chat-connection-status')
+  await crashChat.waitForFunction(() => document.getElementById('ss-chat-connection-status').textContent === 'Online')
+  const crashDraft = crashChat.getByRole('textbox',{name:'Message'})
+  await crashDraft.fill('original request before crash')
+  await crashDraft.press('Enter')
+  await crashChat.getByText('Partial before gateway crash',{exact:true}).waitFor()
+  const dead = once(child,'exit')
+  child.kill('SIGKILL')
+  await dead
+  await crashChat.waitForFunction(() => document.getElementById('ss-chat-connection-status').textContent.startsWith('Reconnecting in'))
+  await crashDraft.fill('preserved follow-up after crash')
+  await start()
+  await crashChat.waitForFunction(() => document.getElementById('ss-chat-connection-status').textContent.includes('previous reply unconfirmed'))
+  assert.match(await crashStatus.textContent(), /^Online/)
+  assert.equal(await crashChat.getByRole('button',{name:'Send message'}).isDisabled(),true)
+  assert.equal(await crashDraft.inputValue(),'preserved follow-up after crash')
+  const crashRecover = crashChat.getByRole('button',{name:'Start fresh relay conversation'})
+  crashChat.once('dialog',dialog=>dialog.dismiss())
+  await crashRecover.click()
+  assert.equal(await crashDraft.inputValue(),'preserved follow-up after crash')
+  crashChat.once('dialog',dialog=>dialog.accept())
+  await crashRecover.click()
+  await crashChat.waitForFunction(() => document.getElementById('ss-chat-connection-status').textContent === 'Online')
+  assert.equal(await crashDraft.inputValue(),'preserved follow-up after crash')
+  assert.equal(await crashChat.getByText('Partial before gateway crash',{exact:true}).count(),1)
+  await crashDraft.press('Enter')
+  await crashChat.getByText('reply after explicit recovery',{exact:true}).waitFor()
+  const crashAudit = (await readFile(audit,'utf8')).trim().split('\n').map(JSON.parse)
+  assert.equal(crashAudit.filter(row=>row.method==='session/prompt' && JSON.stringify(row.params).includes('original request before crash')).length,1)
+  assert.equal(crashAudit.filter(row=>row.method==='session/prompt' && JSON.stringify(row.params).includes('preserved follow-up after crash')).length,1)
+  await crashChat.close()
+  outcomes.push('crash marks previous reply unconfirmed and deliberate fresh relay preserves draft without replay')
   await context.close()
   console.log(JSON.stringify({directory,binary,outcomes,passed:outcomes.length}))
 } finally {
+  await writeFile(path.join(directory,'release'),'done')
   if(browser) await browser.close()
   await stop()
 }

@@ -98,6 +98,7 @@
   // DOM refs
   var root, bubble, panel, msgsEl, inputEl, sendBtn, statusEl, thinkingEl
   var imageInputEl, imagePreviewEl, imageErrorEl
+  var replyUnconfirmed = false
   var pageStatus, pageReconnect, pageClear, pageFeedback, relayClear
   var activityEls = Object.create(null)
 
@@ -552,14 +553,27 @@
     statusEl.setAttribute("aria-hidden", "true")
     controls.hidden = false
     pageReconnect.onclick = function () {
-      if (isProcessing || !canReconnect()) return
+      var recover = replyUnconfirmed && relayConnected()
+      if (!recover && (isProcessing || !canReconnect())) return
+      if (recover && !window.confirm("The last reply is unconfirmed. Start a fresh relay conversation? The old request will not be resent or stopped. This keeps your draft and transcript, but the agent starts without the old conversation context.")) return
       var focusComposer = document.activeElement === pageReconnect
       var previous = ws
       ws = null // Ignore events from the replaced socket.
       registeredSocket = null
       if (previous) previous.close()
       reconnAttempts = 0
-      pageFeedback.textContent = ""
+      if (recover) {
+        clientId = uid()
+        hideThinking()
+        curBotEl = null
+        curBotText = ""
+        curBotSupplementalText = ""
+        finishProcessing()
+        saveState()
+        pageFeedback.textContent = "Fresh relay conversation. The previous reply could not be confirmed."
+      } else {
+        pageFeedback.textContent = ""
+      }
       connect()
       if (focusComposer) inputEl.focus()
     }
@@ -598,7 +612,11 @@
   function syncControls() {
     var busy = isProcessing
     sendBtn.disabled = busy || !relayConnected()
-    if (pageReconnect) pageReconnect.disabled = busy || !canReconnect()
+    if (pageReconnect) {
+      var recover = replyUnconfirmed && relayConnected()
+      pageReconnect.textContent = recover ? "Start fresh relay conversation" : "Reconnect"
+      pageReconnect.disabled = !recover && (busy || !canReconnect())
+    }
     if (pageClear) pageClear.disabled = busy
     if (relayClear) relayClear.disabled = busy || !relayConnected()
   }
@@ -1069,7 +1087,10 @@
 
   function setStatus(t) {
     if (statusEl) statusEl.textContent = t
-    if (pageStatus) pageStatus.textContent = t === "Online" && !relayConnected() ? "Connecting..." : t
+    if (pageStatus) {
+      pageStatus.textContent = t === "Online" && !relayConnected() ? "Connecting..." :
+        t === "Online" && replyUnconfirmed ? "Online — previous reply unconfirmed" : t
+    }
     syncControls()
   }
 
@@ -1101,6 +1122,10 @@
   function finishProcessing() {
     clearProcessingTimer()
     isProcessing = false
+    if (replyUnconfirmed) {
+      replyUnconfirmed = false
+      if (relayConnected()) setStatus("Online")
+    }
     sendBtn.disabled = false
     syncControls()
   }
@@ -1156,6 +1181,7 @@
       clearConnectTimer()
       ws = null
       registeredSocket = null
+      if (STANDALONE && isProcessing) replyUnconfirmed = true
       setStatus("Disconnected")
       scheduleReconn()
     }
