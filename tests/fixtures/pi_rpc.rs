@@ -198,6 +198,28 @@ pub fn run() {
                         reply(&path, "retried reply", true);
                         streaming = false;
                     }
+                    "chat-shell-templates" => {
+                        for (id, command) in [
+                            ("rustc", "rustc  --version"),
+                            ("uname", "uname -a"),
+                            ("extra-argument", "uname -a --token=fixture-literal-secret"),
+                            (
+                                "assignment",
+                                "CARGO_TOKEN=fixture-env-secret rustc --version",
+                            ),
+                        ] {
+                            send(json!({"type":"tool_execution_start","toolCallId":id,
+                                "toolName":"bash","args":{"command":command}}));
+                            // Synthetic native metadata only; never execute these inputs.
+                            send(
+                                json!({"type":"tool_execution_end","toolCallId":id,"toolName":"bash",
+                                "result":{"content":[{"type":"text","text":"COMMANDSTDOUTSENTINELCOMMANDSTDERRSENTINEL"}]},
+                                "isError":false}),
+                            );
+                        }
+                        reply(&path, "shell templates fixture answer", true);
+                        streaming = false;
+                    }
                     "chat-shell-activity" => {
                         for (id, command) in
                             [("success", "cargo test --locked"), ("failure", "false")]

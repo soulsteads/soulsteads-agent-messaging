@@ -185,6 +185,7 @@ configurations that omit the setting now get those previews. Set
 `toolMessages.showOpenCodeCommandPreview: false` to hide just those previews,
 or `toolMessages.showCommandPreview: false` to hide all command previews.
 Separate tool output is off unless selected with `toolMessages.showOutputFor`;
-previews do not enable it or expose general tool arguments.
+previews do not enable it or expose general tool arguments. See the [setup
+guide](SETUP.md#shell-activity-across-chat-apps) to register exact safe command previews.
 
 For optional Skillstore approval messages, see the [Telegram review inbox](SKILL-REVIEWS.md).

@@ -461,7 +461,15 @@ pub(crate) fn normalize(mut supplied: Value, env: &BTreeMap<String, String>) -> 
         }
         supplied.as_object_mut().unwrap().remove("streamTools");
     }
+    // Command preview templates are operator-approved public literals.
+    // Never interpolate environment values (which may be credentials) into them.
+    let templates = supplied
+        .pointer_mut("/toolMessages/commandPreviewTemplates")
+        .map(Value::take);
     substitute(&mut supplied, env);
+    if let Some(templates) = templates {
+        supplied["toolMessages"]["commandPreviewTemplates"] = templates;
+    }
     let mut value = defaults();
     merge(&mut value, supplied);
     validate_agent_tools(&value)?;

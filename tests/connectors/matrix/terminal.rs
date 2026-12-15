@@ -558,8 +558,13 @@ async fn default_events_show_one_group_with_command_outcomes_and_separate_final(
         let sink = fixture.sink(&dir.path().join("sdk"), true).await;
         // Pi-style title vs. OpenCode's stable tool label + exit projection.
         // The external ACP fixture emits those shapes; no Matrix/model account.
-        let success_title = if backend == "pi" {
+        let success_command = if backend == "pi" {
+            "uname -a"
+        } else {
             "cargo test --locked"
+        };
+        let success_title = if backend == "pi" {
+            success_command
         } else {
             "bash"
         };
@@ -577,7 +582,7 @@ async fn default_events_show_one_group_with_command_outcomes_and_separate_final(
         };
         let updates = json!([
             {"sessionUpdate":"tool_call","toolCallId":"successful","title":success_title,
-                "kind":"execute","status":"in_progress","rawInput":{"command":"cargo test --locked"}},
+                "kind":"execute","status":"in_progress","rawInput":{"command":success_command}},
             {"sessionUpdate":"tool_call","toolCallId":"failed","title":failure_title,
                 "kind":"execute","status":"in_progress","rawInput":{"command":"false"}},
             {"sessionUpdate":"tool_call_update","toolCallId":"successful","status":"completed","rawOutput":{"output":"COMMANDSTDOUTSENTINEL COMMANDSTDERRSENTINEL"}},
@@ -590,16 +595,15 @@ async fn default_events_show_one_group_with_command_outcomes_and_separate_final(
         let command = json!({"command":"/usr/bin/python3",
             "args":[concat!(env!("CARGO_MANIFEST_DIR"),"/tests/fixtures/matrix-terminal-peer.py")],
             "env":{"TERMINAL_UPDATES":updates.to_string()}});
-        let cfg = crate::config::load(
-            &json!({
-                "rateLimitSeconds":0,"sessionStorePath":dir.path().join("store.json"),
-                "matrix":{"respondToAllMessages":true,"allowedUsers":["@human:local"]},
-                "acp":{"defaultBackend":backend,"backends":{(backend):command}}
-            })
-            .to_string(),
-            &Default::default(),
-        )
-        .unwrap();
+        let mut supplied = json!({
+            "rateLimitSeconds":0,"sessionStorePath":dir.path().join("store.json"),
+            "matrix":{"respondToAllMessages":true,"allowedUsers":["@human:local"]},
+            "acp":{"defaultBackend":backend,"backends":{(backend):command}}
+        });
+        if backend == "pi" {
+            supplied["toolMessages"]["commandPreviewTemplates"] = json!(["uname -a"]);
+        }
+        let cfg = crate::config::load(&supplied.to_string(), &Default::default()).unwrap();
         let bridge = Bridge::new(cfg, Default::default(), dir.path().join("workspace")).unwrap();
         let event = Event {
             platform: "matrix".into(),
@@ -636,7 +640,9 @@ async fn default_events_show_one_group_with_command_outcomes_and_separate_final(
         let rich = content["formatted_body"].as_str().unwrap();
         let plain = content["body"].as_str().unwrap();
         assert!(
-            rich.contains("completed<pre><code>cargo test --locked</code></pre>"),
+            rich.contains(&format!(
+                "completed<pre><code>{success_command}</code></pre>"
+            )),
             "{backend}: {rich}"
         );
         assert!(
