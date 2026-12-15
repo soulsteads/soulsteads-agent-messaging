@@ -31,6 +31,11 @@ impl Platform {
         if self.kind == "slack" {
             return slack::prepare(bridge, event).await;
         }
+        if self.kind == "discord" {
+            // Check access before queueing, but let Bridge::handle own the
+            // cooldown so eligible users still receive the rate-limit reply.
+            return Ok(bridge.user_allowed(&event).then_some(event));
+        }
         if self.kind == "mattermost" {
             let config = &bridge.config["mattermost"];
             let channels = config.get("allowedChannels");
