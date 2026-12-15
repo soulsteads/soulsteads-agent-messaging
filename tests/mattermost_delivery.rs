@@ -131,7 +131,11 @@ async fn backends_edit_one_shell_activity_post_in_the_originating_thread() {
         let directory = tempfile::tempdir().unwrap();
         let mut tools = json!({});
         if let Some(show_stdout) = show_stdout {
-            tools["showOutputFor"] = if show_stdout { json!(["bash"]) } else { json!([]) };
+            tools["showOutputFor"] = if show_stdout {
+                json!(["bash"])
+            } else {
+                json!([])
+            };
         }
         if hide_preview {
             tools["showCommandPreview"] = json!(false);
@@ -180,9 +184,9 @@ async fn backends_edit_one_shell_activity_post_in_the_originating_thread() {
             .iter()
             .filter(|r| r["method"] == "PUT")
             .collect::<Vec<_>>();
-        let (stdout, posts): (Vec<_>, Vec<_>) = posts
-            .into_iter()
-            .partition(|request| request["body"]["message"] == "hello");
+        let (stdout, posts): (Vec<_>, Vec<_>) = posts.into_iter().partition(|request| {
+            request["body"]["message"] == "COMMANDSTDOUTSENTINELCOMMANDSTDERRSENTINEL"
+        });
         assert_eq!(
             stdout.len(),
             usize::from(show_stdout == Some(true)),
@@ -195,8 +199,11 @@ async fn backends_edit_one_shell_activity_post_in_the_originating_thread() {
         );
         assert_eq!(posts.len(), 2, "{backend}: {sent:?}");
         if hide_preview {
-            assert!(sent.iter().all(|request| !request["body"]["message"]
-                .as_str().is_some_and(|message| message.contains("printf hello"))));
+            assert!(sent.iter().all(|request| {
+                !request["body"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("cargo test --locked"))
+            }));
         }
 
         assert!(posts.iter().all(|r| r["body"]["root_id"] == "root"));
@@ -229,11 +236,15 @@ async fn backends_edit_one_shell_activity_post_in_the_originating_thread() {
                 .all(|r| r["path"] == "/api/v4/posts/existing-activity-post/patch")
         );
         let message = edits.last().unwrap()["body"]["message"].as_str().unwrap();
-        for (status, command) in [("completed", "printf hello"), ("failed", "false")] {
+        for (status, command) in [("completed", "cargo test --locked"), ("failed", "false")] {
             let label = format!("terminal** · {status}");
             let preview = format!("{label}\n\n```sh\n{command}\n```");
             assert!(message.contains(&label), "{backend}: {message}");
-            assert_eq!(message.contains(&preview), !hide_preview, "{backend}: {message}");
+            assert_eq!(
+                message.contains(&preview),
+                !hide_preview,
+                "{backend}: {message}"
+            );
         }
         assert!(
             message.contains("terminal** · outcome unavailable"),

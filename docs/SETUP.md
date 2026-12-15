@@ -415,8 +415,10 @@ Discord, and Slack. Each app formats its own post. The bridge edits each
 activity page rather than posting a new notice for every status. Final replies
 stay separate and follow the configured thread routing.
 
-Short previews for recognized safe commands are on by default, including
-OpenCode on Telegram. Set `toolMessages.showCommandPreview: false` to hide
+Short command previews (for example, `cargo test --locked`) are on by default,
+including OpenCode on Telegram. They show recognized command syntax and
+replace unverified arguments with `[redacted]`. Commands with no safe preview
+still show status. Set `toolMessages.showCommandPreview: false` to hide
 previews while keeping status visible. To disable only Telegram OpenCode
 previews, set `toolMessages.showOpenCodeCommandPreview: false`. Commands with
 no reported result are labeled **outcome unavailable**.

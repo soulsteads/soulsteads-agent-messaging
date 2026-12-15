@@ -117,26 +117,50 @@ pub fn run() {
                     .unwrap_or("image");
                 match prompt {
                     "chat-shell-activity" => {
-                        for (id, command) in [("success", "printf hello"), ("failure", "false"), ("unresolved", "printf fixture-literal-secret")] {
+                        for (id, command) in [
+                            ("success", "cargo test --locked"),
+                            ("failure", "false"),
+                            ("unresolved", "cargo publish --token fixture-literal-secret"),
+                        ] {
                             let tool = json!({"type":"tool_use","id":id,"name":"Bash",
                                 "input":{"command":command,"description":"fixture-private-metadata"}});
-                            send(json!({"type":"assistant","uuid":format!("shell-{id}"),"session_id":session,
-                                "message":{"id":format!("shell-{id}"),"content":[tool]}}));
+                            send(
+                                json!({"type":"assistant","uuid":format!("shell-{id}"),"session_id":session,
+                                "message":{"id":format!("shell-{id}"),"content":[tool]}}),
+                            );
                             // The unresolved input is a redaction control and
                             // is never dispatched to a shell.
-                            if id == "unresolved" { continue; }
-                            let outcome = std::process::Command::new("/bin/sh").args(["-c", command]).output().unwrap();
-                            send(json!({"type":"user","session_id":session,"message":{"content":[{
-                                "type":"tool_result","tool_use_id":id,"is_error":!outcome.status.success(),
-                                "content":[{"type":"text","text":String::from_utf8_lossy(&outcome.stdout)}]
-                            }]}}));
+                            if id == "unresolved" {
+                                continue;
+                            }
+                            // Report an ordinary command, but do not run Cargo in
+                            // the adapter fixture; produce deterministic child output.
+                            let executable = if id == "success" {
+                                "printf COMMANDSTDOUTSENTINEL; printf COMMANDSTDERRSENTINEL >&2"
+                            } else {
+                                "false"
+                            };
+                            let outcome = std::process::Command::new("/bin/sh")
+                                .args(["-c", executable])
+                                .output()
+                                .unwrap();
+                            send(
+                                json!({"type":"user","session_id":session,"message":{"content":[{
+                                    "type":"tool_result","tool_use_id":id,"is_error":!outcome.status.success(),
+                                    "content":[{"type":"text","text":String::from_utf8_lossy(&[&outcome.stdout[..], &outcome.stderr[..]].concat())}]
+                                }]}}),
+                            );
                         }
-                        send(json!({"type":"assistant","uuid":"shell-read","session_id":session,
+                        send(
+                            json!({"type":"assistant","uuid":"shell-read","session_id":session,
                             "message":{"id":"shell-read","content":[{"type":"tool_use","id":"read",
-                            "name":"Read","input":{"file_path":"fixture-file.txt"}}]}}));
-                        send(json!({"type":"user","session_id":session,"message":{"content":[{
-                            "type":"tool_result","tool_use_id":"read","is_error":false,"content":""
-                        }]}}));
+                            "name":"Read","input":{"file_path":"fixture-file.txt"}}]}}),
+                        );
+                        send(
+                            json!({"type":"user","session_id":session,"message":{"content":[{
+                                "type":"tool_result","tool_use_id":"read","is_error":false,"content":""
+                            }]}}),
+                        );
                         reply(&session, &active, "final shell fixture answer");
                         active.clear();
                     }

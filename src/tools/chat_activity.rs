@@ -186,34 +186,162 @@ pub(crate) fn display_rows(presentation: &Value) -> Option<impl Iterator<Item = 
     )
 }
 
-/// Fail closed: shell text can carry a secret without a recognizable pattern.
-/// Only exact no-argument commands and constrained, known-safe argument forms
-/// are shown. The remainder of a multiline command is never displayed.
+/// A shell argument may be sensitive even without a recognizable secret
+/// pattern. Share only recognized command syntax, not arbitrary argument
+/// values, file paths, URLs, assignments, or shell expressions.
 fn safe_shell_preview(command: &str) -> Option<String> {
     let line = command.split(['\n', '\r']).next()?.trim_matches(' ');
     if line.len() > 4096 || !line.is_ascii() || line.chars().any(char::is_control) {
         return None;
     }
     let mut words = line.split_ascii_whitespace();
-    let safe = match (words.next(), words.next()) {
-        (Some("true" | "false" | "pwd"), None) => true,
-        (Some("printf"), Some("hello" | "'hello'" | "\"hello\"")) => words.next().is_none(),
-        (Some("git"), Some("status")) => {
-            words.all(|flag| matches!(flag, "--short" | "-s" | "--branch" | "-b" | "--porcelain"))
-        }
+    let program = words.next()?;
+    let second = words.next();
+    let literal = match (program, second) {
+        ("true" | "false" | "pwd", None) => true,
+        ("printf", Some("hello" | "'hello'" | "\"hello\"")) => words.next().is_none(),
         _ => telegram_shell_preview(line).is_some(),
     };
-    if !safe {
-        return None;
-    }
-    let preview = utf16_prefix(line, PREVIEW_LIMIT);
+    let preview = if literal {
+        line.to_owned()
+    } else {
+        known_command_prefix(line)?
+    };
+    let bounded = utf16_prefix(&preview, PREVIEW_LIMIT);
     Some(
-        if preview.len() < line.len() || command.contains(['\n', '\r']) {
-            format!("{}…", preview.trim_end())
+        if bounded.len() < preview.len() || command.contains(['\n', '\r']) {
+            format!("{}…", bounded.trim_end())
         } else {
-            preview.to_owned()
+            preview
         },
     )
+}
+
+/// Keep the longest prefix made entirely of known syntax. Redact the whole
+/// remainder from the first unknown word: a flag may take a value and shell
+/// quoting may make later words part of that same value.
+fn known_command_prefix(line: &str) -> Option<String> {
+    let mut words = line.split_ascii_whitespace().peekable();
+    let program = words.next()?;
+    let mut visible = program.to_owned();
+    let verbs: &[&str] = match program {
+        "cargo" => &[
+            "bench", "build", "check", "clean", "clippy", "doc", "fetch", "fmt", "install",
+            "metadata", "publish", "run", "test", "update",
+        ],
+        "git" => &[
+            "add",
+            "branch",
+            "checkout",
+            "clone",
+            "commit",
+            "diff",
+            "fetch",
+            "grep",
+            "log",
+            "merge",
+            "pull",
+            "push",
+            "rebase",
+            "remote",
+            "restore",
+            "rev-parse",
+            "show",
+            "status",
+            "switch",
+        ],
+        "npm" | "pnpm" | "yarn" => &[
+            "build",
+            "check",
+            "ci",
+            "exec",
+            "install",
+            "lint",
+            "run",
+            "test",
+            "typecheck",
+        ],
+        "go" => &["build", "fmt", "get", "list", "mod", "run", "test", "vet"],
+        "gh" => &["issue", "pr", "repo", "run", "workflow"],
+        "docker" | "podman" => &[
+            "build", "compose", "exec", "inspect", "logs", "ps", "pull", "run",
+        ],
+        "python" | "python3" | "node" | "pytest" | "make" | "cmake" | "curl" | "wget" | "ls"
+        | "rg" | "grep" | "find" | "cat" | "head" | "tail" | "wc" | "sed" | "awk" => &[],
+        _ => return None,
+    };
+    if words.peek().is_some_and(|word| verbs.contains(word)) {
+        let verb = words.next()?;
+        visible.push(' ');
+        visible.push_str(verb);
+        let modes: &[&str] = match (program, verb) {
+            ("git", "remote") => &["add", "get-url", "remove", "set-url", "show"],
+            ("npm" | "pnpm" | "yarn", "run") => &["build", "check", "lint", "test", "typecheck"],
+            ("go", "mod") => &["download", "tidy", "verify"],
+            ("gh", "issue" | "pr" | "repo" | "run" | "workflow") => {
+                &["create", "list", "status", "view"]
+            }
+            ("docker" | "podman", "compose") => &["build", "down", "logs", "ps", "up"],
+            _ => &[],
+        };
+        if words.peek().is_some_and(|word| modes.contains(word)) {
+            visible.push(' ');
+            visible.push_str(words.next()?);
+        }
+    }
+    for word in words {
+        if !matches!(
+            word,
+            "--help"
+                | "--version"
+                | "--verbose"
+                | "--quiet"
+                | "--locked"
+                | "--offline"
+                | "--frozen"
+                | "--release"
+                | "--workspace"
+                | "--all-targets"
+                | "--all-features"
+                | "--no-default-features"
+                | "--no-fail-fast"
+                | "--no-run"
+                | "--check"
+                | "--lib"
+                | "--bins"
+                | "--tests"
+                | "--examples"
+                | "--doc"
+                | "--short"
+                | "--branch"
+                | "--porcelain"
+                | "--porcelain=v1"
+                | "--porcelain=v2"
+                | "--stat"
+                | "--cached"
+                | "--staged"
+                | "--oneline"
+                | "--name-only"
+                | "--name-status"
+                | "--dry-run"
+                | "-h"
+                | "-V"
+                | "-v"
+                | "-q"
+                | "-s"
+                | "-b"
+                | "-a"
+                | "-l"
+                | "-la"
+                | "-al"
+        ) {
+            visible.push_str(" [redacted]");
+            break;
+        }
+        visible.push(' ');
+        visible.push_str(word);
+    }
+    Some(visible)
 }
 
 #[cfg(test)]
@@ -336,14 +464,12 @@ mod tests {
     }
 
     #[test]
-    fn allowlisted_commands_never_echo_credentials_or_other_operational_arguments() {
+    fn command_preview_never_echoes_untrusted_values() {
         for secret in [
-            "curl -H 'Authorization: Bearer fixture-secret' https://example.invalid",
             "GH_TOKEN=fixture-secret gh pr list",
-            "gh pr list --repo https://example.invalid/private",
             "echo fixture-secret",
+            "fixture-secret --help",
             "printf `fixture-secret`",
-            "git status && printf fixture-secret",
             "git status\u{001b}",
         ] {
             assert_eq!(safe_shell_preview(secret), None, "{secret}");
@@ -357,6 +483,59 @@ mod tests {
             safe_shell_preview("git status\necho fixture-secret").as_deref(),
             Some("git status…")
         );
+        for (command, expected) in [
+            ("cargo test --locked", "cargo test --locked"),
+            (
+                "cargo clippy --locked --all-targets",
+                "cargo clippy --locked --all-targets",
+            ),
+            ("npm run build", "npm run build"),
+            ("git diff --stat", "git diff --stat"),
+            ("ls -la", "ls -la"),
+            ("gh pr list --limit 20", "gh pr list --limit 20"),
+            (
+                "gh pr list --repo https://example.invalid/private",
+                "gh pr list [redacted]",
+            ),
+            (
+                "curl -H 'Authorization: Bearer fixture-secret' https://example.invalid",
+                "curl [redacted]",
+            ),
+            (
+                "cargo publish --token fixture-secret --dry-run",
+                "cargo publish [redacted]",
+            ),
+            (
+                "cargo test --locked --token=fixture-secret",
+                "cargo test --locked [redacted]",
+            ),
+            (
+                "git clone https://fixture-secret@example.invalid",
+                "git clone [redacted]",
+            ),
+            (
+                "git remote add origin https://fixture-secret@example.invalid",
+                "git remote add [redacted]",
+            ),
+            (
+                "git status && printf fixture-secret",
+                "git status [redacted]",
+            ),
+            (
+                "cargo test --locked -- 'first fixture-secret --quiet'",
+                "cargo test --locked [redacted]",
+            ),
+            (
+                "cargo test --locked\"fixture-secret\"",
+                "cargo test [redacted]",
+            ),
+        ] {
+            assert_eq!(
+                safe_shell_preview(command).as_deref(),
+                Some(expected),
+                "{command}"
+            );
+        }
         let long = format!("git status{}", " --short".repeat(45));
         let bounded = safe_shell_preview(&long).unwrap();
         assert_eq!(bounded.chars().filter(|ch| *ch == '…').count(), 1);

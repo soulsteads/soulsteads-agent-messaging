@@ -199,22 +199,42 @@ pub fn run() {
                         streaming = false;
                     }
                     "chat-shell-activity" => {
-                        for (id, command) in [("success", "printf hello"), ("failure", "false")] {
+                        for (id, command) in
+                            [("success", "cargo test --locked"), ("failure", "false")]
+                        {
                             send(json!({"type":"tool_execution_start","toolCallId":id,
                                 "toolName":"bash","args":{"command":command,"description":"fixture-private-metadata"}}));
-                            let result = std::process::Command::new("/bin/sh").args(["-c", command]).output().unwrap();
-                            send(json!({"type":"tool_execution_end","toolCallId":id,"toolName":"bash",
-                                "result":{"content":[{"type":"text","text":String::from_utf8_lossy(&result.stdout)}]},
-                                "isError":!result.status.success()}));
+                            // Report an ordinary command, but do not run Cargo in
+                            // the adapter fixture; produce deterministic child output.
+                            let executable = if id == "success" {
+                                "printf COMMANDSTDOUTSENTINEL; printf COMMANDSTDERRSENTINEL >&2"
+                            } else {
+                                "false"
+                            };
+                            let result = std::process::Command::new("/bin/sh")
+                                .args(["-c", executable])
+                                .output()
+                                .unwrap();
+                            send(
+                                json!({"type":"tool_execution_end","toolCallId":id,"toolName":"bash",
+                                "result":{"content":[{"type":"text","text":String::from_utf8_lossy(&[&result.stdout[..], &result.stderr[..]].concat())}]},
+                                "isError":!result.status.success()}),
+                            );
                         }
-                        send(json!({"type":"tool_execution_start","toolCallId":"read","toolName":"read",
-                            "args":{"path":"fixture-file.txt"}}));
-                        send(json!({"type":"tool_execution_end","toolCallId":"read","toolName":"read",
-                            "result":{"content":[]},"isError":false}));
+                        send(
+                            json!({"type":"tool_execution_start","toolCallId":"read","toolName":"read",
+                            "args":{"path":"fixture-file.txt"}}),
+                        );
+                        send(
+                            json!({"type":"tool_execution_end","toolCallId":"read","toolName":"read",
+                            "result":{"content":[]},"isError":false}),
+                        );
                         // An unrecognized credential-bearing input is only a
                         // reported, unresolved event. Do not execute it.
-                        send(json!({"type":"tool_execution_start","toolCallId":"unresolved","toolName":"bash",
-                            "args":{"command":"printf fixture-literal-secret"}}));
+                        send(
+                            json!({"type":"tool_execution_start","toolCallId":"unresolved","toolName":"bash",
+                            "args":{"command":"cargo publish --token fixture-literal-secret"}}),
+                        );
                         reply(&path, "final shell fixture answer", true);
                         streaming = false;
                     }
