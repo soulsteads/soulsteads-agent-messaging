@@ -184,6 +184,18 @@ fn main() {
     run_bridge();
 }
 
+/// The console has already printed the specific diagnostic.
+#[derive(Debug)]
+struct OneShotRejected;
+
+impl std::fmt::Display for OneShotRejected {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("one-shot request failed")
+    }
+}
+
+impl std::error::Error for OneShotRejected {}
+
 #[tokio::main]
 async fn run_bridge() {
     if let Err(error) = start().await {
@@ -193,7 +205,7 @@ async fn run_bridge() {
         }
         if let Some(diagnostic) = error.downcast_ref::<config::Diagnostic>() {
             eprintln!("{diagnostic}");
-        } else {
+        } else if !error.is::<OneShotRejected>() {
             eprintln!("Chat bridge failed; verify local configuration and connector availability.");
         }
         std::process::exit(1);
@@ -269,10 +281,15 @@ async fn start() -> Result<()> {
         if !arguments.prompt.is_empty() {
             let event = Event::web("cli", &arguments.prompt.join(" "));
             let result = bridge.handle(event.clone(), &console).await;
+            let rejected = console.rejected();
             console.finish(&bridge.working_directory(&event)).await;
             let shutdown = bridge.shutdown().await;
             result?;
-            return shutdown;
+            shutdown?;
+            if rejected {
+                return Err(OneShotRejected.into());
+            }
+            return Ok(());
         } else {
             let mut lines = BufReader::new(tokio::io::stdin()).lines();
             println!("OpenCode chat bridge; /quit exits.");
