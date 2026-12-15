@@ -1237,6 +1237,114 @@ async fn slack_wire_keeps_heading_separate_from_following_prose() -> Result<()> 
     Ok(())
 }
 
+async fn formatted_wire_reply(kind: &str, reply: &str, end: &str) -> Result<Vec<String>> {
+    let case = PROTOCOLS.iter().find(|case| case.kind == kind).unwrap();
+    let (mut running, root) = RunningReplay::start(case, true).await?;
+    let result: Result<Vec<String>> = async {
+        std::fs::write(
+            root.path().join("held-script.json"),
+            json!([{"text": reply, "stopReason": "end_turn"}]).to_string(),
+        )?;
+        running.dispatch(case, "question", 100).await;
+        running
+            .fixture
+            .wait_for_request("final reply", |r| {
+                is_output(case, r) && output_text(case, r).is_some_and(|t| t.contains(end))
+            })
+            .await?;
+        let mut posts = Vec::new();
+        for request in running
+            .fixture
+            .requests()
+            .await
+            .iter()
+            .filter(|r| is_output(case, r))
+        {
+            assert_routing(case, request, 100)?;
+            posts.push(output_text(case, request).unwrap().to_owned());
+        }
+        Ok(posts)
+    }
+    .await;
+    let cleanup = running.cleanup().await;
+    let posts = result?;
+    cleanup?;
+    Ok(posts)
+}
+
+#[tokio::test]
+async fn slack_and_discord_wire_keep_long_code_blocks_and_links_renderable() -> Result<()> {
+    for kind in ["slack", "discord"] {
+        let link = "[Runbook](https://example.invalid/guide)";
+        let native_link = if kind == "slack" {
+            "<https://example.invalid/guide|Runbook>"
+        } else {
+            link
+        };
+        for rows in [4, 255] {
+            let code: String = (0..rows)
+                .map(|n| format!("    let row_{n:03} = \"format control\";\n"))
+                .collect();
+            let reply = format!("# Build check\n\n{link}\n\n```rust\n{code}```\n\nPlain footer.");
+            let posts = formatted_wire_reply(kind, &reply, "Plain footer.").await?;
+            assert_eq!(posts.len() > 1, rows > 4, "{kind}");
+            assert!(
+                posts.iter().any(|p| p.contains(native_link)),
+                "{kind} lost its link"
+            );
+            let mut actual = String::new();
+            for post in &posts {
+                assert!(post.encode_utf16().count() <= if kind == "slack" { 4000 } else { 1900 });
+                if let Some((_, fenced)) = post.split_once(if kind == "slack" {
+                    "```\n"
+                } else {
+                    "```rust\n"
+                }) {
+                    let (body, after) = fenced.split_once("```").expect("unclosed fence");
+                    assert!(body.starts_with("    let row_") && !body.contains("Plain footer."));
+                    assert!(!after.contains("```"));
+                    actual.push_str(if kind == "slack" {
+                        body.strip_suffix('\n').unwrap()
+                    } else {
+                        body
+                    });
+                } else {
+                    assert!(!post.contains("```"));
+                }
+            }
+            assert_eq!(
+                actual, code,
+                "{kind} changed code bytes or split code lines"
+            );
+            assert!(posts.last().unwrap().ends_with("Plain footer."));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn slack_wire_renders_single_post_with_multibyte_text() -> Result<()> {
+    let reply = format!(
+        "**Bold** [Example](https://example.invalid/)\n\n{}\n\nPlain footer.",
+        "界".repeat(1283)
+    );
+    assert!(reply.len() > 3900 && reply.encode_utf16().count() < 3900);
+    let posts = formatted_wire_reply("slack", &reply, "Plain footer.").await?;
+    assert_eq!(posts.len(), 1);
+    assert!(posts[0].starts_with("*Bold* <https://example.invalid/|Example>"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn discord_wire_keeps_joined_emoji_in_one_post() -> Result<()> {
+    let reply = format!("{}👩🏽‍💻\n\nPlain footer.", "a".repeat(1898));
+    let posts = formatted_wire_reply("discord", &reply, "Plain footer.").await?;
+    assert_eq!(posts.len(), 2);
+    assert!(posts[1].starts_with("👩🏽‍💻"));
+    assert_eq!(posts.concat(), reply);
+    Ok(())
+}
+
 #[tokio::test]
 async fn http_wire_replay_common_local_commands_use_real_ingress_and_outbound_api() {
     assert_protocol_closure();

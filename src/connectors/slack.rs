@@ -1,5 +1,5 @@
 //! Slack Events API and Web API behavior behind the shared transport.
-use super::http::{Platform, split};
+use super::http::Platform;
 use crate::runtime::{Bridge, Event};
 use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt};
@@ -396,12 +396,8 @@ pub(super) async fn send(platform: &Platform, event: &Event, text: &str) -> Resu
     let mut last = String::new();
     // Preserve complete markup entities even when the source contains thousands
     // of ampersands: each raw chunk expands by at most 5x, below Slack's 40k cap.
-    for chunk in split(text, TEXT_LIMIT) {
-        let rendered = if text.len() <= TEXT_LIMIT {
-            super::rich_text::render(&chunk, super::rich_text::Dialect::Slack)
-        } else {
-            None
-        };
+    for chunk in super::markdown_split::split_markdown(text, TEXT_LIMIT) {
+        let rendered = super::rich_text::render(&chunk, super::rich_text::Dialect::Slack);
         let mut body = json!({"channel":event.room,"text":rendered.unwrap_or_else(|| escape(&chunk)),
             "unfurl_links":false,"unfurl_media":false,"parse":"none"});
         destination(&mut body, event);
