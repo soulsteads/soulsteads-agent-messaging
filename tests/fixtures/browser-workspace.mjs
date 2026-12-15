@@ -111,7 +111,9 @@ try {
   const archivedTurns = Array.from({length: 61}, (_, index) => ({
     id: deterministicId(index), conversation: archiveId, state: 'completed',
     text: `Legacy message ${String(index + 1).padStart(2, '0')}`, attachments: 0,
-    reply: `Legacy reply ${String(index + 1).padStart(2, '0')}`, reply_truncated: false,
+    reply: `Legacy reply ${String(index + 1).padStart(2, '0')} ` +
+      'The delivery notes describe what changed, what was checked and what still needs follow-up. '.repeat(1 + index % 4),
+    reply_truncated: false,
   }));
   await writeFile(join(root, 'work', 'workspace.json'), JSON.stringify({
     version: 1, owner, settings: {revision: 1, defaultAgent: 'research', showLiveProgress: true},
@@ -396,6 +398,37 @@ try {
   await message.waitFor({state: 'visible'});
   await older.click();
   await says(page, '#transcript', 'Legacy reply 14');
+  await page.setViewportSize({width: 411, height: 814});
+  await message.fill('Unsent draft while resizing');
+  await message.evaluate(element => element.setSelectionRange(2, 7));
+  await page.getByText('Legacy message 24', {exact: true}).evaluate(text => {
+    const row = text.closest('li[data-turn-id]');
+    const port = row.closest('.transcript-scroll');
+    port.scrollTop += row.getBoundingClientRect().top - port.getBoundingClientRect().top + 3;
+  });
+  // Flush the scroll event at the original width before starting the reflow.
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const anchorBeforeResize = await readAnchor();
+  assert.equal(anchorBeforeResize.id, deterministicId(23 + archivedTurns.length));
+  for (const viewport of [{width: 749, height: 654}, {width: 411, height: 814}]) {
+    await page.setViewportSize(viewport);
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const anchor = await readAnchor();
+    assert.equal(anchor.id, anchorBeforeResize.id, 'Responsive reflow keeps the visible history row');
+    assert.ok(Math.abs(anchor.top - anchorBeforeResize.top) < 1);
+    assert.equal(await message.inputValue(), 'Unsent draft while resizing');
+    assert.deepEqual(await message.evaluate(element =>
+      [element === document.activeElement, element.selectionStart, element.selectionEnd]), [true, 2, 7]);
+    assert.equal(await page.locator('#transcript > li').count(), 48, 'Responsive reflow keeps the loaded history');
+  }
+  await page.locator('.transcript-scroll').evaluate(element => { element.scrollTop = element.scrollHeight; });
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await page.setViewportSize({width: 749, height: 654});
+  await page.waitForFunction(() => {
+    const port = document.querySelector('.transcript-scroll');
+    return port.scrollHeight - port.scrollTop - port.clientHeight < 2;
+  });
+  await page.setViewportSize({width: 1280, height: 800});
   const historyPath = '/api/agents/history/chat';
   const draft = 'Keep this draft while refreshing history';
   await message.fill(draft);
