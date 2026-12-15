@@ -15,7 +15,10 @@ pub(super) fn render(presentation: &Value) -> Option<String> {
                 }
                 text
             }
-            DisplayRow::Notice { text, .. } => escape_notice(text),
+            DisplayRow::Notice { text, emphasized } => {
+                let text = escape_notice(text);
+                if emphasized { format!("**{text}**") } else { text }
+            }
         })
         .collect::<Vec<_>>();
     (!parts.is_empty()).then(|| parts.join("\n\n"))

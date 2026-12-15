@@ -406,18 +406,23 @@ fn main() {
                 }
                 let text = params["prompt"][0]["text"].as_str().unwrap_or("");
                 match text {
-                    "telegram-repeated-mcp-activity" => {
+                    "telegram-repeated-mcp-activity" | "repeated-mcp-with-failure" => {
                         for id in ["mcp-a", "mcp-b"] {
                             send(json!({"method":"session/update","params":{"sessionId":"fixture","update":{
                                 "sessionUpdate":"tool_call","toolCallId":id,"title":"github.get_pr_info",
-                                "kind":"other","status":"in_progress","rawInput":{"type":"mcpToolCall","server":"fixture","tool":"github.get_pr_info"}
+                                "kind":"other","status":"in_progress","rawInput":{"type":"mcpToolCall","server":"fixture","tool":"github.get_pr_info","arguments":{"query":"private-mcp-argument"}}
                             }}}));
                         }
                         // The native adapter puts MCP identity on start and can
                         // omit both the title and raw input on completion.
                         for id in ["mcp-a", "mcp-b"] {
+                            let status = if id == "mcp-b" && text == "repeated-mcp-with-failure" {
+                                "failed"
+                            } else {
+                                "completed"
+                            };
                             send(json!({"method":"session/update","params":{"sessionId":"fixture","update":{
-                                "sessionUpdate":"tool_call_update","toolCallId":id,"status":"completed"
+                                "sessionUpdate":"tool_call_update","toolCallId":id,"status":status
                             }}}));
                         }
                         for (id, status) in [("shell-a", "completed"), ("shell-b", "failed")] {

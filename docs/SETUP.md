@@ -414,6 +414,10 @@ Claude Code use the same grouped activity on Matrix, Mattermost, Telegram,
 Discord, and Slack. Each app formats its own post. The bridge edits each
 activity page rather than posting a new notice for every status. Final replies
 stay separate and follow the configured thread routing.
+Repeated MCP and dynamic tool calls with the same backend tool identity
+share one notice with a count and status. It stays running while any call is
+active, then shows failed if any call failed, or completed if all succeeded.
+Distinct shell invocations always keep their own rows.
 
 Command previews are on by default, including OpenCode on Telegram. They show
 the first line of the command and its status, not the tool's output. Long

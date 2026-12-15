@@ -1,4 +1,4 @@
-//! Bounded, per-turn tool activity shared by the Mattermost and Matrix renderers.
+//! Bounded, per-turn tool activity shared by the chat connectors.
 use serde_json::{Value, json};
 
 use super::{Presenter, is_console_tool, utf16_prefix};
@@ -12,7 +12,7 @@ const PREVIEW_LIMIT: usize = 144;
 #[derive(PartialEq)]
 enum RowKey {
     Call(String),
-    TelegramNotice(String),
+    RepeatedTool(String),
 }
 
 #[derive(Default)]
@@ -98,23 +98,20 @@ impl ChatActivity {
                 return vec![];
             };
             let presentation = &notice["toolPresentation"];
-            if presenter.is_correlated_telegram_notice(id, presentation)
+            if let Some(count) = presentation["repeatCount"].as_u64()
                 && let Some(first) = notice["activityId"].as_str()
                 && let Some(label) = presentation["tool"].as_str()
             {
-                key = RowKey::TelegramNotice(first.to_owned());
+                key = RowKey::RepeatedTool(first.to_owned());
                 let status = match presentation["status"].as_str() {
                     Some("completed") => "completed",
                     Some("failed") => "failed",
                     _ => "running",
                 };
-                // Keep the aggregate count attached even when the tool label
-                // needs shortening. Only the legacy label/status crosses here.
-                let (label, repeat) = label.rsplit_once(" (").filter(|(_, suffix)| {
-                    suffix.strip_suffix("x)").is_some_and(|count|
-                        !count.is_empty() && count.bytes().all(|byte| byte.is_ascii_digit()))
-                }).map_or((label, String::new()), |(label, count)| (label, format!(" ({count}")));
-                let header = format!("{}{}", bounded_notice(label), repeat);
+                let mut header = bounded_notice(label);
+                if count > 1 {
+                    header.push_str(&format!(" ({count}x)"));
+                }
                 json!({"kind":"notice","text":super::rich_tool_header(&header, status),"emphasized":true})
             } else {
                 let Some(text) = notice["message"].as_str() else {
@@ -325,9 +322,9 @@ mod tests {
     }
 
     #[test]
-    fn telegram_repeat_can_update_an_existing_row_at_capacity() {
+    fn repeated_tool_can_update_an_existing_row_at_capacity() {
         let mut presenter = Presenter::new(json!({})).with_connector_presentation(true);
-        presenter.compact_tool_notices = true;
+        presenter.grouped_tool_repeats = true;
         let mut group = ChatActivity::default();
         let call = |id, status| json!({"sessionUpdate":"tool_call","toolCallId":id,
             "title":"github.get_pr_info","kind":"other","status":status,
@@ -346,6 +343,35 @@ mod tests {
         assert!(settled[0]["toolPresentation"]["rows"][0]["text"]
             .as_str().unwrap().contains("(2x) — completed"));
         assert_eq!(group.rows.len(), MAX_ROWS);
+    }
+
+    #[test]
+    fn repeat_identity_includes_server_and_tool_kind() {
+        let mut presenter = Presenter::new(json!({}));
+        presenter.grouped_tool_repeats = true;
+        let mut group = ChatActivity::default();
+        for (id, server, kind) in [
+            ("a", "alpha", "mcpToolCall"),
+            ("b", "beta", "mcpToolCall"),
+            ("c", "alpha", "dynamicToolCall"),
+            ("d", "alpha", "mcpToolCall"),
+            ("e", "alpha", "dynamicToolCall"),
+        ] {
+            group.update(&mut presenter, &json!({
+                "sessionUpdate":"tool_call","toolCallId":id,"title":"read-record",
+                "status":"in_progress","rawInput":{"type":kind,"server":server,"tool":"read-record"}
+            }));
+        }
+        assert_eq!(group.rows.len(), 3);
+        for (index, suffix) in [" (2x) — running", " — running", " (2x) — running"].into_iter().enumerate() {
+            assert_eq!(group.rows[index].1["text"], format!("⚙️ read-record{suffix}"));
+        }
+        for (id, status) in [("a", "failed"), ("d", "completed"), ("c", "completed"), ("e", "completed")] {
+            group.update(&mut presenter, &json!({"sessionUpdate":"tool_call_update","toolCallId":id,"status":status}));
+        }
+        assert_eq!(group.rows[0].1["text"], "⚙️ read-record (2x) — failed");
+        assert_eq!(group.rows[1].1["text"], "⚙️ read-record — running");
+        assert_eq!(group.rows[2].1["text"], "⚙️ read-record (2x) — completed");
     }
 
     #[test]
