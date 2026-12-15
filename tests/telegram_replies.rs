@@ -305,6 +305,62 @@ fn visible_text(body: &Value) -> String {
 }
 
 #[tokio::test]
+async fn telegram_heading_does_not_run_into_following_paragraph() {
+    let calls = rendered_reply_requests("# Build check\n\n**Result:** Passed.").await;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["parse_mode"], "HTML");
+    assert_eq!(
+        calls[0]["text"],
+        "<b>Build check</b>\n\n<b>Result:</b> Passed."
+    );
+}
+
+#[tokio::test]
+async fn telegram_preserves_quote_markup_in_every_chunk() {
+    let quote = "🌱".repeat(2050);
+    let source = format!("> **Result:** {quote}\n\nOutside.");
+    let calls = rendered_reply_requests(&source).await;
+    assert_eq!(calls.len(), 2);
+    assert!(calls.iter().all(|c| c["parse_mode"] == "HTML"));
+    let first = calls[0]["text"].as_str().unwrap();
+    let last = calls[1]["text"].as_str().unwrap();
+    assert!(
+        first.starts_with("<blockquote><b>Result:</b> "),
+        "{first:.80}"
+    );
+    assert!(first.ends_with("</blockquote>"));
+    assert!(last.starts_with("<blockquote>"));
+    assert!(last.ends_with("</blockquote>\n\nOutside."));
+    assert_eq!(
+        calls.iter().map(visible_text).collect::<String>(),
+        format!("Result: {quote}\n\nOutside.")
+    );
+}
+
+#[tokio::test]
+async fn telegram_rendered_code_prefers_complete_lines() {
+    let code: String = (0..255)
+        .map(|row| format!("    let row_{row:03} = \"format control 🌱\";\n"))
+        .collect();
+    let calls =
+        rendered_reply_requests(&format!("# Report\n\n```rust\n{code}```\n\nFooter.")).await;
+    assert!(calls.len() > 1);
+    let mut actual = String::new();
+    for call in &calls {
+        assert_eq!(call["parse_mode"], "HTML");
+        assert!(visible_text(call).encode_utf16().count() <= 4096);
+        let html = call["text"].as_str().unwrap();
+        let (_, rest) = html.split_once("<pre><code>").unwrap();
+        let (rows, _) = rest.split_once("</code></pre>").unwrap();
+        assert!(rows.starts_with("    let row_"));
+        assert!(rows.ends_with(";\n"));
+        actual.push_str(rows);
+    }
+    assert_eq!(actual, code);
+    assert!(visible_text(calls.last().unwrap()).ends_with("\n\nFooter."));
+}
+
+#[tokio::test]
 async fn telegram_rendered_reply_budgets_html_bytes_and_reopened_links() {
     let labels: Vec<_> = (0..90).map(|index| format!("entry {index}")).collect();
     let links: Vec<_> = labels

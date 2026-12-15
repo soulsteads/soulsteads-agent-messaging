@@ -1203,6 +1203,41 @@ async fn held_tool_activity(case: &ProtocolCase) -> Result<()> {
 }
 
 #[tokio::test]
+async fn slack_wire_keeps_heading_separate_from_following_prose() -> Result<()> {
+    let case = PROTOCOLS.iter().find(|case| case.kind == "slack").unwrap();
+    let (mut running, root) = RunningReplay::start(case, true).await?;
+    let result: Result<()> = async {
+        let reply = "# Build check\n\n**Result:** Passed.\n\n## Next\n\nPlain footer.";
+        std::fs::write(
+            root.path().join("held-script.json"),
+            json!([{"text": reply, "stopReason": "end_turn"}]).to_string(),
+        )?;
+        let id = 100;
+        running.dispatch(case, "question", id).await;
+        let message = running
+            .fixture
+            .wait_for_request("formatted reply", |request| {
+                is_output(case, request)
+                    && output_text(case, request).is_some_and(|text| text.contains("Plain footer."))
+            })
+            .await?;
+        assert_routing(case, &message, id)?;
+        ensure!(
+            output_text(case, &message)
+                == Some("*Build check*\n\n*Result:* Passed.\n\n*Next*\n\nPlain footer."),
+            "unexpected Slack heading boundaries: {:?}",
+            output_text(case, &message)
+        );
+        Ok(())
+    }
+    .await;
+    let cleanup = running.cleanup().await;
+    result?;
+    cleanup?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn http_wire_replay_common_local_commands_use_real_ingress_and_outbound_api() {
     assert_protocol_closure();
     for case in &PROTOCOLS {

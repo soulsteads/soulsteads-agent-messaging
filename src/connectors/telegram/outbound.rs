@@ -635,7 +635,10 @@ impl<'a> RenderedReply<'a> {
                     active = tag.parent;
                 } else {
                     let name = syntax.split_ascii_whitespace().next()?;
-                    if !matches!(name, "a" | "b" | "code" | "i" | "pre" | "s" | "u") {
+                    if !matches!(
+                        name,
+                        "a" | "b" | "blockquote" | "code" | "i" | "pre" | "s" | "u"
+                    ) {
                         return None;
                     }
                     let parent = active.map(|index| &reply.tags[index]);
@@ -762,17 +765,35 @@ fn split_rendered_html(html: &str) -> Option<Vec<(String, Option<String>)>> {
         chunk.decoded.end += text.len();
         chunk.units += width;
     };
-    for cluster in reply.text.graphemes(true) {
-        let width = cluster.encode_utf16().count();
-        if width > TELEGRAM_VISIBLE_LIMIT {
-            // Only split inside a grapheme when it cannot fit even as plain text.
-            for character in cluster.chars() {
-                let mut bytes = [0; 4];
-                append(character.encode_utf8(&mut bytes), character.len_utf16());
-            }
+    let mut scalar_start = 0;
+    for line in reply.text.split_inclusive('\n') {
+        let scalar_end = scalar_start + line.chars().count();
+        let first = reply.scalars[scalar_start];
+        let last = reply.scalars[scalar_end - 1];
+        let width = line.encode_utf16().count();
+        // Pack whole rendered code lines when they fit an empty message.
+        // Keep the original grapheme/HTML budgeting for oversized lines and prose.
+        if first.tag == last.tag
+            && width <= TELEGRAM_VISIBLE_LIMIT
+            && reply.tag_stack(first.tag).any(|tag| tag.name == "pre")
+            && reply.html_bytes(first, last) <= TELEGRAM_RAW_TEXT_LIMIT
+        {
+            append(line, width);
         } else {
-            append(cluster, width);
+            for cluster in line.graphemes(true) {
+                let width = cluster.encode_utf16().count();
+                if width > TELEGRAM_VISIBLE_LIMIT {
+                    // Only split inside a grapheme when it cannot fit even as plain text.
+                    for character in cluster.chars() {
+                        let mut bytes = [0; 4];
+                        append(character.encode_utf8(&mut bytes), character.len_utf16());
+                    }
+                } else {
+                    append(cluster, width);
+                }
+            }
         }
+        scalar_start = scalar_end;
     }
     chunks.push(chunk);
 
