@@ -46,7 +46,7 @@ impl Bridge {
                 && matches!(backend, "pi" | "opencode" | "codex" | "claude")).then_some(
                 self.config["toolMessages"]["showCommandPreview"] != false
                     && (event.platform != "telegram" || backend != "opencode"
-                        || self.config["toolMessages"]["showOpenCodeCommandPreview"] == true),
+                        || self.config["toolMessages"]["showOpenCodeCommandPreview"] != false),
             ),
         };
         Ok(ResolvedPrompt::human(

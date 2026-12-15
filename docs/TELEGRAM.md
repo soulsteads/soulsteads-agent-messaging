@@ -178,11 +178,12 @@ bot-wide menu or group menus. This setting does not grant access or change how
 commands run. Turning it off stops synchronization but does not remove a menu
 already registered with Telegram.
 
-In the default grouped events view, supported safe command previews are shown
-alongside tool status. `toolMessages.showCommandPreview: false` hides previews
-without hiding activity. OpenCode previews in Telegram are off unless
-`toolMessages.showOpenCodeCommandPreview` is explicitly set to `true`; the
-global off switch still takes precedence. Neither setting exposes general
-tool arguments or output.
+The default grouped events view shows short previews for recognized safe
+commands alongside status, including OpenCode. Existing OpenCode
+configurations that omit the setting now get those previews. Set
+`toolMessages.showOpenCodeCommandPreview: false` to hide just those previews,
+or `toolMessages.showCommandPreview: false` to hide all command previews.
+Separate tool output is off unless selected with `toolMessages.showOutputFor`;
+previews do not enable it or expose general tool arguments.
 
 For optional Skillstore approval messages, see the [Telegram review inbox](SKILL-REVIEWS.md).
