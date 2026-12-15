@@ -75,7 +75,8 @@ impl Bridge {
         {
             bail!("Unknown connector");
         }
-        if event.bot
+        if !self.conversation_allowed(&event)
+            || event.bot
             || event.user.len() > 256
             || event.room.len() > 1024
             || event.thread.len() > 1024

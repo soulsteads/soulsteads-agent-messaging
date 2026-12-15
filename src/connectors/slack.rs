@@ -96,20 +96,6 @@ pub(super) fn map(platform: &Platform, envelope: &Value) -> Option<Event> {
 
 pub(super) async fn prepare(bridge: &Bridge, event: Event) -> Result<Option<Event>> {
     let config = &bridge.config["slack"];
-    if !event.direct
-        && let Some(channels) = config.get("allowedChannels")
-    {
-        // Omitted or explicitly empty permits all channels the app was invited
-        // to. Malformed explicit configuration does not widen that policy.
-        if !channels.as_array().is_some_and(|channels| {
-            channels
-                .iter()
-                .all(|id| id.as_str().is_some_and(|id| !id.is_empty()))
-                && (channels.is_empty() || channels.iter().any(|id| id == &event.room))
-        }) {
-            return Ok(None);
-        }
-    }
     if !bridge.transport_admissible(&event).await {
         return Ok(None);
     }

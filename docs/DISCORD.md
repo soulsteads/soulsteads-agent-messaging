@@ -31,20 +31,31 @@ Set `DISCORD_BOT_TOKEN` in the environment that starts the bridge and merge this
 {
   "discord": {
     "enabled": true,
-    "allowedUsers": ["REPLACE_WITH_YOUR_USER_ID"]
+    "allowedUsers": ["REPLACE_WITH_YOUR_USER_ID"],
+    "allowedChannels": ["REPLACE_WITH_YOUR_CHANNEL_ID"]
   }
 }
 ```
+
+Use **Copy Channel ID** with Discord Developer Mode enabled. When
+`allowedChannels` is present, only the listed server channel IDs are accepted.
+Threads have their own IDs: explicitly list each thread you want to use.
+Listing a parent channel does not admit its threads. DMs are not accepted
+when this policy is configured. An empty list blocks all Discord ingress;
+omit the field to keep the previous channel and DM behavior. Use quoted
+numeric IDs, not names or JSON numbers. The channel rule is an additional
+restriction and does not bypass `allowedUsers` or grant Discord permissions.
 
 ## Verify a first reply
 
 Start the bridge. From the allowed Discord account, send `!oc Reply with OK.`
 in your test channel (replace `!oc` if you set a different `trigger`). You can
-also send the same trigger-prefixed message in a DM to the bot. A plain DM is
-ignored. Look for an agent reply; seeing the bot online is not enough.
+also send the same trigger-prefixed message in a DM to the bot if
+`allowedChannels` is omitted. A plain DM is ignored. Look for an agent reply; seeing the bot online is not enough.
 
 - **Bridge won't start:** Check that the bridge process has `DISCORD_BOT_TOKEN`.
 - **Online but silent in a channel:** Check Message Content Intent, channel permissions,
   including **Read Message History** for replies, the trigger, and the sender's
   numeric ID in `discord.allowedUsers`.
-- **Can't DM the bot:** Try the invited test channel and check your Discord DM settings.
+- **Can't DM the bot:** An explicit `allowedChannels` policy disables DMs.
+  If it is omitted, check your Discord DM settings.

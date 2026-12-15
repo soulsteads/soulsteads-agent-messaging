@@ -246,6 +246,7 @@ pub(crate) fn apply_runtime_overrides_with(
 pub fn validate_connector_access(config: &Value, env: &BTreeMap<String, String>) -> Result<()> {
     mattermost_receipt_dir(config)?;
     crate::connectors::telegram::skill_reviews::settings(config)?;
+    validate_connector_conversations(config).map_err(anyhow::Error::msg)?;
     for platform in [
         "matrix",
         "mattermost",
@@ -266,6 +267,40 @@ pub fn validate_connector_access(config: &Value, env: &BTreeMap<String, String>)
         if allowed.is_empty() && connector["allowAllUsers"] != true {
             bail!("{platform}: set allowedUsers or explicitly opt in with allowAllUsers=true");
         }
+    }
+    Ok(())
+}
+
+// Channel IDs are canonical nonzero Discord snowflakes, not names or JSON numbers.
+pub(crate) fn discord_channel_id(id: &str) -> bool {
+    id.as_bytes()
+        .first()
+        .is_some_and(|b| matches!(b, b'1'..=b'9'))
+        && id.bytes().all(|b| b.is_ascii_digit())
+        && id.parse::<u64>().is_ok()
+}
+
+pub(crate) fn discord_channel_ids(value: &Value) -> Option<&[Value]> {
+    value.as_array().map(Vec::as_slice).filter(|ids| {
+        ids.iter()
+            .all(|id| id.as_str().is_some_and(discord_channel_id))
+    })
+}
+
+pub(crate) fn validate_connector_conversations(
+    config: &Value,
+) -> std::result::Result<(), &'static str> {
+    if config["slack"]["enabled"] == true
+        && let Some(value) = config["slack"].get("allowDirectMessages")
+        && !value.is_boolean()
+    {
+        return Err("slack.allowDirectMessages must be a boolean");
+    }
+    if config["discord"]["enabled"] == true
+        && let Some(value) = config["discord"].get("allowedChannels")
+        && discord_channel_ids(value).is_none()
+    {
+        return Err("discord.allowedChannels must be an array of Discord channel ID strings");
     }
     Ok(())
 }

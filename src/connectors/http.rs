@@ -272,6 +272,11 @@ impl Platform {
                 }
                 let body = &message["d"];
                 event.room = scalar(&body["channel_id"]);
+                // Discord threads have their own channel ID on MESSAGE_CREATE.
+                // A DM has no guild ID; it cannot match a guild-only policy.
+                event.direct = !body["guild_id"]
+                    .as_str()
+                    .is_some_and(crate::config::discord_channel_id);
                 event.user = scalar(&body["author"]["id"]);
                 event.id = scalar(&body["id"]);
                 event.bot = body["author"]["bot"] == true || event.user == self.bot;
@@ -626,11 +631,7 @@ impl Platform {
                         if !value["s"].is_null(){*sequence=value["s"].clone();}
                         if value["t"]=="READY"{*session_id=scalar(&value["d"]["session_id"]);}
                     }
-                    let event = if self.kind == "mattermost" {
-                        self.prepare(&bridge, &value).await?
-                    } else {
-                        self.map(&value)
-                    };
+                    let event = self.prepare(&bridge, &value).await?;
                     if let Some(event)=event{spawn_event(self.clone(),bridge.clone(),event,capacity,tasks)?;}
                     while tasks.try_join_next().is_some(){}
                 }
