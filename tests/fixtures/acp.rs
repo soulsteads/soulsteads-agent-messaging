@@ -433,6 +433,26 @@ fn main() {
                         }
                         update("fixture", "agent_message_chunk", json!({"type":"text","text":"Repeated activity fixture done."}));
                     }
+                    "cancel-repeated-mcp-completed" | "cancel-repeated-mcp-failed" => {
+                        for id in ["mcp-a", "mcp-b"] {
+                            send(json!({"method":"session/update","params":{"sessionId":"fixture","update":{
+                                "sessionUpdate":"tool_call","toolCallId":id,"title":"fixture.lookup",
+                                "kind":"other","status":"in_progress","rawInput":{"type":"mcpToolCall","server":"fixture","tool":"fixture.lookup"}
+                            }}}));
+                        }
+                        let status = if text == "cancel-repeated-mcp-failed" { "failed" } else { "completed" };
+                        send(json!({"method":"session/update","params":{"sessionId":"fixture","update":{
+                            "sessionUpdate":"tool_call_update","toolCallId":"mcp-a","status":status
+                        }}}));
+                        // Observe this row before cancelling so mcp-a's outcome
+                        // has been processed even if it didn't change the heading.
+                        send(json!({"method":"session/update","params":{"sessionId":"fixture","update":{
+                            "sessionUpdate":"tool_call","toolCallId":"barrier","kind":"execute",
+                            "status":"completed","rawInput":{"command":"printf fixture-barrier"}
+                        }}}));
+                        waiting = Some(id);
+                        continue;
+                    }
                     "workspace-tool-presentation" => {
                         for notice in [
                             json!({"sessionUpdate":"tool_call","toolCallId":"skill-1","name":"skill_activate","title":"Load instructions","kind":"read","status":"in_progress","rawInput":{"name":"release-checklist"}}),
