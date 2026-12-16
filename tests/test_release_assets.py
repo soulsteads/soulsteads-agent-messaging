@@ -53,9 +53,12 @@ class ReleaseTriggerTests(unittest.TestCase):
         build = macos.split("\n  build:\n", 1)[1].split("\n  publish:\n", 1)[0]
         self.assertIn("    needs: source\n", build)
         self.assertNotIn("\n    if:", build)
-        self.assertIn("runner: macos-15\n", build)
-        self.assertIn("runner: macos-15-intel\n", build)
+        self.assertNotIn("matrix:", build)
+        self.assertIn("runs-on: ${{ needs.source.outputs.runner }}", build)
+        self.assertIn("ARCH: ${{ needs.source.outputs.arch }}", build)
         publish = macos.split("\n  publish:\n", 1)[1]
+        self.assertNotIn("matrix:", publish)
+        self.assertIn("ARCH: ${{ needs.source.outputs.arch }}", publish)
         guard = publish.split("    if: >-\n", 1)[1].split("\n    needs:", 1)[0]
         self.assertEqual(" ".join(guard.split()), (
             "(github.event_name == 'release' && github.event.action == 'published') || "
@@ -75,13 +78,73 @@ class ReleaseTriggerTests(unittest.TestCase):
             self.assertNotEqual(failed.returncode, 0)
             self.assertIn("does not match", failed.stderr)
 
-    def test_macos_release_build_does_not_require_manual_ci(self):
+    def test_macos_architecture_selection(self):
         workflow = MACOS_WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("release:\n    types: [published]", workflow)
-        self.assertIn("runner: macos-15\n", workflow)
-        self.assertIn("runner: macos-15-intel\n", workflow)
-        self.assertIn("github.ref_name == github.event.repository.default_branch", workflow)
-        self.assertIn("inputs.attach", workflow)
+        self.assertRegex(workflow, r"(?m)^      architecture:\n"
+                         r"        description: [^\n]+\n        type: choice\n"
+                         r"        default: arm64\n        options:\n"
+                         r"          - arm64\n          - x86_64$")
+        source_job = workflow.split("\n  source:\n", 1)[1].split("\n  build:\n", 1)[0]
+        self.assertIn("MANUAL_ARCH: ${{ inputs.architecture }}", source_job)
+        block = re.search(r"^        run: \|\n((?: {10}[^\n]*\n)+)", source_job, re.MULTILINE)
+        self.assertIsNotNone(block, "missing source resolution shell step")
+        tagged_sha = "b" * 40
+        workflow_sha = "a" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            git = root / "git"
+            git.write_text(
+                f"#!/bin/sh\nprintf '%s\\t%s\\n' {'c' * 40} 'refs/tags/{TAG}' "
+                f"{tagged_sha} 'refs/tags/{TAG}^{{}}'\n", encoding="utf-8",
+            )
+            git.chmod(0o755)
+            output = root / "output"
+            for event, requested, arch in (
+                ("release", "x86_64", "arm64"),
+                ("pull_request", "x86_64", "arm64"),
+                ("workflow_dispatch", "", "arm64"),
+                ("workflow_dispatch", "arm64", "arm64"),
+                ("workflow_dispatch", "x86_64", "x86_64"),
+                ("workflow_dispatch", "unsupported", None),
+            ):
+                with self.subTest(event=event, requested=requested):
+                    output.write_text("", encoding="utf-8")
+                    result = subprocess.run(
+                        ["bash", "-e", "-o", "pipefail"],
+                        input=textwrap.dedent(block[1]), text=True, capture_output=True,
+                        env={
+                            "PATH": f"{tmp}{os.pathsep}{os.defpath}",
+                            "GITHUB_EVENT_NAME": event,
+                            "GITHUB_SHA": workflow_sha,
+                            "GITHUB_SERVER_URL": "https://github.com",
+                            "GITHUB_REPOSITORY": "example/messaging",
+                            "GITHUB_OUTPUT": str(output),
+                            "EVENT_TAG": TAG,
+                            "EVENT_RELEASE_ID": "9",
+                            "MANUAL_TAG": TAG,
+                            "MANUAL_ARCH": requested,
+                            "ATTACH": "false",
+                        },
+                    )
+                    if arch is None:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("Unsupported macOS architecture", result.stderr)
+                        self.assertEqual(output.read_text(encoding="utf-8"), "")
+                        continue
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    values = dict(line.split("=", 1) for line in
+                                  output.read_text(encoding="utf-8").splitlines())
+                    runner, target = {
+                        "arm64": ("macos-15", "aarch64-apple-darwin"),
+                        "x86_64": ("macos-15-intel", "x86_64-apple-darwin"),
+                    }[arch]
+                    self.assertEqual(values["arch"], arch)
+                    self.assertEqual(values["runner"], runner)
+                    self.assertEqual(values["target"], target)
+                    self.assertEqual(values["tag"], TAG)
+                    self.assertEqual(values["sha"], tagged_sha if event == "workflow_dispatch"
+                                     else workflow_sha)
 
 
 @unittest.skipUnless(WORKFLOW.is_file(), "requires the source checkout's release workflow")
