@@ -720,6 +720,15 @@ async fn matrix_runtime_case(
 
 #[tokio::test]
 async fn matrix_standard_activity_updates_the_original_thread_notice() {
+    assert_matrix_standard_activity_file_labels(false).await;
+}
+
+#[tokio::test]
+async fn matrix_standard_activity_respects_full_paths_without_showing_other_arguments() {
+    assert_matrix_standard_activity_file_labels(true).await;
+}
+
+async fn assert_matrix_standard_activity_file_labels(full_paths: bool) {
     let state = matrix_runtime_case(
         MatrixFixture {
             body: "!oc standard-tool-parity".into(),
@@ -728,7 +737,7 @@ async fn matrix_standard_activity_updates_the_original_thread_notice() {
             ..Default::default()
         },
         json!({"showArguments":false}),
-        json!({"threadIsolation":true}),
+        json!({"threadIsolation":true,"showFullPaths":full_paths}),
         Some("Standard activity fixture done."),
     )
     .await;
@@ -750,19 +759,22 @@ async fn matrix_standard_activity_updates_the_original_thread_notice() {
     let settled = edits.last().expect("activity notice was never edited")["m.new_content"]["body"]
         .as_str()
         .unwrap();
+    let path_prefix = if full_paths { "/private/" } else { "" };
     for status in [
-        "Reading file.txt — completed",
-        "Writing — completed",
-        "Editing — failed",
-        "Searching files — outcome unavailable",
+        format!("Reading {path_prefix}file.txt — completed"),
+        format!("Writing {path_prefix}written.txt — completed"),
+        format!("Editing {path_prefix}edited.txt — failed"),
+        "Searching files — outcome unavailable".into(),
     ] {
-        assert!(settled.contains(status), "missing {status}: {settled}");
+        assert!(settled.contains(&status), "missing {status}: {settled}");
     }
     for marker in [
         "private-adapter-title",
         "private-pattern",
         "private-content",
-        "/private/",
+        "private-patch-line",
+        "replacement-line",
+        "*** Begin Patch",
     ] {
         assert!(
             !sent
@@ -771,6 +783,11 @@ async fn matrix_standard_activity_updates_the_original_thread_notice() {
             "{marker}"
         );
     }
+    assert_eq!(
+        sent.iter()
+            .any(|message| message.to_string().contains("/private/")),
+        full_paths,
+    );
 }
 
 #[tokio::test]

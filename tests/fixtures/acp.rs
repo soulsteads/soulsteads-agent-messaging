@@ -511,15 +511,38 @@ fn main() {
                         continue;
                     }
                     "standard-tool-parity" => {
-                        for (id, kind, name, status) in [
-                            ("read-1", "read", "read_file", Some("completed")),
-                            ("write-1", "other", "write_file", Some("completed")),
-                            ("edit-1", "edit", "apply_patch", Some("failed")),
-                            ("search-1", "search", "grep", None),
+                        for (id, kind, name, path, status) in [
+                            (
+                                "read-1",
+                                "read",
+                                "read_file",
+                                "/private/file.txt",
+                                Some("completed"),
+                            ),
+                            (
+                                "write-1",
+                                "other",
+                                "write_file",
+                                "/private/written.txt",
+                                Some("completed"),
+                            ),
+                            (
+                                "edit-1",
+                                "edit",
+                                "apply_patch",
+                                "/private/edited.txt",
+                                Some("failed"),
+                            ),
+                            ("search-1", "search", "grep", "/private/file.txt", None),
                         ] {
+                            let mut input = json!({"path":path,"pattern":"private-pattern","content":"private-content"});
+                            if name == "apply_patch" {
+                                input.as_object_mut().unwrap().remove("path");
+                                input["patchText"] = format!("*** Begin Patch\n*** Update File: {path}\n@@\n-private-patch-line\n+replacement-line\n*** End Patch").into();
+                            }
                             let start = json!({"sessionUpdate":"tool_call","toolCallId":id,
                                 "kind":kind,"name":name,"title":"private-adapter-title",
-                                "status":"in_progress","rawInput":{"path":"/private/file.txt","pattern":"private-pattern","content":"private-content"}});
+                                "status":"in_progress","rawInput":input});
                             send(
                                 json!({"method":"session/update","params":{"sessionId":"fixture","update":start}}),
                             );
