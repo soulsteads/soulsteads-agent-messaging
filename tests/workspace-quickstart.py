@@ -1,0 +1,162 @@
+"""Test the installer with the newly built Messaging binary on PATH."""
+import http.cookiejar
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+SCRIPT = Path(__file__).resolve().parents[1] / "install.sh"
+FIXTURE = Path(__file__).resolve().parent / "fixtures/workspace-quickstart-codex.py"
+
+
+def smoke():
+    with tempfile.TemporaryDirectory(prefix="messaging-quickstart-") as scratch:
+        scratch = Path(scratch)
+        trial = scratch / "local"
+        # Named fixture satisfies runtime discovery without doing account login.
+        fake = scratch / "codex"
+        fake.write_bytes(FIXTURE.read_bytes())
+        fake.chmod(0o700)
+        env = {**os.environ, "PATH": str(scratch) + os.pathsep + os.environ["PATH"]}
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        base = f"http://127.0.0.1:{port}"
+        args = ["bash", str(SCRIPT)]
+        opts = ["--directory", str(trial), "--port", str(port)]
+        truncated = SCRIPT.read_bytes().rsplit(b'\nmain "$@"', 1)[0]
+        incomplete = subprocess.run(
+            ["bash", "-s", "--", "--prepare", *opts], input=truncated,
+            env=env, capture_output=True, check=True, timeout=5
+        )
+        assert not trial.exists() and not incomplete.stdout
+        started = time.monotonic()
+        completed = subprocess.run(
+            ["bash", "-s", "--", "--prepare", *opts], input=SCRIPT.read_bytes(),
+            env=env, check=True, capture_output=True, timeout=200
+        )
+        secret_path = trial / "login-key"
+        key = secret_path.read_text().strip()
+        assert key and key.encode() not in completed.stdout + completed.stderr
+        assert secret_path.stat().st_mode & 0o777 == 0o600
+        manifest = trial / "workspace.json"
+        frozen = manifest.read_bytes()
+        assert [agent["id"] for agent in json.loads(frozen)["agents"]] == ["local"]
+        secret_path.unlink()
+        again = subprocess.run([*args, "--prepare", *opts], env=env, check=True, capture_output=True, timeout=30)
+        assert frozen == manifest.read_bytes()
+        assert not secret_path.exists() and key.encode() not in again.stdout + again.stderr
+        alternate = scratch / "opencode"
+        alternate.symlink_to(fake)
+        changed = subprocess.run([*args, "--prepare", *opts, "--backend", "opencode"], env=env, capture_output=True, timeout=30)
+        assert changed.returncode != 0 and b"Existing Workspace settings differ" in changed.stderr
+        assert frozen == manifest.read_bytes()
+        ambiguous = scratch / "ambiguous"
+        refused = subprocess.run([*args, "--prepare", "--directory", str(ambiguous)],
+                                 env=env, capture_output=True, timeout=30, start_new_session=True)
+        assert refused.returncode != 0 and b"choose --backend" in refused.stderr and not ambiguous.exists()
+        alternate.unlink()
+        # Like Chromium for a potentially trustworthy loopback origin, accept
+        # the Secure cookie on this test's own exact HTTP origin only.
+        class LoopbackPolicy(http.cookiejar.DefaultCookiePolicy):
+            def return_ok_secure(self, cookie, request):
+                return request.host == f"127.0.0.1:{port}" or super().return_ok_secure(cookie, request)
+
+        opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar(LoopbackPolicy()))
+        )
+        with (scratch / "server.log").open("wb") as log:
+            process = subprocess.Popen([*args, "--foreground", *opts], env=env, stdout=log, stderr=log)
+        try:
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline and process.poll() is None:
+                try:
+                    with opener.open(base + "/login", timeout=1) as response:
+                        assert b"Workspace access key" in response.read()
+                    break
+                except urllib.error.URLError:
+                    time.sleep(0.1)
+            else:
+                print((scratch / "server.log").read_text().replace(key, "[credential]"))
+                raise AssertionError("local Workspace did not start")
+            login = urllib.request.Request(
+                base + "/login", data=urllib.parse.urlencode({"access_key": key}).encode(), headers={"Origin": base}
+            )
+            with opener.open(login, timeout=5) as response:
+                assert response.status == 200
+            with opener.open(base + "/api/workspace", timeout=5) as response:
+                assert response.status == 200
+            endpoint = base + "/api/agents/local/chat"
+            with opener.open(endpoint, timeout=5) as response:
+                revision = json.load(response)["revision"]
+            reply = urllib.request.Request(
+                endpoint + "/turns",
+                data=json.dumps({"revision": revision, "text": "Quickstart test", "images": []}).encode(),
+                headers={"Origin": base, "Content-Type": "application/json"},
+            )
+            with opener.open(reply, timeout=5) as response:
+                assert response.status == 202
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                with opener.open(endpoint, timeout=5) as response:
+                    if b"Quickstart test reply" in response.read():
+                        break
+                time.sleep(0.1)
+            else:
+                print((scratch / "server.log").read_text().replace(key, "[credential]"))
+                raise AssertionError("local Workspace did not deliver the fixture reply")
+            elapsed = time.monotonic() - started
+            assert elapsed < 300
+            print(f"Quickstart to authenticated Workspace fixture reply: {elapsed:.2f}s (no real harness credentials).")
+        finally:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        assert key not in (scratch / "server.log").read_text()
+
+        manager = scratch / "systemctl"
+        manager.write_bytes((FIXTURE.parent / "workspace-quickstart-systemd.py").read_bytes())
+        manager.chmod(0o700)
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            service_port = sock.getsockname()[1]
+        managed = scratch / "managed"
+        env.update(XDG_CONFIG_HOME=str(scratch / "config"), MOCK_USER_MANAGER=str(scratch))
+        unit = scratch / "config/systemd/user/soulsteads-messaging.service"
+        try:
+            service = [*args, "--directory", str(managed), "--port", str(service_port)]
+            boot = subprocess.run(service, env=env, check=True, capture_output=True, timeout=40)
+            assert f"Workspace: http://127.0.0.1:{service_port}/".encode() in boot.stdout
+            assert unit.is_file()
+            service_key = (managed / "login-key").read_text().strip()
+            assert service_key and service_key.encode() not in boot.stdout + boot.stderr
+            (managed / "login-key").unlink()
+            child = (scratch / "child").read_text()
+            service_plan = unit.read_bytes()
+            boot_again = subprocess.run(service, env=env, check=True, capture_output=True, timeout=40)
+            assert b"Workspace:" in boot_again.stdout
+            assert not (managed / "login-key").exists()
+            assert child == (scratch / "child").read_text() and service_plan == unit.read_bytes()
+            unit.write_bytes(service_plan + b"# external unit change\\n")
+            refused = subprocess.run(service, env=env, capture_output=True, timeout=40)
+            assert refused.returncode != 0 and b"Existing Messaging user unit differs" in refused.stderr
+            assert child == (scratch / "child").read_text()
+            print("Real localhost release via simulated user-manager commands passed (not native systemd).")
+        finally:
+            pid = scratch / "child"
+            if pid.is_file():
+                os.kill(int(pid.read_text()), signal.SIGTERM)
+
+
+if __name__ == "__main__":
+    smoke()
