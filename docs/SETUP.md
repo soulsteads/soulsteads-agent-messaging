@@ -407,6 +407,13 @@ See [Matrix display options](MATRIX.md#matrix-display-options).
 
 Create a bot account, add it to a channel, and verify a reply. See the [Mattermost setup guide](MATTERMOST.md).
 
+### Model settings in chat
+
+In Slack, Discord, Mattermost, and Telegram, `/model` shows the current
+model and any advertised reasoning level, with model and reasoning choices as
+copyable commands. The reply stays in the current conversation. A backend that
+doesn't advertise models gets a short explanation instead of a raw payload.
+
 ### Shell activity across chat apps
 
 In the default `toolMessages.mode: "events"` mode, Pi, OpenCode, Codex, and
