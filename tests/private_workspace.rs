@@ -977,13 +977,7 @@ async fn private_workspace_guards_its_pages_and_chat_routes() {
         (None, StatusCode::UNAUTHORIZED),
         (Some("another-owner"), StatusCode::FORBIDDEN),
     ] {
-        for path in [
-            "/",
-            "/workspace.js",
-            "/favicon.svg",
-            "/favicon.png",
-            "/api/workspace",
-        ] {
+        for path in ["/", "/workspace.js", "/favicon.svg", "/api/workspace"] {
             assert_eq!(
                 call(&client, Method::GET, path, who, None, None)
                     .await
@@ -999,12 +993,12 @@ async fn private_workspace_guards_its_pages_and_chat_routes() {
         .text()
         .await
         .unwrap();
-    assert!(page.contains(r#"rel="icon" type="image/png" href="/favicon.png""#));
-    assert!(page.contains(r#"class="brand-mark" src="/favicon.png""#));
+    assert!(page.contains(r#"rel="icon" type="image/svg+xml" href="/favicon.svg""#));
+    assert!(page.contains(r#"class="brand-mark" src="/favicon.svg""#));
     let icon = call(
         &client,
         Method::GET,
-        "/favicon.png",
+        "/favicon.svg",
         Some(OWNER),
         None,
         None,
@@ -1012,10 +1006,13 @@ async fn private_workspace_guards_its_pages_and_chat_routes() {
     .await
     .unwrap();
     assert_eq!(icon.status(), StatusCode::OK);
-    assert_eq!(icon.headers()["content-type"], "image/png");
     assert_eq!(
-        icon.bytes().await.unwrap().as_ref(),
-        include_bytes!("../assets/favicon.png")
+        icon.headers()["content-type"],
+        "image/svg+xml; charset=utf-8"
+    );
+    assert_eq!(
+        icon.text().await.unwrap(),
+        include_str!("../assets/favicon.svg")
     );
     assert_eq!(
         call(
@@ -1828,29 +1825,9 @@ async fn legacy_web_listener_does_not_serve_private_workspace_routes() {
                 .text()
                 .await
                 .unwrap()
-                .contains(r#"rel="icon" type="image/png" href="/favicon.png""#)
+                .contains(r#"rel="icon" type="image/svg+xml" href="/favicon.svg""#)
         );
     }
-    let icon = client
-        .get(format!("{origin}/favicon.png"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(icon.status(), StatusCode::OK);
-    assert_eq!(icon.headers()["content-type"], "image/png");
-    assert_eq!(
-        icon.bytes().await.unwrap().as_ref(),
-        include_bytes!("../assets/favicon.png")
-    );
-    assert_eq!(
-        client
-            .get(format!("{origin}/favicon.svg"))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
-    );
     for path in [
         RESEARCH_CHAT,
         "/api/workspace",

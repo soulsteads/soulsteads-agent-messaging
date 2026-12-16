@@ -47,7 +47,6 @@ pub fn router(bridge: Arc<Bridge>, config: Value) -> Router {
         .route("/ws", get(upgrade))
         .route("/widget.js", get(widget))
         .route("/favicon.svg", get(favicon))
-        .route("/favicon.png", get(favicon_png))
         .route("/chat", get(standalone_page))
         .route("/test", get(test_page))
         .route("/test-embedded", get(page))
@@ -107,16 +106,6 @@ async fn widget(State(state): State<WebState>) -> impl IntoResponse {
         ),
     )
 }
-// Canonical square icon copied byte-for-byte from soulsteads/soulsteads
-// docs/assets/favicon.png (blob c2c593a39ad30bbb7ac3de98ac2f16ef453109e1).
-pub(crate) async fn favicon_png() -> impl IntoResponse {
-    (
-        [("content-type", "image/png")],
-        &include_bytes!("../assets/favicon.png")[..],
-    )
-}
-
-// Keep the previous URL available for older bookmarks and embedded clients.
 pub(crate) async fn favicon() -> impl IntoResponse {
     (
         [("content-type", "image/svg+xml; charset=utf-8")],
@@ -128,7 +117,7 @@ async fn standalone_page() -> Html<&'static str> {
 }
 async fn page() -> Html<&'static str> {
     Html(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Soulsteads Messaging</title><link rel=\"icon\" type=\"image/png\" href=\"/favicon.png\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"theme-color\" content=\"#14213a\"><style>:root{color-scheme:light;font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#f5f7fb;color:#14213a}html,body{min-height:100%;margin:0}body{min-height:100vh;min-height:100dvh;background:#f5f7fb}.ss-chat-page{box-sizing:border-box;display:grid;min-height:100vh;min-height:100dvh;padding:16px;place-items:center}.ss-chat-shell{width:min(100%,1100px);height:calc(100dvh - 32px);min-height:300px;max-height:720px;background:#fff;border:1px solid #dbe4f0;border-radius:16px;box-shadow:0 16px 40px rgba(20,33,58,.12);overflow:hidden}@media(min-width:768px){.ss-chat-page{padding:32px}.ss-chat-shell{height:min(720px,calc(100dvh - 64px))}}@media(forced-colors:active){.ss-chat-shell{border-color:CanvasText;box-shadow:none}}</style></head><body><main class=\"ss-chat-page\" aria-label=\"Soulsteads Messaging chat\"><div class=\"ss-chat-shell\"><div id=\"chat\" style=\"height:100%\"></div></div></main><script>window.OpenCodeWidget = {mode:'embedded',container:'#chat'};</script><script src=\"/widget.js\"></script></body></html>",
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Soulsteads Messaging</title><link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"theme-color\" content=\"#14213a\"><style>:root{color-scheme:light;font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#f5f7fb;color:#14213a}html,body{min-height:100%;margin:0}body{min-height:100vh;min-height:100dvh;background:#f5f7fb}.ss-chat-page{box-sizing:border-box;display:grid;min-height:100vh;min-height:100dvh;padding:16px;place-items:center}.ss-chat-shell{width:min(100%,1100px);height:calc(100dvh - 32px);min-height:300px;max-height:720px;background:#fff;border:1px solid #dbe4f0;border-radius:16px;box-shadow:0 16px 40px rgba(20,33,58,.12);overflow:hidden}@media(min-width:768px){.ss-chat-page{padding:32px}.ss-chat-shell{height:min(720px,calc(100dvh - 64px))}}@media(forced-colors:active){.ss-chat-shell{border-color:CanvasText;box-shadow:none}}</style></head><body><main class=\"ss-chat-page\" aria-label=\"Soulsteads Messaging chat\"><div class=\"ss-chat-shell\"><div id=\"chat\" style=\"height:100%\"></div></div></main><script>window.OpenCodeWidget = {mode:'embedded',container:'#chat'};</script><script src=\"/widget.js\"></script></body></html>",
     )
 }
 async fn test_page() -> Html<&'static str> {

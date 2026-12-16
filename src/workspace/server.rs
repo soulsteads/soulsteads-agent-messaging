@@ -511,7 +511,6 @@ impl Workspace {
             .route("/workspace.js", get(script))
             .route("/workspace.css", get(styles))
             .route("/favicon.svg", get(crate::web::favicon))
-            .route("/favicon.png", get(crate::web::favicon_png))
             .route("/api/workspace", get(workspace))
             .route("/api/settings", get(settings).patch(save_settings))
             .route("/api/agents/{agent}/chat", get(chat))
