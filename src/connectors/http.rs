@@ -1,6 +1,6 @@
 use super::slack;
 use crate::runtime::{Bridge, Event, Sink};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -592,6 +592,16 @@ impl Platform {
             }
         }
         Ok(self)
+    }
+
+    pub async fn run_slack_with_app_token(
+        self,
+        bridge: Arc<Bridge>,
+        shutdown: watch::Receiver<bool>,
+        app_token: String,
+    ) -> Result<()> {
+        ensure!(self.kind == "slack", "Slack connector required");
+        slack::run_with_token(self, bridge, shutdown, &app_token).await
     }
 
     pub async fn run_identified(

@@ -46,6 +46,21 @@ const MATTERMOST: &[Field] = &[
     ),
     ("threadIsolation", "Isolate threads", "boolean"),
 ];
+const SLACK: &[Field] = &[
+    ("enabled", "Enabled", "boolean"),
+    ("allowedUsers", "Allowed users", "list"),
+    ("allowDirectMessages", "Allow direct messages", "boolean"),
+    (
+        "respondToThreadReplies",
+        "Respond to thread replies",
+        "boolean",
+    ),
+    ("threadIsolation", "Isolate threads", "boolean"),
+];
+const DISCORD: &[Field] = &[
+    ("enabled", "Enabled", "boolean"),
+    ("allowedUsers", "Allowed users", "list"),
+];
 const WEB: &[Field] = &[
     ("attachments.enabled", "Allow attachments", "boolean"),
     ("attachments.maxFileBytes", "Maximum file bytes", "number"),
@@ -56,12 +71,14 @@ const WEB: &[Field] = &[
     ),
 ];
 
-fn fields(id: &str) -> Option<(&'static [Field], Option<&'static str>)> {
+fn fields(id: &str) -> Option<(&'static [Field], &'static [&'static str])> {
     Some(match id {
-        "telegram" => (TELEGRAM, Some("token")),
-        "matrix" => (MATRIX, Some("accessToken")),
-        "mattermost" => (MATTERMOST, Some("token")),
-        "web" => (WEB, None),
+        "telegram" => (TELEGRAM, &["token"]),
+        "matrix" => (MATRIX, &["accessToken"]),
+        "mattermost" => (MATTERMOST, &["token"]),
+        "slack" => (SLACK, &["botToken", "appToken"]),
+        "discord" => (DISCORD, &["botToken"]),
+        "web" => (WEB, &[]),
         _ => return None,
     })
 }
@@ -92,10 +109,17 @@ fn valid(kind: &str, value: &Value) -> bool {
     }
 }
 
-pub(super) fn connector_cards(raw: &Value) -> Value {
+pub(super) fn connector_cards(raw: &Value, effective: &Value) -> Value {
     let defaults = crate::config::defaults();
     let mut result = Vec::new();
-    for id in ["telegram", "matrix", "mattermost", "web"] {
+    for id in [
+        "telegram",
+        "matrix",
+        "mattermost",
+        "slack",
+        "discord",
+        "web",
+    ] {
         let (fields, credential) = fields(id).expect("known connector");
         let settings: Vec<_> = fields
             .iter()
@@ -105,6 +129,7 @@ pub(super) fn connector_cards(raw: &Value) -> Value {
                     .filter(|v| valid(kind, v))
                     .cloned()
                     .unwrap_or_else(|| match kind {
+                        "boolean" if id == "slack" && key == "allowDirectMessages" => json!(true),
                         "boolean" => json!(false),
                         "list" => json!([]),
                         "text" => json!(""),
@@ -114,19 +139,17 @@ pub(super) fn connector_cards(raw: &Value) -> Value {
             })
             .collect();
         let mut card = json!({"id":id,"fields":settings});
-        if let Some(key) = credential {
-            card["credentialConfigured"] = json!(
-                raw[id]
-                    .get(key)
+        if !credential.is_empty() {
+            card["credentialConfigured"] = json!(credential.iter().all(|key| {
+                effective[id]
+                    .get(*key)
                     .and_then(Value::as_str)
                     .is_some_and(|s| !s.trim().is_empty())
-            );
+            }));
         }
         result.push(card);
     }
-    for id in ["slack", "discord", "whatsapp"] {
-        result.push(json!({"id":id,"unavailable":"Not yet available in this gateway."}));
-    }
+    result.push(json!({"id":"whatsapp","unavailable":"Not yet available in this gateway."}));
     Value::Array(result)
 }
 
@@ -186,7 +209,19 @@ mod tests {
             "telegram":{"token":"{env:PRIVATE_BOT}","ignoreChats":["ops"]},
             "acp":{"command":"/host/command"},
         });
-        let cards = connector_cards(&raw).to_string();
+        let effective = crate::config::normalize(raw.clone(), &Default::default()).unwrap();
+        let response = connector_cards(&raw, &effective);
+        let telegram = response
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|card| card["id"] == "telegram")
+            .unwrap();
+        assert_eq!(
+            telegram["credentialConfigured"], false,
+            "Unresolved environment reference is not a credential"
+        );
+        let cards = response.to_string();
         assert!(cards.contains("credentialConfigured"));
         for hidden in [
             "sensitive",

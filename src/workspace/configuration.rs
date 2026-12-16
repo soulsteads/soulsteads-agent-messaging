@@ -145,7 +145,7 @@ impl ConfigurationEditor {
                 }).collect();
                 let selected = acp["defaultBackend"].as_str().unwrap_or("opencode");
                 let selected = BACKENDS.iter().any(|(id, _)| *id == selected).then_some(selected);
-                Some(json!({"id":agent.id, "connectors":configuration_fields::connector_cards(&raw_agent["config"]),
+                Some(json!({"id":agent.id, "connectors":configuration_fields::connector_cards(&raw_agent["config"], &agent.config),
                     "backends":backends, "defaultBackend":selected}))
             }).collect();
         json!({"pendingRestart": revision != self.started, "revision":revision, "agents":agents})
