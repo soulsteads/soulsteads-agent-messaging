@@ -121,7 +121,14 @@ fn mkdir_private(path: &Path) -> Result<bool> {
     }
 }
 
-fn prepare(root: &Path, backend: Backend, port: u16) -> Result<bool> {
+fn check_loopback_port(port: u16) -> Result<()> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+        .context("Local Workspace port is unavailable. Choose another port with --port.")?;
+    drop(listener);
+    Ok(())
+}
+
+fn prepare(root: &Path, backend: Backend, port: u16, mode: Mode) -> Result<bool> {
     ensure!(
         root.is_absolute() && root != Path::new("/"),
         "Choose an absolute private directory, not /."
@@ -134,6 +141,13 @@ fn prepare(root: &Path, backend: Backend, port: u16) -> Result<bool> {
         "Workspace path must be canonical and contain no symlinks."
     );
     validate_private_ancestry(root)?;
+    if mode != Mode::Prepare
+        && fs::symlink_metadata(root).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        // A normal first-start conflict must not reserve the Workspace or issue a key.
+        // Do not probe an existing Workspace here: its matching service may already be running.
+        check_loopback_port(port)?;
+    }
     let fresh = mkdir_private(root)?;
     validate_private_directory(root)?;
     let disk = Disk::open(root, MANIFEST, 32 * 1024)?;
@@ -282,6 +296,7 @@ async fn serve_unit(exe: &Path, root: &Path, manifest: &Path, port: u16) -> Resu
                 fragment.trim().is_empty(),
                 "A different Messaging user unit already exists."
             );
+            check_loopback_port(port)?;
             validate(exe, root, manifest)?;
             checked = true;
             println!("{}", install(false)?);
@@ -301,9 +316,7 @@ async fn serve_unit(exe: &Path, root: &Path, manifest: &Path, port: u16) -> Resu
             validate(exe, root, manifest)?;
         }
         // Check the ordinary startup conflict separately from service readiness.
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
-            .context("Local Workspace port is unavailable.")?;
-        drop(listener);
+        check_loopback_port(port)?;
         manager(&["start", UNIT])?;
     }
     let client = reqwest::Client::builder()
@@ -351,7 +364,7 @@ pub async fn run(request: Request) -> Result<()> {
         #[cfg(not(target_os = "linux"))]
         bail!("Use --foreground or --prepare on this platform.");
     }
-    let fresh = prepare(&root, backend, request.port)?;
+    let fresh = prepare(&root, backend, request.port, mode)?;
     let exe = env::current_exe()?;
     let manifest = root.join(MANIFEST);
     let url = format!("http://127.0.0.1:{}/", request.port);
