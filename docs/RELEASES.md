@@ -17,13 +17,15 @@ To build a package from source, see
 
 ## macOS release downloads
 
-New GitHub releases build separate Apple Silicon (`macos-arm64`) and Intel
-(`macos-x86_64`) tarballs with the release version in the filename. Each has
-its own `SHA256SUMS-macos-*` file and includes the licenses and dependency
-notices. These binaries are not Developer ID signed or notarized.
+New GitHub releases automatically build the Apple Silicon (`macos-arm64`)
+tarball. Intel (`macos-x86_64`) is available only through a manual run. Each
+tarball includes the release version in its filename, has its own
+`SHA256SUMS-macos-*` file, and includes licenses and dependency notices.
+These binaries are not Developer ID signed or notarized.
 
 For an already-published release, run **Actions → GitHub Release macOS assets →
 Run workflow** from the default branch, enter the existing release tag, and
-select **Attach to the published release**. Leave it off for build-only
-artifacts. The workflow builds the exact tagged source and does not replace
-existing assets.
+choose the architecture. Leave the default `arm64` for Apple Silicon or
+select `x86_64` for Intel. Select **Attach to the published release** to
+publish the download, or leave it off for build-only artifacts. The workflow
+builds the exact tagged source and does not replace existing assets.
