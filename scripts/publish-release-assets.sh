@@ -4,7 +4,6 @@ case "${1:-}" in
   linux-x86_64)
     archive=soulsteads-agent-messaging-linux-x86_64.tar.gz
     manifest=SHA256SUMS
-    label='Licensed default Linux binary (x86_64)'
     shopt -s nullglob
     packages=(soulsteads-agent-messaging_*_amd64.deb)
     [[ ${#packages[@]} -eq 1 ]]
@@ -14,7 +13,6 @@ case "${1:-}" in
   macos-arm64|macos-x86_64)
     archive="soulsteads-agent-messaging-$1.tar.gz"
     manifest="SHA256SUMS-$1"
-    label="Licensed default macOS binary (${1#macos-})"
     files=("$archive" "$manifest")
     ;;
   *) echo 'Unsupported release asset set' >&2; exit 2 ;;
@@ -71,10 +69,6 @@ for file in "${files[@]}"; do
   fi
   asset_name=$(jq -rn --arg name "$file" '$name | @uri')
   asset_query="name=$asset_name"
-  if [[ "$file" == "$archive" ]]; then
-    asset_label=$(jq -rn --arg label "$label" '$label | @uri')
-    asset_query+="&label=$asset_label"
-  fi
   expected="sha256:$(sha256sum -- "$file" | cut -d ' ' -f 1)"
   curl --silent --show-error --fail-with-body --max-time 180 \
     -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/octet-stream' \

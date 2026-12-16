@@ -87,6 +87,7 @@ class ReleaseAssetTests(unittest.TestCase):
         """)
         self.stub(stubs / "curl", """
             name=${!#}
+            [[ "$name" != *"&label="* ]]
             name=${name##*?name=}
             name=${name%%&*}
             printf '%s\\n' "$name" >> "$UPLOAD_LOG"
