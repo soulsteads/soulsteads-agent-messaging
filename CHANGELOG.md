@@ -1,5 +1,123 @@
 # Changelog
 
+## 0.6.0
+
+Changes since [`v0.5.0`](https://github.com/soulsteads/soulsteads-agent-messaging/releases/tag/v0.5.0), peeled to [`ba1a68a`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/ba1a68ab34381b41f37bee6d68f5a200af659c61).
+
+### Highlights
+
+- **Private Workspace:** Saved transcripts move from JSON to SQLite. Workspace
+  Help opens separately and serves the guide bundled with the running build.
+  Drafts, focused downloads, and recent per-turn tool activity stay available
+  across more browser interactions. Unchanged chat polls no longer return the
+  full transcript, and oversized attachments are rejected before starting a turn.
+- **Chat connectors:** Group tool activity and repeated-call status across
+  Mattermost, Matrix, Telegram, Discord, and Slack. Preserve more Markdown
+  formatting across split replies, add opt-in Telegram command menus, and improve
+  Discord Gateway readiness and reconnect diagnostics.
+- **Setup and operation:** Stricter `--check-config` diagnostics catch invalid
+  configuration and unready Workspace listeners; rejected one-shot CLI requests
+  exit nonzero. An optional non-root native-agent container and a credential
+  presence check support staged container cutover.
+
+### Upgrade notes
+
+- Back up Workspace state and the native agent session stores before upgrading.
+  The first startup migrates the active `workspace.json` to SQLite and keeps an
+  exact copy of the old JSON as `workspace-v1.json`. An older binary cannot read
+  the SQLite file; downgrading requires restoring the pre-upgrade backup. See
+  [Workspace backup and recovery](docs/PRIVATE-WORKSPACE.md#data-and-recovery).
+- Review command-preview settings before restarting chat connectors. On this
+  baseline, grouped previews may contain literal, unredacted command text even
+  with general tool arguments disabled. Set `toolMessages.showCommandPreview`
+  to `false` to suppress command text while retaining status. See
+  [setup and upgrade guidance](docs/SETUP.md).
+- Run `soulsteads-messaging --check-config --config "$CONFIG"` before restart.
+  For a container move, follow the [cutover guide](docs/containers.md) to preserve
+  session state and avoid overlapping consumers.
+
+### Included public commits
+
+All 75 commits already on the public default branch since `v0.5.0` are
+listed in oldest-first topological order, including merge commits. Unmerged
+branches and the release-preparation commit are not included.
+
+- [`b7d4f9a`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/b7d4f9a3b0c3fb7c6741e0d60ec3e3db3893af40) Store private workspace transcripts in SQLite
+- [`030d4a9`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/030d4a911d470be97545b17f55873b2d0f769c6b) Bring deployed chat formatting and tool notices upstream
+- [`958e83f`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/958e83f8d199c526a79f6f9ba17f2190aa27d4e9) Keep Telegram skill notices without exposing skill names
+- [`985cbc5`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/985cbc518493db80f5bfc55f5105ea156ad3a2bb) Allow safe skill names in compact Telegram notices
+- [`d3548f7`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/d3548f71cdf42c5e51edc9b219b752714d08d845) Align Telegram wire tests with reply and model presentation
+- [`f9efce5`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/f9efce5382b501c6ffc0ff3efc697d8d1ef25c8c) Fix native OpenCode command previews and Telegram tables (#109)
+- [`dcb67b0`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/dcb67b0ca86923e60f518e185a2ff4c6359bd380) fix(workspace): preserve reading position during history updates
+- [`31f6ce1`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/31f6ce1c4d051461281e3c143f383da1785028c8) Merge pull request #103 from soulsteads/feat/workspace-sqlite-transcripts
+- [`21a0d3b`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/21a0d3b6ec7c21827f6fea103024e390817e8455) Render tool activity for Slack and the web workspace
+- [`203e998`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/203e998aa0e4f93692c805b703b83480af57eeab) Cover Slack presentation and visibility in policy tests
+- [`fa2a648`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/fa2a6481e81f4052934600cdd12966c05bbf8279) Recover missing Pi sessions on explicit backend selection
+- [`266a3e4`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/266a3e4a6dbce8a110483b8436c532f65e1b90c0) fix(slack): preserve complete tool activity pages
+- [`74fa270`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/74fa270d9bdf530ffbb9c20533acca3a1422a914) Merge pull request #118 from soulsteads/feat/slack-web-tool-formatting
+- [`2207b8a`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/2207b8a9f2acdc21d2016f2c702a88f1a86997f7) Split Bridge runtime into focused modules
+- [`1d720aa`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/1d720aac4eb9ac200830e511d7658de7c4e836ac) Split ACP client into session, process and output modules
+- [`10b6ec7`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/10b6ec710ffcf3b222ea896560d73696436789eb) Preserve Telegram reply formatting across message boundaries
+- [`25a6623`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/25a6623e775d0d5bab4fe3c0d1d2e44bc4dbbdbb) fix(telegram): bound rendered replies without splitting graphemes
+- [`8fe1523`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/8fe152361d7581c4427222c5217231a3a996e8d3) fix(telegram): avoid blank rendered reply chunks
+- [`e0d1e4c`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/e0d1e4c8db4d5848f1d125e1f217f1fa18203389) Add opt-in native Telegram command menus
+- [`4a1235b`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/4a1235b5c51c4be8d246bf9802c79cc1ead14df7) test(config): cover Telegram native command menu defaults
+- [`dffece0`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/dffece0e8929b88d2f5d1fbe79d022c3b7ab4b00) fix(cli): explain missing service install options
+- [`7d84fb8`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/7d84fb8bd16a3b77f3b190c1d72d70a71c4542b3) fix(setup): report a LaunchAgent left installed after failed start (#129)
+- [`b4fa764`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/b4fa764bd55184508b53eca7fd248294375bf1d0) docs: clarify connector setup and Workspace recovery (#128)
+- [`3ce8a29`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/3ce8a29532e0dde9269db00fbcbc377e3e1629a2) Document setup for each messaging service (#131)
+- [`a66d522`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/a66d522041b154eb2918eb1aad3b8dcd236c84f1) Record Telegram dispatch and reply delivery outcomes
+- [`81e8790`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/81e8790e287f4eb0881118386a79e884d7e19d01) fix(telegram): confirm complete final reply delivery
+- [`1da672b`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/1da672bf75ee8cc423899ff1979740327a5f8f27) [verified] fix: preserve chat reply headings and Telegram code lines
+- [`82fd8b2`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/82fd8b2789c405e448c164b17b6e6fa15f701713) Fix Slack quoted fenced code rendering
+- [`3aab494`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/3aab494bfc60d4317faafa3e3cf2910a4d7396bb) Fix Telegram code blank lines at message boundaries
+- [`2959664`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/29596645c2abe16f348fc754b154492a4356ea88) fix: preserve formatting across Slack and Discord reply chunks
+- [`a1881b0`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/a1881b009a87ea9dc57c31eb08b71e7a62d66d64) fix: resolve Markdown reference links before splitting replies
+- [`f9e2091`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/f9e2091af19abe1d8640335170c97b70c100d048) fix(telegram): preserve fenced code language
+- [`fd39c94`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/fd39c948615b2118af145606ca7919d62976fbf5) Preserve Workspace composer focus through sending and draft refresh
+- [`97207b4`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/97207b4ffa4958501948f07fd4c3eb2c80c2daee) Build an optional non-root native agent container
+- [`b8be8ed`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/b8be8ed3ee4dc6354ae65606e0dc17025c50b511) Give the non-root harness user a private XDG state directory
+- [`2490d6f`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/2490d6f3916b3baf025ddd5abaa0a23eb5915c37) Provision disposable harness smoke volumes without tmpfs UID options
+- [`0389f90`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/0389f90073bb4e64878a021279c791f99282389e) Reply to the Discord prompt when uploading generated files
+- [`f49d370`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/f49d3706b9ed4760565408e043a6932c25db9894) Document Discord reply and generated attachment permissions
+- [`0d9ef32`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/0d9ef320a263fe636f0b55ba3af0ed5542925e05) Group Mattermost and Matrix shell activity with explicit outcomes
+- [`b95e6ba`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/b95e6ba20b047efd04fa62960ee97baccf9ee6f9) Qualify grouped shell activity for Codex and Claude Code
+- [`d8fee2e`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/d8fee2ed503de8391b319653444b7f60150eec9a) Settle unfinished activity and preserve selected tool output
+- [`d140c2f`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/d140c2f17665a0b149f73a53c965c49dee3c7e1a) Enforce Slack DM policy and Discord channel allowlists
+- [`036f94b`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/036f94b2e214144964116b5a75c88ca5cd6df0d4) Preserve Discord cooldown replies after conversation admission
+- [`39e8145`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/39e8145ecca988c72b6c654f8b2e09041e0318a6) fix: make config preflight strict and actionable
+- [`0683edc`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/0683edc850c7da52ac3608850f39f7dc02075374) fix: include tool progress in Slack fallback text
+- [`c8e61e3`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/c8e61e39801917465403caa21a0ae82d31e10463) Keep Workspace drafts open when visiting Help
+- [`ad79217`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/ad79217a348c552bee17a5392babc9052bbf0aa1) Document native-to-container credential and session cutover
+- [`dec9f3f`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/dec9f3f575d774bd9cb9c8725d6158645ff6d373) fix: validate private workspace listener and login readiness
+- [`d306504`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/d30650481394b478eea259810e20fc98ee4730ea) Limit port conflicts to overlapping literal addresses
+- [`c9e9e51`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/c9e9e5157fd0e9a64a4ef6d4d1f4305b7dc2cf83) Provision the browser fixture before checking Workspace readiness
+- [`957923c`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/957923c7ce1f2611138dd6ac4d9387c82e06ea90) fix(workspace): clear the pending Stop notice on turn settlement
+- [`ecc384c`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/ecc384ce162214f3a20d95c2dffbfd42642a1563) Preserve focused Workspace downloads when the latest page rolls
+- [`555f95b`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/555f95b1e85bfb42ade821b04cbf1a5799f44ba1) Serve the Workspace guide bundled with the running build
+- [`060215e`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/060215e4e2320541463bb3cfe1d72a538f68161d) Warn before unloading an unsent private Workspace draft (#93 feature branch)
+- [`b0faae8`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/b0faae8c01e64a5abcb3496b13d5500f93dace0e) Reject known-unsent Workspace turns with missing absolute backends
+- [`46cf57a`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/46cf57afd2784178876eedd1c4d894b471c1be4e) Keep the visible Workspace turn anchored during viewport resize
+- [`6250c84`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/6250c84fbecb7656c103ae1474ab1a7e45647d87) Keep floating widget drafts out of the transcript until send (#92 feature branch)
+- [`1a81459`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/1a81459b7be3398580088d929f62ce4c9e8bd96c) Report rejected one-shot CLI requests with a nonzero exit status
+- [`b9477c7`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/b9477c74146c3aaf14ea725cf65d3392f0573a56) Skip unchanged Private Workspace chat poll responses
+- [`2887f18`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/2887f1828b4db391577e545e6336f03d82c654ce) fix(workspace): enforce transport-aware image budgets before admission
+- [`7c45b86`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/7c45b8675bc656318c3970847a148b1a269b6d49) Assert native Mattermost read notices in wire replay
+- [`3236a9f`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/3236a9ff422141bd5e564c26c34878a54266d3e5) Keep recent Private Workspace tool activity with the turn that produced it
+- [`d75179a`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/d75179a92e058d88b2d26158b8976f1caeed1847) Preserve underscores inside identifiers in web replies (#189)
+- [`1921373`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/1921373f4c7e7489dfa533649618d796adf08ae8) Share grouped shell activity across all five chat connectors
+- [`b0506dd`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/b0506dd33e3ae503b94528bee20c5c0e6b98b0bf) Verify grouped activity and reply routing in connector wire replay
+- [`63cb586`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/63cb58629605cb1eb1262059380761e26c803a88) Keep Telegram OpenCode command previews opt-in
+- [`f82ee50`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/f82ee5035ad8608d0ec6fd07cbab6790a1d41862) Show command previews without tool output by default
+- [`fbb207b`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/fbb207b977d40706b0c1e0a55e0f0859f85fe69c) Preview ordinary command syntax without exposing argument values
+- [`3bf4f50`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/3bf4f50cddc9fd1a70b382dc7a5987f17a67db93) Support exact operator-approved command previews
+- [`b9fb721`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/b9fb7212e207d35496555f7baef63d25df675373) Show bounded literal commands with a preview opt-out
+- [`4239e9e`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/4239e9e4f30708ed611c37cbd3b9566bc66626e2) Honor output-only privacy and preserve Telegram repeated-tool status
+- [`755babe`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/755babecd1b1225bb56d9a4bcea1f9607ecb787c) Normalize Discord Gateway URLs and report safe connection diagnostics
+- [`2c0e41e`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/2c0e41e1a16425dab4e7d5d3ee56edd43a1a7e17) Report Discord TLS failures and missed heartbeat ACKs accurately
+- [`25ece33`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/25ece335fb92071eb2915bd5d922c7d81594966d) Share repeated non-shell tool status across chat connectors
+- [`08fc321`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/08fc321b53c639298e85038c042a0ead84d7b11d) Keep repeat namespaces distinct and settle interrupted tool groups
+
 ## 0.5.0
 
 Changes since [`v0.4.0`](https://github.com/soulsteads/soulsteads-agent-messaging/releases/tag/v0.4.0), peeled to [`32660af`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/32660af4a43b8b9bbf261a24e8584c9616bc51c3).
