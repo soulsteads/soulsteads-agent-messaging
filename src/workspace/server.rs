@@ -33,6 +33,10 @@ use tokio::{
 };
 use uuid::Uuid;
 
+#[path = "server/activity.rs"]
+mod activity;
+use activity::{ActivityLog, append_limited};
+
 #[path = "help.rs"]
 mod help;
 #[path = "store.rs"]
@@ -52,7 +56,6 @@ const IMAGE_WIRE_HEADROOM: usize = 128 * 1024;
 const MAX_REPLY: usize = 64 * 1024;
 const MAX_ACTIVE: usize = 4;
 const MAX_RECENT_ACTIVITY: usize = 8;
-const MAX_TOOL_OUTPUT: usize = 8 * 1024;
 const MAX_APPROVALS: usize = 32;
 const APPROVAL_LIFETIME: Duration = Duration::from_secs(45 * 60);
 const TYPING_WINDOW: Duration = Duration::from_secs(2);
@@ -1071,98 +1074,6 @@ async fn detail(
 }
 
 #[derive(Clone, Serialize)]
-struct ToolOutput {
-    id: String,
-    title: String,
-    text: String,
-    truncated: bool,
-}
-
-#[derive(Clone, Default)]
-struct ActivityLog {
-    notices: Vec<(String, Value)>,
-    output: Vec<ToolOutput>,
-    incomplete: bool,
-}
-
-impl ActivityLog {
-    fn record(&mut self, event: &Value) -> bool {
-        let Some(id) = event["activityId"].as_str() else {
-            return false;
-        };
-        let limit = crate::tools::WORKSPACE_TOOL_LIMIT;
-        match event["type"].as_str() {
-            Some("activity") => {
-                let p = &event["toolPresentation"];
-                if !matches!(p["kind"].as_str(), Some("tool_call" | "tool_page")) {
-                    return false;
-                }
-                if let Some((_, row)) = self.notices.iter_mut().find(|(key, _)| key == id) {
-                    row.clone_from(p);
-                } else if self.notices.len() < limit {
-                    self.notices.push((id.into(), p.clone()));
-                }
-            }
-            Some(kind @ ("tool_output" | "tool_result")) => {
-                let Some(text) = event["text"].as_str() else {
-                    return false;
-                };
-                let row = match self.output.iter().position(|row| row.id == id) {
-                    Some(i) => &mut self.output[i],
-                    None if self.output.len() < limit => {
-                        self.output.push(ToolOutput {
-                            id: id.into(),
-                            title: event["tool"].as_str().unwrap_or("Tool").into(),
-                            text: String::new(),
-                            truncated: false,
-                        });
-                        self.output.last_mut().unwrap()
-                    }
-                    None => return false,
-                };
-                if kind == "tool_result" {
-                    row.text.clear();
-                    row.truncated = false;
-                }
-                if !row.truncated {
-                    row.truncated = append_limited(&mut row.text, text, MAX_TOOL_OUTPUT);
-                }
-            }
-            _ => return false,
-        }
-        true
-    }
-
-    fn view(&self) -> Value {
-        let mut rows = Vec::new();
-        let mut completed = None;
-        let mut push = |p: &Value| {
-            rows.push(json!({"id":p["id"], "title":p["tool"], "kind":p["operation"],
-                "status":p["status"], "arguments":p["arguments"], "command":p["command"], "skill":p["skill"],
-                "icon":p["icon"], "label":p["label"]}));
-        };
-        for (_, p) in &self.notices {
-            match p["kind"].as_str() {
-                Some("tool_call") => push(p),
-                Some("tool_page") if p["mode"] == "status" => {
-                    completed = p["completed"].as_u64();
-                    if !p["active"].is_null() {
-                        push(&p["active"]);
-                    }
-                }
-                Some("tool_page") => {
-                    for row in p["entries"].as_array().into_iter().flatten() {
-                        push(row);
-                    }
-                }
-                _ => {}
-            }
-        }
-        json!({"activity":rows,"toolOutput":self.output,"completedTools":completed,"activityIncomplete":self.incomplete})
-    }
-}
-
-#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Approval {
     id: Uuid,
@@ -1186,23 +1097,12 @@ struct Approvals {
     pending: BTreeMap<Uuid, PendingApproval>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Progress {
     text: String,
     cancellation: Option<&'static str>,
     activity: ActivityLog,
     typing_until: Option<Instant>,
-}
-
-impl Default for Progress {
-    fn default() -> Self {
-        Self {
-            text: String::new(),
-            cancellation: None,
-            activity: ActivityLog::default(),
-            typing_until: None,
-        }
-    }
 }
 
 struct TurnSink {
@@ -1251,20 +1151,6 @@ impl Drop for Worker<'_> {
     fn drop(&mut self) {
         self.core.turns.lock().unwrap().active.remove(&self.id);
     }
-}
-
-fn append_bounded(output: &mut String, text: &str) -> bool {
-    append_limited(output, text, MAX_REPLY)
-}
-
-fn append_limited(output: &mut String, text: &str, maximum: usize) -> bool {
-    for c in text.chars().filter(|c| valid_transcript_char(*c)) {
-        if output.len() + c.len_utf8() > maximum {
-            return true;
-        }
-        output.push(c);
-    }
-    false
 }
 
 fn bounded_label(value: &str, maximum: usize) -> Option<String> {
@@ -1412,7 +1298,7 @@ impl Sink for TurnSink {
             && let Some(text) = event["text"].as_str()
         {
             let mut progress = self.progress.lock().await;
-            append_bounded(&mut progress.text, text);
+            append_limited(&mut progress.text, text, MAX_REPLY);
             progress.typing_until = Some(Instant::now() + TYPING_WINDOW);
         }
         if event["type"] == "workspace_cancel_status" {
@@ -1434,7 +1320,7 @@ impl Sink for TurnSink {
         if event["type"] == "error"
             && event["message"] == "Activity stream overflow; final response remains intact."
         {
-            self.progress.lock().await.activity.incomplete = true;
+            self.progress.lock().await.activity.mark_incomplete();
         }
         Ok(())
     }
@@ -1647,7 +1533,7 @@ async fn run_turn(
         };
         let text = text.to_owned();
         let mut reply = String::new();
-        let reply_truncated = append_bounded(&mut reply, &text);
+        let reply_truncated = append_limited(&mut reply, &text, MAX_REPLY);
         let mut turns = turns.lock().unwrap();
         // Only the owning worker can publish a terminal result.
         if turns.active.contains_key(&id) {
@@ -1675,7 +1561,7 @@ async fn run_turn(
         .await;
     sink.cancel_approvals().await;
     let activity = sink.progress.lock().await.activity.clone();
-    if !activity.notices.is_empty() || !activity.output.is_empty() || activity.incomplete {
+    if activity.has_details() {
         let mut turns = worker.core.turns.lock().unwrap();
         if turns.recent_activity.len() >= MAX_RECENT_ACTIVITY {
             turns.recent_activity.pop_front();
@@ -1811,306 +1697,5 @@ async fn cancel(
 }
 
 #[cfg(test)]
-mod durability_tests {
-    use super::*;
-    use std::sync::atomic::Ordering;
-
-    fn fixture() -> (tempfile::TempDir, Workspace) {
-        let dir = tempfile::Builder::new()
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir()
-            .unwrap();
-        let config = Config {
-            directory: dir.path().canonicalize().unwrap(),
-            owner: "fixture-owner".into(),
-            origin: "https://workspace.example.org".into(),
-            agents: vec![],
-            tool_approvals: false,
-            browser_login: false,
-        };
-        let workspace = Workspace::bind(config, BTreeMap::new()).unwrap();
-        (dir, workspace)
-    }
-
-    #[test]
-    fn workspace_image_budget_reserves_frame_and_http_headroom() {
-        use crate::backend::Transport;
-        let acp = image_budget(Transport::Acp);
-        let native = image_budget(Transport::OpenCodeNative);
-        assert_eq!(acp.max_file, acp.max_total);
-        assert_eq!(
-            native.max_file,
-            crate::native_client::IMAGE_BASE64_MAX_BYTES / 4 * 3
-        );
-        assert!(native.max_total > acp.max_total);
-        for (budget, wire) in [
-            (acp, crate::acp::STDIO_FRAME_MAX_BYTES),
-            (native, MAX_TURN_BODY),
-        ] {
-            assert!(
-                (budget.max_total + MAX_IMAGES * 2).div_ceil(3) * 4 + IMAGE_WIRE_HEADROOM <= wire
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn shutdown_reports_a_replaced_socket_path_without_removing_it() {
-        let (dir, workspace) = fixture();
-        let path = dir.path().join("workspace.sock");
-        fs::remove_file(&path).unwrap();
-        fs::write(&path, "replacement").unwrap();
-        let (_shutdown, stop) = watch::channel(true);
-        let result = workspace.serve(stop).await;
-        assert_eq!(fs::read_to_string(path).unwrap(), "replacement");
-        assert!(
-            result.is_err(),
-            "reported clean shutdown despite a replaced socket path"
-        );
-    }
-
-    #[tokio::test]
-    async fn settings_retry_observes_only_committed_revision() {
-        let (_dir, workspace) = fixture();
-        let core = workspace.core;
-        let app = App {
-            core: core.clone(),
-            workers: Arc::default(),
-            stop: watch::channel(false).1,
-        };
-        let setting = |revision| {
-            Json(Settings {
-                revision,
-                default_agent: None,
-                show_live_progress: false,
-            })
-        };
-        core.write_fault.store(1, Ordering::SeqCst);
-        assert_eq!(
-            save_settings(State(app.clone()), setting(1)).await.err(),
-            Some(STORAGE)
-        );
-        assert_eq!(settings(State(app.clone())).await.unwrap().0.revision, 1);
-        core.write_fault.store(2, Ordering::SeqCst);
-        assert_eq!(
-            save_settings(State(app.clone()), setting(1)).await.err(),
-            Some(STORAGE)
-        );
-        assert_eq!(
-            save_settings(State(app.clone()), setting(1)).await.err(),
-            Some(CONFLICT)
-        );
-        let Json(saved) = save_settings(State(app), setting(2)).await.unwrap();
-        assert_eq!(saved.revision, 2);
-        assert!(!saved.show_live_progress);
-    }
-
-    #[tokio::test]
-    async fn settings_admitted_before_stop_cannot_write_after_final_settlement() {
-        let (dir, workspace) = fixture();
-        let core = workspace.core.clone();
-        let before = fs::read(dir.path().join(JOURNAL)).unwrap();
-        let (shutdown, stop) = watch::channel(false);
-        let admitted = App {
-            core: core.clone(),
-            workers: Arc::default(),
-            stop: stop.clone(),
-        };
-        let settings = Json(Settings {
-            revision: 1,
-            default_agent: None,
-            show_live_progress: false,
-        });
-        // Model a handler that already crossed HTTP admission, but whose
-        // decoded body only reaches the transaction after shutdown settles.
-        let server = tokio::spawn(workspace.serve(stop));
-        shutdown.send(true).unwrap();
-        server.await.unwrap().unwrap();
-        let result = save_settings(State(admitted), settings).await;
-        assert_eq!(
-            fs::read(dir.path().join(JOURNAL)).unwrap(),
-            before,
-            "a settings transaction wrote after shutdown settlement"
-        );
-        assert_eq!(
-            result.err().map(|(status, _)| status),
-            Some(StatusCode::SERVICE_UNAVAILABLE)
-        );
-    }
-
-    #[tokio::test]
-    async fn terminal_result_survives_a_transient_journal_write_failure() {
-        let (_dir, workspace) = fixture();
-        let core = workspace.core;
-        let conversation = Uuid::new_v4();
-        let turn = Uuid::new_v4();
-        let sink = Arc::new(TurnSink {
-            progress: Mutex::default(),
-            cancel: watch::channel(false).0,
-            approvals: Mutex::default(),
-        });
-        let worker = core.register(turn, sink);
-        core.journal_with(move |doc, tx| {
-            doc.conversations.push(Conversation {
-                id: conversation,
-                agent: "fixture".into(),
-                title: "Notes".into(),
-                archived: false,
-                revision: 2,
-                creation: None,
-            });
-            tx.insert(&Turn {
-                id: turn,
-                conversation,
-                state: TurnState::Running,
-                text: "Fixture".into(),
-                attachments: 0,
-                reply: String::new(),
-                reply_truncated: false,
-            })
-            .unwrap();
-            Ok(((), true))
-        })
-        .await
-        .unwrap();
-        worker.record(TerminalResult {
-            state: TurnState::Completed,
-            reply: "Actual reply".into(),
-            reply_truncated: false,
-        });
-        drop(worker);
-        core.write_fault.store(1, Ordering::SeqCst);
-        assert_eq!(core.journal(|_| Ok(((), false))).await, Err(STORAGE));
-        let settled = core
-            .journal_with(move |_, tx| Ok((tx.get(turn).unwrap().unwrap(), false)))
-            .await
-            .unwrap();
-        assert!(
-            settled.state == TurnState::Completed,
-            "known backend completion was lost after a journal fault"
-        );
-        assert_eq!(settled.reply, "Actual reply");
-    }
-
-    #[tokio::test]
-    async fn admission_with_lost_commit_ack_does_not_duplicate_turn_or_conversation() {
-        let (_dir, workspace) = fixture();
-        let core = workspace.core;
-        let input = || NewTurn {
-            revision: 0,
-            text: "Notes".into(),
-            images: Value::Null,
-        };
-        let first = Uuid::new_v4();
-        let attempt = |turn| {
-            reserve(
-                &core,
-                "fixture".into(),
-                Value::Null,
-                |_| image_budget(crate::backend::Transport::Acp),
-                turn,
-                input(),
-                |_| Ok(()),
-            )
-        };
-        core.write_fault.store(2, Ordering::SeqCst);
-        assert_eq!(attempt(first).await.err(), Some(STORAGE));
-        assert_eq!(attempt(Uuid::new_v4()).await.err(), Some(CONFLICT));
-        core.journal_with(move |doc, tx| {
-            assert_eq!(doc.conversations.len(), 1);
-            let page = tx.page(doc.conversations[0].id, None).unwrap().unwrap();
-            assert_eq!(page.turns.len(), 1);
-            assert_eq!(page.turns[0].id, first);
-            assert!(page.turns[0].state == TurnState::Interrupted);
-            Ok(((), false))
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn journal_recovers_abandoned_turns_after_write_failures() {
-        for fault in [1, 2] {
-            let dir = tempfile::Builder::new()
-                .permissions(fs::Permissions::from_mode(0o700))
-                .tempdir()
-                .unwrap();
-            let config = Config {
-                directory: dir.path().canonicalize().unwrap(),
-                owner: "fixture-owner".into(),
-                origin: "https://workspace.example.org".into(),
-                agents: vec![],
-                tool_approvals: false,
-                browser_login: false,
-            };
-            let workspace = Workspace::bind(config, BTreeMap::new()).unwrap();
-            let core = workspace.core;
-            let conversation = Uuid::new_v4();
-            let turn = Uuid::new_v4();
-            let (cancel, _receive) = watch::channel(false);
-            let sink = Arc::new(TurnSink {
-                progress: Mutex::default(),
-                cancel,
-                approvals: Mutex::default(),
-            });
-            let worker = core.register(turn, sink);
-            if fault == 2 {
-                core.write_fault.store(fault, Ordering::SeqCst);
-            }
-            let admitted = core
-                .journal_with(move |doc, tx| {
-                    doc.conversations.push(Conversation {
-                        id: conversation,
-                        agent: "fixture".into(),
-                        title: "Notes".into(),
-                        archived: false,
-                        revision: 2,
-                        creation: None,
-                    });
-                    tx.insert(&Turn {
-                        id: turn,
-                        conversation,
-                        state: TurnState::Running,
-                        text: "Fixture".into(),
-                        attachments: 0,
-                        reply: String::new(),
-                        reply_truncated: false,
-                    })
-                    .unwrap();
-                    Ok(((), true))
-                })
-                .await;
-            if fault == 1 {
-                admitted.unwrap();
-                core.write_fault.store(fault, Ordering::SeqCst);
-                assert!(
-                    core.journal_with(move |_, tx| {
-                        let mut row = tx.get(turn).unwrap().unwrap();
-                        row.state = TurnState::Completed;
-                        tx.finish(&row).unwrap();
-                        Ok(((), true))
-                    })
-                    .await
-                    .is_err()
-                );
-            } else {
-                assert!(admitted.is_err());
-            }
-            // A browser read may still own a progress handle after its worker exits.
-            let browser_read = core.progress(turn).unwrap();
-            drop(worker);
-            assert!(
-                core.journal_with(move |_, tx| Ok((
-                    tx.get(turn).unwrap().unwrap().state == TurnState::Interrupted,
-                    false
-                )))
-                .await
-                .unwrap(),
-                "abandoned turn still running after write fault {fault}"
-            );
-            drop(browser_read);
-            let disk = core.disk.lock().await;
-            let tx = disk.begin().unwrap();
-            assert!(tx.get(turn).unwrap().unwrap().state == TurnState::Interrupted);
-        }
-    }
-}
+#[path = "server/durability_tests.rs"]
+mod durability_tests;
