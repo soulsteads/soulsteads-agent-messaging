@@ -17,11 +17,98 @@ pub fn write_pairing_qr(directory: &std::path::Path, code: &str) -> Result<()> {
     crate::store::write_private(&directory.join("pairing-qr.svg"), image.as_bytes())
 }
 
-pub struct WhatsAppSink(pub MessageContext);
+pub struct WhatsAppSink {
+    context: MessageContext,
+    typing: Arc<WhatsAppTyping>,
+    activities: Arc<tokio::sync::Mutex<std::collections::HashMap<String, Option<String>>>>,
+}
+#[derive(Default)]
+struct WhatsAppTyping {
+    task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+impl Drop for WhatsAppTyping {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.get_mut().take() {
+            task.abort();
+        }
+    }
+}
+impl WhatsAppSink {
+    fn new(context: MessageContext) -> Self {
+        Self {
+            context,
+            typing: Default::default(),
+            activities: Default::default(),
+        }
+    }
+    async fn start_typing(&self) {
+        let mut task = self.typing.task.lock().await;
+        if task.is_some() {
+            return;
+        }
+        let client = self.context.client.clone();
+        let chat = self.context.info.source.chat.clone();
+        *task = Some(tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(4));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                let state = client.chatstate();
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    state.send_composing(&chat),
+                )
+                .await;
+            }
+        }));
+    }
+    async fn sync_activity(&self, id: &str, text: String) -> Result<()> {
+        use whatsapp_rust::waproto::whatsapp as wa;
+        let mut activities = self.activities.lock().await;
+        if let Some(message_id) = activities.get(id) {
+            if let Some(message_id) = message_id {
+                self.context
+                    .edit_message(
+                        message_id.clone(),
+                        wa::Message {
+                            conversation: Some(text),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+            }
+        } else {
+            // Reserve the slot before sending: an ambiguous receipt is not
+            // proof that it is safe to post a second copy.
+            activities.insert(id.to_owned(), None);
+            let posted = self.context.reply(text).await?;
+            activities.insert(id.to_owned(), Some(posted.message_id));
+        }
+        Ok(())
+    }
+}
 #[async_trait]
 impl Sink for WhatsAppSink {
+    async fn finish_typing(&self) {
+        let mut slot = self.typing.task.lock().await;
+        if let Some(task) = slot.take() {
+            task.abort();
+            let _ = task.await;
+            let state = self.context.client.chatstate();
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                state.send_paused(&self.context.info.source.chat),
+            )
+            .await;
+        }
+    }
+
     fn owned(&self) -> Option<Arc<dyn Sink>> {
-        Some(Arc::new(Self(self.0.clone())))
+        Some(Arc::new(Self {
+            context: self.context.clone(),
+            typing: self.typing.clone(),
+            activities: self.activities.clone(),
+        }))
     }
     async fn upload(&self, name: &str, mime: &str, bytes: Vec<u8>) -> Result<()> {
         use whatsapp_rust::{download::MediaType, upload::UploadOptions};
@@ -31,18 +118,44 @@ impl Sink for WhatsAppSink {
             MediaType::Document
         };
         let uploaded = self
-            .0
+            .context
             .client
             .upload(bytes, kind, UploadOptions::new())
             .await?;
-        self.0
+        self.context
             .send_message(media_message(name, mime, uploaded))
             .await?;
         Ok(())
     }
     async fn emit(&self, event: Value) -> Result<()> {
+        if event["type"] == "thinking" {
+            self.start_typing().await;
+            return Ok(());
+        }
+        if matches!(event["type"].as_str(), Some("activity" | "activity_update"))
+            && let Some(rows) =
+                crate::tools::chat_activity::display_rows(&event["toolPresentation"])
+        {
+            use crate::tools::chat_activity::DisplayRow;
+            let text = rows
+                .map(|row| match row {
+                    DisplayRow::Terminal { status, command } => match command {
+                        Some(command) => format!("💻 terminal — {status}\n{command}"),
+                        None => format!("💻 terminal — {status}"),
+                    },
+                    DisplayRow::Notice { text, .. } => text.to_owned(),
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            if let Some(id) = event["activityId"].as_str().filter(|id| !id.is_empty())
+                && !text.is_empty()
+            {
+                self.sync_activity(id, text).await?;
+            }
+            return Ok(());
+        }
         if let Some(text) = reply_text(&event) {
-            self.0.reply(text).await?;
+            self.context.reply(text).await?;
         }
         Ok(())
     }
@@ -213,7 +326,7 @@ async fn build_inner<Factory: whatsapp_rust::transport::TransportFactory + 'stat
                 else {
                     return;
                 };
-                let sink = WhatsAppSink(context);
+                let sink = WhatsAppSink::new(context);
                 let _ = bridge.handle(event, &sink).await;
             }
         })
