@@ -455,6 +455,18 @@ async fn start_gateway(
             bail!("The Workspace configuration editor requires --config");
         }
     }
+    #[cfg(feature = "agent-network")]
+    let network = gateway
+        .workspace
+        .as_ref()
+        .map(|workspace| {
+            soulsteads_messaging::runtime::GatewayNetwork::build(
+                workspace.agent_network(),
+                &gateway.agents,
+            )
+        })
+        .transpose()?
+        .flatten();
     let env = agent_environment(environment);
     let mut agents = Vec::new();
     let mut workspace_agents = BTreeMap::new();
@@ -475,7 +487,18 @@ async fn start_gateway(
         if private {
             bridge.bind_workspace_state(&agent.state)?;
         }
+        #[cfg(feature = "agent-network")]
+        if let Some(network) = &network {
+            network.enroll(&agent.id, &mut bridge)?;
+        }
         let bridge = Arc::new(bridge);
+        #[cfg(feature = "agent-network")]
+        if !check_only {
+            if let Some(network) = &network {
+                network.register(&agent.id, &bridge)?;
+            }
+            bridge.prepare_agent_tools().await?;
+        }
         if private {
             workspace_agents.insert(agent.id, bridge.clone());
         }
@@ -1087,3 +1110,7 @@ mod retention_startup_tests {
 #[cfg(all(test, unix))]
 #[path = "service_socket_tests.rs"]
 mod service_socket_tests;
+
+#[cfg(all(test, unix, feature = "agent-network"))]
+#[path = "workspace_network_tests.rs"]
+mod workspace_network_tests;

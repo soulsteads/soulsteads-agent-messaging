@@ -897,13 +897,25 @@ const EDITOR_DISABLED: Error = (
     "Gateway configuration is not available in this workspace.",
 );
 
+async fn network_candidates(app: &Core, value: &mut Value) -> Result<(), Error> {
+    if !cfg!(feature = "agent-network") { return Ok(()); }
+    let agents: Vec<_> = app.agents.keys().cloned().collect();
+    let peers = app.journal(move |doc| Ok((agents.into_iter().filter_map(|agent| {
+        let chat = direct_chat(doc, &agent)?;
+        Some(json!({"agent":agent,"conversation":chat.id}))
+    }).collect::<Vec<_>>(), false))).await?;
+    value["agentNetwork"]["candidates"] = json!(peers);
+    Ok(())
+}
+
 async fn gateway_configuration(State(app): State<App>) -> Api<Json<Value>> {
     let editor = app.editor.clone().ok_or(EDITOR_DISABLED)?;
-    tokio::task::spawn_blocking(move || editor.get())
+    let mut value = tokio::task::spawn_blocking(move || editor.get())
         .await
         .map_err(|_| STORAGE)?
-        .map(Json)
-        .map_err(configuration_failure)
+        .map_err(configuration_failure)?;
+    network_candidates(&app, &mut value).await?;
+    Ok(Json(value))
 }
 
 async fn save_gateway_configuration(
@@ -914,11 +926,23 @@ async fn save_gateway_configuration(
         return Err(STOPPING);
     }
     let editor = app.editor.clone().ok_or(EDITOR_DISABLED)?;
-    tokio::task::spawn_blocking(move || editor.save(input))
+    if let super::configuration::Change::AgentNetwork { network, .. } = &input
+        && network.enabled
+    {
+        let peers = network.peers.clone();
+        let valid = app.journal(move |doc| Ok((peers.iter().all(|peer|
+            direct_chat(doc, &peer.agent).is_some_and(|row|row.id==peer.conversation)
+        ), false))).await?;
+        if !valid {
+            return Err((StatusCode::UNPROCESSABLE_ENTITY,"Agent Network peers must use current private Workspace chats."));
+        }
+    }
+    let mut value = tokio::task::spawn_blocking(move || editor.save(input))
         .await
         .map_err(|_| STORAGE)?
-        .map(Json)
-        .map_err(configuration_failure)
+        .map_err(configuration_failure)?;
+    network_candidates(&app, &mut value).await?;
+    Ok(Json(value))
 }
 
 #[derive(Clone, Deserialize, Serialize)]
