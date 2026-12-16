@@ -156,7 +156,7 @@ Use `--check-config`, not `--settings`, for a gateway manifest. CLI prompts and
 the interactive console still require a single-agent configuration.
 
 - **Bindings:** This mode supports Telegram, Matrix, Mattermost, Slack,
-  Discord, and Web. Provide explicit Matrix access tokens. For Slack, set
+  Discord, WhatsApp, and Web. Provide explicit Matrix access tokens. For Slack, set
   `slack.botToken` and `slack.appToken`; for Discord, set `discord.botToken`.
   Put `{env:NAME}` references in each agent entry; standalone token environment
   variables are not inherited across agents. Use distinct bot accounts and avoid
@@ -170,6 +170,12 @@ the interactive console still require a single-agent configuration.
   `{env:NAME}` still works in each agent's settings. Pass provider variables
   through the agent's `acp.env` or `acp.backends.<backend>.env` rather than
   relying on full process environment inheritance.
+- **WhatsApp:** A default-feature gateway can run one WhatsApp binding. Add
+  `whatsapp.enabled` and its `allowedUsers` to the chosen agent. Leave
+  `whatsapp.authFolder` unset: the service uses an owner-only
+  `stateDir/<id>/whatsapp/` directory. After restart, open `pairing-qr.svg`
+  in that directory on the host and scan it from Linked Devices. The pairing
+  QR is never served by Workspace. Do not point two services at the same account.
 - **State:** Each ID has its own `sessions.json`, generated `sessions/`
   workspaces, and Matrix SDK store under `stateDir/<id>/`. Keep IDs stable, do
   not reuse an ID for a different agent/account, and do not run another gateway
@@ -180,7 +186,7 @@ the interactive console still require a single-agent configuration.
 - **Limits:** The native session picker, chat-triggered service restart,
   Mattermost turn receipts, Telegram Skillstore review bindings, and local
   `agentMessaging` are not available in this mode. Keep using a single-agent
-  configuration if you need one of those features or WhatsApp. Stop/restart the shared process to apply configuration changes.
+  configuration if you need one of those features. Stop/restart the shared process to apply configuration changes.
 
 ### Inspect and validate settings locally
 
