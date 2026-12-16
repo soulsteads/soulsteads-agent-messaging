@@ -155,8 +155,11 @@ same manifest can be passed to the [service installer](MANUAL-SERVICE.md).
 Use `--check-config`, not `--settings`, for a gateway manifest. CLI prompts and
 the interactive console still require a single-agent configuration.
 
-- **Bindings:** This mode supports Telegram, Matrix, Mattermost, and Web. It
-  requires explicit Matrix access tokens. Use distinct bot accounts and avoid
+- **Bindings:** This mode supports Telegram, Matrix, Mattermost, Slack,
+  Discord, and Web. Provide explicit Matrix access tokens. For Slack, set
+  `slack.botToken` and `slack.appToken`; for Discord, set `discord.botToken`.
+  Put `{env:NAME}` references in each agent entry; standalone token environment
+  variables are not inherited across agents. Use distinct bot accounts and avoid
   overlapping room/trigger rules that would let two agents answer the same
   message. Web defaults to loopback in this mode. Each enabled Web listener
   needs a distinct, nonzero port and an explicit `web.allowedOrigins` list,
@@ -177,8 +180,7 @@ the interactive console still require a single-agent configuration.
 - **Limits:** The native session picker, chat-triggered service restart,
   Mattermost turn receipts, Telegram Skillstore review bindings, and local
   `agentMessaging` are not available in this mode. Keep using a single-agent
-  configuration if you need one of those features, or Slack, Discord, or
-  WhatsApp. Stop/restart the shared process to apply configuration changes.
+  configuration if you need one of those features or WhatsApp. Stop/restart the shared process to apply configuration changes.
 
 ### Inspect and validate settings locally
 

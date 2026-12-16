@@ -245,13 +245,23 @@ pub(super) fn check_api_response(
 pub(super) async fn run(
     platform: Platform,
     bridge: Arc<Bridge>,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let app = bridge
         .env
         .get("SLACK_APP_TOKEN")
         .filter(|token| !token.trim().is_empty())
-        .context("Slack is enabled but SLACK_APP_TOKEN is missing")?;
+        .context("Slack is enabled but SLACK_APP_TOKEN is missing")?
+        .clone();
+    run_with_token(platform, bridge, shutdown, &app).await
+}
+
+pub(super) async fn run_with_token(
+    platform: Platform,
+    bridge: Arc<Bridge>,
+    mut shutdown: watch::Receiver<bool>,
+    app: &str,
+) -> Result<()> {
     let capacity = Arc::new(Semaphore::new(64));
     let mut tasks = JoinSet::new();
     let mut delay = 1;
