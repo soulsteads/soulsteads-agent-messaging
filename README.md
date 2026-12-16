@@ -106,6 +106,11 @@ approvals when your host enables them. The screenshot shows the workspace with d
 `allowedUsers` or explicitly opt in to `allowAllUsers`. See
 [manual configuration](docs/SETUP.md#how-manual-configuration-works).
 
+## Release downloads
+
+See the [release guide](docs/RELEASES.md) for Linux and macOS downloads,
+checksums, and packaging details.
+
 ## License
 
 Licensed under the [Apache License 2.0](LICENSE).

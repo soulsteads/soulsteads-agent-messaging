@@ -1,0 +1,171 @@
+name: GitHub Release macOS assets
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing version tag to build (for example, v0.6.0)
+        required: true
+        type: string
+      attach:
+        description: Attach to the published release; otherwise save CI artifacts only
+        default: false
+        type: boolean
+  pull_request:
+    paths:
+      - .github/workflows/release-macos.yml
+      - scripts/build-release-bundle.sh
+      - scripts/publish-release-assets.sh
+      - scripts/release-version.py
+      - .cargo/**
+      - Cargo.toml
+      - Cargo.lock
+      - build.rs
+      - src/**
+      - assets/**
+      - docs/PRIVATE-WORKSPACE.md
+      - LICENSE
+      - NOTICE
+      - scripts/release-notices/**
+      - tests/test_release_assets.py
+
+permissions:
+  contents: read
+
+jobs:
+  source:
+    name: Resolve the exact release source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      tag: ${{ steps.source.outputs.tag }}
+      release_id: ${{ steps.source.outputs.release_id }}
+    steps:
+      - id: source
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          EVENT_RELEASE_ID: ${{ github.event.release.id }}
+          MANUAL_TAG: ${{ inputs.release_tag }}
+          ATTACH: ${{ inputs.attach }}
+        run: |
+          sha=$GITHUB_SHA
+          tag=$EVENT_TAG
+          release_id=$EVENT_RELEASE_ID
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            tag=$MANUAL_TAG
+            [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.+-]+)?$ ]]
+            ref="refs/tags/$tag"
+            refs=$(git ls-remote --exit-code "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$ref" "$ref^{}")
+            object=$(awk -v ref="$ref" '$2 == ref { print $1 }' <<< "$refs")
+            peeled=$(awk -v ref="$ref^{}" '$2 == ref { print $1 }' <<< "$refs")
+            sha=${peeled:-$object}
+            if [[ "$ATTACH" == true ]]; then
+              release=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag")
+              release_id=$(jq -er --arg tag "$tag" 'select(.tag_name == $tag and .draft == false and .immutable != true) | .id' <<< "$release")
+            fi
+          fi
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          printf 'sha=%s\ntag=%s\nrelease_id=%s\n' "$sha" "$tag" "$release_id" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: source
+    name: Package macOS (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+          - arch: x86_64
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          path: packaging
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install the pinned native Rust toolchain
+        env:
+          ARCH: ${{ matrix.arch }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          test "$(uname -m)" = "$ARCH"
+          rustup toolchain install 1.100.0 --profile minimal --target "$TARGET"
+      - name: Build, verify, and archive
+        env:
+          ARCH: ${{ matrix.arch }}
+          TARGET: ${{ matrix.target }}
+          EXPECTED_TAG: ${{ needs.source.outputs.tag }}
+        run: |
+          version_tag=$(python3 packaging/scripts/release-version.py source/Cargo.toml "$EXPECTED_TAG")
+          packaging/scripts/build-release-bundle.sh "$RUNNER_TEMP" "$TARGET" source
+          bundle="soulsteads-agent-messaging-macos-$ARCH"
+          archive="soulsteads-agent-messaging-$version_tag-macos-$ARCH.tar.gz"
+          manifest="SHA256SUMS-macos-$ARCH"
+          mkdir dist
+          tar -czf "dist/$archive" -C "$RUNNER_TEMP" "$bundle"
+          (
+            cd dist
+            shasum -a 256 "$archive" > "$manifest"
+            shasum -a 256 -c "$manifest"
+          )
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-macos-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    if: >-
+      (github.event_name == 'release' && github.event.action == 'published') ||
+      (github.event_name == 'workflow_dispatch' && inputs.attach &&
+       github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch)
+    needs: [source, build]
+    name: Attach macOS assets (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x86_64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: release-macos-${{ needs.source.outputs.release_id }}-${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-macos-${{ matrix.arch }}
+          path: dist
+      - name: Verify and upload without replacing assets
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.source.outputs.release_id }}
+          RELEASE_TAG: ${{ needs.source.outputs.tag }}
+          SOURCE_SHA: ${{ needs.source.outputs.sha }}
+          ARCH: ${{ matrix.arch }}
+        run: '"$GITHUB_WORKSPACE/scripts/publish-release-assets.sh" "macos-$ARCH"'
