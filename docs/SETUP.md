@@ -414,6 +414,10 @@ model and any advertised reasoning level, with model and reasoning choices as
 copyable commands. The reply stays in the current conversation. A backend that
 doesn't advertise models gets a short explanation instead of a raw payload.
 
+In Slack, Discord, and Mattermost, send a copied command as a regular message
+in the thread. Include the bot mention or configured trigger you normally use
+rather than choosing a command from the chat app’s slash-command menu.
+
 ### Shell activity across chat apps
 
 In the default `toolMessages.mode: "events"` mode, Pi, OpenCode, Codex, and
