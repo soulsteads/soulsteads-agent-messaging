@@ -1,0 +1,38 @@
+name: Homebrew install
+
+on:
+  pull_request:
+    paths:
+      - Formula/soulsteads-agent-messaging.rb
+      - .github/workflows/homebrew.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install and test the pinned release
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          formula=Formula/soulsteads-agent-messaging.rb
+          grep -Eq '^  sha256 "[0-9a-f]{64}"$' "$formula" || {
+            echo 'The verified macOS release SHA-256 must be pinned before merge.' >&2
+            exit 1
+          }
+          # Use the checked-out PR's formula, not the current public default branch.
+          brew tap-new --no-git soulsteads/messaging
+          tap_dir=$(brew --repository soulsteads/messaging)
+          mkdir -p "$tap_dir/Formula"
+          cp "$formula" "$tap_dir/Formula/"
+          brew install soulsteads/messaging/soulsteads-agent-messaging
+          brew test soulsteads/messaging/soulsteads-agent-messaging

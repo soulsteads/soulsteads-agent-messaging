@@ -111,6 +111,18 @@ approvals when your host enables them. The screenshot shows the workspace with d
 See the [release guide](docs/RELEASES.md) for Linux and macOS downloads,
 checksums, and packaging details.
 
+### Homebrew (Apple Silicon macOS)
+
+```sh
+brew tap soulsteads/messaging https://github.com/soulsteads/soulsteads-agent-messaging.git
+brew install soulsteads/messaging/soulsteads-agent-messaging
+soulsteads-messaging --help
+```
+
+Homebrew installs the CLI and its license notices. It does not configure
+connectors, set credentials, or start the gateway. See the [setup guide](docs/SETUP.md)
+for those steps.
+
 ## License
 
 Licensed under the [Apache License 2.0](LICENSE).
