@@ -24,11 +24,13 @@ use tokio::sync::{Mutex, watch};
 
 const SLACK_TEAM: &str = "TTEAM";
 const SLACK_THREAD: &str = "1740000000.000001";
+const WITHHOLD_DISCORD_ACK: &str = "SOULSTEADS_TEST_WITHHOLD_DISCORD_ACK";
 
 #[derive(Clone)]
 struct Fixture {
     kind: String,
     admission_probe: bool,
+    withhold_first_discord_ack: bool,
     base: String,
     connections: Arc<AtomicUsize>,
     gateway_attempts: Arc<AtomicUsize>,
@@ -152,13 +154,27 @@ async fn conversation(mut socket: WebSocket, state: Fixture) {
             .await
             .push(serde_json::from_str(ack.to_text().unwrap()).unwrap());
     }
+    let withhold_ack =
+        state.kind == "discord" && connection == 0 && state.withhold_first_discord_ack;
     let mut deadline = tokio::time::interval(Duration::from_millis(20));
     loop {
         tokio::select! {
-            _=deadline.tick()=>{if state.outputs.lock().await.len()>connection{break;}},
-            message=socket.next()=>{
-                let Some(Ok(message))=message else{return;};
-                if let Message::Text(text)=message{let value:Value=serde_json::from_str(&text).unwrap();state.inputs.lock().await.push(value.clone());if value["op"]==1{let _=socket.send(Message::Text(json!({"op":11}).to_string().into())).await;}}
+            _ = deadline.tick() => {
+                // In the heartbeat case, the peer stays open even after the
+                // reply. Only the connector can initiate this reconnect.
+                if !withhold_ack && state.outputs.lock().await.len() > connection {
+                    break;
+                }
+            }
+            message = socket.next() => {
+                let Some(Ok(message)) = message else { return; };
+                if let Message::Text(text) = message {
+                    let value: Value = serde_json::from_str(&text).unwrap();
+                    state.inputs.lock().await.push(value.clone());
+                    if value["op"] == 1 && !withhold_ack {
+                        let _ = socket.send(Message::Text(json!({"op":11}).to_string().into())).await;
+                    }
+                }
             }
         }
     }
@@ -178,12 +194,17 @@ async fn conversation(mut socket: WebSocket, state: Fixture) {
 
 #[tokio::test]
 async fn gateways_auth_ack_reconnect_resume_dispatch_acp_and_shutdown() {
+    let withhold_discord_ack = std::env::var_os(WITHHOLD_DISCORD_ACK).is_some();
     for kind in ["mattermost", "slack", "discord"] {
+        if withhold_discord_ack && kind != "discord" {
+            continue;
+        }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let state = Fixture {
             kind: kind.into(),
             admission_probe: false,
+            withhold_first_discord_ack: withhold_discord_ack,
             base: base.clone(),
             connections: Arc::new(AtomicUsize::new(0)),
             gateway_attempts: Arc::new(AtomicUsize::new(0)),
@@ -255,6 +276,14 @@ async fn gateways_auth_ack_reconnect_resume_dispatch_acp_and_shutdown() {
                 assert_eq!(state.gateway_attempts.load(Ordering::SeqCst), 3,
                     "one rejected canonical upgrade, one open, one resume");
                 assert_eq!(state.connections.load(Ordering::SeqCst), 2);
+                if withhold_discord_ack {
+                    assert!(
+                        inputs
+                            .iter()
+                            .any(|input| input["op"] == 1),
+                        "the first ready connection must send a heartbeat"
+                    );
+                }
                 assert_eq!(
                     inputs[0]["op"], 2,
                     "Identify must follow HELLO; no premature heartbeat"
@@ -273,6 +302,46 @@ async fn gateways_auth_ack_reconnect_resume_dispatch_acp_and_shutdown() {
     }
 }
 
+#[test]
+fn discord_missing_heartbeat_ack_logs_ready_reason_and_resumes() {
+    // Re-run only the native loopback test in a child so we can assert the
+    // process's actual stderr without globally redirecting Rust test output.
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "gateways_auth_ack_reconnect_resume_dispatch_acp_and_shutdown",
+            "--nocapture",
+        ])
+        .env(WITHHOLD_DISCORD_ACK, "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(child.stderr).unwrap();
+    let stdout = String::from_utf8(child.stdout).unwrap();
+    assert!(child.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("1 passed"), "{stdout}");
+    assert!(
+        stderr.contains("Discord Gateway: READY; session established"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("Discord Gateway: RESUMED; session established"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.lines().any(
+            |line| line == "Discord Gateway: stage=ready; heartbeat ACK not received; retrying"
+        ),
+        "{stderr}"
+    );
+    for private in [
+        "fixture-token",
+        "fixture-private-upgrade-body",
+        "resume-fixture",
+    ] {
+        assert!(!stderr.contains(private), "{stderr}");
+    }
+}
+
 #[tokio::test]
 async fn mattermost_live_socket_rejects_unlisted_before_acp_and_admits_allowed() {
     use std::os::unix::fs::PermissionsExt;
@@ -281,6 +350,7 @@ async fn mattermost_live_socket_rejects_unlisted_before_acp_and_admits_allowed()
     let state = Fixture {
         kind: "mattermost".into(),
         admission_probe: true,
+        withhold_first_discord_ack: false,
         base: base.clone(),
         connections: Arc::new(AtomicUsize::new(0)),
         gateway_attempts: Arc::new(AtomicUsize::new(0)),

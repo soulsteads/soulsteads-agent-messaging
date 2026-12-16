@@ -66,9 +66,10 @@ A running bridge process and a successful REST identity check do not mean
 the Discord Gateway session is ready. Look for `Discord Gateway: READY`
 (or `RESUMED`) in the bridge log. Before that, the log distinguishes discovery
 HTTP status, WebSocket upgrade, and whether HELLO led to IDENTIFY or RESUME.
-Failed attempts report the stage, HTTP upgrade status when available, or
-WebSocket close code. These diagnostics do not include the bot token, URLs,
-server response bodies, close reason text, or chat content.
+Failed attempts report the stage and, when available, the HTTP upgrade status,
+WebSocket close code, or a missed heartbeat ACK. These diagnostics do not
+include the bot token, URLs, server response bodies, close reason text, or chat
+content.
 
 For a local end-to-end smoke test, start a fresh loopback [Fauxcord](https://github.com/tomacheese/fauxcord/tree/435ffcc474398225a4cdf9ab80dc76760c8c4bff)
 instance with `BASE_URL` pointing to that same loopback server, then run:
