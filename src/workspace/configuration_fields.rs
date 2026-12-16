@@ -47,8 +47,6 @@ const MATTERMOST: &[Field] = &[
     ("threadIsolation", "Isolate threads", "boolean"),
 ];
 const WEB: &[Field] = &[
-    ("enabled", "Enabled", "boolean"),
-    ("port", "Listen port", "port"),
     ("attachments.enabled", "Allow attachments", "boolean"),
     ("attachments.maxFileBytes", "Maximum file bytes", "number"),
     (
@@ -90,7 +88,6 @@ fn valid(kind: &str, value: &Value) -> bool {
         "number" => value
             .as_u64()
             .is_some_and(|n| (1..=1_073_741_824).contains(&n)),
-        "port" => value.as_u64().is_some_and(|n| (1024..=65535).contains(&n)),
         _ => false,
     }
 }
@@ -103,18 +100,17 @@ pub(super) fn connector_cards(raw: &Value) -> Value {
         let settings: Vec<_> = fields
             .iter()
             .map(|&(key, label, kind)| {
-                let wire_kind = if kind == "port" { "number" } else { kind };
                 let value = at(&raw[id], key)
                     .or_else(|| at(&defaults[id], key))
                     .filter(|v| valid(kind, v))
                     .cloned()
-                    .unwrap_or_else(|| match wire_kind {
+                    .unwrap_or_else(|| match kind {
                         "boolean" => json!(false),
                         "list" => json!([]),
                         "text" => json!(""),
                         _ => Value::Null,
                     });
-                json!({"key":key,"label":label,"kind":wire_kind,"value":value})
+                json!({"key":key,"label":label,"kind":kind,"value":value})
             })
             .collect();
         let mut card = json!({"id":id,"fields":settings});
@@ -129,7 +125,7 @@ pub(super) fn connector_cards(raw: &Value) -> Value {
         result.push(card);
     }
     for id in ["slack", "discord", "whatsapp"] {
-        result.push(json!({"id":id,"unavailable":"Supported in standalone mode, not in the Workspace gateway."}));
+        result.push(json!({"id":id,"unavailable":"Not yet available in this gateway."}));
     }
     Value::Array(result)
 }
@@ -149,15 +145,6 @@ pub(super) fn update_connector(
             bail!("Unknown or host-managed setting");
         };
         ensure!(valid(kind, value), "Invalid value for {label}");
-    }
-    // A web listener enabled by this UI must not expose the standalone widget to LAN/public hosts.
-    if connector == "web" && values.get("enabled").is_some_and(|v| v == true) {
-        ensure!(
-            raw["web"]
-                .get("host")
-                .is_none_or(|v| v.as_str() == Some("127.0.0.1")),
-            "The web listener must be loopback"
-        );
     }
     let root = raw
         .as_object_mut()
@@ -235,9 +222,25 @@ mod tests {
     }
 
     #[test]
-    fn cannot_expose_nonlocal_web_listener() {
-        let mut raw = json!({"web":{"enabled":false,"host":"0.0.0.0"}});
-        assert!(update_connector(&mut raw, "web", changes(json!({"enabled":true}))).is_err());
+    fn web_chat_settings_cannot_enable_or_rebind_the_legacy_widget() {
+        let mut raw = json!({"web":{"enabled":false,"host":"127.0.0.1","port":3005}});
+        let before = raw.clone();
+        for edit in [
+            json!({"enabled":true}),
+            json!({"port":3006}),
+            json!({"host":"0.0.0.0"}),
+        ] {
+            assert!(update_connector(&mut raw, "web", changes(edit)).is_err());
+            assert_eq!(raw, before);
+        }
+        update_connector(
+            &mut raw,
+            "web",
+            changes(json!({"attachments.enabled":true})),
+        )
+        .unwrap();
+        assert_eq!(raw["web"]["attachments"]["enabled"], true);
         assert_eq!(raw["web"]["enabled"], false);
+        assert_eq!(raw["web"]["port"], 3005);
     }
 }

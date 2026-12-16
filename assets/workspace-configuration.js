@@ -4,6 +4,10 @@
   const notice = document.querySelector('#configuration-status');
   const refresh = document.querySelector('#configuration-refresh');
   const endpoint = '/api/configuration';
+  const connectorLabels = new Map([
+    ['telegram', 'Telegram'], ['matrix', 'Matrix'], ['mattermost', 'Mattermost'], ['web', 'Web chat'],
+    ['slack', 'Slack'], ['discord', 'Discord'], ['whatsapp', 'WhatsApp'],
+  ]);
   const request = (method = 'GET', body) => api(endpoint, method, body);
   let model, busy = false, stale = false, attempted = false;
   let forms = [];
@@ -113,7 +117,7 @@
         const section = node('details');
         section.dataset.configurationSection = JSON.stringify([agent.id, 'connector', connector.id]);
         section.open = open.has(section.dataset.configurationSection);
-        section.append(node('summary', connector.id));
+        section.append(node('summary', connectorLabels.get(connector.id) || connector.id));
         group.append(section);
         if (connector.unavailable || !connector.fields?.length) {
           section.append(node('p', connector.unavailable || 'No settings can be edited here.'));
@@ -151,7 +155,7 @@
     } catch (error) {
       if (state.locked) return;
       statusText(error.httpStatus === 404
-        ? 'Configuration editing is off on this host. Set privateWorkspace.configurationEditor: true and start the service with --config … --serve.'
+        ? 'Configuration editing is not available in this workspace.'
         : 'Could not load configuration. Try reloading or ask the host administrator.');
     } finally {
       busy = false;

@@ -368,8 +368,12 @@ async fn start_gateway(
     manifest_path: Option<&Path>,
 ) -> Result<()> {
     use soulsteads_messaging::gateway::{Gateway, agent_environment};
-    let initial = (configuration["privateWorkspace"]["configurationEditor"] == true)
-        .then(|| configuration.clone());
+    #[cfg(unix)]
+    let initial = configuration
+        .get("privateWorkspace")
+        .map(|_| configuration.clone());
+    #[cfg(not(unix))]
+    let _ = manifest_path;
     let gateway = Gateway::load(configuration, environment).map_err(|error| {
         eprintln!("Gateway configuration: {error}");
         error
@@ -381,33 +385,46 @@ async fn start_gateway(
             error
         })?;
     }
-    let editor = if let Some(initial) = initial {
-        let path = manifest_path.context("The Workspace configuration editor requires --config")?;
-        #[cfg(unix)]
-        {
-            if check_only {
+    #[cfg(unix)]
+    let mut editor = None;
+    #[cfg(not(unix))]
+    let editor = None;
+    #[cfg(unix)]
+    if let Some(workspace) = &gateway.workspace
+        && workspace.configuration_editor_enabled()?
+    {
+        let required = workspace.configuration_editor_required();
+        if let Some(path) = manifest_path {
+            let start_editor = || -> Result<Option<WorkspaceEditor>> {
                 WorkspaceEditor::validate_manifest_path(path)?;
-                None
-            } else {
-                let workspace = gateway
-                    .workspace
+                if check_only {
+                    return Ok(None);
+                }
+                let initial = initial
                     .as_ref()
                     .context("Missing Workspace configuration")?;
-                Some(
-                    WorkspaceEditor::open(path, workspace, environment.clone(), &initial).context(
+                Ok(Some(WorkspaceEditor::open(
+                    path,
+                    workspace,
+                    environment.clone(),
+                    initial,
+                )?))
+            };
+            match start_editor() {
+                Ok(prepared) => editor = prepared,
+                Err(error) if required => {
+                    return Err(error.context(
                         "Cannot open the private gateway manifest for web configuration",
-                    )?,
-                )
+                    ));
+                }
+                Err(_) => eprintln!(
+                    "Private Workspace configuration editing is unavailable: use an explicit owner-only gateway manifest in a separate owner-only directory."
+                ),
             }
+        } else if required {
+            bail!("The Workspace configuration editor requires --config");
         }
-        #[cfg(not(unix))]
-        {
-            let _ = (path, initial);
-            bail!("The Workspace configuration editor is unavailable on this platform");
-        }
-    } else {
-        None
-    };
+    }
     let env = agent_environment(environment);
     let mut agents = Vec::new();
     let mut workspace_agents = BTreeMap::new();

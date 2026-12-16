@@ -704,7 +704,15 @@ async fn page(State(app): State<App>) -> Html<String> {
     };
     Html(
         include_str!("../../assets/workspace.html")
-            .replace("<!-- workspace-sign-out -->", sign_out),
+            .replace("<!-- workspace-sign-out -->", sign_out)
+            .replace(
+                "id=\"workspace-configuration\"",
+                if app.editor.is_some() {
+                    "id=\"workspace-configuration\""
+                } else {
+                    "id=\"workspace-configuration\" hidden"
+                },
+            ),
     )
 }
 
@@ -886,7 +894,7 @@ fn configuration_failure(error: super::configuration::Failure) -> Error {
 
 const EDITOR_DISABLED: Error = (
     StatusCode::NOT_FOUND,
-    "Gateway configuration is disabled. Enable it in the owner-only loopback workspace.",
+    "Gateway configuration is not available in this workspace.",
 );
 
 async fn gateway_configuration(State(app): State<App>) -> Api<Json<Value>> {

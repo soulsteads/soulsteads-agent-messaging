@@ -104,16 +104,21 @@ Open the workspace origin and paste the key into **Workspace access key**. The k
 
 ## Configure the gateway from Workspace
 
-For a local administrator who already runs the private Workspace, set
-`privateWorkspace.configurationEditor` to `true` in its gateway manifest.
-This is off by default. Use `browserLogin: true`, a loopback
-`http://127.0.0.1:PORT` origin, and an explicit `--config /absolute/path/to/gateway.json --serve`.
-The manifest must be a regular, owner-only file (mode 0600) in a separate,
-owner-only directory (mode 0700), not a symlink or a read-only mount.
+**Configuration** is available by default in the signed-in, direct loopback
+Workspace (`browserLogin: true` and `http://127.0.0.1:PORT`) when the service
+starts with `--config /absolute/path/to/gateway.json --serve`. Use an owned,
+regular mode-`0600` manifest in a separate, owned mode-`0700` directory.
+Saving requires a writable directory; symlinks and hard links are not supported.
+The panel is not available through the HTTPS proxy or the public widget.
+
+To turn the panel and its API off, set `"configurationEditor": false` inside
+`privateWorkspace` and restart the service. An explicit `true` is optional and
+makes startup fail if the editor cannot initialize instead of continuing without it.
 
 Open **Configuration** in the Workspace sidebar. Select a host-provisioned
-default backend per agent, and adjust Telegram, Matrix, Mattermost and Web
-settings. The editor validates and saves the selected fields to the gateway
+default backend per agent, and adjust Telegram, Matrix, Mattermost, or
+Workspace chat attachment settings. This does not launch or configure a separate
+Web widget listener. The editor validates and saves the selected fields to the gateway
 manifest without starting connectors or restarting the service. Use the
 normal host restart when ready. The editor does not change existing chat
 backend selections. Reload and review your edits if the host manifest changed.

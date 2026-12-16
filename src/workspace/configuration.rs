@@ -81,9 +81,7 @@ impl ConfigurationEditor {
         started: &Value,
     ) -> Result<Self> {
         ensure!(
-            workspace.configuration_editor
-                && workspace.browser_login
-                && workspace.listener_address()?.is_some(),
+            workspace.configuration_editor_enabled()?,
             "Configuration editor requires the authenticated loopback workspace"
         );
         let parent = path
@@ -126,7 +124,9 @@ impl ConfigurationEditor {
         if ws["owner"].as_str() != Some(&self.owner)
             || ws["origin"].as_str() != Some(&self.origin)
             || ws["browserLogin"] != true
-            || ws["configurationEditor"] != true
+            || ws
+                .get("configurationEditor")
+                .is_some_and(|enabled| enabled != true)
             || ws["agents"] != json!(self.agents)
         {
             return Err(Failure::Unavailable);

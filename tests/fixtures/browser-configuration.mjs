@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {execFileSync, spawn} from 'node:child_process';
 import {once} from 'node:events';
-import {mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile} from 'node:fs/promises';
+import {chmod, mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile} from 'node:fs/promises';
 import {createServer} from 'node:net';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
@@ -41,7 +41,7 @@ async function start(request) {
   }
   assert.fail('Gateway startup timed out: ' + failure);
 }
-async function visit(viewport, accessKey) {
+async function signIn(viewport, accessKey) {
   const context = await browser.newContext({baseURL: origin, viewport});
   context.setDefaultTimeout(8000);
   const page = await context.newPage();
@@ -54,9 +54,14 @@ async function visit(viewport, accessKey) {
   assert.equal((await signIn).status(), 303);
   const sidebar = page.getByRole('button', {name:'Agents', exact:true});
   if (await sidebar.getAttribute('aria-expanded') !== 'true') await sidebar.click();
+  return {context,page,errors};
+}
+async function visit(viewport, accessKey) {
+  const {context,page,errors} = await signIn(viewport, accessKey);
   const panel = page.locator('#workspace-configuration');
+  await panel.locator('summary').first().waitFor({state:'visible'});
   await panel.getByText('Configuration', {exact:true}).click();
-  const telegram = panel.locator('summary').filter({hasText:/^telegram$/});
+  const telegram = panel.locator('summary').filter({hasText:/^Telegram$/});
   await telegram.click();
   return {context,page,panel,errors,telegram:panel.locator('fieldset').filter({has: page.getByLabel('Native slash commands',{exact:true})})};
 }
@@ -68,7 +73,7 @@ try {
       acp:{command:fixture,args:['--echo-prompt'],backends:{copilot:{command:fixture,args:[]}}},
       telegram:{enabled:false,token:secretMarker},
     }}],
-    privateWorkspace:{directory:join(root,'work'),owner:'fixture-owner',origin,browserLogin:true,agents:['research'],configurationEditor:true},
+    privateWorkspace:{directory:join(root,'work'),owner:'fixture-owner',origin,browserLogin:true,agents:['research']},
   };
   await writeFile(manifest, JSON.stringify(source), {mode:0o600});
   const accessKey = execFileSync(binary,['workspace','issue-key','--directory',join(root,'work')], {cwd:root,env:{}}).toString().trim();
@@ -78,6 +83,18 @@ try {
   assert.equal((await visitor.request.get(api,{headers:{'x-workspace-user':'fixture-owner'}})).status(),401);
   const desktop = await visit({width:1280,height:800},accessKey);
   const mobile = await visit({width:390,height:844},accessKey);
+  assert.equal(await desktop.telegram.getByLabel('Native slash commands').isVisible(),true);
+  assert.equal(await mobile.telegram.getByLabel('Native slash commands').isVisible(),true);
+  const screenshotDir = process.env.SOULSTEADS_CONFIGURATION_SCREENSHOT_DIR;
+  if (screenshotDir) {
+    await mkdir(screenshotDir,{recursive:true});
+    await desktop.panel.locator('summary').first().evaluate(el=>el.scrollIntoView({block:'start'}));
+    await mobile.telegram.getByLabel('Native slash commands').evaluate(el=>el.scrollIntoView({block:'center'}));
+    await Promise.all([
+      desktop.page.screenshot({path:join(screenshotDir,'workspace-configuration-desktop.png'),animations:'disabled'}),
+      mobile.page.screenshot({path:join(screenshotDir,'workspace-configuration-mobile.png'),animations:'disabled'}),
+    ]);
+  }
   const snapshot = await desktop.context.request.get(api);
   assert.equal(snapshot.status(),200);
   assert.equal(snapshot.headers()['cache-control'],'no-store');
@@ -88,6 +105,12 @@ try {
   assert.equal(forbidden.status(),403);
   const invalid = await desktop.context.request.patch(api,{headers:{Origin:origin},data:{kind:'connector',agent:'research',connector:'telegram',revision:before.revision,values:{token:'another-value'}}});
   assert.equal(invalid.status(),422);
+  assert.equal(await desktop.panel.getByText('Web chat',{exact:true}).isVisible(),true);
+  const noSecondUi = await desktop.context.request.patch(api,{headers:{Origin:origin},data:{
+    kind:'connector',agent:'research',connector:'web',revision:before.revision,values:{enabled:true},
+  }});
+  assert.equal(noSecondUi.status(),422,'Workspace configuration cannot enable a second web listener');
+  assert.equal((await persisted()).agents[0].config.web,undefined);
   assert.equal((await persisted()).agents[0].config.telegram.token,secretMarker);
 
   const toggle = desktop.telegram.getByLabel('Native slash commands');
@@ -150,7 +173,42 @@ try {
   const resumed = await visit({width:1280,height:800},accessKey);
   assert.equal(await resumed.panel.getByLabel('Default backend').evaluate(el=>el.value),'copilot');
   assert.equal((await (await resumed.context.request.get(api)).json()).pendingRestart,false);
-  console.log('Live Workspace configuration passed on desktop and mobile: authenticated edit, secret redaction, origin denial, revision conflict recovery, persisted connector/backend and restart.');
+  const draft = await persisted();
+  draft.privateWorkspace.configurationEditor = false;
+  await writeFile(manifest, JSON.stringify(draft));
+  assert.equal((await resumed.context.request.get(api)).status(),503, 'Host opt-out blocks access to the running editor');
+  await halt();
+  await start(visitor.request);
+  const optedOut = await signIn({width:1280,height:800},accessKey);
+  assert.equal(await optedOut.page.locator('#workspace-configuration').isVisible(),false);
+  assert.equal((await optedOut.context.request.get(api)).status(),404);
+  const optedOutWrite = await optedOut.context.request.patch(api,{headers:{Origin:origin},data:{
+    kind:'backend',agent:'research',backend:'opencode',revision:before.revision,
+  }});
+  assert.equal(optedOutWrite.status(),404);
+  assert.equal((await persisted()).agents[0].config.acp.defaultBackend,'copilot');
+
+  // Upgrading an existing setup with a non-private manifest must not break chat.
+  await halt();
+  delete draft.privateWorkspace.configurationEditor;
+  await writeFile(manifest, JSON.stringify(draft));
+  await chmod(manifest,0o644);
+  await start(visitor.request);
+  const ineligible = await signIn({width:1280,height:800},accessKey);
+  assert.equal(await ineligible.page.locator('#workspace-configuration').isVisible(),false);
+  assert.equal((await ineligible.context.request.get(api)).status(),404);
+  assert.equal((await ineligible.context.request.get('/api/workspace')).status(),200);
+
+  await halt();
+  const checkManifest = () => execFileSync(binary,['--check-config','--config',manifest],{cwd:root,env:{},stdio:['ignore','pipe','pipe']}).toString();
+  await chmod(manifest,0o600);
+  draft.privateWorkspace.origin = 'https://workspace.example.test';
+  await writeFile(manifest, JSON.stringify(draft));
+  checkManifest();
+  draft.privateWorkspace.configurationEditor = true;
+  await writeFile(manifest, JSON.stringify(draft));
+  assert.throws(checkManifest,e=>e.status !== 0 && e.stderr.toString().includes('requires loopback HTTP'));
+  console.log('Live Workspace configuration passed: default on, explicit opt-out, safe fallback, authenticated edit, scoped fields, revision recovery, and restart.');
 } finally {
   if (browser) await browser.close();
   await halt();
