@@ -9,6 +9,13 @@ on:
         description: Existing version tag to build (for example, v0.6.0)
         required: true
         type: string
+      architecture:
+        description: macOS architecture to build (Intel is manual only)
+        type: choice
+        default: arm64
+        options:
+          - arm64
+          - x86_64
       attach:
         description: Attach to the published release; otherwise save CI artifacts only
         default: false
@@ -43,6 +50,9 @@ jobs:
       sha: ${{ steps.source.outputs.sha }}
       tag: ${{ steps.source.outputs.tag }}
       release_id: ${{ steps.source.outputs.release_id }}
+      arch: ${{ steps.source.outputs.arch }}
+      runner: ${{ steps.source.outputs.runner }}
+      target: ${{ steps.source.outputs.target }}
     steps:
       - id: source
         shell: bash
@@ -52,11 +62,14 @@ jobs:
           EVENT_RELEASE_ID: ${{ github.event.release.id }}
           MANUAL_TAG: ${{ inputs.release_tag }}
           ATTACH: ${{ inputs.attach }}
+          MANUAL_ARCH: ${{ inputs.architecture }}
         run: |
           sha=$GITHUB_SHA
           tag=$EVENT_TAG
           release_id=$EVENT_RELEASE_ID
+          arch=arm64
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            arch=${MANUAL_ARCH:-arm64}
             tag=$MANUAL_TAG
             [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.+-]+)?$ ]]
             ref="refs/tags/$tag"
@@ -70,22 +83,18 @@ jobs:
             fi
           fi
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
-          printf 'sha=%s\ntag=%s\nrelease_id=%s\n' "$sha" "$tag" "$release_id" >> "$GITHUB_OUTPUT"
+          case "$arch" in
+            arm64) runner=macos-15; target=aarch64-apple-darwin ;;
+            x86_64) runner=macos-15-intel; target=x86_64-apple-darwin ;;
+            *) echo 'Unsupported macOS architecture' >&2; exit 1 ;;
+          esac
+          printf 'sha=%s\ntag=%s\nrelease_id=%s\narch=%s\nrunner=%s\ntarget=%s\n' \
+            "$sha" "$tag" "$release_id" "$arch" "$runner" "$target" >> "$GITHUB_OUTPUT"
 
   build:
     needs: source
-    name: Package macOS (${{ matrix.arch }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            runner: macos-15
-            target: aarch64-apple-darwin
-          - arch: x86_64
-            runner: macos-15-intel
-            target: x86_64-apple-darwin
-    runs-on: ${{ matrix.runner }}
+    name: Package macOS (${{ needs.source.outputs.arch }})
+    runs-on: ${{ needs.source.outputs.runner }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -103,15 +112,15 @@ jobs:
           python-version: '3.12'
       - name: Install the pinned native Rust toolchain
         env:
-          ARCH: ${{ matrix.arch }}
-          TARGET: ${{ matrix.target }}
+          ARCH: ${{ needs.source.outputs.arch }}
+          TARGET: ${{ needs.source.outputs.target }}
         run: |
           test "$(uname -m)" = "$ARCH"
           rustup toolchain install 1.100.0 --profile minimal --target "$TARGET"
       - name: Build, verify, and archive
         env:
-          ARCH: ${{ matrix.arch }}
-          TARGET: ${{ matrix.target }}
+          ARCH: ${{ needs.source.outputs.arch }}
+          TARGET: ${{ needs.source.outputs.target }}
           EXPECTED_TAG: ${{ needs.source.outputs.tag }}
         run: |
           version_tag=$(python3 packaging/scripts/release-version.py source/Cargo.toml "$EXPECTED_TAG")
@@ -128,7 +137,7 @@ jobs:
           )
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: release-macos-${{ matrix.arch }}
+          name: release-macos-${{ needs.source.outputs.arch }}
           path: dist/
           if-no-files-found: error
           compression-level: 0
@@ -140,17 +149,13 @@ jobs:
       (github.event_name == 'workflow_dispatch' && inputs.attach &&
        github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch)
     needs: [source, build]
-    name: Attach macOS assets (${{ matrix.arch }})
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [arm64, x86_64]
+    name: Attach macOS assets (${{ needs.source.outputs.arch }})
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
     concurrency:
-      group: release-macos-${{ needs.source.outputs.release_id }}-${{ matrix.arch }}
+      group: release-macos-${{ needs.source.outputs.release_id }}-${{ needs.source.outputs.arch }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -158,7 +163,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: release-macos-${{ matrix.arch }}
+          name: release-macos-${{ needs.source.outputs.arch }}
           path: dist
       - name: Verify and upload without replacing assets
         working-directory: dist
@@ -167,5 +172,5 @@ jobs:
           RELEASE_ID: ${{ needs.source.outputs.release_id }}
           RELEASE_TAG: ${{ needs.source.outputs.tag }}
           SOURCE_SHA: ${{ needs.source.outputs.sha }}
-          ARCH: ${{ matrix.arch }}
+          ARCH: ${{ needs.source.outputs.arch }}
         run: '"$GITHUB_WORKSPACE/scripts/publish-release-assets.sh" "macos-$ARCH"'
