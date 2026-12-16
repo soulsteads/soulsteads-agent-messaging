@@ -14,6 +14,7 @@ fn fixture() -> (tempfile::TempDir, Workspace) {
         tool_approvals: false,
         browser_login: false,
         configuration_editor: None,
+        network: Default::default(),
     };
     let workspace = Workspace::bind(config, BTreeMap::new()).unwrap();
     (dir, workspace)
@@ -227,6 +228,7 @@ async fn journal_recovers_abandoned_turns_after_write_failures() {
             tool_approvals: false,
             browser_login: false,
             configuration_editor: None,
+            network: Default::default(),
         };
         let workspace = Workspace::bind(config, BTreeMap::new()).unwrap();
         let core = workspace.core;

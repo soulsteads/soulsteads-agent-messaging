@@ -234,6 +234,60 @@
     parent.append(section);
   }
 
+  function addAgentNetwork(parent) {
+    const section = node('section');
+    section.className = 'panel configuration-card configuration-backend';
+    section.append(node('h3','Agent Network'));
+    const network = model.agentNetwork;
+    if (!network?.supported) {
+      section.append(node('p','Use an agent-network build to configure peer collaboration.'));
+      parent.append(section);
+      return;
+    }
+    section.append(node('p','Invite existing Codex or OpenCode ACP Workspace chats. A recipient accepts requests only from agents you select below. No permissions are granted by default.'));
+    const saved = network.settings || {enabled:false,peers:[]};
+    const candidates = (network.candidates || []).flatMap(candidate => {
+      const agent = model.agents.find(entry=>entry.id === candidate.agent);
+      return agent && ['codex','opencode'].includes(agent.defaultBackend)
+        ? [{...candidate,backend:agent.defaultBackend}] : [];
+    });
+    if (candidates.length < 2) section.append(node('p','Start chats with at least two eligible agents, then reload configuration.'));
+    const fields = [{...control({kind:'boolean',key:'enabled',value:saved.enabled}),label:'Enable Agent Network after restart'}];
+    const peers = [];
+    for (const candidate of candidates) {
+      const previous = saved.peers.find(peer=>peer.agent === candidate.agent && peer.conversation === candidate.conversation);
+      const enrollment = control({kind:'boolean',key:candidate.agent + ':enrolled',value:Boolean(previous)});
+      const input = node('select');
+      input.multiple = true;
+      for (const sender of candidates) {
+        if (sender.agent === candidate.agent) continue;
+        const option = node('option',sender.agent);
+        option.value = sender.agent;
+        option.selected = previous?.allowedSenders.includes(sender.agent) ?? false;
+        input.append(option);
+      }
+      const allow = {
+        key:candidate.agent + ':senders', input,
+        read:()=>[...input.selectedOptions].map(option=>option.value),
+        write:values=>{for (const option of input.options) option.selected=values.includes(option.value);},
+        label:'Allow requests to ' + candidate.agent + ' from',
+      };
+      fields.push({...enrollment,label:'Include ' + candidate.agent + ' (' + candidate.backend + ')'},allow);
+      peers.push({candidate,enrollment,allow});
+    }
+    addForm(section, 'agent-network', fields, () => ({
+      kind:'agentNetwork',
+      network:{
+        enabled:fields[0].read(),
+        peers:peers.filter(({enrollment})=>enrollment.read()).map(({candidate,allow})=>({
+          agent:candidate.agent,conversation:candidate.conversation,backend:candidate.backend,
+          allowedSenders:allow.read(),
+        })),
+      },
+    }));
+    parent.append(section);
+  }
+
   // Keep a separate draft map for forms that are temporarily off-screen.
   let retained = new Map();
   function captureDrafts() {
@@ -320,6 +374,7 @@
       addConnectorCards(agent, container);
       addBackend(agent, container);
       addBackendProfile(agent, container);
+      addAgentNetwork(container);
     }
     for (const form of forms) {
       const edits = retained.get(form.key);
