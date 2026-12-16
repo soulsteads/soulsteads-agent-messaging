@@ -5,12 +5,14 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
 
 
-ARCHIVE = "soulsteads-agent-messaging-linux-x86_64.tar.gz"
+TAG = "v0.6.0"
+ARCHIVE = f"soulsteads-agent-messaging-{TAG}-linux-x86_64.tar.gz"
 MANIFEST = "SHA256SUMS"
 PACKAGE = "soulsteads-agent-messaging_0.6.0-1_amd64.deb"
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/release.yml"
@@ -32,7 +34,20 @@ class ReleaseTriggerTests(unittest.TestCase):
             "tests/test_release_assets.py", "scripts/build-deb.sh", "scripts/build-linux-bundle.sh",
             "scripts/package-deb.py", "tests/test_debian_package.py",
             "scripts/build-release-bundle.sh", "scripts/publish-release-assets.sh",
+            "scripts/release-version.py",
         ))
+
+    def test_build_names_are_derived_from_the_source_cargo_manifest(self):
+        helper = WORKFLOW.parents[2] / "scripts/release-version.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            cargo = Path(tmp) / "Cargo.toml"
+            cargo.write_text('[package]\nversion = "1.2.3-rc.1+build.7"\n', encoding="utf-8")
+            cmd = [sys.executable, str(helper), str(cargo)]
+            expected = "v1.2.3-rc.1+build.7"
+            self.assertEqual(subprocess.check_output(cmd + [expected], text=True).strip(), expected)
+            failed = subprocess.run(cmd + ["v1.2.2"], text=True, capture_output=True)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn("does not match", failed.stderr)
 
     def test_macos_release_build_does_not_require_manual_ci(self):
         workflow = MACOS_WORKFLOW.read_text(encoding="utf-8")
@@ -67,7 +82,7 @@ class ReleaseAssetTests(unittest.TestCase):
             "LC_ALL": "C",
             "GH_TOKEN": "fixture-token",
             "RELEASE_ID": "1",
-            "RELEASE_TAG": "fixture",
+            "RELEASE_TAG": TAG,
             "GITHUB_REPOSITORY": "example/messaging",
             "GITHUB_SHA": "a" * 40,
             "UPLOAD_LOG": str(self.uploads),
@@ -75,7 +90,7 @@ class ReleaseAssetTests(unittest.TestCase):
         self.stub(stubs / "gh", """
             case "$*" in
               'api repos/example/messaging/releases/1')
-                printf '%s\\n' '{"tag_name":"fixture","draft":false}' ;;
+                printf '%s\\n' '{"tag_name":"v0.6.0","draft":false}' ;;
               'api --paginate --slurp repos/example/messaging/releases/1/assets?per_page=100')
                 printf '%s\\n' '[[]]' ;;
               *) exit 2 ;;
@@ -131,7 +146,7 @@ class ReleaseAssetTests(unittest.TestCase):
             with self.subTest(platform=platform):
                 for path in self.dist.iterdir():
                     path.unlink()
-                archive = self.dist / f"soulsteads-agent-messaging-{platform}.tar.gz"
+                archive = self.dist / f"soulsteads-agent-messaging-{TAG}-{platform}.tar.gz"
                 manifest = self.dist / f"SHA256SUMS-{platform}"
                 archive.write_bytes(b"synthetic Mach-O release archive")
                 manifest.write_bytes(self.checksum_entry(archive))
@@ -164,6 +179,11 @@ class ReleaseAssetTests(unittest.TestCase):
 
     def test_hidden_file_prevents_every_upload(self):
         (self.dist / ".unexpected").touch()
+        self.assert_no_uploads()
+
+    def test_legacy_unversioned_archive_is_rejected(self):
+        legacy = self.archive.rename(self.dist / "soulsteads-agent-messaging-linux-x86_64.tar.gz")
+        self.manifest.write_bytes(self.checksum_entry(legacy) + self.checksum_entry(self.package))
         self.assert_no_uploads()
 
     def test_missing_archive_prevents_every_upload(self):

@@ -113,13 +113,14 @@ for available downloads. To build a package from source, see
 [Debian packaging](CONTRIBUTING.md#debian-package).
 
 New GitHub releases build and attach the amd64 `.deb` alongside the Linux
-x86_64 tarball. Check both against the release's `SHA256SUMS` file. Pull-request
+x86_64 tarball (for example, `soulsteads-agent-messaging-v0.6.0-linux-x86_64.tar.gz`).
+Check both against the release's `SHA256SUMS` file. Pull-request
 and manual Linux builds keep the test package in the Actions run instead.
 
 ## macOS release downloads
 
 New GitHub releases build separate Apple Silicon (`macos-arm64`) and Intel
-(`macos-x86_64`) tarballs. Each has its own `SHA256SUMS-macos-*` file and includes
+(`macos-x86_64`) tarballs with the release version in the filename. Each has its own `SHA256SUMS-macos-*` file and includes
 the licenses and dependency notices. These binaries are not Developer ID
 signed or notarized.
 

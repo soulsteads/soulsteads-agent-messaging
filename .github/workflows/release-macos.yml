@@ -18,6 +18,7 @@ on:
       - .github/workflows/release-macos.yml
       - scripts/build-release-bundle.sh
       - scripts/publish-release-assets.sh
+      - scripts/release-version.py
       - scripts/release-notices/**
       - tests/test_release_assets.py
 
@@ -102,10 +103,12 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
           TARGET: ${{ matrix.target }}
+          EXPECTED_TAG: ${{ needs.source.outputs.tag }}
         run: |
+          version_tag=$(python3 packaging/scripts/release-version.py source/Cargo.toml "$EXPECTED_TAG")
           packaging/scripts/build-release-bundle.sh "$RUNNER_TEMP" "$TARGET" source
           bundle="soulsteads-agent-messaging-macos-$ARCH"
-          archive="$bundle.tar.gz"
+          archive="soulsteads-agent-messaging-$version_tag-macos-$ARCH.tar.gz"
           manifest="SHA256SUMS-macos-$ARCH"
           mkdir dist
           tar -czf "dist/$archive" -C "$RUNNER_TEMP" "$bundle"

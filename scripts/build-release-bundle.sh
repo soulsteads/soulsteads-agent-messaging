@@ -24,8 +24,8 @@ cargo +1.100.0 build --release --locked --target "$target" --bin soulsteads-mess
 install -m 0755 "$CARGO_TARGET_DIR/$target/release/soulsteads-messaging" "$RUNNER_TEMP/$bundle/soulsteads-messaging"
 install -m 0644 LICENSE NOTICE "$RUNNER_TEMP/$bundle/"
 case "$target" in
-  aarch64-apple-darwin) lipo -verify_arch arm64 "$RUNNER_TEMP/$bundle/soulsteads-messaging" ;;
-  x86_64-apple-darwin) lipo -verify_arch x86_64 "$RUNNER_TEMP/$bundle/soulsteads-messaging" ;;
+  aarch64-apple-darwin) lipo "$RUNNER_TEMP/$bundle/soulsteads-messaging" -verify_arch arm64 ;;
+  x86_64-apple-darwin) lipo "$RUNNER_TEMP/$bundle/soulsteads-messaging" -verify_arch x86_64 ;;
 esac
 "$RUNNER_TEMP/$bundle/soulsteads-messaging" --help > /dev/null
 cargo +1.100.0 metadata --format-version 1 --locked > "$RUNNER_TEMP/cargo-metadata.json"

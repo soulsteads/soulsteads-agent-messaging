@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Only a version tag may contribute to a release filename.
+[[ ${RELEASE_TAG:-} =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?(\+[A-Za-z0-9.-]+)?$ ]]
 case "${1:-}" in
   linux-x86_64)
-    archive=soulsteads-agent-messaging-linux-x86_64.tar.gz
+    archive="soulsteads-agent-messaging-$RELEASE_TAG-linux-x86_64.tar.gz"
     manifest=SHA256SUMS
     shopt -s nullglob
     packages=(soulsteads-agent-messaging_*_amd64.deb)
@@ -11,7 +13,7 @@ case "${1:-}" in
     files=("$archive" "${packages[0]}" "$manifest")
     ;;
   macos-arm64|macos-x86_64)
-    archive="soulsteads-agent-messaging-$1.tar.gz"
+    archive="soulsteads-agent-messaging-$RELEASE_TAG-$1.tar.gz"
     manifest="SHA256SUMS-$1"
     files=("$archive" "$manifest")
     ;;
