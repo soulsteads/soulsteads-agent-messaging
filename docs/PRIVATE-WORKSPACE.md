@@ -102,6 +102,27 @@ For an HTTPS deployment with Nginx, use [the browser-login example](examples/pri
 
 Open the workspace origin and paste the key into **Workspace access key**. The key is used only to sign in; subsequent requests use a browser session that lasts up to eight hours, is revoked on gateway restart, and can be ended per browser with **Sign out**. This is a single-owner sign-in, not a multi-user account system. It applies only to the private workspace, not the legacy `/chat` page or widget.
 
+## Configure the gateway from Workspace
+
+For a local administrator who already runs the private Workspace, set
+`privateWorkspace.configurationEditor` to `true` in its gateway manifest.
+This is off by default. Use `browserLogin: true`, a loopback
+`http://127.0.0.1:PORT` origin, and an explicit `--config /absolute/path/to/gateway.json --serve`.
+The manifest must be a regular, owner-only file (mode 0600) in a separate,
+owner-only directory (mode 0700), not a symlink or a read-only mount.
+
+Open **Configuration** in the Workspace sidebar. Select a host-provisioned
+default backend per agent, and adjust Telegram, Matrix, Mattermost and Web
+settings. The editor validates and saves the selected fields to the gateway
+manifest without starting connectors or restarting the service. Use the
+normal host restart when ready. The editor does not change existing chat
+backend selections. Reload and review your edits if the host manifest changed.
+
+Credentials, credential destinations, executable paths and arguments, access
+policies that grant everyone access, and listener bind addresses are managed
+on the host. Slack, Discord and WhatsApp remain standalone-only; the editor
+does not enable those bindings in a gateway.
+
 ## Data and recovery
 
 - The workspace stores titles, conversation-to-agent bindings, preferences, and saved text turns in an embedded SQLite database. It keeps the historical filename `workspace.json`, but the active file is no longer JSON. The file remains owner-only (`0600`). Do not edit it or use a second writer. The selected agent's `sessions.json` separately owns native session bindings, in namespaces separate from the widget. An agent removed from the allowlist becomes inaccessible; adding it back does not transfer its history. Do not reuse an agent ID for a different trust boundary.

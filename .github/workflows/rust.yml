@@ -56,6 +56,7 @@ jobs:
         export SOULSTEADS_PLAYWRIGHT_MODULE="$browser_dir/node_modules/playwright/index.mjs"
         node "$browser_dir/node_modules/playwright/cli.js" install --with-deps --only-shell chromium
         node tests/fixtures/browser-workspace.mjs
+        node tests/fixtures/browser-configuration.mjs
     - name: Private workspace optional HTTPS proxy compatibility
       run: |
         set -euo pipefail

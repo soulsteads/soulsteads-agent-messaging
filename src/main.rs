@@ -8,7 +8,7 @@ use soulsteads_messaging::{
 use std::{
     collections::BTreeMap,
     ffi::OsString,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -246,7 +246,14 @@ async fn start() -> Result<()> {
         {
             bail!("Gateway manifests require --serve or --check-config without CLI prompt options");
         }
-        return start_gateway(configuration, &environment, arguments.check_config).await;
+        let explicit_path = arguments.config.as_ref().map(|path| cwd.join(path));
+        return start_gateway(
+            configuration,
+            &environment,
+            arguments.check_config,
+            explicit_path.as_deref(),
+        )
+        .await;
     }
     if configuration.get("privateWorkspace").is_some() {
         bail!("privateWorkspace requires a multi-agent gateway manifest");
@@ -343,17 +350,26 @@ struct ServiceAgent {
     matrix_storage: PathBuf,
 }
 
+#[cfg(unix)]
+type WorkspaceEditor = soulsteads_messaging::workspace::ConfigurationEditor;
+#[cfg(not(unix))]
+type WorkspaceEditor = ();
+
 type WorkspaceBinding = (
     soulsteads_messaging::workspace::Config,
     BTreeMap<String, Arc<Bridge>>,
+    Option<WorkspaceEditor>,
 );
 
 async fn start_gateway(
     configuration: serde_json::Value,
     environment: &BTreeMap<String, String>,
     check_only: bool,
+    manifest_path: Option<&Path>,
 ) -> Result<()> {
     use soulsteads_messaging::gateway::{Gateway, agent_environment};
+    let initial = (configuration["privateWorkspace"]["configurationEditor"] == true)
+        .then(|| configuration.clone());
     let gateway = Gateway::load(configuration, environment).map_err(|error| {
         eprintln!("Gateway configuration: {error}");
         error
@@ -365,6 +381,33 @@ async fn start_gateway(
             error
         })?;
     }
+    let editor = if let Some(initial) = initial {
+        let path = manifest_path.context("The Workspace configuration editor requires --config")?;
+        #[cfg(unix)]
+        {
+            if check_only {
+                WorkspaceEditor::validate_manifest_path(path)?;
+                None
+            } else {
+                let workspace = gateway
+                    .workspace
+                    .as_ref()
+                    .context("Missing Workspace configuration")?;
+                Some(
+                    WorkspaceEditor::open(path, workspace, environment.clone(), &initial).context(
+                        "Cannot open the private gateway manifest for web configuration",
+                    )?,
+                )
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (path, initial);
+            bail!("The Workspace configuration editor is unavailable on this platform");
+        }
+    } else {
+        None
+    };
     let env = agent_environment(environment);
     let mut agents = Vec::new();
     let mut workspace_agents = BTreeMap::new();
@@ -404,7 +447,9 @@ async fn start_gateway(
     serve_agents(
         &agents,
         true,
-        gateway.workspace.map(|config| (config, workspace_agents)),
+        gateway
+            .workspace
+            .map(|config| (config, workspace_agents, editor)),
     )
     .await
 }
@@ -583,7 +628,7 @@ async fn serve_agents(
         let mut pending = Vec::new();
         let mut identities = std::collections::BTreeSet::new();
         for agent in agents {
-            let has_workspace = workspace.as_ref().is_some_and(|(_, bindings)| {
+            let has_workspace = workspace.as_ref().is_some_and(|(_, bindings, _)| {
                 bindings
                     .values()
                     .any(|bridge| Arc::ptr_eq(bridge, &agent.bridge))
@@ -600,7 +645,7 @@ async fn serve_agents(
             );
         }
         let mut workspace_task: Option<ServiceTask> = None;
-        if let Some((config, bindings)) = workspace {
+        if let Some((config, bindings, editor)) = workspace {
             #[cfg(unix)]
             {
                 let workspace = soulsteads_messaging::workspace::Workspace::bind(config, bindings)
@@ -608,11 +653,16 @@ async fn serve_agents(
                         eprintln!("Private workspace: {error}");
                         error
                     })?;
+                let workspace = if let Some(editor) = editor {
+                    workspace.with_configuration_editor(editor)
+                } else {
+                    workspace
+                };
                 workspace_task = Some(Box::pin(workspace.serve(receiver.clone())));
             }
             #[cfg(not(unix))]
             {
-                let _ = (config, bindings);
+                let _ = (config, bindings, editor);
                 bail!("The private workspace requires Unix");
             }
         }

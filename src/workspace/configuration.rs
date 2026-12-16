@@ -1,0 +1,271 @@
+//! Host-enrolled gateway configuration. Only typed, non-secret edits are exposed.
+use super::{Config, configuration_fields, validate_private_directory};
+use crate::{backend::Transport, gateway::Gateway, private_journal::Disk};
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeMap, path::Path, sync::Mutex};
+use uuid::Uuid;
+
+const LIMIT: usize = 1024 * 1024;
+const BACKENDS: &[(&str, &str)] = &[
+    ("opencode", "OpenCode"),
+    ("codex", "Codex"),
+    ("claude", "Claude Code"),
+    ("pi", "Pi"),
+    ("copilot", "GitHub Copilot"),
+    ("soulsteads", "Soulsteads Harness"),
+];
+
+pub struct ConfigurationEditor {
+    disk: Mutex<Disk>,
+    owner: String,
+    origin: String,
+    agents: Vec<String>,
+    environment: BTreeMap<String, String>,
+    nonce: Uuid,
+    started: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub(super) enum Change {
+    Connector {
+        revision: String,
+        agent: String,
+        connector: String,
+        values: Map<String, Value>,
+    },
+    Backend {
+        revision: String,
+        agent: String,
+        backend: String,
+    },
+}
+
+#[derive(Debug)]
+pub(super) enum Failure {
+    Unavailable,
+    Changed,
+    UnknownAgent,
+    InvalidField,
+    InvalidGateway,
+    InvalidBackend,
+}
+
+impl ConfigurationEditor {
+    pub fn validate_manifest_path(path: &Path) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let parent = path
+            .parent()
+            .context("Gateway manifest path has no directory")?;
+        validate_private_directory(parent)?;
+        let metadata = std::fs::symlink_metadata(path)?;
+        // SAFETY: geteuid has no preconditions.
+        ensure!(
+            metadata.is_file()
+                && metadata.nlink() == 1
+                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.mode() & 0o777 == 0o600
+                && metadata.len() <= LIMIT as u64,
+            "The configuration editor needs a regular owner-only manifest (0600, up to 1 MiB)"
+        );
+        Ok(())
+    }
+
+    pub fn open(
+        path: &Path,
+        workspace: &Config,
+        environment: BTreeMap<String, String>,
+        started: &Value,
+    ) -> Result<Self> {
+        ensure!(
+            workspace.configuration_editor
+                && workspace.browser_login
+                && workspace.listener_address()?.is_some(),
+            "Configuration editor requires the authenticated loopback workspace"
+        );
+        let parent = path
+            .parent()
+            .context("Gateway manifest path has no directory")?;
+        validate_private_directory(parent)?;
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("Gateway manifest needs a UTF-8 filename")?;
+        let disk = Disk::open(parent, name.to_owned(), LIMIT)?;
+        let bytes = disk.read()?.context("Gateway manifest is missing")?;
+        let raw = crate::settings::parse_object(std::str::from_utf8(&bytes)?)?;
+        ensure!(&raw == started, "Gateway manifest changed during startup");
+        let nonce = Uuid::new_v4();
+        Ok(Self {
+            disk: Mutex::new(disk),
+            owner: workspace.owner.clone(),
+            origin: workspace.origin.clone(),
+            agents: workspace.agents.clone(),
+            environment,
+            started: revision(nonce, &bytes),
+            nonce,
+        })
+    }
+
+    fn read(&self, disk: &Disk) -> std::result::Result<(Vec<u8>, Value), Failure> {
+        disk.confirm_pending_publication()
+            .map_err(|_| Failure::Unavailable)?;
+        let bytes = disk
+            .read()
+            .map_err(|_| Failure::Unavailable)?
+            .ok_or(Failure::Unavailable)?;
+        let raw = std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|s| crate::settings::parse_object(s).ok())
+            .ok_or(Failure::Unavailable)?;
+        // Host changes to the owner or exposure must not silently expand this live capability.
+        let ws = &raw["privateWorkspace"];
+        if ws["owner"].as_str() != Some(&self.owner)
+            || ws["origin"].as_str() != Some(&self.origin)
+            || ws["browserLogin"] != true
+            || ws["configurationEditor"] != true
+            || ws["agents"] != json!(self.agents)
+        {
+            return Err(Failure::Unavailable);
+        }
+        Ok((bytes, raw))
+    }
+
+    fn view(&self, bytes: &[u8], raw: &Value, checked: Gateway) -> Value {
+        let revision = revision(self.nonce, bytes);
+        let agents: Vec<_> = checked.agents.into_iter().filter(|agent| self.agents.contains(&agent.id))
+            .filter_map(|agent| {
+                let raw_agent = raw["agents"].as_array()?.iter().find(|row| row["id"].as_str() == Some(&agent.id))?;
+                let acp = &agent.config["acp"];
+                let backends: Vec<_> = BACKENDS.iter().map(|(id, label)| {
+                    json!({"id":id, "label":label, "available": valid_backend(&agent.config, id).is_ok()})
+                }).collect();
+                let selected = acp["defaultBackend"].as_str().unwrap_or("opencode");
+                let selected = BACKENDS.iter().any(|(id, _)| *id == selected).then_some(selected);
+                Some(json!({"id":agent.id, "connectors":configuration_fields::connector_cards(&raw_agent["config"]),
+                    "backends":backends, "defaultBackend":selected}))
+            }).collect();
+        json!({"pendingRestart": revision != self.started, "revision":revision, "agents":agents})
+    }
+
+    pub(super) fn get(&self) -> std::result::Result<Value, Failure> {
+        let disk = self.disk.lock().map_err(|_| Failure::Unavailable)?;
+        let (bytes, raw) = self.read(&disk)?;
+        let checked =
+            Gateway::load(raw.clone(), &self.environment).map_err(|_| Failure::InvalidGateway)?;
+        Ok(self.view(&bytes, &raw, checked))
+    }
+
+    pub(super) fn save(&self, change: Change) -> std::result::Result<Value, Failure> {
+        let disk = self.disk.lock().map_err(|_| Failure::Unavailable)?;
+        let (bytes, mut raw) = self.read(&disk)?;
+        let (agent, expected) = match &change {
+            Change::Connector {
+                agent, revision, ..
+            }
+            | Change::Backend {
+                agent, revision, ..
+            } => (agent, revision),
+        };
+        if &revision(self.nonce, &bytes) != expected {
+            return Err(Failure::Changed);
+        }
+        if !self.agents.contains(agent) {
+            return Err(Failure::UnknownAgent);
+        }
+        let row = raw["agents"]
+            .as_array_mut()
+            .ok_or(Failure::InvalidGateway)?
+            .iter_mut()
+            .find(|row| row["id"].as_str() == Some(agent))
+            .ok_or(Failure::UnknownAgent)?;
+        let agent_name = agent.clone();
+        let before = row["config"].clone();
+        let selected = match change {
+            Change::Connector {
+                connector, values, ..
+            } => {
+                configuration_fields::update_connector(&mut row["config"], &connector, values)
+                    .map_err(|_| Failure::InvalidField)?;
+                None
+            }
+            Change::Backend { backend, .. } => {
+                if !BACKENDS.iter().any(|(id, _)| *id == backend) {
+                    return Err(Failure::InvalidBackend);
+                }
+                let object = row["config"]
+                    .as_object_mut()
+                    .ok_or(Failure::InvalidGateway)?;
+                let acp = object
+                    .entry("acp")
+                    .or_insert_with(|| json!({}))
+                    .as_object_mut()
+                    .ok_or(Failure::InvalidGateway)?;
+                acp.insert("defaultBackend".into(), Value::String(backend.clone()));
+                Some(backend)
+            }
+        };
+        let changed = before != row["config"];
+        // Use the same gateway validation as startup, but never start or probe connectors.
+        let checked =
+            Gateway::load(raw.clone(), &self.environment).map_err(|_| Failure::InvalidGateway)?;
+        if let Some(id) = selected {
+            let agent = checked
+                .agents
+                .iter()
+                .find(|agent| agent.id == agent_name)
+                .ok_or(Failure::UnknownAgent)?;
+            valid_backend(&agent.config, &id).map_err(|_| Failure::InvalidBackend)?;
+        }
+        if !changed {
+            return Ok(self.view(&bytes, &raw, checked));
+        }
+        let mut saved = serde_json::to_vec_pretty(&raw).map_err(|_| Failure::InvalidField)?;
+        saved.push(b'\n');
+        // Serialize browser edits and detect host changes again just before atomic replacement.
+        if disk.read().map_err(|_| Failure::Unavailable)?.as_deref() != Some(bytes.as_slice()) {
+            return Err(Failure::Changed);
+        }
+        disk.write(&saved, false)
+            .map_err(|_| Failure::Unavailable)?;
+        Ok(self.view(&saved, &raw, checked))
+    }
+}
+
+fn revision(nonce: Uuid, bytes: &[u8]) -> String {
+    let mut hash = Sha256::new();
+    hash.update(nonce.as_bytes());
+    hash.update(bytes);
+    format!("{:x}", hash.finalize())
+}
+
+fn valid_backend(config: &Value, id: &str) -> Result<()> {
+    let acp = &config["acp"];
+    let backend = acp["backends"]
+        .get(id)
+        .filter(|v| v.is_object())
+        .or_else(|| (id == "opencode").then_some(acp))
+        .context("Missing configured backend")?;
+    let command = backend["command"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .context("Missing configured backend command")?;
+    let args = match backend.get("args") {
+        Some(args) => serde_json::from_value(args.clone())?,
+        None => Vec::<String>::new(),
+    };
+    let transport = Transport::select(id, backend)?;
+    let (executable, _) = crate::adapters::launch::resolve(id, command, args, None, transport)?;
+    if Path::new(&executable).is_absolute() {
+        use std::os::unix::fs::PermissionsExt;
+        let info = std::fs::metadata(executable)?;
+        ensure!(
+            info.is_file() && info.permissions().mode() & 0o111 != 0,
+            "Backend is not executable"
+        );
+    }
+    Ok(())
+}

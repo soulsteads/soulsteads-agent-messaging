@@ -401,3 +401,15 @@ pre, .message { white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0
 .workspace-help a { color: var(--brand-strong); }
 .workspace-help pre { overflow-x: auto; padding: .85rem; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
 .workspace-help .help-intro { color: var(--muted); font-size: .875rem; }
+
+#workspace-configuration { overflow-wrap: anywhere; }
+#workspace-configuration details { margin-block: .65rem; }
+#workspace-configuration fieldset { display: grid; gap: .55rem; min-width: 0; padding: .65rem 0; margin: 0; border: 0; }
+#workspace-configuration label { display: grid; gap: .25rem; min-width: 0; }
+#workspace-configuration input:not([type=checkbox]), #workspace-configuration select, #workspace-configuration textarea {
+  width: 100%; min-width: 0; padding: .45rem; font: inherit; color: inherit;
+  border: 1px solid var(--control); border-radius: .3rem; background: var(--surface);
+}
+#workspace-configuration textarea { resize: vertical; }
+#workspace-configuration button { justify-self: start; }
+#workspace-configuration [role=status]:empty { display: none; }

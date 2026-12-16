@@ -203,6 +203,7 @@ try {
   assert.ok(session?.httpOnly && session.secure && session.sameSite === 'Strict');
   assert.equal(session.name, '__Host-messaging-workspace');
   await says(page, '#status', 'Connected');
+  assert.equal((await context.request.get('/api/configuration')).status(), 404, 'Gateway configuration is opt-in');
   if (!proxyMode) {
     const denied = await context.request.get('/api/workspace', {headers: {Host: 'untrusted.example.org'}});
     assert.equal(denied.status(), 403, 'A valid session cannot authorize a different Host');

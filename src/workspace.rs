@@ -19,9 +19,15 @@ pub struct Config {
     pub(crate) tool_approvals: bool,
     #[serde(default, rename = "browserLogin")]
     browser_login: bool,
+    #[serde(default, rename = "configurationEditor")]
+    configuration_editor: bool,
 }
 
 impl Config {
+    pub fn configuration_editor_enabled(&self) -> bool {
+        self.configuration_editor
+    }
+
     pub fn includes(&self, id: &str) -> bool {
         self.agents.iter().any(|agent| agent == id)
     }
@@ -74,6 +80,10 @@ impl Config {
     /// Return the reserved loopback port, if any, after validating the manifest.
     pub(crate) fn validate(&self, state_dir: &Path, agents: &[Agent]) -> Result<Option<u16>> {
         let http_port = self.listener_address()?.map(|address| address.port());
+        ensure!(
+            !self.configuration_editor || (http_port.is_some() && self.browser_login),
+            "The configuration editor requires loopback HTTP and browserLogin"
+        );
         ensure!(
             !self.directory.starts_with(state_dir) && !state_dir.starts_with(&self.directory),
             "privateWorkspace.directory must be separate from stateDir"
@@ -144,6 +154,12 @@ pub(crate) fn validate_private_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+mod configuration;
+#[cfg(unix)]
+mod configuration_fields;
+#[cfg(unix)]
+pub use configuration::ConfigurationEditor;
 #[cfg(unix)]
 mod login;
 #[cfg(unix)]
