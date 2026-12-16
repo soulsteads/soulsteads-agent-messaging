@@ -493,14 +493,19 @@ fn assert_routing(case: &ProtocolCase, request: &RecordedRequest, id: u64) -> Re
 }
 
 fn is_tool_activity(case: &ProtocolCase, request: &RecordedRequest) -> bool {
+    if request.method != "POST" || !request.path.ends_with(case.activity_path) {
+        return false;
+    }
     if case.kind == "discord" {
         return request.path.ends_with(case.activity_path)
-            && output_text(case, request) == Some(r"📖 Reading wire\.md");
+            && output_text(case, request) == Some(r"📖 Reading wire\.md — running");
     }
     if case.kind == "telegram" {
         return request.path.ends_with(case.activity_path)
-            && output_text(case, request) == Some("📖 Reading wire.md")
-            && request.body["entities"].as_array().is_none_or(Vec::is_empty);
+            && output_text(case, request) == Some("📖 Reading wire.md — running")
+            && request.body["entities"]
+                .as_array()
+                .is_none_or(Vec::is_empty);
     }
     if case.kind == "slack" {
         let block = &request.body["blocks"][0];
@@ -509,10 +514,10 @@ fn is_tool_activity(case: &ProtocolCase, request: &RecordedRequest) -> bool {
             && block["type"] == "rich_text"
             && title["type"] == "text"
             && title["style"]["bold"] != true
-            && title["text"] == "📖 Reading wire.md";
+            && title["text"] == "📖 Reading wire.md — running";
     }
     let expected = if case.kind == "mattermost" {
-        r"📖 Reading wire\.md"
+        r"📖 Reading wire\.md — running"
     } else {
         "> 📖 Reading"
     };
@@ -1246,6 +1251,101 @@ async fn held_tool_activity(case: &ProtocolCase) -> Result<()> {
         "expected one ACP prompt for {}, got {prompts}",
         case.kind
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn mattermost_socket_typing_refreshes_only_while_the_thread_turn_is_held() -> Result<()> {
+    let case = PROTOCOLS.iter().find(|case| case.kind == "mattermost").unwrap();
+    let (mut running, root) = RunningReplay::start(case, true).await?;
+    let result: Result<()> = async {
+        running.dispatch(case, "question", 302).await;
+        wait_for_file(&root.path().join("prompt-started"), "held ACP prompt start").await?;
+        let fixture = &running.fixture;
+        let start = fixture.wait_for_socket_input("Mattermost typing", |frame| {
+            frame["action"] == "user_typing"
+        }).await?;
+        let sequence = start["seq"].as_u64().context("typing sequence number")?;
+        ensure!(sequence > 1, "typing reused the authentication sequence");
+        let refresh = fixture.wait_for_socket_input("Mattermost typing refresh", |frame| {
+            frame["action"] == "user_typing" && frame["seq"].as_u64().is_some_and(|seq| seq > sequence)
+        }).await?;
+        for frame in [&start, &refresh] {
+            ensure!(frame["data"]["channel_id"] == ROOM, "{frame:?}");
+            ensure!(frame["data"]["parent_id"] == ROOT, "{frame:?}");
+        }
+        let last = refresh["seq"].as_u64().unwrap();
+        std::fs::write(root.path().join("prompt-release"), "release")?;
+        let reply = fixture.wait_for_request("Mattermost terminal response", |request| {
+            is_output(case, request) && output_text(case, request) == Some(HELD_TEXT)
+        }).await?;
+        assert_routing(case, &reply, 302)?;
+        ensure!(fixture.wait_for_socket_input("unexpected typing after reply", |frame| {
+            frame["action"] == "user_typing" && frame["seq"].as_u64().is_some_and(|seq| seq > last)
+        }).await.is_err(), "Mattermost typing continued after the reply");
+        Ok(())
+    }.await;
+    let cleanup = running.cleanup().await;
+    result?;
+    cleanup?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn slack_socket_typing_sets_and_clears_thread_status_around_held_turn() -> Result<()> {
+    let case = PROTOCOLS.iter().find(|case| case.kind == "slack").unwrap();
+    let (mut running, root) = RunningReplay::start(case, true).await?;
+    let result: Result<()> = async {
+        running.dispatch(case, "question", 301).await;
+        wait_for_file(&root.path().join("prompt-started"), "held ACP prompt start").await?;
+        let started = running
+            .fixture
+            .wait_for_request("Slack thinking status", |request| {
+                request.path.ends_with("assistant.threads.setStatus")
+                    && request.body["status"] == "is thinking"
+            })
+            .await?;
+        ensure!(started.method == "POST", "{started:?}");
+        ensure!(started.body["channel_id"] == ROOM, "{started:?}");
+        ensure!(started.body["thread_ts"] == SLACK_THREAD, "{started:?}");
+        ensure!(
+            running.fixture.requests().await.iter().all(|request| {
+                request.path.ends_with("assistant.threads.setStatus")
+                    || !is_output(case, request)
+                    || output_text(case, request) != Some(HELD_TEXT)
+            }),
+            "terminal response escaped before turn release"
+        );
+
+        std::fs::write(root.path().join("prompt-release"), "release")?;
+        let terminal = running
+            .fixture
+            .wait_for_request("Slack terminal response", |request| {
+                is_output(case, request) && output_text(case, request) == Some(HELD_TEXT)
+            })
+            .await?;
+        let cleared = running
+            .fixture
+            .wait_for_request("Slack cleared thread status", |request| {
+                request.ordinal > started.ordinal
+                    && request.path.ends_with("assistant.threads.setStatus")
+                    && request.body["status"] == ""
+            })
+            .await?;
+        ensure!(cleared.method == "POST", "{cleared:?}");
+        ensure!(cleared.body["channel_id"] == ROOM, "{cleared:?}");
+        ensure!(cleared.body["thread_ts"] == SLACK_THREAD, "{cleared:?}");
+        ensure!(
+            started.ordinal < cleared.ordinal,
+            "expected typing start before clear, got {started:?}, {cleared:?}"
+        );
+        ensure!(terminal.ordinal > started.ordinal, "{terminal:?}");
+        Ok(())
+    }
+    .await;
+    let cleanup = running.cleanup().await;
+    result?;
+    cleanup?;
     Ok(())
 }
 

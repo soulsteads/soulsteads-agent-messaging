@@ -719,6 +719,61 @@ async fn matrix_runtime_case(
 }
 
 #[tokio::test]
+async fn matrix_standard_activity_updates_the_original_thread_notice() {
+    let state = matrix_runtime_case(
+        MatrixFixture {
+            body: "!oc standard-tool-parity".into(),
+            content: json!({"m.relates_to": {"rel_type":"m.thread","event_id":"$root",
+                "m.in_reply_to":{"event_id":"$last"}}}),
+            ..Default::default()
+        },
+        json!({"showArguments":false}),
+        json!({"threadIsolation":true}),
+        Some("Standard activity fixture done."),
+    )
+    .await;
+    let sent = state.sent.lock().await;
+    let (edits, posts): (Vec<_>, Vec<_>) = sent
+        .iter()
+        .partition(|message| message["m.relates_to"]["rel_type"] == "m.replace");
+    assert_eq!(posts.len(), 2, "{sent:?}");
+    assert_eq!(posts[0]["msgtype"], "m.notice");
+    assert_eq!(posts[1]["msgtype"], "m.text");
+    assert_eq!(posts[1]["body"], "Standard activity fixture done.");
+    for post in posts {
+        assert_eq!(post["m.relates_to"]["rel_type"], "m.thread");
+        assert_eq!(post["m.relates_to"]["event_id"], "$root");
+    }
+    for edit in &edits {
+        assert_eq!(edit["m.relates_to"]["event_id"], "$outbound-1");
+    }
+    let settled = edits.last().expect("activity notice was never edited")["m.new_content"]["body"]
+        .as_str()
+        .unwrap();
+    for status in [
+        "Reading file.txt — completed",
+        "Writing — completed",
+        "Editing — failed",
+        "Searching files — outcome unavailable",
+    ] {
+        assert!(settled.contains(status), "missing {status}: {settled}");
+    }
+    for marker in [
+        "private-adapter-title",
+        "private-pattern",
+        "private-content",
+        "/private/",
+    ] {
+        assert!(
+            !sent
+                .iter()
+                .any(|message| message.to_string().contains(marker)),
+            "{marker}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn matrix_source_thread_isolation_off_and_reply_fallback_context() {
     for (isolation, relation) in [
         (false, json!({})),
