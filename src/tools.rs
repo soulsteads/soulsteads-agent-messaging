@@ -247,6 +247,7 @@ impl TurnPresenter {
         calls.slack = platform == "slack";
         calls.compact_tool_notices = platform == "telegram";
         calls.matrix_file_paths = (platform == "matrix").then_some(false);
+        calls.matrix_file_labels = platform == "matrix";
         Self {
             calls,
             chat: None,
@@ -378,6 +379,7 @@ pub struct Presenter {
         std::collections::HashMap<String, (String, std::collections::HashMap<String, String>)>,
     options: Value,
     matrix_file_paths: Option<bool>,
+    matrix_file_labels: bool,
     connector_presentation: bool,
     workspace: bool,
     slack: bool,
@@ -394,6 +396,7 @@ impl Presenter {
         Self {
             options,
             matrix_file_paths: None,
+            matrix_file_labels: false,
             connector_presentation: false,
             compact_tool_notices: false,
             grouped_tool_repeats: false,
@@ -515,6 +518,11 @@ impl Presenter {
                 )
             {
                 entry["tool"] = "exec".into();
+            } else if self.matrix_file_labels
+                && let Some(name) = update["name"].as_str().filter(|name| file_tool(name))
+            {
+                // The adapter's display title may be prose rather than a tool name.
+                entry["tool"] = name.into();
             }
             if let Some(kind) = update["kind"]
                 .as_str()
@@ -604,8 +612,16 @@ impl Presenter {
         }
         .into();
         let arguments_visible = self.options["showArguments"] == true;
-        let text_arguments_visible =
-            entry_arguments_visible(entry, arguments_visible, self.matrix_file_paths.is_some());
+        let sanitized_files = self.matrix_file_paths.is_some();
+        let matrix_file_labels = self.matrix_file_labels;
+        let text_details_visible = |entry: &Value| {
+            entry_text_details_visible(
+                entry,
+                arguments_visible,
+                sanitized_files,
+                matrix_file_labels,
+            )
+        };
         let telegram_label = self
             .compact_tool_notices
             .then(|| telegram_tool_label(entry, self.options["showSkillNames"] == true))
@@ -654,13 +670,13 @@ impl Presenter {
                 return vec![];
             }
             self.started.insert(id.clone());
-            let text_arguments_visible =
-                text_arguments_visible && !compact_event && !telegram_shell && !grouped_repeat;
+            let text_details_visible =
+                text_details_visible(entry) && !compact_event && !telegram_shell && !grouped_repeat;
             let message = if let Some(label) = &telegram_label {
                 label.clone()
             } else if !entry["action"].is_null() {
-                hermes(entry, text_arguments_visible)
-            } else if text_arguments_visible && entry["description"] != "" {
+                hermes(entry, text_details_visible)
+            } else if text_details_visible && entry["description"] != "" {
                 format!(
                     "{} [{}]",
                     string(entry, "description"),
@@ -782,28 +798,14 @@ impl Presenter {
                 match active {
                     Some(entry) => format!(
                         "Working...\nCurrent: {}\nCompleted: {completed} tool{plural}",
-                        format_entry(
-                            entry,
-                            entry_arguments_visible(
-                                entry,
-                                arguments_visible,
-                                self.matrix_file_paths.is_some()
-                            )
-                        )
+                        format_entry(entry, text_details_visible(entry))
                     ),
                     None => format!("Completed {completed} tool{plural}."),
                 }
             } else if mode == "hermes" {
                 let mut groups: Vec<(String, usize)> = vec![];
                 for entry in entries {
-                    let message = hermes(
-                        entry,
-                        entry_arguments_visible(
-                            entry,
-                            arguments_visible,
-                            self.matrix_file_paths.is_some(),
-                        ),
-                    );
+                    let message = hermes(entry, text_details_visible(entry));
                     if let Some((previous, count)) = groups.last_mut()
                         && previous == &message
                         && !message.contains("```")
@@ -844,14 +846,7 @@ impl Presenter {
                     "Tool trace ({part}{phase})\n\n{}",
                     entries
                         .iter()
-                        .map(|entry| format_entry(
-                            entry,
-                            entry_arguments_visible(
-                                entry,
-                                arguments_visible,
-                                self.matrix_file_paths.is_some()
-                            )
-                        ))
+                        .map(|entry| format_entry(entry, text_details_visible(entry)))
                         .collect::<Vec<_>>()
                         .join("\n")
                 )
@@ -1006,11 +1001,22 @@ fn filename(path: &str) -> String {
         .unwrap_or(path)
         .to_owned()
 }
-fn entry_arguments_visible(entry: &Value, configured: bool, matrix: bool) -> bool {
+fn entry_text_details_visible(
+    entry: &Value,
+    configured: bool,
+    sanitized_files: bool,
+    matrix_file_labels: bool,
+) -> bool {
+    // This exception is for rendered file labels only, not structured arguments.
+    // Other grouped connectors reuse path sanitation without opting in here.
     configured
-        || (matrix
+        || (sanitized_files
             && file_tool(string(entry, "tool"))
-            && matches!(entry["action"].as_str(), None | Some("read")))
+            && match entry["action"].as_str() {
+                None | Some("read") => true,
+                Some("write" | "edit") => matrix_file_labels,
+                _ => false,
+            })
 }
 fn format_entry(entry: &Value, arguments: bool) -> String {
     let detail = if let Some(text) = action_text(entry, arguments) {
