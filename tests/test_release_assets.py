@@ -12,18 +12,10 @@ import unittest
 
 ARCHIVE = "soulsteads-agent-messaging-linux-x86_64.tar.gz"
 MANIFEST = "SHA256SUMS"
+PACKAGE = "soulsteads-agent-messaging_0.6.0-1_amd64.deb"
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/release.yml"
-
-
-def publisher_script():
-    # The publisher is an inline YAML literal block. Run that block, not a copy.
-    step = WORKFLOW.read_text(encoding="utf-8").split(
-        "      - name: Verify and upload assets without replacing existing files\n", 1
-    )[1]
-    block = re.search(r"^        run: \|\n((?: {10}[^\n]*\n|\n)+)", step, re.MULTILINE)
-    if block is None:
-        raise AssertionError("Couldn't find the publisher's inline run block")
-    return textwrap.dedent(block[1])
+PUBLISHER = WORKFLOW.parents[2] / "scripts/publish-release-assets.sh"
+MACOS_WORKFLOW = WORKFLOW.with_name("release-macos.yml")
 
 
 @unittest.skipUnless(WORKFLOW.is_file(), "requires the source checkout's release workflow")
@@ -39,7 +31,16 @@ class ReleaseTriggerTests(unittest.TestCase):
             "src/**", "assets/**", "LICENSE", "NOTICE", "scripts/release-notices/**",
             "tests/test_release_assets.py", "scripts/build-deb.sh", "scripts/build-linux-bundle.sh",
             "scripts/package-deb.py", "tests/test_debian_package.py",
+            "scripts/build-release-bundle.sh", "scripts/publish-release-assets.sh",
         ))
+
+    def test_macos_release_build_does_not_require_manual_ci(self):
+        workflow = MACOS_WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("release:\n    types: [published]", workflow)
+        self.assertIn("runner: macos-15\n", workflow)
+        self.assertIn("runner: macos-15-intel\n", workflow)
+        self.assertIn("github.ref_name == github.event.repository.default_branch", workflow)
+        self.assertIn("inputs.attach", workflow)
 
 
 @unittest.skipUnless(WORKFLOW.is_file(), "requires the source checkout's release workflow")
@@ -51,7 +52,9 @@ class ReleaseAssetTests(unittest.TestCase):
         self.archive = self.dist / ARCHIVE
         self.manifest = self.dist / MANIFEST
         self.archive.write_bytes(b"synthetic archive contents")
-        self.entry = self.checksum_entry(self.archive)
+        self.package = self.dist / PACKAGE
+        self.package.write_bytes(b"synthetic Debian package contents")
+        self.entry = self.checksum_entry(self.archive) + self.checksum_entry(self.package)
         self.manifest.write_bytes(self.entry)
 
         self.uploads = root / "uploads"
@@ -62,6 +65,7 @@ class ReleaseAssetTests(unittest.TestCase):
             "PATH": f"{stubs}{os.pathsep}{os.defpath}",
             "HOME": str(root),
             "LC_ALL": "C",
+            "GH_TOKEN": "fixture-token",
             "RELEASE_ID": "1",
             "RELEASE_TAG": "fixture",
             "GITHUB_REPOSITORY": "example/messaging",
@@ -79,7 +83,7 @@ class ReleaseAssetTests(unittest.TestCase):
         """)
         self.stub(stubs / "git", """
             [[ "$1" == ls-remote ]]
-            printf '%s\\trefs/tags/%s\\n' "$GITHUB_SHA" "$RELEASE_TAG"
+            printf '%s\\trefs/tags/%s\\n' "${TAG_SHA:-$GITHUB_SHA}" "$RELEASE_TAG"
         """)
         self.stub(stubs / "curl", """
             name=${!#}
@@ -100,9 +104,9 @@ class ReleaseAssetTests(unittest.TestCase):
         path.write_text("#!/bin/bash\nset -euo pipefail\n" + textwrap.dedent(script))
         path.chmod(0o700)
 
-    def publish(self):
+    def publish(self, platform="linux-x86_64"):
         result = subprocess.run(
-            ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", publisher_script()],
+            ["bash", "--noprofile", "--norc", str(PUBLISHER), platform],
             cwd=self.dist,
             env=self.env,
             capture_output=True,
@@ -119,7 +123,39 @@ class ReleaseAssetTests(unittest.TestCase):
     def test_uploads_only_the_archive_and_checksum_manifest(self):
         result, uploads = self.publish()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertCountEqual(uploads, [ARCHIVE, MANIFEST])
+        self.assertCountEqual(uploads, [ARCHIVE, PACKAGE, MANIFEST])
+
+    def test_macos_upload_uses_its_own_manifest_and_archive(self):
+        for platform in ("macos-arm64", "macos-x86_64"):
+            with self.subTest(platform=platform):
+                for path in self.dist.iterdir():
+                    path.unlink()
+                archive = self.dist / f"soulsteads-agent-messaging-{platform}.tar.gz"
+                manifest = self.dist / f"SHA256SUMS-{platform}"
+                archive.write_bytes(b"synthetic Mach-O release archive")
+                manifest.write_bytes(self.checksum_entry(archive))
+                self.uploads.write_text("")
+                result, uploads = self.publish(platform)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(uploads, [archive.name, manifest.name])
+
+    def test_missing_debian_package_prevents_every_upload(self):
+        self.package.unlink()
+        self.assert_no_uploads()
+
+    def test_two_debian_packages_prevent_every_upload(self):
+        (self.dist / "soulsteads-agent-messaging_0.6.0-2_amd64.deb").write_bytes(b"duplicate")
+        self.assert_no_uploads()
+
+    def test_backfill_uses_tagged_source_not_workflow_revision(self):
+        self.env.update(SOURCE_SHA="b" * 40, TAG_SHA="b" * 40)
+        result, uploads = self.publish()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(uploads, [ARCHIVE, PACKAGE, MANIFEST])
+
+    def test_moved_tag_prevents_backfill(self):
+        self.env["SOURCE_SHA"] = "b" * 40
+        self.assert_no_uploads()
 
     def test_unlisted_file_prevents_every_upload(self):
         (self.dist / "unexpected.txt").write_bytes(b"not a release asset")
