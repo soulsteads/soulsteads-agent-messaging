@@ -994,6 +994,7 @@ async fn private_workspace_guards_its_pages_and_chat_routes() {
         .await
         .unwrap();
     assert!(page.contains(r#"rel="icon" type="image/svg+xml" href="/favicon.svg""#));
+    assert!(page.contains(r#"class="brand-mark" src="/favicon.svg""#));
     let icon = call(
         &client,
         Method::GET,

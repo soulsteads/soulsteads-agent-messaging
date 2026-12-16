@@ -34,8 +34,7 @@ body:has(#workspace:not([hidden])) { block-size: var(--workspace-height, 100dvh)
 .wrap { width: min(81rem, 100%); margin-inline: auto; padding-inline: clamp(.85rem, 3vw, 2rem); }
 .topbar { background: var(--surface); border-bottom: 1px solid var(--line); }
 .topbar .wrap { display: flex; flex-wrap: wrap; align-items: center; gap: .65rem; min-height: 3.75rem; padding-block: .45rem; }
-.brand-mark { display: grid; place-items: center; width: 2.2rem; height: 2.2rem; border-radius: .65rem; background: var(--brand); color: white; }
-.brand-mark svg { width: 1.6rem; height: 1.6rem; }
+.brand-mark { display: block; width: 2.2rem; height: 2.2rem; flex: none; object-fit: contain; }
 .brand > span { display: block; color: var(--muted); font-size: .75rem; font-weight: 650; }
 h1, h2, h3, p { margin: 0; }
 h1 { font-size: 1.125rem; line-height: 1.2; }
