@@ -531,6 +531,9 @@ try {
   await older.click();
   await says(page, '#transcript', 'Legacy reply 14');
   await page.setViewportSize({width: 411, height: 814});
+  // Let the setup resize restore the old anchor before selecting row 24.
+  // setViewportSize can resolve before the app's resize animation frame.
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   await message.fill('Unsent draft while resizing');
   await message.evaluate(element => element.setSelectionRange(2, 7));
   await page.getByText('Legacy message 24', {exact: true}).evaluate(text => {
