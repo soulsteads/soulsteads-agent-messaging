@@ -879,7 +879,7 @@ fn configuration_failure(error: super::configuration::Failure) -> Error {
         ),
         InvalidField => (
             StatusCode::UNPROCESSABLE_ENTITY,
-            "One or more connector fields are invalid or managed on the host.",
+            "One or more configuration fields are invalid or managed on the host.",
         ),
         InvalidGateway => (
             StatusCode::UNPROCESSABLE_ENTITY,

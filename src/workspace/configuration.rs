@@ -1,6 +1,10 @@
 //! Host-enrolled gateway configuration. Only typed, non-secret edits are exposed.
 use super::{Config, configuration_fields, validate_private_directory};
-use crate::{backend::Transport, gateway::Gateway, private_journal::Disk};
+use crate::{
+    backend::{Transport, session_defaults::SessionDefaults},
+    gateway::Gateway,
+    private_journal::Disk,
+};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -41,6 +45,12 @@ pub(super) enum Change {
         revision: String,
         agent: String,
         backend: String,
+    },
+    BackendProfile {
+        revision: String,
+        agent: String,
+        backend: String,
+        values: Map<String, Value>,
     },
 }
 
@@ -141,7 +151,11 @@ impl ConfigurationEditor {
                 let raw_agent = raw["agents"].as_array()?.iter().find(|row| row["id"].as_str() == Some(&agent.id))?;
                 let acp = &agent.config["acp"];
                 let backends: Vec<_> = BACKENDS.iter().map(|(id, label)| {
-                    json!({"id":id, "label":label, "available": valid_backend(&agent.config, id).is_ok()})
+                    let raw_acp = &raw_agent["config"]["acp"];
+                    let profile = raw_acp["backends"].get(*id).or_else(|| (*id == "opencode").then_some(raw_acp));
+                    let defaults = profile.and_then(|profile| SessionDefaults::read(profile).ok()).unwrap_or_default();
+                    json!({"id":id, "label":label, "available": valid_backend(&agent.config, id).is_ok(),
+                        "sessionDefaults":defaults})
                 }).collect();
                 let selected = acp["defaultBackend"].as_str().unwrap_or("opencode");
                 let selected = BACKENDS.iter().any(|(id, _)| *id == selected).then_some(selected);
@@ -168,6 +182,9 @@ impl ConfigurationEditor {
             }
             | Change::Backend {
                 agent, revision, ..
+            }
+            | Change::BackendProfile {
+                agent, revision, ..
             } => (agent, revision),
         };
         if &revision(self.nonce, &bytes) != expected {
@@ -191,6 +208,41 @@ impl ConfigurationEditor {
                 configuration_fields::update_connector(&mut row["config"], &connector, values)
                     .map_err(|_| Failure::InvalidField)?;
                 None
+            }
+            Change::BackendProfile {
+                backend, values, ..
+            } => {
+                if !BACKENDS.iter().any(|(id, _)| *id == backend) {
+                    return Err(Failure::InvalidBackend);
+                }
+                let object = row["config"]
+                    .as_object_mut()
+                    .ok_or(Failure::InvalidGateway)?;
+                let acp = object
+                    .entry("acp")
+                    .or_insert_with(|| json!({}))
+                    .as_object_mut()
+                    .ok_or(Failure::InvalidGateway)?;
+                // Preserve OpenCode's top-level ACP fallback. Creating a partial
+                // backends.opencode object would replace its launch profile.
+                let explicit_opencode = acp
+                    .get("backends")
+                    .and_then(|profiles| profiles.get("opencode"))
+                    .is_some_and(Value::is_object);
+                let profile = if backend == "opencode" && !explicit_opencode {
+                    acp
+                } else {
+                    acp.entry("backends")
+                        .or_insert_with(|| json!({}))
+                        .as_object_mut()
+                        .ok_or(Failure::InvalidGateway)?
+                        .entry(backend.clone())
+                        .or_insert_with(|| json!({}))
+                        .as_object_mut()
+                        .ok_or(Failure::InvalidGateway)?
+                };
+                SessionDefaults::save(profile, values).map_err(|_| Failure::InvalidField)?;
+                Some(backend)
             }
             Change::Backend { backend, .. } => {
                 if !BACKENDS.iter().any(|(id, _)| *id == backend) {

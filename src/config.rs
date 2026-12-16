@@ -465,6 +465,12 @@ pub(crate) fn normalize(mut supplied: Value, env: &BTreeMap<String, String>) -> 
     let mut value = defaults();
     merge(&mut value, supplied);
     validate_agent_tools(&value)?;
+    crate::backend::session_defaults::SessionDefaults::read(&value["acp"])?;
+    if let Some(profiles) = value["acp"]["backends"].as_object() {
+        for profile in profiles.values() {
+            crate::backend::session_defaults::SessionDefaults::read(profile)?;
+        }
+    }
     if value["matrix"].is_object() {
         if !value["matrix"]["showFullPaths"].is_boolean() {
             value["matrix"]["showFullPaths"] = false.into();
