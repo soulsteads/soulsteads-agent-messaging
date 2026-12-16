@@ -127,12 +127,24 @@ def smoke():
         manager = scratch / "systemctl"
         manager.write_bytes((FIXTURE.parent / "workspace-quickstart-systemd.py").read_bytes())
         manager.chmod(0o700)
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            service_port = sock.getsockname()[1]
         managed = scratch / "managed"
         env.update(XDG_CONFIG_HOME=str(scratch / "config"), MOCK_USER_MANAGER=str(scratch))
         unit = scratch / "config/systemd/user/soulsteads-messaging.service"
+        with socket.socket() as held:
+            held.bind(("127.0.0.1", 0))
+            held.listen()
+            occupied_port = held.getsockname()[1]
+            for mode in ([], ["--foreground"]):
+                conflict = subprocess.run(
+                    [*args, *mode, "--directory", str(managed), "--port", str(occupied_port)],
+                    env=env, capture_output=True, timeout=15
+                )
+                assert conflict.returncode != 0 and b"Local Workspace port is unavailable" in conflict.stderr
+                assert not managed.exists() and not unit.exists() and not (scratch / "child").exists()
+            with socket.socket() as free:
+                free.bind(("127.0.0.1", 0))
+                service_port = free.getsockname()[1]
+            assert service_port != occupied_port
         try:
             service = [*args, "--directory", str(managed), "--port", str(service_port)]
             boot = subprocess.run(service, env=env, check=True, capture_output=True, timeout=40)
