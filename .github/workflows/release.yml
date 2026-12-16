@@ -20,6 +20,7 @@ on:
       - build.rs
       - src/**
       - assets/**
+      - docs/PRIVATE-WORKSPACE.md
       - LICENSE
       - NOTICE
       - scripts/release-notices/**

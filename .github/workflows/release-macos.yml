@@ -19,6 +19,15 @@ on:
       - scripts/build-release-bundle.sh
       - scripts/publish-release-assets.sh
       - scripts/release-version.py
+      - .cargo/**
+      - Cargo.toml
+      - Cargo.lock
+      - build.rs
+      - src/**
+      - assets/**
+      - docs/PRIVATE-WORKSPACE.md
+      - LICENSE
+      - NOTICE
       - scripts/release-notices/**
       - tests/test_release_assets.py
 

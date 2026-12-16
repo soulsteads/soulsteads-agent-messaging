@@ -22,19 +22,45 @@ MACOS_WORKFLOW = WORKFLOW.with_name("release-macos.yml")
 
 @unittest.skipUnless(WORKFLOW.is_file(), "requires the source checkout's release workflow")
 class ReleaseTriggerTests(unittest.TestCase):
-    def test_pull_request_paths_cover_release_inputs(self):
-        workflow = WORKFLOW.read_text(encoding="utf-8")
+    def pull_request_paths(self, workflow):
         paths = re.search(r"^  pull_request:\n    paths:\n((?:      - [^\n]+\n)+)",
                           workflow, re.MULTILINE)
         self.assertIsNotNone(paths, "missing release packaging pull request path filters")
-        patterns = [line.removeprefix("      - ").strip("'\"") for line in paths[1].splitlines()]
-        self.assertCountEqual(patterns, (
+        return [line.removeprefix("      - ").strip("'\"") for line in paths[1].splitlines()]
+
+    def test_pull_request_paths_cover_release_inputs(self):
+        self.assertCountEqual(self.pull_request_paths(WORKFLOW.read_text(encoding="utf-8")), (
             ".github/workflows/release.yml", ".cargo/**", "Cargo.lock", "Cargo.toml", "build.rs",
-            "src/**", "assets/**", "LICENSE", "NOTICE", "scripts/release-notices/**",
+            "src/**", "assets/**", "docs/PRIVATE-WORKSPACE.md", "LICENSE", "NOTICE",
+            "scripts/release-notices/**",
             "tests/test_release_assets.py", "scripts/build-deb.sh", "scripts/build-linux-bundle.sh",
             "scripts/package-deb.py", "tests/test_debian_package.py",
             "scripts/build-release-bundle.sh", "scripts/publish-release-assets.sh",
             "scripts/release-version.py",
+        ))
+
+    def test_macos_prs_cover_all_shared_release_inputs_and_only_build(self):
+        linux = WORKFLOW.read_text(encoding="utf-8")
+        macos = MACOS_WORKFLOW.read_text(encoding="utf-8")
+        linux_only = {
+            ".github/workflows/release.yml", "scripts/build-linux-bundle.sh",
+            "scripts/build-deb.sh", "scripts/package-deb.py", "tests/test_debian_package.py",
+        }
+        expected = (set(self.pull_request_paths(linux)) - linux_only) | {
+            ".github/workflows/release-macos.yml",
+        }
+        self.assertCountEqual(self.pull_request_paths(macos), expected)
+        build = macos.split("\n  build:\n", 1)[1].split("\n  publish:\n", 1)[0]
+        self.assertIn("    needs: source\n", build)
+        self.assertNotIn("\n    if:", build)
+        self.assertIn("runner: macos-15\n", build)
+        self.assertIn("runner: macos-15-intel\n", build)
+        publish = macos.split("\n  publish:\n", 1)[1]
+        guard = publish.split("    if: >-\n", 1)[1].split("\n    needs:", 1)[0]
+        self.assertEqual(" ".join(guard.split()), (
+            "(github.event_name == 'release' && github.event.action == 'published') || "
+            "(github.event_name == 'workflow_dispatch' && inputs.attach && "
+            "github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch)"
         ))
 
     def test_build_names_are_derived_from_the_source_cargo_manifest(self):
