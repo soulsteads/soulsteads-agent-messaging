@@ -123,6 +123,12 @@ impl Config {
 
 pub(crate) fn validate_private_directory(path: &Path) -> Result<()> {
     Disk::validate_directory(path)?;
+    validate_private_ancestry(path)
+}
+
+fn validate_private_ancestry(path: &Path) -> Result<()> {
+    #[cfg(not(unix))]
+    let _ = path;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -152,3 +158,6 @@ pub use login::issue_access_key;
 mod server;
 #[cfg(unix)]
 pub use server::Workspace;
+
+#[cfg(unix)]
+pub mod setup;
