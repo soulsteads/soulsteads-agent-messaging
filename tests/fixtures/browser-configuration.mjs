@@ -52,28 +52,32 @@ async function signIn(viewport, accessKey) {
   const signIn = page.waitForResponse(r => r.request().method() === 'POST' && new URL(r.url()).pathname === '/login');
   await page.getByRole('button', {name:'Sign in', exact:true}).click();
   assert.equal((await signIn).status(), 303);
-  const sidebar = page.getByRole('button', {name:'Agents', exact:true});
-  if (await sidebar.getAttribute('aria-expanded') !== 'true') await sidebar.click();
   return {context,page,errors};
 }
 async function visit(viewport, accessKey) {
   const {context,page,errors} = await signIn(viewport, accessKey);
   const panel = page.locator('#workspace-configuration');
-  await panel.locator('summary').first().waitFor({state:'visible'});
-  await panel.getByText('Configuration', {exact:true}).click();
-  const telegram = panel.locator('summary').filter({hasText:/^Telegram$/});
-  await telegram.click();
-  return {context,page,panel,errors,telegram:panel.locator('fieldset').filter({has: page.getByLabel('Native slash commands',{exact:true})})};
+  const entry = page.getByRole('button',{name:'Configuration',exact:true});
+  await entry.click();
+  await panel.getByRole('heading',{name:'Connectors',exact:true}).waitFor();
+  assert.equal(await page.locator('#workspace').isVisible(),false,'Settings replaces the chat canvas, not the sidebar');
+  return {context,page,panel,entry,errors};
+}
+async function openTelegram(view) {
+  await view.panel.getByRole('button',{name:'Configure Telegram',exact:true}).click();
+  await view.panel.getByRole('heading',{name:'Telegram',exact:true}).waitFor();
+  assert.equal(await view.page.locator('#connector-title').evaluate(el=>document.activeElement===el),true);
+  return view.panel.locator('fieldset').filter({has:view.page.getByLabel('Native slash commands',{exact:true})});
 }
 try {
-  for (const dir of ['agents','agents/research','work']) await mkdir(join(root,dir), {mode:0o700});
+  for (const dir of ['agents','agents/research','agents/build','work']) await mkdir(join(root,dir), {mode:0o700});
   const source = {
     stateDir: join(root,'agents'),
     agents: [{id:'research',config:{
       acp:{command:fixture,args:['--echo-prompt'],backends:{copilot:{command:fixture,args:[]}}},
       telegram:{enabled:false,token:secretMarker},
-    }}],
-    privateWorkspace:{directory:join(root,'work'),owner:'fixture-owner',origin,browserLogin:true,agents:['research']},
+    }},{id:'build',config:{acp:{command:fixture,args:['--echo-prompt']}}}],
+    privateWorkspace:{directory:join(root,'work'),owner:'fixture-owner',origin,browserLogin:true,agents:['research','build']},
   };
   await writeFile(manifest, JSON.stringify(source), {mode:0o600});
   const accessKey = execFileSync(binary,['workspace','issue-key','--directory',join(root,'work')], {cwd:root,env:{}}).toString().trim();
@@ -83,17 +87,24 @@ try {
   assert.equal((await visitor.request.get(api,{headers:{'x-workspace-user':'fixture-owner'}})).status(),401);
   const desktop = await visit({width:1280,height:800},accessKey);
   const mobile = await visit({width:390,height:844},accessKey);
-  assert.equal(await desktop.telegram.getByLabel('Native slash commands').isVisible(),true);
-  assert.equal(await mobile.telegram.getByLabel('Native slash commands').isVisible(),true);
+  for (const view of [desktop,mobile]) {
+    assert.equal(await view.panel.getByRole('heading',{name:'Slack',exact:true}).isVisible(),true);
+    assert.equal(await view.panel.getByRole('button',{name:'Configure Slack'}).count(),0);
+    assert.equal(await view.panel.getByLabel('Agent',{exact:true}).inputValue(),'research');
+    assert.equal(await view.page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+  }
   const screenshotDir = process.env.SOULSTEADS_CONFIGURATION_SCREENSHOT_DIR;
   if (screenshotDir) {
     await mkdir(screenshotDir,{recursive:true});
-    await desktop.panel.locator('summary').first().evaluate(el=>el.scrollIntoView({block:'start'}));
-    await mobile.telegram.getByLabel('Native slash commands').evaluate(el=>el.scrollIntoView({block:'center'}));
     await Promise.all([
-      desktop.page.screenshot({path:join(screenshotDir,'workspace-configuration-desktop.png'),animations:'disabled'}),
-      mobile.page.screenshot({path:join(screenshotDir,'workspace-configuration-mobile.png'),animations:'disabled'}),
+      desktop.page.screenshot({path:join(screenshotDir,'workspace-connectors-desktop.png'),animations:'disabled'}),
+      mobile.page.screenshot({path:join(screenshotDir,'workspace-connectors-mobile.png'),animations:'disabled'}),
     ]);
+  }
+  desktop.telegram = await openTelegram(desktop);
+  mobile.telegram = await openTelegram(mobile);
+  if (screenshotDir) {
+    await desktop.page.screenshot({path:join(screenshotDir,'workspace-telegram-desktop.png'),animations:'disabled'});
   }
   const snapshot = await desktop.context.request.get(api);
   assert.equal(snapshot.status(),200);
@@ -105,7 +116,7 @@ try {
   assert.equal(forbidden.status(),403);
   const invalid = await desktop.context.request.patch(api,{headers:{Origin:origin},data:{kind:'connector',agent:'research',connector:'telegram',revision:before.revision,values:{token:'another-value'}}});
   assert.equal(invalid.status(),422);
-  assert.equal(await desktop.panel.getByText('Web chat',{exact:true}).isVisible(),true);
+
   const noSecondUi = await desktop.context.request.patch(api,{headers:{Origin:origin},data:{
     kind:'connector',agent:'research',connector:'web',revision:before.revision,values:{enabled:true},
   }});
@@ -113,8 +124,27 @@ try {
   assert.equal((await persisted()).agents[0].config.web,undefined);
   assert.equal((await persisted()).agents[0].config.telegram.token,secretMarker);
 
-  const toggle = desktop.telegram.getByLabel('Native slash commands');
-  await toggle.check();
+  await desktop.telegram.getByLabel('Native slash commands').check();
+  // A connector draft belongs to its agent and survives leaving the settings page.
+  await desktop.panel.getByRole('button',{name:/All connectors/}).click();
+  assert.equal(await desktop.page.getByRole('button',{name:'Configure Telegram'}).evaluate(el=>document.activeElement===el),true);
+  await desktop.panel.getByLabel('Agent',{exact:true}).selectOption('build');
+  desktop.telegram = await openTelegram(desktop);
+  assert.equal(await desktop.telegram.getByLabel('Native slash commands').isChecked(),false);
+  await desktop.panel.getByRole('button',{name:/All connectors/}).click();
+  await desktop.panel.getByLabel('Agent',{exact:true}).selectOption('research');
+  await desktop.panel.getByRole('button',{name:'Back to chats'}).click();
+  assert.equal(await desktop.page.locator('#workspace').isVisible(),true);
+  assert.equal(await desktop.entry.evaluate(el=>document.activeElement===el),true);
+  await desktop.page.getByLabel('Message',{exact:true}).fill('unsent chat draft');
+  await desktop.entry.click();
+  await desktop.panel.getByRole('heading',{name:'Connectors',exact:true}).waitFor();
+  desktop.telegram = await openTelegram(desktop);
+  assert.equal(await desktop.telegram.getByLabel('Native slash commands').isChecked(),true);
+  assert.equal((await persisted()).agents[0].config.telegram.nativeCommands,undefined);
+  await desktop.panel.getByRole('button',{name:'Back to chats'}).click();
+  assert.equal(await desktop.page.getByLabel('Message',{exact:true}).inputValue(),'unsent chat draft');
+  await desktop.entry.click();
   const saveDesktop = desktop.page.waitForResponse(r => r.request().method() === 'PATCH' && new URL(r.url()).pathname === api);
   await desktop.telegram.getByRole('button',{name:'Save changes'}).click();
   assert.equal((await saveDesktop).status(),200);
@@ -140,6 +170,7 @@ try {
   assert.equal(config.telegram.token,secretMarker);
 
   await mobile.telegram.getByText('Saved. Restart the service to apply.').waitFor();
+  await mobile.panel.getByRole('button',{name:/All connectors/}).click();
   const backend = mobile.panel.getByLabel('Default backend');
   await backend.selectOption('copilot');
   const saveBackend = mobile.panel.locator('form').filter({has:mobile.page.locator('select')}).getByRole('button',{name:'Save changes'});
@@ -181,6 +212,7 @@ try {
   await start(visitor.request);
   const optedOut = await signIn({width:1280,height:800},accessKey);
   assert.equal(await optedOut.page.locator('#workspace-configuration').isVisible(),false);
+  assert.equal(await optedOut.page.locator('#open-configuration').count(),0);
   assert.equal((await optedOut.context.request.get(api)).status(),404);
   const optedOutWrite = await optedOut.context.request.patch(api,{headers:{Origin:origin},data:{
     kind:'backend',agent:'research',backend:'opencode',revision:before.revision,

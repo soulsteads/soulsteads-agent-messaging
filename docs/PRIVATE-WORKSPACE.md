@@ -115,7 +115,8 @@ To turn the panel and its API off, set `"configurationEditor": false` inside
 `privateWorkspace` and restart the service. An explicit `true` is optional and
 makes startup fail if the editor cannot initialize instead of continuing without it.
 
-Open **Configuration** in the Workspace sidebar. Select a host-provisioned
+Open **Configuration** in the Workspace header. Select the agent, then open
+a connector card or choose a host-provisioned
 default backend per agent, and adjust Telegram, Matrix, Mattermost, or
 Workspace chat attachment settings. This does not launch or configure a separate
 Web widget listener. The editor validates and saves the selected fields to the gateway

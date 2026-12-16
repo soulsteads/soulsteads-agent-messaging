@@ -706,11 +706,11 @@ async fn page(State(app): State<App>) -> Html<String> {
         include_str!("../../assets/workspace.html")
             .replace("<!-- workspace-sign-out -->", sign_out)
             .replace(
-                "id=\"workspace-configuration\"",
+                "<!-- workspace-configuration-entry -->",
                 if app.editor.is_some() {
-                    "id=\"workspace-configuration\""
+                    r#"<button id="open-configuration" class="configuration-entry" type="button" aria-controls="workspace-configuration">Configuration</button>"#
                 } else {
-                    "id=\"workspace-configuration\" hidden"
+                    ""
                 },
             ),
     )

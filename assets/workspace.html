@@ -14,11 +14,25 @@
       <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H5l1.9-3.1A7.5 7.5 0 1 1 20 11.5Z"/><path d="M9 10h7m-7 4h4"/></svg></span>
       <div class="brand"><span>Soulsteads</span><h1>Messaging</h1></div>
       <span class="badge">Private workspace</span>
+      <!-- workspace-configuration-entry -->
       <!-- workspace-sign-out -->
     </div>
   </header>
   <main class="wrap dashboard">
     <p id="status" class="workspace-status" role="status">Loading your workspace…</p>
+    <section id="workspace-configuration" class="configuration-view" aria-labelledby="configuration-title" hidden>
+      <header class="configuration-header">
+        <div>
+          <button class="configuration-back" id="configuration-back" type="button"><span aria-hidden="true">←</span> Back to chats</button>
+          <p class="configuration-kicker">WORKSPACE SETTINGS</p>
+          <h2 id="configuration-title" tabindex="-1">Configuration</h2>
+          <p class="configuration-intro">Choose how each agent connects to your chat apps and which backend it uses.</p>
+        </div>
+        <button id="configuration-refresh" type="button" hidden>Reload configuration</button>
+      </header>
+      <p id="configuration-status" class="configuration-notice" role="status"></p>
+      <div id="configuration-fields"></div>
+    </section>
     <div class="layout" id="workspace" hidden>
       <div class="panel sidebar-shell">
         <button id="toggle-conversations" type="button" aria-label="Agents" aria-controls="conversation-sidebar" aria-expanded="true" title="Hide agents">
@@ -50,13 +64,6 @@
               </div>
             </form>
             <p>These preferences apply to this workspace. Connector permissions, credentials, and agent profiles are managed on the host.</p>
-          </details>
-          <details id="workspace-configuration">
-            <summary>Configuration</summary>
-            <p>Saved changes take effect after the host restarts the service. Credentials and advanced settings stay on the host.</p>
-            <p id="configuration-status" role="status"></p>
-            <button id="configuration-refresh" type="button" hidden>Reload configuration</button>
-            <div id="configuration-fields"></div>
           </details>
           <a class="sidebar-docs" href="/help" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" aria-label="Workspace help (opens in a new tab)">Workspace help <span aria-hidden="true">↗</span></a>
         </aside>
