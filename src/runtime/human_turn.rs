@@ -2,7 +2,7 @@
 
 use super::{
     Bridge, Conversation, ConversationSlot, Event, MatrixTurn, SessionOpen, Sink,
-    controls::{MATRIX_COMMAND_MENU, matrix_session_control, telegram_model_view},
+    controls::{MATRIX_COMMAND_MENU, matrix_session_control, model_settings_view},
     finish_response, observe_response,
 };
 use crate::{backend::Client, config::boolean};
@@ -477,8 +477,10 @@ impl Bridge {
                     .await?;
             }
             let options = client.config_options().await;
-            let text = if event.platform == "telegram" && command == "/model" {
-                telegram_model_view(&options)
+            let text = if command == "/model"
+                && matches!(event.platform.as_str(), "telegram" | "slack" | "discord" | "mattermost")
+            {
+                model_settings_view(&options)
             } else {
                 serde_json::to_string(&options)?
             };

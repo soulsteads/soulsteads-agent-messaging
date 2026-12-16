@@ -12,23 +12,74 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::{collections::HashMap, path::Path, time::Instant};
 
-pub(super) fn telegram_model_view(options: &[Value]) -> String {
-    fn short(text: &str) -> String {
-        text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(64).collect()
+/// Shared Markdown overview. The existing connector reply path renders the
+/// result and keeps it in the originating conversation.
+pub(super) fn model_settings_view(options: &[Value]) -> String {
+    fn label(text: &str) -> Option<String> {
+        let text = text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(64)
+            .collect::<String>()
+            .replace('`', "′");
+        (!text.is_empty()).then_some(text)
     }
 
-    fn choices(option: &Value) -> &[Value] {
-        option["options"].as_array().map(Vec::as_slice).unwrap_or_default()
+    fn display(choice: &Value, value: &str) -> Option<String> {
+        choice["name"]
+            .as_str()
+            .and_then(label)
+            .or_else(|| label(value))
     }
 
     fn current(option: &Value) -> Option<String> {
         let value = option["currentValue"].as_str()?;
-        let label = choices(option)
-            .iter()
+        config_choices(&option["options"])
+            .into_iter()
             .find(|choice| choice["value"].as_str() == Some(value))
-            .and_then(|choice| choice["name"].as_str())
-            .unwrap_or(value);
-        Some(short(label))
+            .and_then(|choice| display(choice, value))
+            .or_else(|| label(value))
+    }
+
+    fn command_choices(
+        lines: &mut Vec<String>,
+        option: &Value,
+        title: &str,
+        command: &str,
+        limit: usize,
+    ) {
+        let mut seen = std::collections::HashSet::new();
+        let mut count = 0;
+        for choice in config_choices(&option["options"]) {
+            let value = choice["value"].as_str().unwrap_or_default();
+            if value.is_empty()
+                || value.len() > 96
+                || matches!(value, "list" | "status")
+                || value.chars().any(|c| c.is_whitespace() || c.is_control() || c == '`')
+                || !seen.insert(value)
+            {
+                continue;
+            }
+            if count == 0 {
+                lines.push(format!("\n{title}"));
+            }
+            count += 1;
+            if count <= limit {
+                let name = display(choice, value).unwrap_or_else(|| value.to_owned());
+                let selected = if option["currentValue"].as_str() == Some(value) {
+                    " (current)"
+                } else {
+                    ""
+                };
+                lines.push(format!("• `{name}` — `{command} {value}`{selected}"));
+            }
+        }
+        if count > limit {
+            lines.push(format!("… and {} more choices.", count - limit));
+        }
     }
 
     let find = |key: &str| {
@@ -39,61 +90,70 @@ pub(super) fn telegram_model_view(options: &[Value]) -> String {
     let Some(model) = find("model") else {
         return "This backend did not report any models.".into();
     };
-    let mut lines = vec![format!("Current model: {}", current(model).unwrap_or_else(|| "Not reported".into()))];
+    let model_label = current(model).map_or_else(|| "Not reported".into(), |s| format!("`{s}`"));
+    let mut lines = vec![format!("Current model: {model_label}")];
     if let Some(mode) = find("mode").and_then(current) {
-        lines.push(format!("Mode: {mode}"));
+        lines.push(format!("Mode: `{mode}`"));
     }
-    if let Some(effort) = find("thought_level").or_else(|| find("reasoning_effort")).and_then(current) {
-        lines.push(format!("Reasoning effort: {effort}"));
+    let effort = find("thought_level")
+        .or_else(|| options.iter().find(|option| option["id"] == "effort"));
+    if let Some(effort_level) = effort
+        .or_else(|| find("reasoning_effort"))
+        .and_then(current)
+    {
+        lines.push(format!("Reasoning effort: `{effort_level}`"));
     }
-    let available: Vec<_> = choices(model)
-        .iter()
-        .filter_map(|choice| {
-            let value = choice["value"].as_str()?;
-            if value.is_empty() || value.len() > 96 || value.chars().any(|c| c.is_whitespace() || c.is_control()) {
-                return None;
-            }
-            let name = short(choice["name"].as_str().unwrap_or(value));
-            let selected = if model["currentValue"].as_str() == Some(value) { " (current)" } else { "" };
-            Some(format!("• {name} — /model {value}{selected}"))
-        })
-        .collect();
-    if !available.is_empty() {
-        lines.push("\nAvailable models:".into());
-        lines.extend(available.iter().take(16).cloned());
-        if available.len() > 16 {
-            lines.push(format!("… and {} more.", available.len() - 16));
-        }
+    command_choices(&mut lines, model, "Available models:", "/model", 16);
+    if let Some(effort) = effort {
+        command_choices(
+            &mut lines,
+            effort,
+            "Available reasoning levels:",
+            "/effort",
+            8,
+        );
     }
     lines.join("\n")
 }
 
 #[cfg(test)]
-mod telegram_model_view_tests {
+mod model_settings_view_tests {
     use super::*;
 
     #[test]
-    fn shows_current_settings_and_model_commands_without_raw_json() {
+    fn shows_grouped_settings_with_missing_labels_and_literal_identifiers() {
         let options = json!([
-            {"id":"model", "category":"model", "currentValue":"sol", "options":[
-                {"value":"sol", "name":"GPT Sol"}, {"value":"astra", "name":"GPT Astra"}
-            ]},
-            {"id":"mode", "category":"mode", "currentValue":"workspace-write", "options":[
-                {"value":"workspace-write", "name":"Workspace access"}
-            ]},
-            {"id":"reasoning_effort", "category":"thought_level", "currentValue":"xhigh"}
+            {"id":"model", "category":"model", "currentValue":"vendor/orbit_x", "options":[{"name":"Vendor","options":[
+                {"value":"vendor/orbit_x", "name":"Orbit X"}, {"value":"vendor/nova", "name":"  "},
+                {"value":"vendor/nova", "name":"Duplicate"}, {"value":"broken id"},
+                {"value":"bad`id"}, {"value":"status"}
+            ]}]},
+            {"id":"mode", "category":"mode", "currentValue":"plan"},
+            {"id":"effort", "currentValue":"low", "options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]}
         ]);
-        let text = telegram_model_view(options.as_array().unwrap());
-        assert!(text.contains("Current model: GPT Sol"));
-        assert!(text.contains("Mode: Workspace access"));
-        assert!(text.contains("Reasoning effort: xhigh"));
-        assert!(text.contains("GPT Astra — /model astra"));
-        assert!(!text.contains("currentValue"));
+        let text = model_settings_view(options.as_array().unwrap());
+        assert!(text.contains("Current model: `Orbit X`"));
+        assert!(text.contains("Mode: `plan`"));
+        assert!(text.contains("Reasoning effort: `Low`"));
+        assert!(text.contains("`/model vendor/orbit_x` (current)"));
+        assert!(text.contains("`vendor/nova` — `/model vendor/nova`"));
+        assert!(text.contains("`/effort high`"));
+        for unwanted in ["currentValue", "Duplicate", "broken id", "bad`id", "/model status"] {
+            assert!(!text.contains(unwanted), "{text}");
+        }
     }
 
     #[test]
-    fn reports_unavailable_models_for_an_empty_catalog() {
-        assert_eq!(telegram_model_view(&[]), "This backend did not report any models.");
+    fn reports_empty_and_partial_catalogs_and_bounds_long_lists() {
+        assert_eq!(model_settings_view(&[]), "This backend did not report any models.");
+        let model = json!({"id":"model"});
+        assert_eq!(model_settings_view(&[model]), "Current model: Not reported");
+        let choices: Vec<_> = (0..19).map(|n| json!({"value":format!("model-{n}")})).collect();
+        let model = json!({"id":"model","currentValue":"model-18","options":choices});
+        let text = model_settings_view(&[model]);
+        assert!(text.starts_with("Current model: `model-18`"));
+        assert_eq!(text.matches("/model ").count(), 16);
+        assert!(text.contains("… and 3 more choices."));
     }
 }
 
@@ -146,7 +206,7 @@ pub(super) const MATRIX_COMMAND_MENU: &str = "Matrix commands:
 - /clear - Reset this binding and request deletion of current session history
 - /reset - Alias of clear; starts a fresh session
 - /restart - Restart the configured service when idle (if enabled)";
-fn matrix_config_choices(options: &Value) -> Vec<&Value> {
+fn config_choices(options: &Value) -> Vec<&Value> {
     fn collect<'a>(options: &'a Value, choices: &mut Vec<&'a Value>, depth: usize) {
         if depth > 32 {
             return;
@@ -237,7 +297,7 @@ pub(super) async fn matrix_session_control(client: &Client, command: &str, argum
             bail!("Usage: /models");
         }
         let choices = option
-            .map(|option| matrix_config_choices(&option["options"]))
+            .map(|option| config_choices(&option["options"]))
             .unwrap_or_default();
         if choices.is_empty() {
             bail!("This ACP session advertises no model choices");
@@ -276,7 +336,7 @@ pub(super) async fn matrix_session_control(client: &Client, command: &str, argum
         if key == "model" {
             return Ok(format!("Current model: {current}"));
         }
-        let choices = matrix_config_choices(&option["options"])
+        let choices = config_choices(&option["options"])
             .iter()
             .map(|choice| string(choice, "value"))
             .collect::<Vec<_>>()

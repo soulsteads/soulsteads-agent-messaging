@@ -930,8 +930,8 @@ async fn advertised_controls(case: &ProtocolCase) -> Result<()> {
     let (mut running, root) = RunningReplay::start_with_controls(case, options).await?;
     let result: Result<()> = async {
         for &(id, command, expected) in CONTROL_COMMANDS {
-            let expected = if case.kind == "telegram" && command == "/model two" {
-                "Current model: two"
+            let expected = if command == "/model two" {
+                "Current model:"
             } else {
                 expected
             };
@@ -952,6 +952,14 @@ async fn advertised_controls(case: &ProtocolCase) -> Result<()> {
                 })
                 .await?;
             assert_routing(case, &response, id)?;
+            if command == "/model two" {
+                let text = output_text(case, &response).context("Missing selection confirmation")?;
+                ensure!(
+                    text.lines().next().is_some_and(|line| line.contains("two"))
+                        && !text.contains("currentValue"),
+                    "{text}"
+                );
+            }
         }
         if case.kind == "slack" {
             for &(id, _, _) in CONTROL_COMMANDS {
@@ -993,6 +1001,77 @@ async fn advertised_controls(case: &ProtocolCase) -> Result<()> {
             .any(|request| request["method"] == "session/prompt"),
         "controls unexpectedly generated an ACP prompt: {methods:?}"
     );
+    Ok(())
+}
+
+async fn readable_model_view(case: &ProtocolCase, catalog: Value, expected: &[&str]) -> Result<()> {
+    let (mut running, root) = RunningReplay::start_with_controls(case, catalog).await?;
+    running.dispatch(case, "/model", 27).await;
+    let result = running
+        .fixture
+        .wait_for_request("/model response", |request| is_output(case, request))
+        .await;
+    let requests = running.cleanup().await?;
+    let response = result?;
+    assert_routing(case, &response, 27)?;
+    let text = output_text(case, &response).context("Missing /model reply text")?;
+    for value in expected {
+        ensure!(
+            text.contains(value),
+            "{} /model did not show {value:?}: {text}",
+            case.kind
+        );
+    }
+    ensure!(
+        !text.contains("currentValue") && !text.contains("backend-only description"),
+        "{} /model leaked raw catalog metadata: {text}",
+        case.kind
+    );
+    ensure!(requests.iter().filter(|r| is_output(case, r)).count() == 1);
+    let methods = rpc_audit(&root.path().join("rpc-audit.jsonl"), false)?;
+    ensure!(
+        methods.iter().all(|request| !matches!(
+            request["method"].as_str(),
+            Some("session/prompt" | "session/set_config_option")
+        )),
+        "read-only /model prompted or changed ACP settings: {methods:?}"
+    );
+    if std::env::var_os("SOULSTEADS_CAPTURE_MODEL_VIEW").is_some() {
+        println!(
+            "MODEL-VIEW {}",
+            json!({"platform": case.kind, "body": response.body})
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn model_view_is_readable_in_the_original_chat_thread() -> Result<()> {
+    let catalog = json!([
+        {"id":"backend-model","category":"model","type":"select","currentValue":"vendor/orbit_x",
+         "description":"backend-only description","options":[{"group":"Vendor","name":"Vendor",
+           "options":[{"value":"vendor/orbit_x","name":"Orbit X"},{"value":"vendor/nova","name":"Nova"}]}]},
+        {"id":"thinking","category":"thought_level","type":"select","currentValue":"low","options":[
+          {"value":"low","name":"Low"},{"value":"high","name":"High"}]},
+        {"id":"mode","category":"mode","type":"select","currentValue":"plan","options":[{"value":"plan","name":"Plan"}]}
+    ]);
+    let expected = [
+        "Current model:", "Orbit X", "Mode:", "Plan", "Reasoning effort:", "Low",
+        "Available models:", "/model vendor/orbit_x", "/model vendor/nova", "(current)",
+        "Available reasoning levels:", "/effort low", "/effort high",
+    ];
+    for case in &PROTOCOLS {
+        if case.kind == "telegram" {
+            continue;
+        }
+        readable_model_view(case, catalog.clone(), &expected).await?;
+        readable_model_view(
+            case,
+            json!([]),
+            &["This backend did not report any models."],
+        )
+        .await?;
+    }
     Ok(())
 }
 
