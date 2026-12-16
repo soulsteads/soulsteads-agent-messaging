@@ -2064,9 +2064,10 @@ async fn workspace_script_loads_the_shared_message_renderer_first() {
     assert_eq!(
         script,
         format!(
-            "{}\n{}",
+            "{}\n{}\n{}",
             include_str!("../assets/web-message-renderer.js"),
             include_str!("../assets/workspace.js"),
+            include_str!("../assets/workspace-configuration.js"),
         )
     );
     service.stop().await;
