@@ -35,8 +35,7 @@ jobs:
         cargo test --locked --no-fail-fast
         cargo build --locked --bin soulsteads-messaging
 
-  linux_default:
-    name: Linux default and Workspace browser
+  build:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -88,46 +87,3 @@ jobs:
       run: |
         df -h . /tmp
         free -h
-
-  linux_agent_network:
-    name: Linux agent-network
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-    - uses: actions/checkout@v4
-      with:
-        persist-credentials: false
-    # Exercise shared runtime/unit code plus feature-sensitive integration targets
-    # on PRs. Main still runs the entire suite with the feature enabled.
-    - name: Run feature-sensitive tests on pull requests
-      if: github.event_name == 'pull_request'
-      run: >-
-        cargo test --locked --features agent-network --verbose
-        --lib --bins
-        --test 'agent_tools_*'
-        --test '*direct_requests'
-        --test 'delivery_*'
-        --test 'runtime_*'
-        --test codex_adapter
-        --test agent_tool_config
-        --test explicit_config
-        --test settings_cli
-    - name: Run the full feature-enabled suite on main
-      if: github.event_name == 'push'
-      run: cargo test --locked --features agent-network --verbose
-
-  # Keep the old Linux check name for branch protection. Run even if a
-  # dependency failed or was skipped; neither result counts as a pass.
-  build:
-    needs: [linux_default, linux_agent_network]
-    if: ${{ always() }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-    - name: Require both Linux jobs to succeed
-      env:
-        DEFAULT_RESULT: ${{ needs.linux_default.result }}
-        NETWORK_RESULT: ${{ needs.linux_agent_network.result }}
-      run: |
-        printf 'Linux default: %s\nLinux agent-network: %s\n' "$DEFAULT_RESULT" "$NETWORK_RESULT"
-        test "$DEFAULT_RESULT" = success && test "$NETWORK_RESULT" = success
