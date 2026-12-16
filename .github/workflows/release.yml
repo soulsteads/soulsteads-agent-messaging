@@ -4,31 +4,53 @@ on:
 permissions:
   contents: read
 jobs:
-  clear_label:
+  versioned_download:
     if: github.repository == 'soulsteads/soulsteads-agent-messaging' && github.ref_name == 'dot/v060-linux-display-label' && github.actor == 'scottgl9'
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
-      - name: Clear only the v0.6.0 Linux asset label
+      - name: Publish the versioned v0.6.0 Linux download
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          release='repos/soulsteads/soulsteads-agent-messaging/releases/484097750'
-          endpoint='repos/soulsteads/soulsteads-agent-messaging/releases/assets/888753837'
-          expected='sha256:5d44d578e8a7e9d7df444749c94c2f3786ec3d930b4858b56baf719a671edf2d'
-          name='soulsteads-agent-messaging-linux-x86_64.tar.gz'
-          gh api "$release" | jq -e --arg n "$name" --arg d "$expected" '
+          repo='soulsteads/soulsteads-agent-messaging'
+          tag='v0.6.0'
+          endpoint="repos/$repo/releases/484097750"
+          original='soulsteads-agent-messaging-linux-x86_64.tar.gz'
+          archive='soulsteads-agent-messaging-v0.6.0-linux-x86_64.tar.gz'
+          checksum="$archive.sha256"
+          digest='5d44d578e8a7e9d7df444749c94c2f3786ec3d930b4858b56baf719a671edf2d'
+          release=$(gh api "$endpoint")
+          jq -e --arg n "$original" --arg d "sha256:$digest" '
             .tag_name == "v0.6.0" and .draft == false and .immutable != true and
-            any(.assets[]; .id == 888753837 and .name == $n and .digest == $d and .state == "uploaded")' >/dev/null
-          asset=$(gh api "$endpoint")
-          prior=$(jq -r '.label // ""' <<< "$asset")
-          if [[ -n "$prior" ]]; then
-            [[ "$prior" == 'Licensed default Linux binary (x86_64)' ]]
-            asset=$(gh api --method PATCH "$endpoint" -f 'label=')
+            any(.assets[]; .id == 888753837 and .name == $n and .digest == $d and .state == "uploaded")' <<< "$release" >/dev/null
+          work=$(mktemp -d)
+          cd "$work"
+          gh release download "$tag" --repo "$repo" --pattern "$original"
+          printf '%s  %s\n' "$digest" "$original" | sha256sum --strict -c -
+          cp -- "$original" "$archive"
+          sha256sum -- "$archive" > "$checksum"
+          sha256sum --strict -c "$checksum"
+          upload=()
+          for file in "$archive" "$checksum"; do
+            expected="sha256:$(sha256sum -- "$file" | cut -d ' ' -f 1)"
+            found=$(jq -c --arg n "$file" '[.assets[] | select(.name == $n)]' <<< "$release")
+            if [[ "$found" == '[]' ]]; then
+              upload+=("$file")
+            else
+              jq -e --arg d "$expected" 'length == 1 and .[0].state == "uploaded" and .[0].digest == $d' <<< "$found" > /dev/null
+            fi
+          done
+          if (( ${#upload[@]} )); then
+            gh release upload "$tag" "${upload[@]}" --repo "$repo"
           fi
-          jq -e --arg n "$name" --arg d "$expected" '
-            .id == 888753837 and .name == $n and .digest == $d and (.label // "") == ""' <<< "$asset" >/dev/null
-          printf 'Verified: filename, asset ID, and digest unchanged; custom label cleared.\n'
+          release=$(gh api "$endpoint")
+          for file in "$archive" "$checksum"; do
+            expected="sha256:$(sha256sum -- "$file" | cut -d ' ' -f 1)"
+            jq -e --arg n "$file" --arg d "$expected" '
+              any(.assets[]; .name == $n and .state == "uploaded" and .digest == $d and (.label // "") == "")' <<< "$release" >/dev/null
+          done
+          printf 'Versioned assets verified; legacy download and checksum were not touched.\n'
