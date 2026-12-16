@@ -129,7 +129,7 @@
     if (connector.unavailable || !connector.fields?.length) return ['Unavailable', 'muted'];
     if (connector.id === 'web') return ['Built in', 'ready'];
     if (connector.fields.find(field => field.key === 'enabled')?.value) return ['Enabled in config', 'ready'];
-    return connector.credentialConfigured ? ['Off', 'muted'] : ['Needs setup', 'attention'];
+    return connector.id === 'whatsapp' || connector.credentialConfigured ? ['Off', 'muted'] : ['Needs setup', 'attention'];
   }
   function connectorMark(id) {
     const mark = node('span', summaries[id]?.[0] || '•');
@@ -229,6 +229,11 @@
       titleRow.className = 'connector-title-row';
       titleRow.append(connectorMark(current.id), title);
       card.append(back, titleRow, node('p', 'Agent: ' + agent.id));
+      if (current.id === 'whatsapp') {
+        const info = node('p', 'After enabling and restarting, open the pairing QR on the host. The QR is not displayed in this Workspace.');
+        info.className = 'connector-instructions';
+        card.append(info);
+      }
       if (typeof current.credentialConfigured === 'boolean') {
         const info = node('p', current.credentialConfigured
           ? 'Credentials are configured on the host. Connection not tested here.'

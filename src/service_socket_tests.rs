@@ -122,8 +122,26 @@ async fn discord_ws(State(f): State<Fixture>, upgrade: WebSocketUpgrade) -> Resp
     }).into_response()
 }
 
+async fn whatsapp_ws(State(f): State<Fixture>, upgrade: WebSocketUpgrade) -> Response {
+    upgrade
+        .on_upgrade(move |mut socket| async move {
+            if let Some(Ok(Message::Binary(frame))) = socket.recv().await {
+                assert!(
+                    frame.len() > 32,
+                    "Expected a native WhatsApp Noise initiation"
+                );
+                f.requests
+                    .lock()
+                    .await
+                    .push(("whatsapp_hello", Value::Bool(true)));
+            }
+            while socket.recv().await.is_some() {}
+        })
+        .into_response()
+}
+
 #[tokio::test]
-async fn slack_and_discord_share_one_authenticated_workspace() {
+async fn socket_connectors_share_one_authenticated_workspace() {
     let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let provider_addr = provider.local_addr().unwrap();
     let origin = format!("http://{provider_addr}");
@@ -139,10 +157,20 @@ async fn slack_and_discord_share_one_authenticated_workspace() {
         .route("/api/v10/gateway/bot", get(discord_gateway))
         .route("/api/v10/channels/200/messages", post(discord_reply))
         .route("/slack", get(slack_ws))
+        .route("/whatsapp", get(whatsapp_ws))
         .route("/", get(discord_ws))
         .with_state(fixture.clone());
     let fixture_server = tokio::spawn(async move { axum::serve(provider, router).await.unwrap() });
-    for (want_slack, want_discord) in [(true, false), (false, true), (true, true)] {
+    let cases = [
+        (true, false, false),
+        (false, true, false),
+        (true, true, false),
+    ];
+    let sdk_cases = [(false, false, true), (true, true, true)];
+    let sdk_cases = sdk_cases
+        .into_iter()
+        .filter(|_| cfg!(feature = "platform-sdks"));
+    for (want_slack, want_discord, want_whatsapp) in cases.into_iter().chain(sdk_cases) {
         fixture.requests.lock().await.clear();
         let work = tempfile::tempdir().unwrap();
         let root = work.path().canonicalize().unwrap();
@@ -164,6 +192,7 @@ async fn slack_and_discord_share_one_authenticated_workspace() {
           "agents":[{"id":"build","config":{
               "slack":{"enabled":want_slack,"botToken":SLACK_BOT,"appToken":SLACK_APP,"allowedUsers":["UHUMAN"]},
               "discord":{"enabled":want_discord,"botToken":DISCORD_BOT,"allowedUsers":["111"]},
+              "whatsapp":{"enabled":want_whatsapp,"allowedUsers":["12025550101"]},
               "acp":{"command":fixture_path::acp_fixture(),"args":[]}
           }}]
         });
@@ -187,6 +216,8 @@ async fn slack_and_discord_share_one_authenticated_workspace() {
             bridge: bridge.clone(),
             #[cfg(feature = "platform-sdks")]
             matrix_storage: agent.state.join("matrix"),
+            #[cfg(feature = "platform-sdks")]
+            gateway_state: Some(agent.state),
         }];
         let key = soulsteads_messaging::workspace::issue_access_key(&root.join("workspace"), false)
             .unwrap();
@@ -287,6 +318,21 @@ async fn slack_and_discord_share_one_authenticated_workspace() {
                     );
                 }
                 let mut revision = data["revision"].clone();
+                let whatsapp = cards.iter().find(|c| c["id"] == "whatsapp").unwrap();
+                assert_eq!(
+                    whatsapp.get("unavailable").is_none(),
+                    cfg!(feature = "platform-sdks")
+                );
+                if want_whatsapp {
+                    assert!(
+                        whatsapp["fields"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|f| f["key"] == "enabled" && f["value"] == true)
+                    );
+                    assert!(!settings.contains("authFolder") && !settings.contains("pairing-qr"));
+                }
                 for (connector, values) in [
                     ("slack", json!({"allowDirectMessages":false})),
                     ("discord", json!({"allowedUsers":["111","112"]})),
@@ -308,6 +354,20 @@ async fn slack_and_discord_share_one_authenticated_workspace() {
                     assert_ne!(data["revision"], revision);
                     revision = data["revision"].clone();
                 }
+                if want_whatsapp {
+                    let response = client
+                        .patch(format!("{workspace_origin}/api/configuration"))
+                        .header("cookie", &cookie)
+                        .header("origin", &workspace_origin)
+                        .json(
+                            &json!({"kind":"connector","agent":"build","connector":"whatsapp",
+                            "revision":revision,"values":{"respondToOthers":false}}),
+                        )
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_eq!(response.status(), StatusCode::OK);
+                }
                 let persisted: Value =
                     serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
                 assert_eq!(
@@ -326,6 +386,17 @@ async fn slack_and_discord_share_one_authenticated_workspace() {
                     persisted["agents"][0]["config"]["discord"]["allowedUsers"],
                     json!(["111", "112"])
                 );
+                if want_whatsapp {
+                    assert_eq!(
+                        persisted["agents"][0]["config"]["whatsapp"]["respondToOthers"],
+                        false
+                    );
+                    assert!(
+                        persisted["agents"][0]["config"]["whatsapp"]
+                            .get("authFolder")
+                            .is_none()
+                    );
+                }
                 loop {
                     let seen = fixture.requests.lock().await;
                     if (!want_slack
@@ -338,9 +409,28 @@ async fn slack_and_discord_share_one_authenticated_workspace() {
                             || seen
                                 .iter()
                                 .any(|(k, v)| *k == "discord" && v["content"] == "hello world"))
+                        && (!want_whatsapp || seen.iter().any(|(k, _)| *k == "whatsapp_hello"))
                     {
                         assert_eq!(seen.iter().any(|(k, _)| *k == "slack"), want_slack);
                         assert_eq!(seen.iter().any(|(k, _)| *k == "discord"), want_discord);
+                        assert_eq!(
+                            seen.iter().any(|(k, _)| *k == "whatsapp_hello"),
+                            want_whatsapp
+                        );
+                        assert_eq!(
+                            root.join("agents/build/whatsapp/whatsapp.db").is_file(),
+                            want_whatsapp
+                        );
+                        if want_whatsapp {
+                            assert_eq!(
+                                std::fs::metadata(root.join("agents/build/whatsapp"))
+                                    .unwrap()
+                                    .permissions()
+                                    .mode()
+                                    & 0o777,
+                                0o700
+                            );
+                        }
                         if want_slack {
                             assert!(seen.iter().any(|(k, v)| *k == "slack_ack"
                                 && v["envelope_id"] == "fixture-envelope"));
@@ -359,7 +449,7 @@ async fn slack_and_discord_share_one_authenticated_workspace() {
         tokio::select! {
             result = &mut run => panic!("gateway exited early: {result:?}"),
             result = tokio::time::timeout(Duration::from_secs(12),verify) => {
-                result.unwrap_or_else(|_| panic!("gateway peers not ready, slack={want_slack}, discord={want_discord}"));
+                result.unwrap_or_else(|_| panic!("gateway peers not ready, slack={want_slack}, discord={want_discord}, whatsapp={want_whatsapp}"));
             },
         }
         stop_tx.send(()).unwrap();
@@ -370,4 +460,77 @@ async fn slack_and_discord_share_one_authenticated_workspace() {
             .unwrap();
     }
     fixture_server.abort();
+}
+
+#[cfg(feature = "platform-sdks")]
+#[test]
+fn whatsapp_gateway_derives_a_private_store_without_creating_it_during_checks() {
+    use soulsteads_messaging::gateway::Gateway;
+    use std::{
+        fs,
+        os::unix::fs::{DirBuilderExt, symlink},
+    };
+    let private_directory = |path: &Path| fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().canonicalize().unwrap().join("agents");
+    private_directory(&state);
+    private_directory(&state.join("build"));
+    private_directory(&state.join("research"));
+    let mut input = json!({
+        "stateDir":state,
+        "agents":[{"id":"build","config":{"whatsapp":{"enabled":true,"allowedUsers":["12025550101"]}}}],
+    });
+    let gateway = Gateway::load(input.clone(), &BTreeMap::new()).unwrap();
+    let account = state.join("build/whatsapp");
+    assert_eq!(
+        gateway.agents[0].config["whatsapp"]["authFolder"],
+        json!(account)
+    );
+    assert!(!account.exists());
+
+    input["agents"][0]["config"]["whatsapp"]["authFolder"] = json!(root.path());
+    let error = Gateway::load(input.clone(), &BTreeMap::new())
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains("do not set whatsapp.authFolder"));
+    input["agents"][0]["config"]["whatsapp"]
+        .as_object_mut()
+        .unwrap()
+        .remove("authFolder");
+
+    let other = input["agents"][0]["config"].clone();
+    input["agents"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"research","config":other}));
+    let error = Gateway::load(input.clone(), &BTreeMap::new())
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains("one WhatsApp binding"));
+    input["agents"].as_array_mut().unwrap().pop();
+
+    let created =
+        soulsteads_messaging::gateway::whatsapp_state(&state.join("build"), true).unwrap();
+    assert_eq!(created, account);
+    assert_eq!(
+        fs::metadata(&account).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    let outside = root.path().join("do-not-touch");
+    fs::write(&outside, "outside fixture").unwrap();
+    for hardlink in [false, true] {
+        let database = account.join("whatsapp.db");
+        if hardlink {
+            fs::hard_link(&outside, &database).unwrap();
+        } else {
+            symlink(&outside, &database).unwrap();
+        }
+        assert!(Gateway::load(input.clone(), &BTreeMap::new()).is_err());
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "outside fixture");
+        fs::remove_file(database).unwrap();
+    }
+    Gateway::load(input, &BTreeMap::new()).unwrap();
 }

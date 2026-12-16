@@ -61,6 +61,11 @@ const DISCORD: &[Field] = &[
     ("enabled", "Enabled", "boolean"),
     ("allowedUsers", "Allowed users", "list"),
 ];
+const WHATSAPP: &[Field] = &[
+    ("enabled", "Enabled", "boolean"),
+    ("allowedUsers", "Allowed users", "list"),
+    ("respondToOthers", "Respond to other users", "boolean"),
+];
 const WEB: &[Field] = &[
     ("attachments.enabled", "Allow attachments", "boolean"),
     ("attachments.maxFileBytes", "Maximum file bytes", "number"),
@@ -78,6 +83,7 @@ fn fields(id: &str) -> Option<(&'static [Field], &'static [&'static str])> {
         "mattermost" => (MATTERMOST, &["token"]),
         "slack" => (SLACK, &["botToken", "appToken"]),
         "discord" => (DISCORD, &["botToken"]),
+        "whatsapp" if cfg!(feature = "platform-sdks") => (WHATSAPP, &[]),
         "web" => (WEB, &[]),
         _ => return None,
     })
@@ -118,9 +124,15 @@ pub(super) fn connector_cards(raw: &Value, effective: &Value) -> Value {
         "mattermost",
         "slack",
         "discord",
+        "whatsapp",
         "web",
     ] {
-        let (fields, credential) = fields(id).expect("known connector");
+        let Some((fields, credential)) = fields(id) else {
+            result.push(
+                json!({"id":id,"unavailable":"This build does not include WhatsApp support."}),
+            );
+            continue;
+        };
         let settings: Vec<_> = fields
             .iter()
             .map(|&(key, label, kind)| {
@@ -149,7 +161,6 @@ pub(super) fn connector_cards(raw: &Value, effective: &Value) -> Value {
         }
         result.push(card);
     }
-    result.push(json!({"id":"whatsapp","unavailable":"Not yet available in this gateway."}));
     Value::Array(result)
 }
 

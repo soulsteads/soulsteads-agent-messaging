@@ -91,7 +91,7 @@ try {
     assert.equal(await view.panel.getByRole('heading',{name:'Slack',exact:true}).isVisible(),true);
     assert.equal(await view.panel.getByRole('button',{name:'Configure Slack'}).count(),1);
     assert.equal(await view.panel.getByRole('button',{name:'Configure Discord'}).count(),1);
-    assert.equal(await view.panel.getByRole('button',{name:'Configure WhatsApp'}).count(),0);
+    assert.equal(await view.panel.getByRole('button',{name:'Configure WhatsApp'}).count(),1);
     assert.equal(await view.panel.getByLabel('Agent',{exact:true}).inputValue(),'research');
     assert.equal(await view.page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
   }
