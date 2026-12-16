@@ -1,4 +1,6 @@
 #![cfg(feature = "platform-sdks")]
+#[path = "support/threaded_reply.rs"]
+mod threaded_reply;
 use axum::{Json, Router, extract::Request, routing::any};
 use futures_util::StreamExt;
 use soulsteads_messaging::{
@@ -190,6 +192,7 @@ struct MatrixFixture {
     sender: String,
     members: usize,
     receipt_failure: bool,
+    script: Option<&'static str>,
     uploads: Arc<tokio::sync::Mutex<Vec<Vec<u8>>>>,
 }
 async fn matrix_transport(
@@ -541,16 +544,28 @@ async fn matrix_tool_progress_modes_preserve_notices_and_edit_ids() {
         assert_matrix_tool_edits(&sent, pages, rich);
     }
     let sent = matrix_runtime_messages("!oc tools", json!({"mode":"events"})).await;
-    assert_eq!(
-        sent.iter()
-            .filter(|message| message["msgtype"] == "m.notice")
-            .count(),
-        2
-    );
+    // Default events use a rich grouped notice: only its creation is a
+    // thread reply; updates are replacements of that same notice.
+    assert_matrix_tool_edits(&sent, 1, true);
+    let reply = sent.last().unwrap();
+    assert_eq!(reply["msgtype"], "m.text");
+    assert_eq!(reply["body"], "done");
+    assert_eq!(reply["m.relates_to"]["rel_type"], "m.thread");
+    assert_eq!(reply["m.relates_to"]["event_id"], "$initial");
     assert!(
-        sent.iter()
-            .all(|message| message["m.relates_to"]["rel_type"] == "m.thread")
+        sent[..sent.len() - 1]
+            .iter()
+            .all(|message| message["msgtype"] == "m.notice"),
+        "only the final reply should be a text message: {sent:?}"
     );
+    let settled = sent[..sent.len() - 1]
+        .iter()
+        .rev()
+        .find(|message| message["m.relates_to"]["rel_type"] == "m.replace")
+        .expect("grouped events update their original notice");
+    let body = settled["m.new_content"]["body"].as_str().unwrap();
+    assert!(body.contains("📖 Reading notes.txt"), "{body}");
+    assert!(body.contains("🔎 Searching files"), "{body}");
     let sent = matrix_runtime_messages("!oc tools", json!({"mode":"off"})).await;
     assert!(sent.iter().all(|message| message["msgtype"] != "m.notice"));
 }
@@ -658,7 +673,16 @@ async fn matrix_runtime_case(
         .as_object_mut()
         .unwrap()
         .extend(matrix_config.as_object().unwrap().clone());
-    let configuration=config::load(&json!({"rateLimitSeconds":0,"sessionStorePath":directory.path().join("store.json"),"acp":{"command":env!("CARGO_BIN_EXE_acp-fixture"),"args":[]},"toolMessages":options,"matrix":matrix}).to_string(),&BTreeMap::new()).unwrap();
+    let mut acp = json!({"command":env!("CARGO_BIN_EXE_acp-fixture"),"args":[]});
+    if let Some(script) = state.script {
+        let path = directory.path().join("scenario.json");
+        std::fs::write(&path, script).unwrap();
+        acp["env"] = json!({
+            "ACP_FIXTURE_MATRIX_SCRIPT": path,
+            "ACP_FIXTURE_MATRIX_COUNTER": directory.path().join("scenario-counter"),
+        });
+    }
+    let configuration=config::load(&json!({"rateLimitSeconds":0,"sessionStorePath":directory.path().join("store.json"),"acp":acp,"toolMessages":options,"matrix":matrix}).to_string(),&BTreeMap::new()).unwrap();
     let bridge = Arc::new(
         Bridge::new(
             configuration.clone(),
@@ -911,4 +935,60 @@ async fn matrix_source_addressing_and_refusals_through_real_sync() {
                 .all(|path| !path.contains("/receipt/") && !path.contains("/typing/"))
         );
     }
+}
+
+#[tokio::test]
+async fn matrix_threaded_reply_connector_contract() {
+    use threaded_reply as expected;
+    let state = matrix_runtime_case(
+        MatrixFixture {
+            body: "!oc check the build".into(),
+            content: json!({"m.relates_to": {
+                "rel_type": "m.thread",
+                "event_id": "$root",
+                "m.in_reply_to": {"event_id": "$last"}
+            }}),
+            script: Some(expected::SCRIPT),
+            ..Default::default()
+        },
+        json!({}),
+        json!({"threadIsolation":true,"formatHtml":true}),
+        Some(expected::FINAL_MARKER),
+    )
+    .await;
+    let sent = state.sent.lock().await;
+    let posts: Vec<_> = sent
+        .iter()
+        .filter(|message| message["m.relates_to"]["rel_type"] != "m.replace")
+        .collect();
+    assert_eq!(posts.len(), 2, "{sent:?}");
+    assert_eq!(posts[0]["msgtype"], "m.notice");
+    assert_eq!(posts[1]["msgtype"], "m.text");
+    for post in &posts {
+        assert_eq!(post["m.relates_to"]["rel_type"], "m.thread");
+        assert_eq!(post["m.relates_to"]["event_id"], "$root");
+    }
+    assert_eq!(
+        posts[0]["m.relates_to"]["m.in_reply_to"]["event_id"],
+        "$initial"
+    );
+    let edits: Vec<_> = sent
+        .iter()
+        .filter(|message| message["m.relates_to"]["rel_type"] == "m.replace")
+        .collect();
+    assert!(
+        edits
+            .iter()
+            .all(|message| message["m.relates_to"]["event_id"] == "$outbound-1"),
+        "{sent:?}"
+    );
+    let last = &edits.last().expect("original notice was not edited")["m.new_content"];
+    assert_eq!(last["msgtype"], "m.notice");
+    expected::assert_activity("matrix", last["body"].as_str().unwrap());
+    for message in sent.iter() {
+        expected::assert_no_output("matrix", &message.to_string());
+    }
+    assert_eq!(posts[1]["format"], "org.matrix.custom.html");
+    let html = posts[1]["formatted_body"].as_str().unwrap();
+    expected::assert_html_reply(html);
 }

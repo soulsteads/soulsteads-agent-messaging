@@ -1,3 +1,6 @@
+#[path = "support/threaded_reply.rs"]
+mod threaded_reply;
+
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
@@ -500,7 +503,9 @@ fn is_tool_activity(case: &ProtocolCase, request: &RecordedRequest) -> bool {
     if case.kind == "telegram" {
         return request.path.ends_with(case.activity_path)
             && output_text(case, request) == Some("📖 Reading wire.md")
-            && request.body["entities"].as_array().is_none_or(Vec::is_empty);
+            && request.body["entities"]
+                .as_array()
+                .is_none_or(Vec::is_empty);
     }
     if case.kind == "slack" {
         let block = &request.body["blocks"][0];
@@ -1281,6 +1286,145 @@ async fn slack_wire_keeps_heading_separate_from_following_prose() -> Result<()> 
     let cleanup = running.cleanup().await;
     result?;
     cleanup?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn threaded_reply_connector_contract() -> Result<()> {
+    use threaded_reply as expected;
+
+    for case in &PROTOCOLS {
+        let id = 300;
+        let (mut running, root) = RunningReplay::start(case, true).await?;
+        std::fs::write(root.path().join("held-script.json"), expected::SCRIPT)?;
+        running.dispatch(case, "check the build", id).await;
+        let terminal = running
+            .fixture
+            .wait_for_request("threaded reply", |request| {
+                is_output(case, request)
+                    && output_text(case, request)
+                        .is_some_and(|text| text.contains(expected::FINAL_MARKER))
+            })
+            .await;
+        let requests = running.cleanup().await?;
+        let terminal = terminal?;
+        assert_routing(case, &terminal, id)?;
+        for request in &requests {
+            expected::assert_no_output(case.kind, &request.body.to_string());
+        }
+
+        let posts: Vec<_> = requests
+            .iter()
+            .filter(|r| is_output(case, r) && r.method == "POST")
+            .collect();
+        ensure!(
+            posts.len() == 2,
+            "{} expected one activity post and one final reply: {posts:?}",
+            case.kind
+        );
+        assert_activity_routing(case, posts[0], id)?;
+        ensure!(
+            posts[1].ordinal == terminal.ordinal,
+            "{} final reply wasn't the last post",
+            case.kind
+        );
+        let edits: Vec<_> = requests
+            .iter()
+            .filter(|r| match case.kind {
+                "telegram" => r.path.ends_with("editMessageText") && r.body["message_id"] == 17,
+                "slack" => r.path.ends_with("chat.update") && r.body["ts"] == "1740000002.000001",
+                "mattermost" => r.method == "PUT" && r.path.ends_with("/api/v4/posts/17/patch"),
+                "discord" => {
+                    r.method == "PATCH" && r.path == format!("/api/v10/channels/{ROOM}/messages/17")
+                }
+                _ => unreachable!(),
+            })
+            .collect();
+        let last = edits
+            .last()
+            .with_context(|| format!("{} never edited its activity: {requests:?}", case.kind))?;
+        ensure!(
+            last.ordinal < terminal.ordinal,
+            "{} settled activity after the final reply",
+            case.kind
+        );
+        let activity = if case.kind == "slack" {
+            fn slack_text(value: &Value, text: &mut String) {
+                if let Some(piece) = value["text"].as_str() {
+                    text.push_str(piece);
+                    text.push('\n');
+                }
+                if let Some(children) = value["elements"].as_array() {
+                    for child in children {
+                        slack_text(child, text);
+                    }
+                }
+            }
+            let mut text = String::new();
+            for block in last.body["blocks"]
+                .as_array()
+                .context("missing Slack activity blocks")?
+            {
+                slack_text(block, &mut text);
+            }
+            text
+        } else {
+            output_text(case, last)
+                .context("missing activity text")?
+                .replace('\\', "")
+        };
+        expected::assert_activity(case.kind, &activity.replace("**", ""));
+        assert_final_reply_markup(case, &terminal)?;
+    }
+    Ok(())
+}
+
+fn assert_final_reply_markup(case: &ProtocolCase, terminal: &RecordedRequest) -> Result<()> {
+    use threaded_reply as expected;
+
+    let text = output_text(case, terminal).context("missing final reply text")?;
+    match case.kind {
+        "telegram" => {
+            ensure!(terminal.body["parse_mode"] == "HTML", "{terminal:?}");
+            expected::assert_html_reply(text);
+            ensure!(
+                text.contains(r#"<pre><code class="language-rust">"#),
+                "{terminal:?}"
+            );
+        }
+        "slack" => {
+            ensure!(
+                text.contains(&format!("<{}|Runbook>", expected::LINK)),
+                "{terminal:?}"
+            );
+            ensure!(
+                text.split("```")
+                    .nth(1)
+                    .is_some_and(|code| code.contains(expected::CODE))
+                    && text.matches("```").count() == 2,
+                "{terminal:?}"
+            );
+        }
+        "discord" | "mattermost" => {
+            use pulldown_cmark::{Event, Parser, Tag};
+            let mut link = false;
+            let mut code = false;
+            let mut in_block = false;
+            for event in Parser::new(text) {
+                match event {
+                    Event::Start(Tag::Link { dest_url, .. }) => {
+                        link |= dest_url.as_ref() == expected::LINK
+                    }
+                    Event::Start(Tag::CodeBlock(_)) => in_block = true,
+                    Event::End(pulldown_cmark::TagEnd::CodeBlock) => in_block = false,
+                    Event::Text(s) if in_block => code |= s.trim_end() == expected::CODE,
+                    _ => {}
+                }
+            }
+            ensure!(link && code, "{terminal:?}");
+        }
+        _ => unreachable!(),
+    }
     Ok(())
 }
 
