@@ -544,7 +544,7 @@ async fn prepare_agent_tasks(
         }
         let (base, token) = match platform {
             "telegram" => (
-                "https://api.telegram.org".into(),
+                origins.socket_origin("https://api.telegram.org"),
                 string(&configuration[platform], "token").to_owned(),
             ),
             "mattermost" => (
