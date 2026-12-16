@@ -83,10 +83,11 @@ async fn websocket_untrusted_certificate_is_tls_not_transport() {
 
 #[tokio::test]
 async fn websocket_connection_refused_is_transport_not_tls() {
-    // Reserve the address without listening; a connect cannot reach a server.
-    let socket = tokio::net::TcpSocket::new_v4().unwrap();
-    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let address = format!("wss://{}/", socket.local_addr().unwrap());
+    // Drop a real loopback listener before connecting. A bound but
+    // non-listening socket can leave the connection pending on macOS.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("wss://{}/", listener.local_addr().unwrap());
+    drop(listener);
     let error = tokio::time::timeout(Duration::from_secs(5), connect_socket(address, None))
         .await
         .unwrap()

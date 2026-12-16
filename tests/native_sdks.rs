@@ -541,16 +541,28 @@ async fn matrix_tool_progress_modes_preserve_notices_and_edit_ids() {
         assert_matrix_tool_edits(&sent, pages, rich);
     }
     let sent = matrix_runtime_messages("!oc tools", json!({"mode":"events"})).await;
-    assert_eq!(
-        sent.iter()
-            .filter(|message| message["msgtype"] == "m.notice")
-            .count(),
-        2
-    );
+    // Default events use a rich grouped notice: only its creation is a
+    // thread reply; updates are replacements of that same notice.
+    assert_matrix_tool_edits(&sent, 1, true);
+    let reply = sent.last().unwrap();
+    assert_eq!(reply["msgtype"], "m.text");
+    assert_eq!(reply["body"], "done");
+    assert_eq!(reply["m.relates_to"]["rel_type"], "m.thread");
+    assert_eq!(reply["m.relates_to"]["event_id"], "$initial");
     assert!(
-        sent.iter()
-            .all(|message| message["m.relates_to"]["rel_type"] == "m.thread")
+        sent[..sent.len() - 1]
+            .iter()
+            .all(|message| message["msgtype"] == "m.notice"),
+        "only the final reply should be a text message: {sent:?}"
     );
+    let settled = sent[..sent.len() - 1]
+        .iter()
+        .rev()
+        .find(|message| message["m.relates_to"]["rel_type"] == "m.replace")
+        .expect("grouped events update their original notice");
+    let body = settled["m.new_content"]["body"].as_str().unwrap();
+    assert!(body.contains("📖 Reading notes.txt"), "{body}");
+    assert!(body.contains("🔎 Searching files"), "{body}");
     let sent = matrix_runtime_messages("!oc tools", json!({"mode":"off"})).await;
     assert!(sent.iter().all(|message| message["msgtype"] != "m.notice"));
 }
