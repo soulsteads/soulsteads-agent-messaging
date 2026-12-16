@@ -82,6 +82,17 @@ impl std::fmt::Display for SocketConnectFailure {
 }
 impl std::error::Error for SocketConnectFailure {}
 
+#[derive(Debug)]
+struct DiscordHeartbeatAckTimeout;
+
+impl std::fmt::Display for DiscordHeartbeatAckTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("heartbeat ACK not received")
+    }
+}
+
+impl std::error::Error for DiscordHeartbeatAckTimeout {}
+
 #[derive(Clone)]
 pub struct Platform {
     pub kind: String,
@@ -630,9 +641,11 @@ impl Platform {
                 }
                 if self.kind == "discord" && let Err(error) = &result {
                     // Lower layers can contain remote response data. Only
-                    // display the locally classified upgrade error, if any.
+                    // display known, locally generated failure reasons.
                     let phase = discord_phase.label();
                     if let Some(failure) = error.downcast_ref::<SocketConnectFailure>() {
+                        eprintln!("Discord Gateway: stage={phase}; {failure}; retrying");
+                    } else if let Some(failure) = error.downcast_ref::<DiscordHeartbeatAckTimeout>() {
                         eprintln!("Discord Gateway: stage={phase}; {failure}; retrying");
                     } else {
                         eprintln!("Discord Gateway: stage={phase}; session attempt failed; retrying");
@@ -700,7 +713,7 @@ impl Platform {
                 _=shutdown.changed()=>{let _=socket.close(None).await;return Ok(());},
                 _=heartbeat.tick(),if hello_received=>{
                     if self.kind=="discord" {
-                        if awaiting_ack {bail!("Discord heartbeat not acknowledged");}
+                        if awaiting_ack {return Err(DiscordHeartbeatAckTimeout.into());}
                         socket.send(json!({"op":1,"d":sequence}).to_string().into()).await?;awaiting_ack=true;
                     }else{socket.send(tokio_tungstenite::tungstenite::Message::Ping(vec![].into())).await?;}
                 },
@@ -792,12 +805,23 @@ pub(super) async fn connect_socket(
         tokio_tungstenite::tungstenite::Error::Http(response) => {
             SocketConnectFailure::Http(response.status().as_u16())
         }
+        // tokio-rustls wraps handshake errors (including certificate
+        // validation) in io::Error; only retain their type, never their text.
+        tokio_tungstenite::tungstenite::Error::Io(error)
+            if error.get_ref().is_some_and(|cause| cause.is::<rustls::Error>()) =>
+        {
+            SocketConnectFailure::Tls
+        }
         tokio_tungstenite::tungstenite::Error::Io(_) => SocketConnectFailure::Transport,
         tokio_tungstenite::tungstenite::Error::Tls(_) => SocketConnectFailure::Tls,
         _ => SocketConnectFailure::Protocol,
     })?;
     Ok(socket)
 }
+
+#[cfg(test)]
+#[path = "http_tls_failure_tests.rs"]
+mod tls_failure_tests;
 
 #[cfg(test)]
 mod discord_gateway_tests {
