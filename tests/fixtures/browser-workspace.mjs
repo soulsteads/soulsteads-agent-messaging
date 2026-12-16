@@ -530,10 +530,16 @@ try {
   await message.waitFor({state: 'visible'});
   await older.click();
   await says(page, '#transcript', 'Legacy reply 14');
-  await page.setViewportSize({width: 411, height: 814});
-  // Let the setup resize restore the old anchor before selecting row 24.
-  // setViewportSize can resolve before the app's resize animation frame.
-  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  // Playwright may finish setting the viewport before Workspace restores its
+  // reading position in a resize frame. Settle that frame before scrolling
+  // deliberately or reading an anchor for a different journey.
+  const settleHistoryLayout = () =>
+    page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const resizeHistory = async viewport => {
+    await page.setViewportSize(viewport);
+    await settleHistoryLayout();
+  };
+  await resizeHistory({width: 411, height: 814});
   await message.fill('Unsent draft while resizing');
   await message.evaluate(element => element.setSelectionRange(2, 7));
   await page.getByText('Legacy message 24', {exact: true}).evaluate(text => {
@@ -542,12 +548,11 @@ try {
     port.scrollTop += row.getBoundingClientRect().top - port.getBoundingClientRect().top + 3;
   });
   // Flush the scroll event at the original width before starting the reflow.
-  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await settleHistoryLayout();
   const anchorBeforeResize = await readAnchor();
   assert.equal(anchorBeforeResize.id, deterministicId(23 + archivedTurns.length));
   for (const viewport of [{width: 749, height: 654}, {width: 411, height: 814}]) {
-    await page.setViewportSize(viewport);
-    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await resizeHistory(viewport);
     const anchor = await readAnchor();
     assert.equal(anchor.id, anchorBeforeResize.id, 'Responsive reflow keeps the visible history row');
     assert.ok(Math.abs(anchor.top - anchorBeforeResize.top) < 1);
@@ -557,18 +562,21 @@ try {
     assert.equal(await page.locator('#transcript > li').count(), 48, 'Responsive reflow keeps the loaded history');
   }
   await page.locator('.transcript-scroll').evaluate(element => { element.scrollTop = element.scrollHeight; });
-  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-  await page.setViewportSize({width: 749, height: 654});
+  await settleHistoryLayout();
+  await resizeHistory({width: 749, height: 654});
   await page.waitForFunction(() => {
     const port = document.querySelector('.transcript-scroll');
     return port.scrollHeight - port.scrollTop - port.clientHeight < 2;
   });
-  await page.setViewportSize({width: 1280, height: 800});
+  await resizeHistory({width: 1280, height: 800});
   const historyPath = '/api/agents/history/chat';
   const draft = 'Keep this draft while refreshing history';
   await message.fill(draft);
   await scrollToTurn(16);
+  await settleHistoryLayout();
   const beforeRefresh = await readAnchor();
+  assert.equal(beforeRefresh.id, deterministicId(15 + archivedTurns.length),
+    'The refresh journey starts on the intended older row after desktop layout settles');
   await page.locator('summary[aria-label="Chat options"]').click();
   const refreshResponse = page.waitForResponse(`${origin}${historyPath}`);
   await page.getByRole('button', {name: 'Refresh chat', exact: true}).click();
