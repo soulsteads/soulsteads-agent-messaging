@@ -1,0 +1,33 @@
+name: Rust macOS (manual)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: "2"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  RUST_TEST_THREADS: "1"
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 50
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - name: Build native bridge and test local transports
+      run: |
+        export TMPDIR="$(cd "$RUNNER_TEMP" && pwd -P)"
+        python3 -B -m unittest discover -s tests -p test_setup_gateway.py -v
+        cargo test --locked --no-fail-fast
+        cargo build --locked --bin soulsteads-messaging
