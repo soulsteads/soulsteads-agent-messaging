@@ -1256,35 +1256,53 @@ async fn held_tool_activity(case: &ProtocolCase) -> Result<()> {
 
 #[tokio::test]
 async fn mattermost_socket_typing_refreshes_only_while_the_thread_turn_is_held() -> Result<()> {
-    let case = PROTOCOLS.iter().find(|case| case.kind == "mattermost").unwrap();
+    let case = PROTOCOLS
+        .iter()
+        .find(|case| case.kind == "mattermost")
+        .unwrap();
     let (mut running, root) = RunningReplay::start(case, true).await?;
     let result: Result<()> = async {
         running.dispatch(case, "question", 302).await;
         wait_for_file(&root.path().join("prompt-started"), "held ACP prompt start").await?;
         let fixture = &running.fixture;
-        let start = fixture.wait_for_socket_input("Mattermost typing", |frame| {
-            frame["action"] == "user_typing"
-        }).await?;
+        let start = fixture
+            .wait_for_socket_input("Mattermost typing", |frame| {
+                frame["action"] == "user_typing"
+            })
+            .await?;
         let sequence = start["seq"].as_u64().context("typing sequence number")?;
         ensure!(sequence > 1, "typing reused the authentication sequence");
-        let refresh = fixture.wait_for_socket_input("Mattermost typing refresh", |frame| {
-            frame["action"] == "user_typing" && frame["seq"].as_u64().is_some_and(|seq| seq > sequence)
-        }).await?;
+        let refresh = fixture
+            .wait_for_socket_input("Mattermost typing refresh", |frame| {
+                frame["action"] == "user_typing"
+                    && frame["seq"].as_u64().is_some_and(|seq| seq > sequence)
+            })
+            .await?;
         for frame in [&start, &refresh] {
             ensure!(frame["data"]["channel_id"] == ROOM, "{frame:?}");
             ensure!(frame["data"]["parent_id"] == ROOT, "{frame:?}");
         }
         let last = refresh["seq"].as_u64().unwrap();
         std::fs::write(root.path().join("prompt-release"), "release")?;
-        let reply = fixture.wait_for_request("Mattermost terminal response", |request| {
-            is_output(case, request) && output_text(case, request) == Some(HELD_TEXT)
-        }).await?;
+        let reply = fixture
+            .wait_for_request("Mattermost terminal response", |request| {
+                is_output(case, request) && output_text(case, request) == Some(HELD_TEXT)
+            })
+            .await?;
         assert_routing(case, &reply, 302)?;
-        ensure!(fixture.wait_for_socket_input("unexpected typing after reply", |frame| {
-            frame["action"] == "user_typing" && frame["seq"].as_u64().is_some_and(|seq| seq > last)
-        }).await.is_err(), "Mattermost typing continued after the reply");
+        ensure!(
+            fixture
+                .wait_for_socket_input("unexpected typing after reply", |frame| {
+                    frame["action"] == "user_typing"
+                        && frame["seq"].as_u64().is_some_and(|seq| seq > last)
+                })
+                .await
+                .is_err(),
+            "Mattermost typing continued after the reply"
+        );
         Ok(())
-    }.await;
+    }
+    .await;
     let cleanup = running.cleanup().await;
     result?;
     cleanup?;

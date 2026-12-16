@@ -44,7 +44,7 @@ impl Bridge {
             matrix_full_paths: self.config["matrix"]["showFullPaths"] == true,
             chat_tool_groups: matches!(
                 event.platform.as_str(),
-                "matrix" | "mattermost" | "telegram" | "discord" | "slack" | "whatsapp"
+                "matrix" | "mattermost" | "telegram" | "discord" | "slack"
             )
             .then_some(
                 self.config["toolMessages"]["showCommandPreview"] != false
