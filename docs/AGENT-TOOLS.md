@@ -248,6 +248,11 @@ cargo test --locked --features agent-network
 cargo test --locked
 ```
 
+On GitHub, open **Actions → Rust agent-network (manual) → Run workflow** and
+choose the branch to test. The full feature-enabled suite is opt-in; PRs and
+pushes do not run it automatically. Run it when changing local agent tools or
+qualifying a feature-enabled build.
+
 A separate live check exercised the compiled bridge's WebSocket ingress, two
 actual Codex sessions, and native MCP calls to both tools. Builder obtained a
 random code supplied only to Reviewer's earlier conversation and included it in
