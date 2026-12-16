@@ -4,6 +4,12 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+
+concurrency:
+  # Reruns of older commits must not cancel the current PR run.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
+
 permissions:
   contents: read
 jobs:
