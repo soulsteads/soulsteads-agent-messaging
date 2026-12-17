@@ -124,8 +124,19 @@ jobs:
         run: |
           test "$(uname -m)" = "$ARCH"
           rustup toolchain install 1.100.0 --profile minimal --target "$TARGET"
+          rustup default 1.100.0
+      - name: Cache compiled macOS release dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: messaging-release-macos-v1
+          key: ${{ needs.source.outputs.target }}
+          workspaces: source -> .ci-release-target
+          env-vars: CARGO CC CFLAGS CXX CMAKE RUST ImageOS
+          cache-bin: 'false'
+          save-if: ${{ (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.attach) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
       - name: Build, verify, and archive
         env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/source/.ci-release-target
           ARCH: ${{ needs.source.outputs.arch }}
           TARGET: ${{ needs.source.outputs.target }}
           EXPECTED_TAG: ${{ needs.source.outputs.tag }}
