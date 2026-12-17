@@ -42,10 +42,14 @@ impl Bridge {
             platform: event.platform.clone(),
             terminal_thread: self.config["matrix"]["terminalThread"].clone(),
             matrix_full_paths: self.config["matrix"]["showFullPaths"] == true,
-            chat_tool_groups: (matches!(event.platform.as_str(), "matrix" | "mattermost" | "telegram" | "discord" | "slack")
-                && matches!(backend, "pi" | "opencode" | "codex" | "claude")).then_some(
+            chat_tool_groups: matches!(
+                event.platform.as_str(),
+                "matrix" | "mattermost" | "telegram" | "discord" | "slack"
+            )
+            .then_some(
                 self.config["toolMessages"]["showCommandPreview"] != false
-                    && (event.platform != "telegram" || backend != "opencode"
+                    && (event.platform != "telegram"
+                        || backend != "opencode"
                         || self.config["toolMessages"]["showOpenCodeCommandPreview"] != false),
             ),
         };

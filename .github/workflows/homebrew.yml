@@ -29,10 +29,12 @@ jobs:
             echo 'The verified macOS release SHA-256 must be pinned before merge.' >&2
             exit 1
           }
-          # Use the checked-out PR's formula, not the current public default branch.
-          brew tap-new --no-git soulsteads/messaging
+          # Exercise the documented custom-URL tap with the checked-out commit.
+          tap_repo="$RUNNER_TEMP/messaging-tap.git"
+          git init --bare --initial-branch=main "$tap_repo"
+          git push "$tap_repo" HEAD:refs/heads/main
+          brew tap soulsteads/messaging "file://$tap_repo"
           tap_dir=$(brew --repository soulsteads/messaging)
-          mkdir -p "$tap_dir/Formula"
-          cp "$formula" "$tap_dir/Formula/"
+          test "$(git -C "$tap_dir" rev-parse HEAD)" = "$(git rev-parse HEAD)"
           brew install soulsteads/messaging/soulsteads-agent-messaging
           brew test soulsteads/messaging/soulsteads-agent-messaging

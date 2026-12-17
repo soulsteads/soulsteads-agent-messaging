@@ -1,10 +1,21 @@
-FROM docker.io/library/rust:1.100.0-trixie@sha256:223cc32ddca8f3ee90c436dbc94b6b5f052ea7f9653c5201e9612f08ad7d21b8 AS build
+FROM docker.io/library/rust:1.100.0-trixie@sha256:223cc32ddca8f3ee90c436dbc94b6b5f052ea7f9653c5201e9612f08ad7d21b8 AS rust-deps
 WORKDIR /src
 ENV CARGO_BUILD_JOBS=2
 RUN apt-get update \
     && apt-get install -y --no-install-recommends cmake \
     && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock ./
+# Compile the locked dependencies before importing any application source.
+# Stub the explicit targets so Cargo can parse the real manifest. Build only
+# the stub library, then remove the local crate's outputs before caching.
+RUN mkdir -p src/bin tests/fixtures \
+    && touch src/lib.rs src/main.rs src/bin/codex_acp.rs src/bin/opencode_acp.rs \
+        src/bin/claude_acp.rs src/bin/pi_acp.rs tests/fixtures/acp.rs \
+    && cargo build --release --locked --lib \
+    && cargo clean --release --locked -p soulsteads-agent-messaging \
+    && rm -r src tests
+
+FROM rust-deps AS build
 COPY src/ src/
 COPY assets/ assets/
 COPY docs/PRIVATE-WORKSPACE.md docs/

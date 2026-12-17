@@ -33,27 +33,6 @@ Install and sign in to your agent first. Each connector needs its own setup and
 credentials. For a first test, use a private chat or test channel and keep tokens
 in an environment file, not in chat or Git.
 
-### The easy way: ask your agent
-
-Paste this into an agent that can run local commands. Only Telegram has a guided
-installer; other connectors use the manual guide.
-
-```text
-Set up Soulsteads Agent Messaging so I can talk to you from my chat app.
-
-1. Clone the main branch of the public Soulsteads Agent Messaging repository
-   I shared, unless you are already inside that checkout.
-2. Read README.md and docs/SETUP.md, and use the setup-soulsteads-messaging
-   skill if you have it.
-3. Ask me which chat app to use (Telegram has a guided setup) and which agent
-   to connect.
-4. Build it, configure it, and install it as a service. Ask me before you start
-   the service or change anything outside the checkout.
-5. Never ask me to paste a token into chat. Tell me where to save it in a
-   private file, then read it from there.
-6. Finish by telling me what to send from my chat app to check it works.
-```
-
 ## What works with it?
 
 | | Supported |
@@ -122,6 +101,27 @@ soulsteads-messaging --help
 Homebrew installs the CLI and its license notices. It does not configure
 connectors, set credentials, or start the gateway. See the [setup guide](docs/SETUP.md)
 for those steps.
+
+## The easy way: ask your agent
+
+Paste this into an agent that can run local commands. Only Telegram has a guided
+installer; other connectors use the manual guide.
+
+```text
+Set up Soulsteads Agent Messaging so I can talk to you from my chat app.
+
+1. Clone the main branch of the public Soulsteads Agent Messaging repository
+   I shared, unless you are already inside that checkout.
+2. Read README.md and docs/SETUP.md, and use the setup-soulsteads-messaging
+   skill if you have it.
+3. Ask me which chat app to use (Telegram has a guided setup) and which agent
+   to connect.
+4. Build it, configure it, and install it as a service. Ask me before you start
+   the service or change anything outside the checkout.
+5. Never ask me to paste a token into chat. Tell me where to save it in a
+   private file, then read it from there.
+6. Finish by telling me what to send from my chat app to check it works.
+```
 
 ## License
 

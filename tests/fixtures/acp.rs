@@ -408,10 +408,12 @@ fn main() {
                 match text {
                     "telegram-repeated-mcp-activity" | "repeated-mcp-with-failure" => {
                         for id in ["mcp-a", "mcp-b"] {
-                            send(json!({"method":"session/update","params":{"sessionId":"fixture","update":{
-                                "sessionUpdate":"tool_call","toolCallId":id,"title":"github.get_pr_info",
-                                "kind":"other","status":"in_progress","rawInput":{"type":"mcpToolCall","server":"fixture","tool":"github.get_pr_info","arguments":{"query":"private-mcp-argument"}}
-                            }}}));
+                            send(
+                                json!({"method":"session/update","params":{"sessionId":"fixture","update":{
+                                    "sessionUpdate":"tool_call","toolCallId":id,"title":"github.get_pr_info",
+                                    "kind":"other","status":"in_progress","rawInput":{"type":"mcpToolCall","server":"fixture","tool":"github.get_pr_info","arguments":{"query":"private-mcp-argument"}}
+                                }}}),
+                            );
                         }
                         // The native adapter puts MCP identity on start and can
                         // omit both the title and raw input on completion.
@@ -421,35 +423,53 @@ fn main() {
                             } else {
                                 "completed"
                             };
-                            send(json!({"method":"session/update","params":{"sessionId":"fixture","update":{
-                                "sessionUpdate":"tool_call_update","toolCallId":id,"status":status
-                            }}}));
+                            send(
+                                json!({"method":"session/update","params":{"sessionId":"fixture","update":{
+                                    "sessionUpdate":"tool_call_update","toolCallId":id,"status":status
+                                }}}),
+                            );
                         }
                         for (id, status) in [("shell-a", "completed"), ("shell-b", "failed")] {
-                            send(json!({"method":"session/update","params":{"sessionId":"fixture","update":{
-                                "sessionUpdate":"tool_call","toolCallId":id,"title":"terminal",
-                                "kind":"execute","status":status,"rawInput":{"command":"printf hello"}
-                            }}}));
+                            send(
+                                json!({"method":"session/update","params":{"sessionId":"fixture","update":{
+                                    "sessionUpdate":"tool_call","toolCallId":id,"title":"terminal",
+                                    "kind":"execute","status":status,"rawInput":{"command":"printf hello"}
+                                }}}),
+                            );
                         }
-                        update("fixture", "agent_message_chunk", json!({"type":"text","text":"Repeated activity fixture done."}));
+                        update(
+                            "fixture",
+                            "agent_message_chunk",
+                            json!({"type":"text","text":"Repeated activity fixture done."}),
+                        );
                     }
                     "cancel-repeated-mcp-completed" | "cancel-repeated-mcp-failed" => {
                         for id in ["mcp-a", "mcp-b"] {
-                            send(json!({"method":"session/update","params":{"sessionId":"fixture","update":{
-                                "sessionUpdate":"tool_call","toolCallId":id,"title":"fixture.lookup",
-                                "kind":"other","status":"in_progress","rawInput":{"type":"mcpToolCall","server":"fixture","tool":"fixture.lookup"}
-                            }}}));
+                            send(
+                                json!({"method":"session/update","params":{"sessionId":"fixture","update":{
+                                    "sessionUpdate":"tool_call","toolCallId":id,"title":"fixture.lookup",
+                                    "kind":"other","status":"in_progress","rawInput":{"type":"mcpToolCall","server":"fixture","tool":"fixture.lookup"}
+                                }}}),
+                            );
                         }
-                        let status = if text == "cancel-repeated-mcp-failed" { "failed" } else { "completed" };
-                        send(json!({"method":"session/update","params":{"sessionId":"fixture","update":{
-                            "sessionUpdate":"tool_call_update","toolCallId":"mcp-a","status":status
-                        }}}));
+                        let status = if text == "cancel-repeated-mcp-failed" {
+                            "failed"
+                        } else {
+                            "completed"
+                        };
+                        send(
+                            json!({"method":"session/update","params":{"sessionId":"fixture","update":{
+                                "sessionUpdate":"tool_call_update","toolCallId":"mcp-a","status":status
+                            }}}),
+                        );
                         // Observe this row before cancelling so mcp-a's outcome
                         // has been processed even if it didn't change the heading.
-                        send(json!({"method":"session/update","params":{"sessionId":"fixture","update":{
-                            "sessionUpdate":"tool_call","toolCallId":"barrier","kind":"execute",
-                            "status":"completed","rawInput":{"command":"printf fixture-barrier"}
-                        }}}));
+                        send(
+                            json!({"method":"session/update","params":{"sessionId":"fixture","update":{
+                                "sessionUpdate":"tool_call","toolCallId":"barrier","kind":"execute",
+                                "status":"completed","rawInput":{"command":"printf fixture-barrier"}
+                            }}}),
+                        );
                         waiting = Some(id);
                         continue;
                     }
@@ -489,6 +509,55 @@ fn main() {
                             json!({"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"fixture","toolCall":{"toolCallId":"workspace-tool","title":"Run fixture command","kind":"execute","rawInput":{"command":"printf workspace-approval"}},"options":[{"optionId":"allow-once","kind":"allow_once"},{"optionId":"deny-once","kind":"reject_once"},{"optionId":"allow-always","kind":"allow_always"}]}}),
                         );
                         continue;
+                    }
+                    "standard-tool-parity" => {
+                        for (id, kind, name, path, status) in [
+                            (
+                                "read-1",
+                                "read",
+                                "read_file",
+                                "/private/file.txt",
+                                Some("completed"),
+                            ),
+                            (
+                                "write-1",
+                                "other",
+                                "write_file",
+                                "/private/written.txt",
+                                Some("completed"),
+                            ),
+                            (
+                                "edit-1",
+                                "edit",
+                                "apply_patch",
+                                "/private/edited.txt",
+                                Some("failed"),
+                            ),
+                            ("search-1", "search", "grep", "/private/file.txt", None),
+                        ] {
+                            let mut input = json!({"path":path,"pattern":"private-pattern","content":"private-content"});
+                            if name == "apply_patch" {
+                                input.as_object_mut().unwrap().remove("path");
+                                input["patchText"] = format!("*** Begin Patch\n*** Update File: {path}\n@@\n-private-patch-line\n+replacement-line\n*** End Patch").into();
+                            }
+                            let start = json!({"sessionUpdate":"tool_call","toolCallId":id,
+                                "kind":kind,"name":name,"title":"private-adapter-title",
+                                "status":"in_progress","rawInput":input});
+                            send(
+                                json!({"method":"session/update","params":{"sessionId":"fixture","update":start}}),
+                            );
+                            if let Some(status) = status {
+                                let update = json!({"sessionUpdate":"tool_call_update","toolCallId":id,"status":status});
+                                send(
+                                    json!({"method":"session/update","params":{"sessionId":"fixture","update":update}}),
+                                );
+                            }
+                        }
+                        update(
+                            "fixture",
+                            "agent_message_chunk",
+                            json!({"type":"text","text":"Standard activity fixture done."}),
+                        );
                     }
                     "tools" => {
                         for update in [

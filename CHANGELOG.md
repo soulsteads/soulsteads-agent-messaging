@@ -1,5 +1,57 @@
 # Changelog
 
+## 0.6.1
+
+Changes since [`v0.6.0`](https://github.com/soulsteads/soulsteads-agent-messaging/releases/tag/v0.6.0), peeled to [`ecb58f2`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/ecb58f2fb4f4317d19323af957aa8820930b9e9c).
+
+### Highlights
+
+- **Local Workspace setup:** `soulsteads-messaging workspace setup` configures a
+  local browser workspace and checks the listener port before creating first-run
+  state. The Linux x86-64 installer verifies the archive against the release
+  checksum before handing off to setup. See [Private Workspace](docs/PRIVATE-WORKSPACE.md).
+- **Chat connectors:** Tool activity and typing are more consistent across
+  connectors. Matrix retains file labels when tool arguments are hidden, and
+  Telegram command previews can be controlled independently of tool arguments.
+- **Release packaging:** Release workflows build a Linux x86-64 tarball and
+  amd64 Debian package, plus an Apple Silicon macOS tarball. Intel macOS builds
+  remain opt-in, and macOS binaries are not signed or notarized. See
+  [release downloads](docs/RELEASES.md).
+
+### Upgrade notes
+
+- Back up Workspace state and native agent session stores before upgrading. If
+  upgrading from before v0.6.0, read its SQLite migration and rollback guidance
+  below before restarting.
+- Set `toolMessages.showCommandPreview` to `false` if chat activity should not
+  include literal command text. Review [setup guidance](docs/SETUP.md) and run
+  `soulsteads-messaging --check-config --config "$CONFIG"` before restart.
+
+### Included public commits
+
+All 18 commits on the public default branch since `v0.6.0` are listed
+in oldest-first topological order. Unmerged branches and the release-preparation
+change are not included.
+
+- [`308e768`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/308e7684ee34a4136e2bba2a55b7062b4906cd09) Run Linux default and agent-network CI in parallel
+- [`af40c30`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/af40c30fb5ff6b2f4ce4160a7cd1df01a7475be3) Run agent-network CI only when manually requested
+- [`235b6e4`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/235b6e4b1f0c7a60ea1956e520f38b7a647cdce6) Run macOS Rust CI only when manually requested
+- [`db7f64e`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/db7f64e81f00cb560a98b19d02d47a664c9316fe) Separate Workspace tool activity and durability tests
+- [`af209d9`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/af209d975778091ee94be19c1b76635b5006df20) Simplify onboarding docs and separate contributor instructions
+- [`2893987`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/2893987066688c7f83098f22cdda7d8557092154) Build and attach macOS and Debian release downloads automatically (#205)
+- [`0e977ac`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/0e977ac68409c39a274ebf4b8069099b556e9f09) Use a transparent blue Agent Messaging icon in the Workspace (#212)
+- [`d8ab484`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/d8ab4842582a2becbd9602a0ed2e4ba89f92e897) Make Intel macOS packaging opt-in
+- [`4d90b0b`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/4d90b0b7f83a9071237dedfcb2a5b59603886e8c) Verify and document the manual Intel release option
+- [`843edef`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/843edefddd4273630edac12d56653b3861989029) Cache Linux Rust dependencies and cancel superseded PR checks
+- [`f7c6182`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/f7c618267d9c0b1cc77a6d362f2c2518061afeaa) Add native local Workspace setup and a thin Bash installer
+- [`ff239fe`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/ff239fee8bdeef9d6cb7eaea1592337b8b43c71d) Check the Workspace port before creating first-run state
+- [`297465e`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/297465e1173615b9e12f972337f0b707f2b41c9f) feat: align chat tool activity and typing across connectors
+- [`0fa6333`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/0fa63337285452bf6e9c066035ef53cc22c7af0e) fix(matrix): restore file labels with hidden tool arguments
+- [`d1e151d`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/d1e151d1ee1083e684819e3d9a41b8890b09454f) test: align write-tool presentation fixtures
+- [`0da3f6a`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/0da3f6a9563c671182a6543e8ceb452fcd3dd77c) fix(workspace): avoid Linux-only warnings on macOS
+- [`a4ef431`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/a4ef43174ad9d8bae65ecf7e88bc57c4f6ab3f68) test(telegram): verify independent command-preview settings
+- [`9562dd7`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/9562dd7e5e030b052e20e188d38587cf2379d316) ci: cache compiled upstream dependencies
+
 ## 0.6.0
 
 Changes since [`v0.5.0`](https://github.com/soulsteads/soulsteads-agent-messaging/releases/tag/v0.5.0), peeled to [`ba1a68a`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/ba1a68ab34381b41f37bee6d68f5a200af659c61).

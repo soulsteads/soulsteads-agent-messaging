@@ -36,6 +36,27 @@ Type `/` in the message box to browse workspace commands. Use the arrow keys and
 
 The workspace handles these exact command names locally. Other slash-prefixed messages are sent to your selected agent like ordinary messages; agent-native command support depends on the backend. Matrix and Mattermost connector commands are not available in this workspace unless documented above.
 
+## Quickstart: private browser, no chat bot
+
+On Linux x86-64 (glibc 2.39+) with a systemd user session, install and sign
+in to your agent backend first. Then run:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh | bash
+```
+
+The script uses the installed Messaging binary or downloads and verifies
+the latest release. Native setup selects your installed backend, creates a
+private localhost Workspace, starts the user service, and shows the browser
+URL. Save the locally displayed access key privately; you can remove the
+private key file after saving it. With multiple installed backends, pick one
+or append `-s -- --backend codex` to the Bash invocation. Setup requires a
+Messaging release that includes `workspace setup`; v0.6.0 does not.
+
+To start without systemd, append `-s -- --foreground`. With the binary installed,
+you can also run `soulsteads-messaging workspace setup --help`. Existing
+configuration and keys are not replaced. No external chat account is configured.
+
 ## Run on this computer (no proxy)
 
 Messaging can serve the private workspace directly on `127.0.0.1`. No Nginx,

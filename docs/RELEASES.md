@@ -8,7 +8,7 @@ all the downloads described below.
 
 New GitHub releases build and attach the amd64 `.deb` alongside the Linux
 x86_64 tarball. Tarball filenames include the release version, for example
-`soulsteads-agent-messaging-v0.6.0-linux-x86_64.tar.gz`. Check both against the
+`soulsteads-agent-messaging-v0.6.1-linux-x86_64.tar.gz`. Check both against the
 release's `SHA256SUMS` file. Pull-request and manual Linux builds keep the test
 package in the Actions run instead.
 

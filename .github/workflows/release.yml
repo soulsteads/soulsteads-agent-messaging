@@ -52,8 +52,20 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential pkg-config cmake libssl-dev
           rustup toolchain install 1.100.0 --profile minimal --target x86_64-unknown-linux-gnu
+          rustup default 1.100.0
+      - name: Cache compiled Linux release dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: messaging-release-linux-v1
+          key: x86_64-unknown-linux-gnu
+          workspaces: . -> .ci-release-target
+          env-vars: CARGO CC CFLAGS CXX CMAKE RUST ImageOS
+          cache-bin: 'false'
+          save-if: ${{ (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
       - name: Build and package the licensed default Linux binary
         shell: bash
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/.ci-release-target
         run: |
           scripts/build-linux-bundle.sh "$RUNNER_TEMP"
           mkdir -p dist

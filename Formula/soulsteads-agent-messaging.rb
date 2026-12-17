@@ -1,9 +1,8 @@
 class SoulsteadsAgentMessaging < Formula
   desc "Connect coding agents to messaging platforms"
   homepage "https://github.com/soulsteads/soulsteads-agent-messaging"
-  url "https://github.com/soulsteads/soulsteads-agent-messaging/releases/download/v0.6.0/soulsteads-agent-messaging-v0.6.0-macos-arm64.tar.gz"
-  # Draft: replace with the digest of the verified release archive before merge.
-  sha256 "PENDING_VERIFIED_MACOS_ARCHIVE_SHA256"
+  url "https://github.com/soulsteads/soulsteads-agent-messaging/releases/download/v0.6.1/soulsteads-agent-messaging-v0.6.1-macos-arm64.tar.gz"
+  sha256 "e872ae254dfd24931f3187ce4427070300bdd5352bf9b6b082f80228c685a5f7"
   license "Apache-2.0"
 
   depends_on arch: :arm64

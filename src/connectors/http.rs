@@ -5,10 +5,25 @@ use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
-use tokio::sync::{Mutex, Semaphore, watch};
+use tokio::sync::{Mutex, Semaphore, mpsc, watch};
 use unicode_segmentation::UnicodeSegmentation;
 
 const MATTERMOST_REPLY_LIMIT: usize = 3900;
+
+struct MattermostTyping {
+    room: String,
+    root: String,
+    active: std::sync::Weak<()>,
+}
+
+impl MattermostTyping {
+    fn frame(&self, seq: u64) -> Option<Value> {
+        self.active.upgrade()?;
+        Some(
+            json!({"action":"user_typing","seq":seq,"data":{"channel_id":self.room,"parent_id":self.root}}),
+        )
+    }
+}
 
 #[derive(Clone, Copy)]
 enum DiscordGatewayPhase {
@@ -34,8 +49,8 @@ impl DiscordGatewayPhase {
 }
 
 fn discord_gateway_address(discovered: &str) -> Result<String> {
-    let mut url = url::Url::parse(discovered)
-        .map_err(|_| anyhow::anyhow!("Invalid Discord Gateway URL"))?;
+    let mut url =
+        url::Url::parse(discovered).map_err(|_| anyhow::anyhow!("Invalid Discord Gateway URL"))?;
     if !matches!(url.scheme(), "ws" | "wss")
         || !url.has_host()
         || !url.username().is_empty()
@@ -189,7 +204,7 @@ impl Platform {
             slack_team: String::new(),
         }
     }
-    fn url(&self, endpoint: &str) -> Result<String> {
+    pub(super) fn url(&self, endpoint: &str) -> Result<String> {
         let mut base = url::Url::parse(&self.base).context("Invalid connector base URL")?;
         if !["http", "https"].contains(&base.scheme())
             || !base.username().is_empty()
@@ -218,7 +233,7 @@ impl Platform {
             .timeout(Duration::from_secs(40))
             .build()?)
     }
-    fn authorize(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    pub(super) fn authorize(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         if self.kind == "discord" {
             request.header("Authorization", format!("Bot {}", self.token))
         } else if self.kind == "telegram" {
@@ -526,28 +541,30 @@ impl Platform {
             _ => bail!("Unknown upload connector"),
         };
         let response = self
-            .upload_multipart(&client, &endpoint, name, bytes, |part| match self.kind.as_str() {
-                "mattermost" => reqwest::multipart::Form::new()
-                    .text("channel_id", event.room.clone())
-                    .part("files", part),
-                "discord" => {
-                    let mut payload = json!({
-                        "allowed_mentions": {"parse": []},
-                        "attachments": [{"id": 0, "filename": name}],
-                    });
-                    if !event.id.is_empty() {
-                        // If the prompt was deleted before the file was ready,
-                        // Discord can still post the attachment without a reply.
-                        payload["message_reference"] = json!({
-                            "message_id": event.id,
-                            "fail_if_not_exists": false,
+            .upload_multipart(&client, &endpoint, name, bytes, |part| {
+                match self.kind.as_str() {
+                    "mattermost" => reqwest::multipart::Form::new()
+                        .text("channel_id", event.room.clone())
+                        .part("files", part),
+                    "discord" => {
+                        let mut payload = json!({
+                            "allowed_mentions": {"parse": []},
+                            "attachments": [{"id": 0, "filename": name}],
                         });
+                        if !event.id.is_empty() {
+                            // If the prompt was deleted before the file was ready,
+                            // Discord can still post the attachment without a reply.
+                            payload["message_reference"] = json!({
+                                "message_id": event.id,
+                                "fail_if_not_exists": false,
+                            });
+                        }
+                        reqwest::multipart::Form::new()
+                            .text("payload_json", payload.to_string())
+                            .part("files[0]", part)
                     }
-                    reqwest::multipart::Form::new()
-                        .text("payload_json", payload.to_string())
-                        .part("files[0]", part)
+                    _ => unreachable!("Telegram uploads dispatch before shared HTTP multipart"),
                 }
-                _ => unreachable!("Telegram uploads dispatch before shared HTTP multipart"),
             })
             .await?;
         if self.kind == "mattermost" {
@@ -639,16 +656,21 @@ impl Platform {
                 if *shutdown.borrow() {
                     break;
                 }
-                if self.kind == "discord" && let Err(error) = &result {
+                if self.kind == "discord"
+                    && let Err(error) = &result
+                {
                     // Lower layers can contain remote response data. Only
                     // display known, locally generated failure reasons.
                     let phase = discord_phase.label();
                     if let Some(failure) = error.downcast_ref::<SocketConnectFailure>() {
                         eprintln!("Discord Gateway: stage={phase}; {failure}; retrying");
-                    } else if let Some(failure) = error.downcast_ref::<DiscordHeartbeatAckTimeout>() {
+                    } else if let Some(failure) = error.downcast_ref::<DiscordHeartbeatAckTimeout>()
+                    {
                         eprintln!("Discord Gateway: stage={phase}; {failure}; retrying");
                     } else {
-                        eprintln!("Discord Gateway: stage={phase}; session attempt failed; retrying");
+                        eprintln!(
+                            "Discord Gateway: stage={phase}; session attempt failed; retrying"
+                        );
                     }
                 }
                 failures = if result.is_ok() {
@@ -687,7 +709,9 @@ impl Platform {
             "discord" => {
                 let result = self.api("GET", "gateway/bot", json!({})).await?;
                 let address = discord_gateway_address(
-                    result["url"].as_str().context("Discord Gateway URL missing")?,
+                    result["url"]
+                        .as_str()
+                        .context("Discord Gateway URL missing")?,
                 )?;
                 *discord_phase = DiscordGatewayPhase::Upgrade;
                 address
@@ -708,9 +732,17 @@ impl Platform {
         );
         let mut awaiting_ack = false;
         let mut hello_received = self.kind != "discord";
+        let (typing_tx, mut typing_rx) = mpsc::channel::<MattermostTyping>(64);
+        let mut typing_seq = 2u64; // 1 is reserved for authentication.
         loop {
             tokio::select! {
                 _=shutdown.changed()=>{let _=socket.close(None).await;return Ok(());},
+                Some(typing)=typing_rx.recv(), if self.kind == "mattermost" => {
+                    if let Some(frame) = typing.frame(typing_seq) {
+                        typing_seq += 1;
+                        tokio::time::timeout(Duration::from_secs(2), socket.send(frame.to_string().into())).await??;
+                    }
+                },
                 _=heartbeat.tick(),if hello_received=>{
                     if self.kind=="discord" {
                         if awaiting_ack {return Err(DiscordHeartbeatAckTimeout.into());}
@@ -770,7 +802,8 @@ impl Platform {
                         }
                     }
                     let event = self.prepare(&bridge, &value).await?;
-                    if let Some(event)=event{spawn_event(self.clone(),bridge.clone(),event,capacity,tasks)?;}
+                    if let Some(event)=event{spawn_event(self.clone(),bridge.clone(),event,capacity,tasks,
+                        (self.kind == "mattermost").then(|| typing_tx.clone()))?;}
                     while tasks.try_join_next().is_some(){}
                 }
             }
@@ -808,7 +841,9 @@ pub(super) async fn connect_socket(
         // tokio-rustls wraps handshake errors (including certificate
         // validation) in io::Error; only retain their type, never their text.
         tokio_tungstenite::tungstenite::Error::Io(error)
-            if error.get_ref().is_some_and(|cause| cause.is::<rustls::Error>()) =>
+            if error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<rustls::Error>()) =>
         {
             SocketConnectFailure::Tls
         }
@@ -838,7 +873,11 @@ mod discord_gateway_tests {
             discord_gateway_address("ws://localhost:9000/socket?keep=1&v=8&encoding=etf").unwrap(),
             "ws://localhost:9000/socket?keep=1&v=10&encoding=json"
         );
-        for value in ["https://example.invalid", "wss://user:fixture@example.invalid", "wss://example.invalid/#fixture"] {
+        for value in [
+            "https://example.invalid",
+            "wss://user:fixture@example.invalid",
+            "wss://example.invalid/#fixture",
+        ] {
             assert!(discord_gateway_address(value).is_err());
         }
     }
@@ -865,19 +904,30 @@ mod discord_gateway_tests {
                 loop {
                     line.clear();
                     assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
-                    if line == "\r\n" { break; }
+                    if line == "\r\n" {
+                        break;
+                    }
                 }
                 let private = "fixture-private-upgrade-body";
-                let reason = if status == 400 { "Bad Request" } else { "Service Unavailable" };
+                let reason = if status == 400 {
+                    "Bad Request"
+                } else {
+                    "Service Unavailable"
+                };
                 stream.get_mut().write_all(format!(
                     "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{private}", private.len()
                 ).as_bytes()).await.unwrap();
             };
             let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
                 tokio::join!(connect_socket(address, None), simulator)
-            }).await.unwrap();
+            })
+            .await
+            .unwrap();
             let error = result.unwrap_err();
-            assert_eq!(error.to_string(), format!("WebSocket upgrade rejected (HTTP {status})"));
+            assert_eq!(
+                error.to_string(),
+                format!("WebSocket upgrade rejected (HTTP {status})")
+            );
             assert!(!format!("{error:?}").contains("fixture-private"));
         }
     }
@@ -948,6 +998,7 @@ pub struct PlatformSink {
     activities: Mutex<std::collections::HashMap<String, Activity>>,
     activity_threaded: bool,
     typing_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    mattermost_typing: Option<mpsc::Sender<MattermostTyping>>,
 }
 impl PlatformSink {
     pub fn new(platform: Platform, event: Event) -> Self {
@@ -957,6 +1008,7 @@ impl PlatformSink {
             activities: Mutex::new(std::collections::HashMap::new()),
             activity_threaded: true,
             typing_task: Mutex::new(None),
+            mattermost_typing: None,
         }
     }
     pub fn with_thread_isolation(mut self, enabled: bool) -> Self {
@@ -987,12 +1039,19 @@ impl PlatformSink {
         };
         let event = self.reply_event();
         let updated = match self.platform.kind.as_str() {
-            "telegram" => crate::connectors::telegram::outbound::sync_chat_tool_group(
-                &self.platform, &event, presentation, existing.as_deref(),
-            ).await?,
-            "slack" => slack::send_tool_activity(
-                &self.platform, &event, presentation, existing.as_deref(),
-            ).await?,
+            "telegram" => {
+                crate::connectors::telegram::outbound::sync_chat_tool_group(
+                    &self.platform,
+                    &event,
+                    presentation,
+                    existing.as_deref(),
+                )
+                .await?
+            }
+            "slack" => {
+                slack::send_tool_activity(&self.platform, &event, presentation, existing.as_deref())
+                    .await?
+            }
             "mattermost" | "discord" => {
                 let text = super::activity_markdown::render(presentation)
                     .context("Invalid Markdown activity group")?;
@@ -1003,13 +1062,21 @@ impl PlatformSink {
                     self.platform.edit(&event, &existing, &text).await?;
                     existing
                 } else if self.platform.kind == "discord" {
-                    let posted = self.platform.api("POST", &format!("channels/{}/messages", segment(&event.room)),
-                        json!({"content":text,"flags":4,
+                    let posted = self
+                        .platform
+                        .api(
+                            "POST",
+                            &format!("channels/{}/messages", segment(&event.room)),
+                            json!({"content":text,"flags":4,
                             "message_reference":{"message_id":event.id,"fail_if_not_exists":false},
-                            "allowed_mentions":{"parse":[],"replied_user":false}})).await?;
+                            "allowed_mentions":{"parse":[],"replied_user":false}}),
+                        )
+                        .await?;
                     scalar(&posted["id"])
                 } else {
-                    self.platform.send_activity(&event, &text, self.activity_threaded).await?
+                    self.platform
+                        .send_activity(&event, &text, self.activity_threaded)
+                        .await?
                 }
             }
             _ => return Ok(()),
@@ -1023,6 +1090,15 @@ impl PlatformSink {
         if let Some(task) = self.typing_task.lock().await.take() {
             task.abort();
             let _ = task.await;
+            if self.platform.kind == "slack" && !self.event.thread.is_empty() {
+                let platform = self.platform.clone();
+                let event = self.event.clone();
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    slack::set_thread_status(&platform, &event, ""),
+                )
+                .await;
+            }
         }
     }
     async fn start_typing(&self) {
@@ -1031,8 +1107,34 @@ impl PlatformSink {
             return;
         }
         let platform = self.platform.clone();
-        let event = self.event.clone();
+        let event = self.reply_event();
+        let mattermost_typing = self.mattermost_typing.clone();
         *task = Some(tokio::spawn(async move {
+            if let Some(sender) = mattermost_typing {
+                let active = Arc::new(());
+                let mut tick = tokio::time::interval(Duration::from_secs(4));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tick.tick().await;
+                    let typing = MattermostTyping {
+                        room: event.room.clone(),
+                        root: event.thread.clone(),
+                        active: Arc::downgrade(&active),
+                    };
+                    if matches!(
+                        sender.try_send(typing),
+                        Err(mpsc::error::TrySendError::Closed(_))
+                    ) {
+                        return;
+                    }
+                }
+            }
+            if platform.kind == "slack" {
+                if !event.thread.is_empty() {
+                    let _ = slack::set_thread_status(&platform, &event, "is thinking").await;
+                }
+                return;
+            }
             let client = match reqwest::Client::builder()
                 .timeout(Duration::from_secs(2))
                 .redirect(reqwest::redirect::Policy::none())
@@ -1178,10 +1280,10 @@ impl Sink for PlatformSink {
     }
 
     fn owned(&self) -> Option<Arc<dyn Sink>> {
-        Some(Arc::new(
-            Self::new(self.platform.clone(), self.event.clone())
-                .with_thread_isolation(self.activity_threaded),
-        ))
+        let mut sink = Self::new(self.platform.clone(), self.event.clone())
+            .with_thread_isolation(self.activity_threaded);
+        sink.mattermost_typing = self.mattermost_typing.clone();
+        Some(Arc::new(sink))
     }
     async fn upload(&self, name: &str, _mime: &str, bytes: Vec<u8>) -> Result<()> {
         self.platform.upload(&self.reply_event(), name, bytes).await
@@ -1230,7 +1332,9 @@ impl Sink for PlatformSink {
             "activity" | "activity_update" => {
                 let key = scalar(&value["activityId"]);
                 if value["toolPresentation"]["kind"] == "chat_tool_activity" {
-                    return self.sync_activity_group(&key, &value["toolPresentation"]).await;
+                    return self
+                        .sync_activity_group(&key, &value["toolPresentation"])
+                        .await;
                 }
                 let text = format!("> {}", value["message"].as_str().unwrap_or("tool"));
                 let presentation = if matches!(
@@ -1328,7 +1432,11 @@ impl Sink for PlatformSink {
                 }
             }
             "thinking" => {
-                if matches!(self.platform.kind.as_str(), "telegram" | "discord") {
+                if matches!(
+                    self.platform.kind.as_str(),
+                    "telegram" | "discord" | "slack"
+                ) || self.mattermost_typing.is_some()
+                {
                     self.start_typing().await;
                 }
             }
@@ -1343,6 +1451,7 @@ fn spawn_event(
     event: Event,
     capacity: &Arc<Semaphore>,
     tasks: &mut tokio::task::JoinSet<()>,
+    mattermost_typing: Option<mpsc::Sender<MattermostTyping>>,
 ) -> Result<()> {
     let permit = capacity
         .clone()
@@ -1350,9 +1459,10 @@ fn spawn_event(
         .context("Platform admission queue full")?;
     tasks.spawn(async move {
         let _permit = permit;
-        let sink = PlatformSink::new(platform, event.clone()).with_thread_isolation(
+        let mut sink = PlatformSink::new(platform, event.clone()).with_thread_isolation(
             crate::config::boolean(&bridge.config[&event.platform], "threadIsolation"),
         );
+        sink.mattermost_typing = mattermost_typing;
         let _ = bridge.handle(event, &sink).await;
     });
     Ok(())
