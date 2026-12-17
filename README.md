@@ -90,6 +90,21 @@ approvals when your host enables them. The screenshot shows the workspace with d
 See the [release guide](docs/RELEASES.md) for Linux and macOS downloads,
 checksums, and packaging details.
 
+### Homebrew (macOS and Linux)
+
+The tap supports Apple Silicon and Intel macOS, and x86-64 Linux with system
+glibc 2.39 or newer.
+
+```sh
+brew tap soulsteads/messaging https://github.com/soulsteads/soulsteads-agent-messaging.git
+brew install soulsteads/messaging/soulsteads-agent-messaging
+soulsteads-messaging --help
+```
+
+Homebrew installs the CLI and its license notices. It does not configure
+connectors, set credentials, or start the gateway. See the [setup guide](docs/SETUP.md)
+for those steps.
+
 ## The easy way: ask your agent
 
 Paste this into an agent that can run local commands. Only Telegram has a guided
