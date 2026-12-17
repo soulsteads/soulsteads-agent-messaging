@@ -39,7 +39,7 @@ impl Sink for ScopedSink {
     async fn emit(&self, value: Value) -> anyhow::Result<()> {
         let approval = value["text"]
             .as_str()
-            .is_some_and(|body| body.contains("/approve "));
+            .is_some_and(|body| body.contains("!approve "));
         self.recorder.emit(value).await?;
         if approval {
             if let Some(delivery) = &self.delivery {
@@ -101,7 +101,7 @@ impl Fixture {
                     .await
                     .iter()
                     .filter_map(|value| value["text"].as_str())
-                    .find(|text| text.contains("/approve "))
+                    .find(|text| text.contains("!approve "))
                 {
                     break text.to_owned();
                 }
@@ -201,7 +201,7 @@ async fn overlapping_tool_activity_does_not_stall_approval_publication() {
     let notice = fixture.notice().await;
     let command = notice
         .lines()
-        .find(|line| line.starts_with("/approve "))
+        .find(|line| line.starts_with("!approve "))
         .unwrap();
     fixture
         .bridge
@@ -433,7 +433,7 @@ async fn matrix_followup_permission_cancel_keeps_original_collector_and_rejects_
 }
 
 fn request_id(body: &str) -> &str {
-    body.split("/approve ")
+    body.split("!approve ")
         .nth(1)
         .unwrap()
         .split_whitespace()
@@ -559,7 +559,7 @@ async fn permission_opt_in_is_exact_true_and_matrix_with_nonempty_origin_only() 
                 .lock()
                 .await
                 .iter()
-                .any(|value| value.to_string().contains("/approve "))
+                .any(|value| value.to_string().contains("!approve "))
         );
     }
     for field in ["id", "user", "platform"] {
@@ -585,7 +585,7 @@ async fn permission_opt_in_is_exact_true_and_matrix_with_nonempty_origin_only() 
                 .lock()
                 .await
                 .iter()
-                .any(|value| value.to_string().contains("/approve "))
+                .any(|value| value.to_string().contains("!approve "))
         );
     }
 }
@@ -644,7 +644,7 @@ async fn permission_unsafe_or_ambiguous_operations_cancel_without_preview() {
                 .lock()
                 .await
                 .iter()
-                .any(|value| value.to_string().contains("/approve ")),
+                .any(|value| value.to_string().contains("!approve ")),
             "unsafe preview for {patch}"
         );
         assert!(
@@ -817,7 +817,7 @@ async fn opted_in_matrix_permission_waits_for_scoped_approve_once() {
             if let Some(body) = events
                 .iter()
                 .filter_map(|v| v["text"].as_str())
-                .find(|body| body.contains("/approve "))
+                .find(|body| body.contains("!approve "))
             {
                 break Some(body.to_owned());
             }
@@ -854,7 +854,7 @@ async fn opted_in_matrix_permission_waits_for_scoped_approve_once() {
         "ACP must not receive a permission decision before approval"
     );
     let id = body
-        .split("/approve ")
+        .split("!approve ")
         .nth(1)
         .unwrap()
         .split_whitespace()

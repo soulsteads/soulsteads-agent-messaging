@@ -131,7 +131,14 @@ impl Bridge {
             && trimmed.split_whitespace().next().is_some_and(|word| {
                 matches!(word.to_ascii_lowercase().as_str(), "/answer" | "/dismiss")
             });
-        let query = if question_control || telegram_approval_control(&event) {
+        // Matrix clients such as Element reserve slash-prefixed text. Only
+        // the exact UUID form of our plain-text alias bypasses addressing;
+        // room, sender, thread, and one-use broker checks still apply.
+        let approval_alias = !file_input
+            && event.platform == "matrix"
+            && boolean(config, "interactivePermissions")
+            && matrix_approval_alias(trimmed).is_some();
+        let query = if question_control || approval_alias || telegram_approval_control(&event) {
             Some(trimmed.to_owned())
         } else if !trigger.is_empty() && trimmed.starts_with(trigger) {
             Some(trimmed[trigger.len()..].trim().to_owned())
@@ -356,17 +363,27 @@ impl Bridge {
         {
             return Ok(());
         }
-        if matches!(event.platform.as_str(), "matrix" | "telegram")
-            && matches!(command.as_str(), "/approve" | "/deny")
-        {
-            let words: Vec<_> = event.text.split_whitespace().collect();
-            let decided = words.len() == 2
-                && self.permissions.decide(
+        let legacy_approval = matches!(event.platform.as_str(), "matrix" | "telegram")
+            && matches!(command.as_str(), "/approve" | "/deny");
+        if legacy_approval || approval_alias {
+            let decision = if approval_alias {
+                matrix_approval_alias(&event.text)
+            } else {
+                let mut words = event.text.split_whitespace();
+                words.next();
+                words
+                    .next()
+                    .filter(|_| words.next().is_none())
+                    .map(|id| (command == "/approve", id))
+            };
+            let decided = decision.is_some_and(|(allow, id)| {
+                self.permissions.decide(
                     &self.permission_scope(&event, sink, Path::new("")),
-                    words[1],
-                    command == "/approve",
+                    id,
+                    allow,
                     &event.id,
-                );
+                )
+            });
             sink.emit(json!({"type":"notice", "text":if decided { "Approval decision recorded." } else { "No matching pending approval for this request." }})).await?;
             return Ok(());
         }
@@ -408,5 +425,48 @@ impl Bridge {
         }
         sink.emit(json!({"type":"done"})).await?;
         result
+    }
+}
+
+fn matrix_approval_alias(text: &str) -> Option<(bool, &str)> {
+    let mut words = text.split_whitespace();
+    let command = words.next()?;
+    let id = words.next()?;
+    if words.next().is_some() || id.len() != 36 || uuid::Uuid::parse_str(id).is_err() {
+        return None;
+    }
+    if command.eq_ignore_ascii_case("!approve") {
+        Some((true, id))
+    } else if command.eq_ignore_ascii_case("!deny") {
+        Some((false, id))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::matrix_approval_alias;
+
+    #[test]
+    fn matrix_plain_approval_requires_the_exact_command_and_one_nonce() {
+        const ID: &str = "80d8897e-6efb-4ade-b899-31ac8b538614";
+        assert_eq!(
+            matrix_approval_alias(&format!("!approve {ID}")),
+            Some((true, ID))
+        );
+        assert_eq!(
+            matrix_approval_alias(&format!("!DENY {ID}")),
+            Some((false, ID))
+        );
+        for text in [
+            "!approve",
+            "!deny bogus",
+            &format!("!approve {ID} extra"),
+            &format!("/deny {ID}"),
+            &format!("quoted !approve {ID}"),
+        ] {
+            assert!(matrix_approval_alias(text).is_none());
+        }
     }
 }
