@@ -90,7 +90,10 @@ approvals when your host enables them. The screenshot shows the workspace with d
 See the [release guide](docs/RELEASES.md) for Linux and macOS downloads,
 checksums, and packaging details.
 
-### Homebrew (Apple Silicon macOS)
+### Homebrew (macOS and Linux)
+
+The tap supports Apple Silicon and Intel macOS, and x86-64 Linux with system
+glibc 2.39 or newer.
 
 ```sh
 brew tap soulsteads/messaging https://github.com/soulsteads/soulsteads-agent-messaging.git
