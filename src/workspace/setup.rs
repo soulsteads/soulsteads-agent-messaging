@@ -1,9 +1,13 @@
 //! Configure and optionally run one standalone, loopback-only private Workspace.
 use super::{issue_access_key, validate_private_ancestry, validate_private_directory};
-use crate::{private_journal::Disk, service};
+use crate::private_journal::Disk;
+#[cfg(target_os = "linux")]
+use crate::service;
 use anyhow::{Context, Result, bail, ensure};
 use clap::ValueEnum;
 use serde_json::{Value, json};
+#[cfg(target_os = "linux")]
+use std::time::{Duration, Instant};
 use std::{
     env, fs,
     io::{BufRead, BufReader, Read, Write},
@@ -14,11 +18,11 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{Duration, Instant},
 };
 
 const MANIFEST: &str = "workspace.json";
 const KEY_FILE: &str = "login-key";
+#[cfg(target_os = "linux")]
 const UNIT: &str = "soulsteads-messaging.service";
 const BACKENDS: [Backend; 4] = [
     Backend::Codex,
@@ -365,6 +369,8 @@ pub async fn run(request: Request) -> Result<()> {
         bail!("Use --foreground or --prepare on this platform.");
     }
     let fresh = prepare(&root, backend, request.port, mode)?;
+    #[cfg(not(target_os = "linux"))]
+    let _ = fresh;
     let exe = env::current_exe()?;
     let manifest = root.join(MANIFEST);
     let url = format!("http://127.0.0.1:{}/", request.port);
