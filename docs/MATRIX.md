@@ -93,9 +93,12 @@ option supports approval of supported operations, not every tool. Review the
 selected harness's policy before enabling it; do not grant blanket access to work
 around an unsupported approval flow.
 
-Send `/approve` or `/deny` from the requesting account where the notice appears:
-in its Matrix thread, or at room level if the notice is unthreaded. Approval
-notices stay in an explicit request thread even when `threadIsolation` is off.
+Send the `!approve <id>` or `!deny <id>` line shown in the notice from the
+requesting account. Send it in the original Matrix thread, or at room level
+for an unthreaded notice. These are ordinary messages, so Element does not
+intercept them as slash commands. Older slash forms remain supported when
+sent literally. Notices stay in an explicit request thread even when
+`threadIsolation` is off.
 
 ## Build, install, and start
 
