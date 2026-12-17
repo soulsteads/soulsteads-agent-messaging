@@ -1,4 +1,5 @@
 pub mod http;
+mod mattermost_attachment;
 mod markdown_split;
 mod activity_markdown;
 #[cfg(feature = "platform-sdks")]
