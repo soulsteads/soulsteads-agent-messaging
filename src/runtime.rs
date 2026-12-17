@@ -3,6 +3,7 @@
 mod controls;
 mod human_turn;
 mod ingress;
+pub(crate) use ingress::ChatFileInput;
 mod maintenance;
 mod sessions;
 mod turn;

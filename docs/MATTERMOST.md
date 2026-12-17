@@ -96,6 +96,14 @@ After an authorized test start, check a reply in the source thread. Config
 validation does not prove authentication, channel membership, WebSocket
 delivery, harness login, or actual sender and channel admission.
 
+## Send attachments to the agent
+
+Attach PNG, JPEG, or WebP images, or UTF-8 TXT and Markdown files, directly to a
+Mattermost post. Address the bot as usual. Images are passed to the agent as
+images; supported text files accompany the caption. The limit is four files,
+1 MiB total, and 64 KiB per text file. If an attachment cannot be read or is not
+supported, the bot explains why instead of sending an incomplete request.
+
 ## Optional durable turn receipts
 
 To enable receipts on a Unix gateway, create a dedicated, owner-only directory
