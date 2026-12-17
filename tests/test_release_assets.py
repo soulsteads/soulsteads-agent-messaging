@@ -78,6 +78,23 @@ class ReleaseTriggerTests(unittest.TestCase):
             self.assertNotEqual(failed.returncode, 0)
             self.assertIn("does not match", failed.stderr)
 
+    def test_linux_arm64_has_native_build_only_qualification(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        build = workflow.split("\n  build-linux-arm64:\n", 1)[1].split("\n  publish:\n", 1)[0]
+        self.assertIn("if: github.event_name != 'release'", build)
+        self.assertIn("runs-on: ubuntu-24.04-arm", build)
+        self.assertIn("aarch64-unknown-linux-gnu", build)
+        builder = (WORKFLOW.parents[2] / "scripts/build-release-bundle.sh").read_text(encoding="utf-8")
+        self.assertIn("aarch64-unknown-linux-gnu) platform=linux-aarch64", builder)
+        self.assertIn("scripts/build-release-bundle.sh", build)
+        self.assertIn("dependency-notices/INDEX.tsv", build)
+        self.assertIn('test -s "$RUNNER_TEMP/$bundle/LICENSE"', build)
+        self.assertIn('test -s "$RUNNER_TEMP/$bundle/NOTICE"', build)
+        self.assertIn('"$executable" --help > /dev/null', build)
+        self.assertIn("sha256sum --strict --check", build)
+        self.assertNotIn("upload-artifact", build)
+        self.assertNotIn("contents: write", build)
+
     def test_macos_architecture_selection(self):
         workflow = MACOS_WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("release:\n    types: [published]", workflow)

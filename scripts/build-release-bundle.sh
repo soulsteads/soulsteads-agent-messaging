@@ -9,6 +9,7 @@ RUNNER_TEMP=$(cd -- "$1" && pwd -P)
 target=$2
 case "$target" in
   x86_64-unknown-linux-gnu) platform=linux-x86_64; description='x86_64 GNU/Linux' ;;
+  aarch64-unknown-linux-gnu) platform=linux-aarch64; description='ARM64 GNU/Linux' ;;
   aarch64-apple-darwin) platform=macos-arm64; description='Apple Silicon macOS' ;;
   x86_64-apple-darwin) platform=macos-x86_64; description='Intel macOS' ;;
   *) echo 'Unsupported release target' >&2; exit 2 ;;
