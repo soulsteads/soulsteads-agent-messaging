@@ -52,8 +52,9 @@ fn render_guide() -> String {
     let mut output = String::from(
         r#"<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Workspace help</title><link rel="icon" type="image/svg+xml" href="/favicon.svg"><link rel="stylesheet" href="/workspace.css">
+<title>Workspace help · Agent Messaging · Soulsteads</title><link rel="icon" type="image/svg+xml" href="/favicon.svg"><link rel="stylesheet" href="/workspace.css">
 </head><body><main class="workspace-help">
+<p class="suite-label">Soulsteads · Agent Messaging</p>
 <p class="help-intro">This guide is bundled with the running Workspace. Links to other guides and examples open GitHub.</p>
 "#,
     );

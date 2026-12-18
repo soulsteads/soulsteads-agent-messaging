@@ -1,5 +1,7 @@
 # Setup
 
+**[Agent Messaging](../README.md)**  /  [All guides](guide.md)
+
 Install and sign in to the agent you want to use, then choose a connector below.
 Telegram has a guided installer; the other connectors use manual configuration.
 For your first reply, use a private chat or test channel, allow only intended

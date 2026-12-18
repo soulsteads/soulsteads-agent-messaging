@@ -1,5 +1,7 @@
 # Set up the web interface
 
+**[Agent Messaging](../README.md)**  /  [All guides](guide.md)
+
 Follow [shared setup](SETUP.md#before-you-start) to install Soulsteads Messaging and configure an agent backend.
 
 The web interface is built in. You don't need to create a bot or app on another site. Start with a local bind and verify a reply before configuring remote access.
