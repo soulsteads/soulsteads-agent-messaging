@@ -96,7 +96,7 @@ try {
       {id: 'operations', config: {rateLimitSeconds: 0, acp: {command: backend, args: []},
         toolMessages: {mode: 'events', showArguments: true, showOutputFor: ['bash']}}},
     ],
-    privateWorkspace: {directory: join(root, 'work'), owner, origin, browserLogin: true, agents: ['research', 'build', 'operations', 'history'], toolApprovals: true},
+    privateWorkspace: {directory: join(root, 'work'), owner, origin, browserLogin: true, agents: ['research', 'build', 'operations', 'history'], toolApprovals: true, ...(!proxyMode && {configurationEditor: false})},
   }), {mode: 0o600});
   const archiveId = randomUUID();
   const longChatId = randomUUID();
@@ -203,6 +203,7 @@ try {
   assert.ok(session?.httpOnly && session.secure && session.sameSite === 'Strict');
   assert.equal(session.name, '__Host-messaging-workspace');
   await says(page, '#status', 'Connected');
+  assert.equal((await context.request.get('/api/configuration')).status(), 404, 'Configuration stays off after opt-out and is never exposed by the HTTPS proxy');
   if (!proxyMode) {
     const denied = await context.request.get('/api/workspace', {headers: {Host: 'untrusted.example.org'}});
     assert.equal(denied.status(), 403, 'A valid session cannot authorize a different Host');

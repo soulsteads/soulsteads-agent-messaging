@@ -243,6 +243,7 @@ struct App {
 
 struct Core {
     config: Arc<Config>,
+    editor: Option<Arc<super::ConfigurationEditor>>,
     login: Option<Login>,
     agents: Arc<BTreeMap<String, Arc<Bridge>>>,
     disk: Arc<Mutex<Store>>,
@@ -483,6 +484,7 @@ impl Workspace {
         Ok(Self {
             core: Arc::new(Core {
                 config: Arc::new(config),
+                editor: None,
                 login,
                 agents: Arc::new(agents),
                 disk: Arc::new(Mutex::new(disk)),
@@ -494,6 +496,13 @@ impl Workspace {
             listener,
             socket,
         })
+    }
+
+    pub fn with_configuration_editor(mut self, editor: super::ConfigurationEditor) -> Self {
+        Arc::get_mut(&mut self.core)
+            .expect("Workspace has not started")
+            .editor = Some(Arc::new(editor));
+        self
     }
 
     pub async fn serve(self, stop: watch::Receiver<bool>) -> Result<()> {
@@ -513,6 +522,12 @@ impl Workspace {
             .route("/favicon.svg", get(crate::web::favicon))
             .route("/api/workspace", get(workspace))
             .route("/api/settings", get(settings).patch(save_settings))
+            .route(
+                "/api/configuration",
+                get(gateway_configuration)
+                    .patch(save_gateway_configuration)
+                    .layer(DefaultBodyLimit::max(32 * 1024)),
+            )
             .route("/api/agents/{agent}/chat", get(chat))
             .route(
                 "/api/agents/{agent}/chat/turns",
@@ -689,7 +704,15 @@ async fn page(State(app): State<App>) -> Html<String> {
     };
     Html(
         include_str!("../../assets/workspace.html")
-            .replace("<!-- workspace-sign-out -->", sign_out),
+            .replace("<!-- workspace-sign-out -->", sign_out)
+            .replace(
+                "<!-- workspace-configuration-entry -->",
+                if app.editor.is_some() {
+                    r#"<button id="open-configuration" class="configuration-entry" type="button" aria-controls="workspace-configuration">Configuration</button>"#
+                } else {
+                    ""
+                },
+            ),
     )
 }
 
@@ -764,9 +787,10 @@ async fn script() -> impl IntoResponse {
     (
         [("content-type", "text/javascript; charset=utf-8")],
         format!(
-            "{}\n{}",
+            "{}\n{}\n{}",
             include_str!("../../assets/web-message-renderer.js"),
             include_str!("../../assets/workspace.js"),
+            include_str!("../../assets/workspace-configuration.js"),
         ),
     )
 }
@@ -836,6 +860,65 @@ async fn workspace(State(app): State<App>) -> Json<Value> {
     Json(
         json!({"agents": app.agents.keys().collect::<Vec<_>>(), "agentOptions": agent_options, "scope":"private workspace"}),
     )
+}
+
+fn configuration_failure(error: super::configuration::Failure) -> Error {
+    use super::configuration::Failure::*;
+    match error {
+        Unavailable => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Configuration is unavailable. Reload before retrying and check the private gateway manifest on the host.",
+        ),
+        Changed => (
+            StatusCode::CONFLICT,
+            "The gateway manifest changed. Reload settings before saving.",
+        ),
+        UnknownAgent => (
+            StatusCode::NOT_FOUND,
+            "The agent is not configured for this workspace.",
+        ),
+        InvalidField => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "One or more connector fields are invalid or managed on the host.",
+        ),
+        InvalidGateway => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Gateway validation failed. Check connector credentials, allowed users and listener settings on the host.",
+        ),
+        InvalidBackend => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "This backend is not ready. Check its host configuration and executable.",
+        ),
+    }
+}
+
+const EDITOR_DISABLED: Error = (
+    StatusCode::NOT_FOUND,
+    "Gateway configuration is not available in this workspace.",
+);
+
+async fn gateway_configuration(State(app): State<App>) -> Api<Json<Value>> {
+    let editor = app.editor.clone().ok_or(EDITOR_DISABLED)?;
+    tokio::task::spawn_blocking(move || editor.get())
+        .await
+        .map_err(|_| STORAGE)?
+        .map(Json)
+        .map_err(configuration_failure)
+}
+
+async fn save_gateway_configuration(
+    State(app): State<App>,
+    Json(input): Json<super::configuration::Change>,
+) -> Api<Json<Value>> {
+    if app.stopping.load(Ordering::SeqCst) {
+        return Err(STOPPING);
+    }
+    let editor = app.editor.clone().ok_or(EDITOR_DISABLED)?;
+    tokio::task::spawn_blocking(move || editor.save(input))
+        .await
+        .map_err(|_| STORAGE)?
+        .map(Json)
+        .map_err(configuration_failure)
 }
 
 #[derive(Clone, Deserialize, Serialize)]
