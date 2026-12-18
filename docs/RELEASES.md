@@ -1,5 +1,7 @@
 # Release downloads
 
+**[Agent Messaging](../README.md)**  /  [All guides](guide.md)
+
 See [GitHub Releases](https://github.com/soulsteads/soulsteads-agent-messaging/releases/latest)
 for the files available for the latest release. Older releases may not have
 all the downloads described below.

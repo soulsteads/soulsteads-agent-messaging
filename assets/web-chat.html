@@ -3,14 +3,14 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#14213a">
-  <title>Soulsteads Messaging</title>
+  <meta name="theme-color" content="#132131">
+  <title>Chat · Agent Messaging · Soulsteads</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <style>
-    :root { color-scheme: light; font-family: system-ui, sans-serif; background: #f5f7fb; color: #14213a; }
+    :root { color-scheme: light; font-family: system-ui, sans-serif; background: #f3f5f7; color: #152333; }
     body { margin: 0; }
     .ss-chat-page { box-sizing: border-box; max-width: 70rem; margin: auto; padding: clamp(12px, 3vw, 32px); }
-    h1 { margin: 0; font-size: 1.5rem; }
+    h1 { display: flex; align-items: center; gap: .6rem; margin: 0; font-size: 1.1rem; }
     p { margin: .45rem 0; }
     #ss-chat-controls:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-block: .75rem; }
     #ss-chat-connection-status { font-weight: 600; }
@@ -20,7 +20,7 @@
     }
     #ss-chat-controls button:disabled { opacity: .65; }
     #ss-chat-controls button:focus-visible, dialog button:focus-visible {
-      outline: 3px solid #14213a; outline-offset: 2px;
+      outline: 3px solid #152333; outline-offset: 2px;
     }
     #chat {
       height: clamp(19rem, 67vh, 44rem); height: clamp(19rem, 67dvh, 44rem);
@@ -56,7 +56,7 @@ a:hover { color: var(--accent-hover); }
 </head>
 <body>
   <main class="ss-chat-page" aria-label="Soulsteads Messaging chat">
-    <h1>Messaging</h1>
+    <h1><img src="/favicon.svg" width="32" height="32" alt=""> Soulsteads · Agent Messaging</h1>
     <p id="ss-chat-scope-note">This is a browser chat, not a signed-in account. The browser saves a local transcript; the relay keeps its own conversation. You can draft while offline, then send when the relay is online.</p>
     <div id="ss-chat-controls" role="group" aria-label="Browser chat controls" aria-describedby="ss-chat-scope-note" hidden>
       <span id="ss-chat-connection-status" role="status">Connecting...</span>

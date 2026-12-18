@@ -1,5 +1,7 @@
 # Connect Matrix to an agent
 
+**[Agent Messaging](../README.md)**  /  [All guides](guide.md)
+
 This is a manual Linux user-service walkthrough for a **new, dedicated Matrix
 bot**, using an unencrypted room. It works alongside the
 [shared installation and service guide](MANUAL-SERVICE.md). The Telegram setup

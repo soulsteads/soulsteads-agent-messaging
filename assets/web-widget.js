@@ -19,8 +19,8 @@
  *     connectTimeoutMs: 10000,
  *     processingTimeoutMs: 330000,
  *     theme: {
- *       primary: "#4338ca",
- *       header: "#14213a",
+ *       primary: "#146254",
+ *       header: "#132131",
  *     }
  *   };
  */
@@ -60,12 +60,12 @@
     placeholder: UC.placeholder || "Type a message...",
     welcome: UC.welcome || null,
     position: UC.position || "right",
-    primary: (UC.theme && UC.theme.primary) || "#4338ca",
-    header: (UC.theme && UC.theme.header) || "#14213a",
-    userBg: (UC.theme && UC.theme.userBg) || "#4338ca",
+    primary: (UC.theme && UC.theme.primary) || "#146254",
+    header: (UC.theme && UC.theme.header) || "#132131",
+    userBg: (UC.theme && UC.theme.userBg) || "#146254",
     userText: (UC.theme && UC.theme.userText) || "#ffffff",
     botBg: (UC.theme && UC.theme.botBg) || "#ffffff",
-    botText: (UC.theme && UC.theme.botText) || "#14213a",
+    botText: (UC.theme && UC.theme.botText) || "#152333",
   }
 
   // ==========================================================================
@@ -236,7 +236,7 @@
     s.textContent = [
       // --- Reset scoped to widget ---
       ".oc-root,.oc-root *{box-sizing:border-box;margin:0;padding:0;}",
-      ".oc-root{--ss-canvas:#f5f7fb;--ss-surface:#fff;--ss-ink:#14213a;--ss-muted:#4c5c75;--ss-border:#dbe4f0;--ss-form-border:#7889a3;--ss-selected:#eeedff;--ss-primary:" + CFG.primary + ";--ss-header:" + CFG.header + ";--ss-user-bg:" + CFG.userBg + ";--ss-user-text:" + CFG.userText + ";--ss-bot-bg:" + CFG.botBg + ";--ss-bot-text:" + CFG.botText + ";font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;font-size:14px;line-height:1.5;color:var(--ss-ink);}",
+      ".oc-root{--ss-canvas:#f3f5f7;--ss-surface:#fff;--ss-ink:#152333;--ss-muted:#526274;--ss-border:#d8e0e8;--ss-form-border:#637986;--ss-selected:#e8f3ef;--ss-primary:" + CFG.primary + ";--ss-header:" + CFG.header + ";--ss-user-bg:" + CFG.userBg + ";--ss-user-text:" + CFG.userText + ";--ss-bot-bg:" + CFG.botBg + ";--ss-bot-text:" + CFG.botText + ";font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;font-size:14px;line-height:1.5;color:var(--ss-ink);}",
 
       // --- Widget mode container (fixed) ---
       ".oc-root--widget{position:fixed;bottom:20px;" + CFG.position + ":20px;z-index:99999;}",
@@ -249,7 +249,7 @@
         "display:flex;align-items:center;justify-content:center;box-shadow:0 4px 16px rgba(0,0,0,.2);" +
         "transition:transform .2s,box-shadow .2s;position:relative;}",
       ".oc-bubble:hover{transform:scale(1.06);box-shadow:0 6px 20px rgba(0,0,0,.25);}",
-      ".oc-bubble svg{width:24px;height:24px;fill:currentColor;}",
+      ".oc-bubble svg{width:24px;height:24px;fill:none;}",
       ".oc-badge{position:absolute;top:-2px;right:-2px;width:12px;height:12px;background:#ef4444;border-radius:50%;border:2px solid #fff;display:none;}",
       ".oc-badge--on{display:block;}",
 
@@ -271,7 +271,7 @@
       ".oc-hdr-actions{display:flex;gap:4px;align-items:center;}",
       ".oc-btn-icon{background:none;border:1px solid transparent;color:#fff;cursor:pointer;padding:6px;opacity:.86;transition:background .2s,border-color .2s,opacity .2s;border-radius:8px;}",
       ".oc-btn-icon:hover{opacity:1;background:rgba(255,255,255,.12);border-color:rgba(255,255,255,.28);}",
-      ".oc-btn-icon svg{width:18px;height:18px;fill:currentColor;display:block;}",
+      ".oc-btn-icon svg{width:18px;height:18px;fill:none;display:block;}",
 
       // --- Messages ---
       ".oc-msgs{flex:1;min-height:0;overflow-y:auto;padding:20px;display:flex;flex-direction:column;gap:12px;background:var(--ss-canvas);}",
@@ -284,13 +284,13 @@
       ".oc-msg-text>p+*,.oc-msg-text>pre+*,.oc-msg-text>ul+*,.oc-msg-text>ol+*,.oc-msg-text>h1+*,.oc-msg-text>h2+*,.oc-msg-text>h3+*,.oc-msg-text>h4+*,.oc-msg-text>h5+*,.oc-msg-text>h6+*{margin-top:8px;}",
       ".oc-msg-text h1{font-size:1.5em}.oc-msg-text h2{font-size:1.35em}.oc-msg-text h3{font-size:1.2em}.oc-msg-text h4,.oc-msg-text h5,.oc-msg-text h6{font-size:1.05em}",
       ".oc-msg-text ul,.oc-msg-text ol{padding-left:20px;}.oc-msg-text pre{padding:8px;background:#eef2f8;border-radius:6px;overflow-x:auto;white-space:pre-wrap;}.oc-msg-text code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;}.oc-msg-text a{color:var(--ss-primary);text-decoration:underline;overflow-wrap:anywhere;}.oc-msg--user .oc-msg-text a{color:inherit;}",
-      ".oc-msg-text{overflow-x:auto;}.oc-msg-text table{width:100%;border-collapse:collapse;font-size:13px;}.oc-msg-text th,.oc-msg-text td{padding:6px 8px;border:1px solid var(--ss-border);vertical-align:top;}.oc-msg-text th{font-weight:600;background:#f5f7fb;}",
+      ".oc-msg-text{overflow-x:auto;}.oc-msg-text table{width:100%;border-collapse:collapse;font-size:13px;}.oc-msg-text th,.oc-msg-text td{padding:6px 8px;border:1px solid var(--ss-border);vertical-align:top;}.oc-msg-text th{font-weight:600;background:#f3f5f7;}",
       ".oc-download{display:inline-block;padding:8px 12px;background:var(--ss-selected);border:1px solid var(--ss-border);border-radius:8px;color:var(--ss-ink);text-decoration:none;font-size:13px;margin-top:6px;overflow-wrap:anywhere;}",
       ".oc-download:hover{border-color:var(--ss-primary);color:var(--ss-primary);}",
 
       // --- Activity ---
       ".oc-activity{align-self:flex-start;max-width:100%;font-size:12px;color:var(--ss-muted);background:var(--ss-selected);padding:7px 10px;border-left:3px solid var(--ss-primary);border-radius:6px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;margin:4px 0;}",
-      ".oc-tool-out{align-self:stretch;background:#14213a;color:#f5f7fb;padding:10px 12px;border-radius:8px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;white-space:pre-wrap;word-break:break-word;max-height:200px;overflow-y:auto;margin:4px 0;}",
+      ".oc-tool-out{align-self:stretch;background:#152333;color:#f3f5f7;padding:10px 12px;border-radius:8px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;white-space:pre-wrap;word-break:break-word;max-height:200px;overflow-y:auto;margin:4px 0;}",
       ".oc-tool-details{align-self:stretch;margin:4px 0;}",
       ".oc-tool-details summary{font-size:12px;color:var(--ss-muted);cursor:pointer;padding:4px 0;user-select:none;}",
       ".oc-tool-details summary:hover{color:var(--ss-ink);}",
@@ -314,10 +314,10 @@
         "display:flex;align-items:center;justify-content:center;flex-shrink:0;transition:box-shadow .2s,opacity .2s;align-self:flex-end;}",
       ".oc-send:not(:disabled):hover{box-shadow:inset 0 0 0 2px rgba(0,0,0,.24);}",
       ".oc-send:disabled{opacity:.4;cursor:not-allowed;}",
-      ".oc-send svg{width:18px;height:18px;fill:currentColor;}",
+      ".oc-send svg{width:18px;height:18px;fill:none;}",
       ".oc-attach{width:42px;height:42px;border-radius:8px;background:var(--ss-surface);color:var(--ss-muted);border:1px solid var(--ss-form-border);cursor:pointer;display:flex;align-items:center;justify-content:center;flex-shrink:0;}",
       ".oc-attach:hover{color:var(--ss-primary);border-color:var(--ss-primary);}",
-      ".oc-attach svg{width:19px;height:19px;fill:currentColor;}",
+      ".oc-attach svg{width:19px;height:19px;fill:none;}",
       ".oc-img-preview{display:flex;gap:8px;flex-wrap:wrap;}",
       ".oc-img-item{position:relative;width:64px;height:64px;border:1px solid var(--ss-border);border-radius:8px;overflow:hidden;background:var(--ss-canvas);}",
       ".oc-img-item img{width:100%;height:100%;object-fit:cover;display:block;}",
@@ -333,7 +333,7 @@
       // --- Accessibility and motion ---
       ".oc-root button:focus-visible,.oc-root textarea:focus-visible,.oc-root summary:focus-visible,.oc-root a:focus-visible{outline:3px solid var(--ss-primary);outline-offset:2px;}",
       // Pair a light outline with a dark inner ring for caller-supplied headers.
-      ".oc-root .oc-hdr .oc-btn-icon:focus-visible{opacity:1;outline-color:#fff;box-shadow:0 0 0 2px #14213a;}",
+      ".oc-root .oc-hdr .oc-btn-icon:focus-visible{opacity:1;outline-color:#fff;box-shadow:0 0 0 2px #152333;}",
       "@media(prefers-reduced-motion:reduce){.oc-root *{animation-duration:.01ms!important;animation-iteration-count:1!important;scroll-behavior:auto!important;transition-duration:.01ms!important;}}",
       "@media(forced-colors:active){.oc-root .oc-msg--bot,.oc-root .oc-inp,.oc-root .oc-attach{border:1px solid CanvasText}.oc-root .oc-send{border:1px solid ButtonText}.oc-root .oc-msgs{background:Canvas}.oc-root .oc-hdr{background:Canvas;border-bottom:1px solid CanvasText}.oc-root .oc-hdr .oc-btn-icon:focus-visible{outline-color:CanvasText;box-shadow:none}}",
 
@@ -349,12 +349,12 @@
   // SVG icons
   // ==========================================================================
 
-  var ICON_CHAT = '<svg viewBox="0 0 24 24"><path d="M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm0 14H6l-2 2V4h16v12z"/></svg>'
-  var ICON_DOWN = '<svg viewBox="0 0 24 24"><path d="M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6z"/></svg>'
-  var ICON_CLOSE = '<svg viewBox="0 0 24 24"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>'
-  var ICON_SEND = '<svg viewBox="0 0 24 24"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/></svg>'
-  var ICON_ATTACH = '<svg viewBox="0 0 24 24"><path d="M16.5 6v11.5a4.5 4.5 0 0 1-9 0V5a3 3 0 0 1 6 0v10.5a1.5 1.5 0 0 1-3 0V6H9v9.5a3 3 0 0 0 6 0V5a4.5 4.5 0 0 0-9 0v12.5a6 6 0 0 0 12 0V6h-1.5z"/></svg>'
-  var ICON_CLEAR = '<svg viewBox="0 0 24 24"><path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/></svg>'
+  var ICON_CHAT = '<svg aria-hidden="true" focusable="false" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4H18Q21 4 21 7V14Q21 17 18 17H11L5 21V17Q3 16.5 3 14V7Q3 4 6 4ZM8 9H16M8 12.5H13"/></svg>'
+  var ICON_DOWN = '<svg aria-hidden="true" focusable="false" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 9 12 16 19 9"/></svg>'
+  var ICON_CLOSE = '<svg aria-hidden="true" focusable="false" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6 18 18M6 18 18 6"/></svg>'
+  var ICON_SEND = '<svg aria-hidden="true" focusable="false" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3 22 12 3 21 6 12ZM6 12H14"/></svg>'
+  var ICON_ATTACH = '<svg aria-hidden="true" focusable="false" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11 11.5 19.5A5.3 5.3 0 0 1 4 12L13 3A3.5 3.5 0 0 1 18 8L9.5 16.5A1.8 1.8 0 0 1 7 14L14.5 6.5"/></svg>'
+  var ICON_CLEAR = '<svg aria-hidden="true" focusable="false" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6H21M9 6V3H15V6M6 6L7 21H17L18 6M10 10V17M14 10V17"/></svg>'
 
   // ==========================================================================
   // DOM

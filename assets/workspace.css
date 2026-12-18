@@ -1,7 +1,7 @@
 /* Match the Soulsteads Gateway console palette; keep the chat layout local. */
 :root {
   color-scheme: light;
-  font-family: Geist, Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   color: #152333;
   background: var(--canvas);
   --canvas: #f3f5f7;
@@ -35,7 +35,6 @@ body:has(#workspace:not([hidden])) { block-size: var(--workspace-height, 100dvh)
 .topbar { background: var(--surface); border-bottom: 1px solid var(--line); }
 .topbar .wrap { display: flex; flex-wrap: wrap; align-items: center; gap: .65rem; min-height: 3.75rem; padding-block: .45rem; }
 .brand-mark { display: block; width: 2.2rem; height: 2.2rem; flex: none; object-fit: contain; }
-.brand > span { display: block; color: var(--muted); font-size: .75rem; font-weight: 650; }
 h1, h2, h3, p { margin: 0; }
 h1 { font-size: 1.125rem; line-height: 1.2; }
 h2 { font-size: 1.125rem; letter-spacing: -.025em; overflow-wrap: anywhere; }
@@ -400,3 +399,28 @@ pre, .message { white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0
 .workspace-help a { color: var(--brand-strong); }
 .workspace-help pre { overflow-x: auto; padding: .85rem; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
 .workspace-help .help-intro { color: var(--muted); font-size: .875rem; }
+
+.workspace-help {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-block-start: 3px solid var(--brand);
+  border-radius: .875rem;
+  margin-block: clamp(.5rem, 3vw, 2rem);
+  overflow-wrap: anywhere;
+}
+.workspace-help h2 { border-bottom: 1px solid var(--line); padding-bottom: .5rem; }
+.workspace-help :is(h2, h3) { text-wrap: balance; scroll-margin-top: 1rem; }
+.message a, .workspace-help a { text-underline-offset: .2em; }
+.message pre { border: 1px solid var(--line); line-height: 1.55; }
+.thread-header { background: var(--tint); }
+.compose-row:focus-within { box-shadow: 0 2px 12px rgb(20 98 84 / 9%); }
+
+.brand .suite-label, .workspace-help .suite-label {
+  display: block;
+  color: #146254;
+  font-size: .7rem;
+  font-weight: 700;
+  line-height: 1.35;
+  letter-spacing: .12em;
+  text-transform: uppercase;
+}
