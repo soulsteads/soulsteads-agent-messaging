@@ -298,6 +298,41 @@ try {
     await assert.rejects(readFile(join(root, 'work', 'workspace.sock')), {code: 'ENOENT'});
     assert.equal((await context.request.get('/login', {headers: {Host: 'untrusted.example.org'}})).status(), 403);
   }
+  // Keep the real authenticated workspace and first-party asset at phone widths.
+  const executionPhone = await browser.newContext({
+    baseURL: origin, ignoreHTTPSErrors: proxyMode, viewport: {width: 320, height: 720},
+  });
+  try {
+    const page = await executionPhone.newPage();
+    await page.goto('/');
+    assert.equal((await signIn(page)).status(), 303);
+    const execution = page.locator('#execution-details');
+    const choices = page.getByRole('button', {name: 'Launch choices', exact: true});
+    const summary = execution.locator('summary');
+    await choices.waitFor();
+    await choices.focus();
+    await page.keyboard.press('Tab');
+    assert.equal(await summary.evaluate(el => el === document.activeElement), true);
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => document.getElementById('execution-details').open);
+    const facts = await execution.locator('.execution-body dd:not([hidden])').evaluateAll(values =>
+      values.map(node => ({
+        value: node.textContent,
+        width: node.clientWidth,
+        scrollWidth: node.scrollWidth,
+        fontSize: parseFloat(getComputedStyle(node).fontSize),
+      })),
+    );
+    assert.ok(facts.some(fact => fact.value === 'ACP (stdio)'));
+    assert.ok(facts.every(fact => fact.value && fact.width >= 2.5 * fact.fontSize &&
+      fact.scrollWidth <= fact.width + 1), 'Execution values need enough inline space on a phone');
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+    await page.keyboard.press('Space');
+    await page.waitForFunction(() => !document.getElementById('execution-details').open);
+    assert.equal(await summary.evaluate(el => el === document.activeElement), true);
+  } finally {
+    await executionPhone.close();
+  }
   const guest = await browser.newContext({baseURL: origin, ignoreHTTPSErrors: proxyMode});
   const guestPage = await guest.newPage();
   const loginResponse = await guestPage.goto('/');
