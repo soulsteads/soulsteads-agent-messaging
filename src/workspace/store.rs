@@ -242,6 +242,14 @@ fn insert(db: &Connection, turn: &Turn) -> Result<()> {
 }
 
 impl Transaction<'_> {
+    pub(super) fn has_turns(&self, conversation: Uuid) -> Result<bool> {
+        Ok(self.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM turns WHERE conversation=?1)",
+            [conversation.as_bytes()],
+            |row| row.get(0),
+        )?)
+    }
+
     pub(super) fn load(&self, owner: &str) -> Result<Document> {
         let doc: Document = self
             .tx

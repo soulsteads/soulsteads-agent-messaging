@@ -1,9 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 32 32">
   <title>Agent Messaging</title>
-  <g fill="none" stroke="#60a5fa" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M16.42 42.92 L47.58 42.92 C50.45 42.92 52.77 40.59 52.77 37.72 L52.77 18.68 C52.77 15.81 50.45 13.49 47.58 13.49 L16.42 13.49 C13.55 13.49 11.23 15.81 11.23 18.68 L11.23 37.72 C11.23 40.59 13.55 42.92 16.42 42.92 Z" stroke-width="3.10"/>
-    <path d="M19.88 42.92 L19.88 49.84" stroke-width="3.10"/>
-    <path d="M19.88 49.84 L30.27 42.92" stroke-width="3.10"/>
-    <path d="M19.88 25.61 L44.12 25.61" stroke-width="3.10"/>
+  <rect x=".5" y=".5" width="31" height="31" rx="8" fill="#132131" stroke="#384e62"/>
+  <g transform="translate(4 4)" fill="none" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M6 4H18Q21 4 21 7V14Q21 17 18 17H11L5 21V17Q3 16.5 3 14V7Q3 4 6 4Z" stroke="#83c9ff"/>
+    <path d="M8 9H16M8 12.5H13" stroke="#ffffff"/>
   </g>
 </svg>

@@ -138,6 +138,45 @@ pub fn read(root: &Path, path: &str, maximum: u64) -> Result<Media> {
     read_admitted(DirectoryBinding::open(root)?, path, maximum)
 }
 
+pub(crate) fn read_worktree_head(root: &Path) -> Result<Vec<u8>> {
+    let mut git = DirectoryBinding::open(root)?;
+    let directory_flags = libc::O_RDONLY | libc::O_DIRECTORY;
+    git.push(Path::new(".git"), directory_flags, 0)?;
+    let git_dir = git.file().try_clone()?;
+    let git_path = git.path.clone();
+    require_owned_directory(&git_dir.metadata()?)?;
+
+    // Git creates both directories before a branch has any commits. Check their
+    // identities around the HEAD read without reading their contents or config.
+    let marker = |name| -> Result<std::fs::Metadata> {
+        let metadata =
+            open_relative(&git_dir, &git_path, Path::new(name), directory_flags, 0)?.metadata()?;
+        require_owned_directory(&metadata)?;
+        Ok(metadata)
+    };
+    let objects = marker("objects")?;
+    let refs = marker("refs")?;
+    let head = read_admitted(git, "HEAD", 1024)?;
+    if !same_snapshot(&objects, &marker("objects")?) || !same_snapshot(&refs, &marker("refs")?) {
+        bail!("Git metadata directories changed during read");
+    }
+    Ok(head.bytes)
+}
+
+fn require_owned_directory(metadata: &std::fs::Metadata) -> Result<()> {
+    if !metadata.is_dir() {
+        bail!("Git metadata entry is not a directory");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.uid() != unsafe { libc::geteuid() } {
+            bail!("Git metadata directory is not owned");
+        }
+    }
+    Ok(())
+}
+
 fn read_admitted(mut directory: DirectoryBinding, path: &str, maximum: u64) -> Result<Media> {
     let supplied = Path::new(path);
     if path.len() > 4096

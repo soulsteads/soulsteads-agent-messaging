@@ -1,10 +1,16 @@
 pub(crate) mod chat_activity;
+mod workspace_team;
 
 use crate::config::string;
 use serde_json::{Value, json};
 use std::io::{self, Write};
 
 pub(crate) const WORKSPACE_TOOL_LIMIT: usize = 64;
+
+pub(crate) fn tool_calls_visible(options: &Value) -> bool {
+    options["showCalls"] != false && options["mode"] != "off"
+}
+
 const HIDDEN_COMMAND_LABEL: &str = "Command";
 
 fn utf16_prefix(text: &str, limit: usize) -> &str {
@@ -232,6 +238,7 @@ impl OutputPresenter {
 pub struct TurnPresenter {
     calls: Presenter,
     chat: Option<chat_activity::ChatActivity>,
+    teams: Option<workspace_team::WorkspaceTeams>,
     output: OutputPresenter,
     options: Value,
     policy: Option<Value>,
@@ -251,11 +258,16 @@ impl TurnPresenter {
         Self {
             calls,
             chat: None,
+            teams: None,
             output: OutputPresenter::new(options.clone(), platform),
             options,
             policy: enabled.then_some(policy),
             terminals: Default::default(),
         }
+    }
+    pub(crate) fn with_workspace_teams(mut self, enabled: bool) -> Self {
+        self.teams = enabled.then(workspace_team::WorkspaceTeams::default);
+        self
     }
     pub(crate) fn with_chat_tool_groups(mut self, show_preview: Option<bool>) -> Self {
         if let Some(show_preview) = show_preview
@@ -284,6 +296,11 @@ impl TurnPresenter {
         self
     }
     pub fn update(&mut self, update: &Value) -> Vec<Value> {
+        if let Some(teams) = &mut self.teams
+            && let Some(events) = teams.update(update, tool_calls_visible(&self.options))
+        {
+            return events;
+        }
         if let Some(chat) = &mut self.chat {
             let mut events = chat.update(&mut self.calls, update);
             events.extend(self.output.update(update));
@@ -366,6 +383,9 @@ impl TurnPresenter {
     }
 
     pub(crate) fn finish(&mut self) -> Vec<Value> {
+        if let Some(teams) = &mut self.teams {
+            return teams.finish();
+        }
         self.chat
             .as_mut()
             .map_or_else(Vec::new, chat_activity::ChatActivity::finish)

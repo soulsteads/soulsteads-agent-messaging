@@ -54,6 +54,9 @@ impl Sink for ScopedSink {
 }
 impl Fixture {
     fn new(extra: Value, patch: Value, mode: &str) -> Self {
+        Self::with_rate(extra, patch, mode, 0)
+    }
+    fn with_rate(extra: Value, patch: Value, mode: &str, rate_seconds: u64) -> Self {
         let root = tempfile::tempdir().unwrap();
         let mut matrix = json!({"interactivePermissions":true,"respondToAllMessages":true,"threadIsolation":false,
             "allowedUsers":["@requester:local","@other:local"],"allowedRooms":["!approval:local","!other:local"],"strictAllowedRooms":true});
@@ -61,7 +64,7 @@ impl Fixture {
             .as_object_mut()
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
-        let mut settings = json!({"rateLimitSeconds":0,"sessionStorePath":root.path().join("store.json"),
+        let mut settings = json!({"rateLimitSeconds":rate_seconds,"sessionStorePath":root.path().join("store.json"),
             "acp":{"command":"/usr/bin/python3","args":[concat!(env!("CARGO_MANIFEST_DIR"),"/tests/fixtures/matrix-approval-peer.py")],
                 "env":{"APPROVAL_AUDIT":root.path().join("rpc.jsonl"),"APPROVAL_REQUEST":patch.to_string(),"APPROVAL_MODE":mode}},
             "matrix":matrix
@@ -439,6 +442,81 @@ fn request_id(body: &str) -> &str {
         .split_whitespace()
         .next()
         .unwrap()
+}
+
+#[tokio::test]
+async fn scoped_matrix_decisions_resolve_during_prompt_cooldown() {
+    for command in ["!approve", "/approve"] {
+        let fixture = Fixture::with_rate(
+            json!({"respondToAllMessages":false,"respondToThreadReplies":false}),
+            json!({}),
+            "",
+            25,
+        );
+        let mut origin = event("work");
+        origin.mentioned = true;
+        let task = fixture.start(origin);
+        let notice = fixture.notice().await;
+        let id = request_id(&notice);
+        let mut ordinary = event("ordinary follow-up");
+        ordinary.mentioned = true;
+        let mut malformed = event(&format!("/approve {id} extra"));
+        malformed.mentioned = true;
+        for reply in [ordinary, malformed] {
+            fixture.bridge.handle(reply, &fixture.sink).await.unwrap();
+        }
+        let mut decision = event(&format!("{command} {id}"));
+        decision.mentioned = command == "/approve";
+        let mut wrong_room = decision.clone();
+        wrong_room.id = uuid::Uuid::new_v4().to_string();
+        wrong_room.room = "!other:local".into();
+        fixture
+            .bridge
+            .handle(wrong_room, &fixture.sink)
+            .await
+            .unwrap();
+        assert!(fixture.replies().is_empty());
+        assert!(!task.is_finished());
+        fixture
+            .bridge
+            .handle(decision.clone(), &fixture.sink)
+            .await
+            .unwrap();
+        fixture
+            .bridge
+            .handle(decision, &fixture.sink)
+            .await
+            .unwrap();
+        fixture.finish(task).await;
+        assert_eq!(fixture.replies().len(), 1);
+        assert_eq!(
+            fixture.replies()[0]["result"]["outcome"],
+            json!({"outcome":"selected","optionId":"native-once"})
+        );
+        let outputs = fixture.sink.0.lock().await;
+        assert_eq!(
+            outputs
+                .iter()
+                .filter(|value| value["message"] == "Please wait a moment before sending again.")
+                .count(),
+            3,
+        );
+        assert_eq!(
+            outputs
+                .iter()
+                .filter(|value| value["text"] == "Approval decision recorded.")
+                .count(),
+            1,
+        );
+        assert_eq!(
+            fixture
+                .audit()
+                .iter()
+                .filter(|value| value["method"] == "session/prompt")
+                .count(),
+            1,
+        );
+    }
 }
 
 #[tokio::test]

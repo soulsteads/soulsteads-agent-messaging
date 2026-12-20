@@ -935,10 +935,10 @@ async fn advertised_controls(case: &ProtocolCase) -> Result<()> {
     let (mut running, root) = RunningReplay::start_with_controls(case, options).await?;
     let result: Result<()> = async {
         for &(id, command, expected) in CONTROL_COMMANDS {
-            let expected = if case.kind == "telegram" && command == "/model two" {
-                "Current model: two"
-            } else {
-                expected
+            let expected = match (case.kind, command) {
+                ("telegram", "/model two") => "Current model: two",
+                ("slack" | "discord" | "mattermost", "/model two") => "Current model:",
+                _ => expected,
             };
             let prior = running
                 .fixture
@@ -957,6 +957,11 @@ async fn advertised_controls(case: &ProtocolCase) -> Result<()> {
                 })
                 .await?;
             assert_routing(case, &response, id)?;
+            if command == "/model two" {
+                let reply = output_text(case, &response).context("Missing model reply")?;
+                ensure!(reply.lines().next().is_some_and(|line| line.contains("two")), "{reply}");
+                ensure!(!reply.contains("currentValue"), "{reply}");
+            }
         }
         if case.kind == "slack" {
             for &(id, _, _) in CONTROL_COMMANDS {
@@ -1546,6 +1551,106 @@ async fn http_wire_replay_advertised_controls_use_real_ingress_without_prompts()
     for case in &PROTOCOLS {
         advertised_controls(case).await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn chat_model_overview_uses_advertised_modes_and_keeps_copyable_rows() -> Result<()> {
+    for case in PROTOCOLS.iter().filter(|case| case.kind != "telegram") {
+        let (mut running, root) = RunningReplay::start(case, false).await?;
+        running.dispatch(case, "/model", 171).await;
+        let result: Result<()> = async {
+            let reply = running
+                .fixture
+                .wait_for_request("model overview", |request| is_output(case, request))
+                .await?;
+            assert_routing(case, &reply, 171)?;
+            let text = output_text(case, &reply).context("Missing model overview")?;
+            ensure!(text.contains("Mode:") && text.contains("`build`"), "{text}");
+            ensure!(!text.contains("currentModeId"), "{text}");
+            Ok(())
+        }
+        .await;
+        let cleanup = running.cleanup().await;
+        result?;
+        cleanup?;
+        let audit = rpc_audit(&root.path().join("rpc-audit.jsonl"), false)?;
+        ensure!(
+            !audit.iter().any(|row| matches!(
+                row["method"].as_str(),
+                Some("session/prompt" | "session/set_mode" | "session/set_config_option")
+            )),
+            "model overview unexpectedly mutated or prompted the session: {audit:?}"
+        );
+
+        let ids: Vec<_> = (0..19)
+            .map(|i| format!("vendor/model-{i:02}-{}", "p".repeat(64)))
+            .collect();
+        let models: Vec<_> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| json!({"value":id,"name":format!("Model {i:02} {}", "界".repeat(48))}))
+            .collect();
+        let options = json!([
+            {"id":"backend-model","category":"model","currentValue":ids[0],"options":[{"name":"Vendor","options":models}]},
+            {"id":"effort","currentValue":"gentle","options":[{"value":"gentle","name":"Gentle"},{"value":"full","name":"Full"}]},
+            {"id":"alternate","category":"thought_level","currentValue":"other","options":[{"value":"other","name":"Ignored effort"}]}
+        ]);
+        let (mut running, root) = RunningReplay::start_with_controls(case, options).await?;
+        let result: Result<()> = async {
+            running.dispatch(case, "/model", 172).await;
+            running
+                .fixture
+                .wait_for_request("last model overview row", |request| {
+                    is_output(case, request)
+                        && output_text(case, request).is_some_and(|text| text.contains("`/effort full`"))
+                })
+                .await?;
+            let requests = running.fixture.requests().await;
+            let overview: Vec<_> = requests.iter().filter(|request| is_output(case, request)).collect();
+            ensure!(overview.len() > 1, "long overview fit in one reply");
+            let mut text = String::new();
+            for post in overview {
+                assert_routing(case, post, 172)?;
+                let body = output_text(case, post).context("Missing overview text")?;
+                ensure!(body.encode_utf16().count() <= 1900, "oversized reply");
+                text.push_str(body);
+                text.push('\n');
+            }
+            ensure!(text.contains("Reasoning effort: `Gentle`"), "{text}");
+            ensure!(!text.contains("Ignored effort") && !text.contains("currentValue"), "{text}");
+            ensure!(text.contains("and 3 more choices"), "{text}");
+            for (i, id) in ids.iter().enumerate() {
+                let count = text.matches(&format!("`/model {id}`")).count();
+                ensure!(count == usize::from(i < 16), "incomplete or duplicate row {id}");
+            }
+            running.dispatch(case, "/effort full", 173).await;
+            let reply = running
+                .fixture
+                .wait_for_request("effort setter result", |request| {
+                    is_output(case, request)
+                        && output_text(case, request).is_some_and(|body| body.contains(r#""currentValue":"full""#))
+                })
+                .await?;
+            assert_routing(case, &reply, 173)?;
+            Ok(())
+        }
+        .await;
+        let cleanup = running.cleanup().await;
+        result?;
+        cleanup?;
+        let audit = rpc_audit(&root.path().join("rpc-audit.jsonl"), false)?;
+        let sessions: Vec<_> = audit.iter().filter(|row| row["method"] == "session/new").collect();
+        let setters: Vec<_> = audit.iter().filter(|row| row["method"] == "session/set_config_option").collect();
+        ensure!(sessions.len() == 1, "overview and setter moved off the original session: {audit:?}");
+        ensure!(
+            setters.len() == 1
+                && setters[0]["params"]["configId"] == "effort"
+                && setters[0]["params"]["value"] == "full",
+            "the advertised effort did not match the setter: {audit:?}"
+        );
+        ensure!(!audit.iter().any(|row| row["method"] == "session/prompt"), "{audit:?}");
+    }
+    Ok(())
 }
 
 #[tokio::test]
