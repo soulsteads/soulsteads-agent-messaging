@@ -186,6 +186,13 @@ from your own account before relying on an encrypted room.
 
 ## Matrix display options
 
+Matrix replies are plain text by default. To render an agent’s Markdown as rich
+text in clients such as Element, add `"formatHtml": true` inside your existing
+`"matrix"` configuration and restart Messaging. The event still carries a
+plain-text fallback for clients that do not display rich text. Leave it unset
+or set it to `false` to keep Markdown punctuation visible as text.
+
+
 These settings change how tool activity looks in Matrix. None of them change what
 the agent does, its permissions, or its final replies.
 
