@@ -1,0 +1,32 @@
+name: Local Workspace quickstart
+
+on:
+  pull_request:
+    branches: [dev, main]
+    paths:
+      - 'install.sh'
+      - 'src/main.rs'
+      - 'src/service.rs'
+      - 'src/workspace.rs'
+      - 'src/workspace/**'
+      - 'tests/workspace-quickstart.py'
+      - 'tests/fixtures/workspace-quickstart-codex.py'
+      - 'tests/fixtures/workspace-quickstart-systemd.py'
+      - '.github/workflows/workspace-quickstart.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  candidate-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Build Messaging and verify native setup with a local fixture
+        run: |
+          set -euo pipefail
+          cargo build --locked --no-default-features --bin soulsteads-messaging
+          export PATH="$PWD/target/debug:$PATH"
+          bash -n install.sh
+          python3 tests/workspace-quickstart.py

@@ -161,15 +161,16 @@ async fn native_approval_case(fail: bool, cancel: bool, mode: ThreadMode) {
         .forget();
     let notice = notices.lock().await[0].clone();
     assert_eq!(notice["msgtype"], "m.notice");
+    let notice_body = notice["body"].as_str().unwrap();
+    assert!(notice_body.contains("Send as message"));
+    assert!(notice_body.contains("//approve or //deny"));
     if room_level {
         assert!(notice.get("m.relates_to").is_none());
     } else {
         assert_eq!(notice["m.relates_to"]["rel_type"], "m.thread");
         assert_eq!(notice["m.relates_to"]["event_id"], "$root");
     }
-    let id = notice["body"]
-        .as_str()
-        .unwrap()
+    let id = notice_body
         .split("/approve ")
         .nth(1)
         .unwrap()

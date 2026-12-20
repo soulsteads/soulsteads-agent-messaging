@@ -2,6 +2,7 @@
 mod process;
 mod protocol;
 use super::{AcpConnection, text, update};
+use crate::home_link::{ApprovedLaunch, HISTORY, LAUNCH_ENV, UNAVAILABLE};
 use agent_client_protocol::{Responder, UntypedMessage, schema::v1};
 use anyhow::{Context, Result, bail};
 use process::Process;
@@ -21,6 +22,7 @@ const SESSION_LIMIT: usize = 64;
 const HISTORY_LIMIT: usize = 8 * 1024 * 1024;
 const TEXT_LIMIT: usize = 1024 * 1024;
 const TOOL_OUTPUT_LIMIT: usize = 128 * 1024;
+const LINKED_THREAD_NAME: &str = "Private Workspace chat";
 #[derive(Clone, Debug)]
 enum Terminal {
     Complete,
@@ -128,6 +130,8 @@ struct Session {
     admission: Mutex<()>,
 }
 struct State {
+    reviewed: Option<ApprovedLaunch>,
+    reviewed_session_requested: AtomicBool,
     native: OnceCell<Arc<Process>>,
     acp: OnceLock<AcpConnection>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
@@ -140,9 +144,11 @@ struct State {
     stop: watch::Sender<bool>,
 }
 impl State {
-    fn new() -> Arc<Self> {
+    fn new(reviewed: Option<ApprovedLaunch>) -> Arc<Self> {
         let (stop, _) = watch::channel(false);
         Arc::new(Self {
+            reviewed,
+            reviewed_session_requested: AtomicBool::new(false),
             native: OnceCell::new(),
             acp: OnceLock::new(),
             sessions: Mutex::new(HashMap::new()),
@@ -174,12 +180,21 @@ impl State {
         }
         let state = Arc::downgrade(self);
         let callbacks = state.clone();
+        let reviewed = self.reviewed.is_some();
         let native = self
             .native
             .get_or_try_init(|| async move {
-                let command = std::env::var("CODEX_PATH").unwrap_or_else(|_| "codex".into());
+                let command = if let Some(approved) = &self.reviewed {
+                    approved.command()
+                } else {
+                    let executable = std::env::var("CODEX_PATH").unwrap_or_else(|_| "codex".into());
+                    let mut command = tokio::process::Command::new(executable);
+                    command.args(["app-server", "--listen", "stdio://"]);
+                    command
+                };
                 Process::spawn(
-                    &command,
+                    command,
+                    reviewed,
                     move |message| {
                         let state = state.clone();
                         async move {
@@ -222,6 +237,15 @@ impl State {
             .await?;
         native.request("initialize", json!({"clientInfo":{"name":"soulsteads-codex-acp-rust","title":"Soulsteads Codex ACP","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":false}})).await?;
         native.notify("initialized", json!({}))?;
+        if reviewed {
+            let result = native
+                .request("account/read", json!({"refreshToken":false}))
+                .await
+                .map_err(|_| anyhow::anyhow!(UNAVAILABLE))?;
+            if result["account"]["type"] != "chatgpt" {
+                bail!("Sign in to the approved native Codex account locally, then preview again");
+            }
+        }
         let mut closed = native.closed();
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
@@ -233,10 +257,16 @@ impl State {
             }
         });
         self.initialized.store(true, Ordering::SeqCst);
+        let capabilities = if reviewed {
+            json!({"loadSession":false,"promptCapabilities":{"image":true,"embeddedContext":true},
+                "sessionCapabilities":{"resume":{},"close":{}}})
+        } else {
+            json!({"loadSession":true,"promptCapabilities":{"image":true,"embeddedContext":true},"mcpCapabilities":{"http":true,"sse":false},
+                "sessionCapabilities":{"list":{},"resume":{},"close":{},"delete":{}}})
+        };
         Ok(
             json!({"protocolVersion":1,"agentInfo":{"name":"soulsteads-codex-acp-rust","title":"Codex (Rust)","version":env!("CARGO_PKG_VERSION")},
-            "agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"embeddedContext":true},"mcpCapabilities":{"http":true,"sse":false},
-                "sessionCapabilities":{"list":{},"resume":{},"close":{},"delete":{}}},"authMethods":[]}),
+            "agentCapabilities":capabilities,"authMethods":[]}),
         )
     }
     async fn session(&self, id: &str) -> Result<Arc<Session>> {
@@ -280,6 +310,9 @@ impl State {
     }
     async fn create(&self, params: Value, method: &str) -> Result<Value> {
         let _change = self.sessions_change.lock().await;
+        if let Some(approved) = &self.reviewed {
+            return self.create_reviewed(approved, params, method).await;
+        }
         let cwd = canonical_directory(params["cwd"].as_str().context("Session cwd is required")?)?;
         {
             let sessions = self.sessions.lock().await;
@@ -391,6 +424,113 @@ impl State {
             response["sessionId"] = id.into();
         }
         Ok(response)
+    }
+
+    async fn create_reviewed(
+        &self,
+        approved: &ApprovedLaunch,
+        params: Value,
+        method: &str,
+    ) -> Result<Value> {
+        let matches_workspace = |value: &Value| {
+            value
+                .as_str()
+                .is_some_and(|path| std::path::Path::new(path) == approved.workspace)
+        };
+        if !matches_workspace(&params["cwd"])
+            || params
+                .get("mcpServers")
+                .is_some_and(|servers| !servers.as_array().is_some_and(Vec::is_empty))
+        {
+            bail!("Linked Codex accepts only its approved workspace and settings");
+        }
+        // A failed resume still consumes this launch. ACP callers can try to
+        // auto-create after a failed load, which would replace native history.
+        if self.reviewed_session_requested.swap(true, Ordering::SeqCst) {
+            bail!("Linked Codex allows one exact native attachment per reviewed launch");
+        }
+        let native = self.native()?;
+        let expected = params["sessionId"].as_str();
+        let result = match (method, expected) {
+            ("session/new", None) => native
+                .request("thread/start", json!({}))
+                .await
+                .map_err(|_| anyhow::anyhow!(UNAVAILABLE))?,
+            ("session/resume", Some(id)) if uuid::Uuid::parse_str(id).is_ok() => {
+                let saved = native
+                    .request("thread/read", json!({"threadId":id,"includeTurns":false}))
+                    .await
+                    .map_err(|_| anyhow::anyhow!(HISTORY))?;
+                if saved["thread"]["id"] != id || !matches_workspace(&saved["thread"]["cwd"]) {
+                    bail!(HISTORY);
+                }
+                native
+                    .request("thread/resume", json!({"threadId":id}))
+                    .await
+                    .map_err(|_| anyhow::anyhow!(HISTORY))?
+            }
+            _ => bail!(HISTORY),
+        };
+        let id = result["thread"]["id"]
+            .as_str()
+            .filter(|id| {
+                uuid::Uuid::parse_str(id).is_ok() && expected.is_none_or(|saved| saved == *id)
+            })
+            .context(HISTORY)?;
+        if !matches_workspace(&result["thread"]["cwd"])
+            || !matches_workspace(&result["cwd"])
+            || result["model"] != approved.model
+            || result["modelProvider"] != "openai"
+            || result["approvalPolicy"] != "never"
+            || result["activePermissionProfile"]["id"] != approved.policy
+            || result["sandbox"]["networkAccess"] != false
+        {
+            bail!(
+                "Native Codex did not confirm the approved workspace, model, account provider and permission policy. Check Home and the installed Codex version."
+            );
+        }
+        if method == "session/new" {
+            // Stock Codex allocates a thread before it writes native history.
+            // Naming its new, empty thread materializes that history without
+            // sending a prompt. Do this before exposing its ID to Messaging.
+            anyhow::ensure!(
+                result["thread"].get("name").is_some_and(Value::is_null),
+                "New linked Codex thread already has a name"
+            );
+            native
+                .request("thread/name/set", json!({"threadId":id,"name":LINKED_THREAD_NAME}))
+                .await
+                .map_err(|_| anyhow::anyhow!(UNAVAILABLE))?;
+            let ready = native
+                .request("thread/read", json!({"threadId":id,"includeTurns":false}))
+                .await
+                .map_err(|_| anyhow::anyhow!(UNAVAILABLE))?;
+            anyhow::ensure!(
+                ready["thread"]["id"] == id
+                    && matches_workspace(&ready["thread"]["cwd"])
+                    && ready["thread"]["name"] == LINKED_THREAD_NAME,
+                "Native Codex did not confirm the new linked thread"
+            );
+        }
+        self.sessions.lock().await.insert(
+            id.into(),
+            Arc::new(Session {
+                id: id.into(),
+                cwd: approved.workspace.clone(),
+                settings: Mutex::new(Settings {
+                    model: approved.model.clone(),
+                    effort: None,
+                    mode: approved.policy.clone(),
+                }),
+                active: Mutex::new(None),
+                admission: Mutex::new(()),
+            }),
+        );
+        if method == "session/new" {
+            Ok(json!({"sessionId":id}))
+        } else {
+            Ok(json!({}))
+        }
     }
     async fn history(&self, session: &Session) -> Result<()> {
         let mut cursor = Value::Null;
@@ -592,7 +732,7 @@ impl State {
             .context("Session ID is required")?;
         let session = self.session(id).await?;
         let input = prompt_input(&params["prompt"])?;
-        let compact = input.len() == 1 && input[0]["text"] == "/compact";
+        let compact = self.reviewed.is_none() && input.len() == 1 && input[0]["text"] == "/compact";
         let admission = session.admission.lock().await;
         if !self
             .sessions
@@ -637,9 +777,14 @@ impl State {
                 if compact {
                     self.native()?.request("thread/compact/start", json!({"threadId":id})).await?;
                 } else {
-                    let settings = session.settings.lock().await;
-                    let result = self.native()?.request("turn/start", json!({"threadId":id,"input":input,"cwd":session.cwd,
-                        "model":settings.model,"effort":settings.effort,"approvalPolicy":approval_policy(&settings.mode),"sandboxPolicy":sandbox(&settings.mode,&session.cwd)})).await?;
+                    let request = if self.reviewed.is_some() {
+                        json!({"threadId":id,"input":input})
+                    } else {
+                        let settings = session.settings.lock().await;
+                        json!({"threadId":id,"input":input,"cwd":session.cwd,
+                            "model":settings.model,"effort":settings.effort,"approvalPolicy":approval_policy(&settings.mode),"sandboxPolicy":sandbox(&settings.mode,&session.cwd)})
+                    };
+                    let result = self.native()?.request("turn/start", request).await?;
                     let native_id = result["turn"]["id"].as_str().context("Codex did not return a turn ID")?.to_owned();
                     let existing = turn.started.borrow().clone();
                     if existing.is_some_and(|existing| existing != native_id) { bail!("Codex returned an inconsistent turn ID"); }
@@ -903,6 +1048,11 @@ impl State {
                 .respond_with_error(agent_client_protocol::Error::method_not_found())
                 .map_err(Into::into);
         }
+        if self.reviewed.is_some() {
+            return responder
+                .respond(json!({"decision":"cancel"}))
+                .map_err(Into::into);
+        }
         let params = &message.params;
         let session = self
             .session(params["threadId"].as_str().unwrap_or(""))
@@ -1002,6 +1152,18 @@ impl State {
         if message.method != "initialize" && !self.initialized.load(Ordering::SeqCst) {
             bail!("Initialize ACP before requesting a session");
         }
+        if self.reviewed.is_some()
+            && matches!(
+                message.method.as_str(),
+                "session/load"
+                    | "session/list"
+                    | "session/set_config_option"
+                    | "session/set_mode"
+                    | "session/delete"
+            )
+        {
+            bail!("Linked Codex uses the exact Home-approved native session and settings");
+        }
         match message.method.as_str() {
             "initialize" => self.initialize(message.params).await,
             "session/new" => {
@@ -1093,5 +1255,10 @@ impl super::server::Handler for State {
     }
 }
 pub async fn run() -> Result<()> {
-    super::server::serve(State::new()).await
+    let reviewed = match std::env::var(LAUNCH_ENV) {
+        Ok(value) => Some(serde_json::from_str(&value).map_err(|_| anyhow::anyhow!(UNAVAILABLE))?),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(_) => bail!(UNAVAILABLE),
+    };
+    super::server::serve(State::new(reviewed)).await
 }

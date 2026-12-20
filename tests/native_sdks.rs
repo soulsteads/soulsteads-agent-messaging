@@ -541,16 +541,28 @@ async fn matrix_tool_progress_modes_preserve_notices_and_edit_ids() {
         assert_matrix_tool_edits(&sent, pages, rich);
     }
     let sent = matrix_runtime_messages("!oc tools", json!({"mode":"events"})).await;
-    assert_eq!(
-        sent.iter()
-            .filter(|message| message["msgtype"] == "m.notice")
-            .count(),
-        2
-    );
+    // Default events use a rich grouped notice: only its creation is a
+    // thread reply; updates are replacements of that same notice.
+    assert_matrix_tool_edits(&sent, 1, true);
+    let reply = sent.last().unwrap();
+    assert_eq!(reply["msgtype"], "m.text");
+    assert_eq!(reply["body"], "done");
+    assert_eq!(reply["m.relates_to"]["rel_type"], "m.thread");
+    assert_eq!(reply["m.relates_to"]["event_id"], "$initial");
     assert!(
-        sent.iter()
-            .all(|message| message["m.relates_to"]["rel_type"] == "m.thread")
+        sent[..sent.len() - 1]
+            .iter()
+            .all(|message| message["msgtype"] == "m.notice"),
+        "only the final reply should be a text message: {sent:?}"
     );
+    let settled = sent[..sent.len() - 1]
+        .iter()
+        .rev()
+        .find(|message| message["m.relates_to"]["rel_type"] == "m.replace")
+        .expect("grouped events update their original notice");
+    let body = settled["m.new_content"]["body"].as_str().unwrap();
+    assert!(body.contains("📖 Reading notes.txt"), "{body}");
+    assert!(body.contains("🔎 Searching files"), "{body}");
     let sent = matrix_runtime_messages("!oc tools", json!({"mode":"off"})).await;
     assert!(sent.iter().all(|message| message["msgtype"] != "m.notice"));
 }
@@ -704,6 +716,78 @@ async fn matrix_runtime_case(
     );
     server.abort();
     state
+}
+
+#[tokio::test]
+async fn matrix_standard_activity_updates_the_original_thread_notice() {
+    assert_matrix_standard_activity_file_labels(false).await;
+}
+
+#[tokio::test]
+async fn matrix_standard_activity_respects_full_paths_without_showing_other_arguments() {
+    assert_matrix_standard_activity_file_labels(true).await;
+}
+
+async fn assert_matrix_standard_activity_file_labels(full_paths: bool) {
+    let state = matrix_runtime_case(
+        MatrixFixture {
+            body: "!oc standard-tool-parity".into(),
+            content: json!({"m.relates_to": {"rel_type":"m.thread","event_id":"$root",
+                "m.in_reply_to":{"event_id":"$last"}}}),
+            ..Default::default()
+        },
+        json!({"showArguments":false}),
+        json!({"threadIsolation":true,"showFullPaths":full_paths}),
+        Some("Standard activity fixture done."),
+    )
+    .await;
+    let sent = state.sent.lock().await;
+    let (edits, posts): (Vec<_>, Vec<_>) = sent
+        .iter()
+        .partition(|message| message["m.relates_to"]["rel_type"] == "m.replace");
+    assert_eq!(posts.len(), 2, "{sent:?}");
+    assert_eq!(posts[0]["msgtype"], "m.notice");
+    assert_eq!(posts[1]["msgtype"], "m.text");
+    assert_eq!(posts[1]["body"], "Standard activity fixture done.");
+    for post in posts {
+        assert_eq!(post["m.relates_to"]["rel_type"], "m.thread");
+        assert_eq!(post["m.relates_to"]["event_id"], "$root");
+    }
+    for edit in &edits {
+        assert_eq!(edit["m.relates_to"]["event_id"], "$outbound-1");
+    }
+    let settled = edits.last().expect("activity notice was never edited")["m.new_content"]["body"]
+        .as_str()
+        .unwrap();
+    let path_prefix = if full_paths { "/private/" } else { "" };
+    for status in [
+        format!("Reading {path_prefix}file.txt — completed"),
+        format!("Writing {path_prefix}written.txt — completed"),
+        format!("Editing {path_prefix}edited.txt — failed"),
+        "Searching files — outcome unavailable".into(),
+    ] {
+        assert!(settled.contains(&status), "missing {status}: {settled}");
+    }
+    for marker in [
+        "private-adapter-title",
+        "private-pattern",
+        "private-content",
+        "private-patch-line",
+        "replacement-line",
+        "*** Begin Patch",
+    ] {
+        assert!(
+            !sent
+                .iter()
+                .any(|message| message.to_string().contains(marker)),
+            "{marker}"
+        );
+    }
+    assert_eq!(
+        sent.iter()
+            .any(|message| message.to_string().contains("/private/")),
+        full_paths,
+    );
 }
 
 #[tokio::test]

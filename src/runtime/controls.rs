@@ -10,76 +10,25 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::{collections::HashMap, path::Path, time::Instant};
+use std::{collections::{HashMap, HashSet}, path::Path, time::Instant};
 
-/// Shared Markdown overview. The existing connector reply path renders the
-/// result and keeps it in the originating conversation.
-pub(super) fn model_settings_view(options: &[Value]) -> String {
-    fn label(text: &str) -> Option<String> {
-        let text = text
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(64)
-            .collect::<String>()
-            .replace('`', "′");
-        (!text.is_empty()).then_some(text)
+pub(super) fn telegram_model_view(options: &[Value]) -> String {
+    fn short(text: &str) -> String {
+        text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(64).collect()
     }
 
-    fn display(choice: &Value, value: &str) -> Option<String> {
-        choice["name"]
-            .as_str()
-            .and_then(label)
-            .or_else(|| label(value))
+    fn choices(option: &Value) -> &[Value] {
+        option["options"].as_array().map(Vec::as_slice).unwrap_or_default()
     }
 
     fn current(option: &Value) -> Option<String> {
         let value = option["currentValue"].as_str()?;
-        config_choices(&option["options"])
-            .into_iter()
+        let label = choices(option)
+            .iter()
             .find(|choice| choice["value"].as_str() == Some(value))
-            .and_then(|choice| display(choice, value))
-            .or_else(|| label(value))
-    }
-
-    fn command_choices(
-        lines: &mut Vec<String>,
-        option: &Value,
-        title: &str,
-        command: &str,
-        limit: usize,
-    ) {
-        let mut seen = std::collections::HashSet::new();
-        let mut count = 0;
-        for choice in config_choices(&option["options"]) {
-            let value = choice["value"].as_str().unwrap_or_default();
-            if value.is_empty()
-                || value.len() > 96
-                || matches!(value, "list" | "status")
-                || value.chars().any(|c| c.is_whitespace() || c.is_control() || c == '`')
-                || !seen.insert(value)
-            {
-                continue;
-            }
-            if count == 0 {
-                lines.push(format!("\n{title}"));
-            }
-            count += 1;
-            if count <= limit {
-                let name = display(choice, value).unwrap_or_else(|| value.to_owned());
-                let selected = if option["currentValue"].as_str() == Some(value) {
-                    " (current)"
-                } else {
-                    ""
-                };
-                lines.push(format!("• `{name}` — `{command} {value}`{selected}"));
-            }
-        }
-        if count > limit {
-            lines.push(format!("… and {} more choices.", count - limit));
-        }
+            .and_then(|choice| choice["name"].as_str())
+            .unwrap_or(value);
+        Some(short(label))
     }
 
     let find = |key: &str| {
@@ -90,70 +39,237 @@ pub(super) fn model_settings_view(options: &[Value]) -> String {
     let Some(model) = find("model") else {
         return "This backend did not report any models.".into();
     };
-    let model_label = current(model).map_or_else(|| "Not reported".into(), |s| format!("`{s}`"));
-    let mut lines = vec![format!("Current model: {model_label}")];
+    let mut lines = vec![format!("Current model: {}", current(model).unwrap_or_else(|| "Not reported".into()))];
     if let Some(mode) = find("mode").and_then(current) {
-        lines.push(format!("Mode: `{mode}`"));
+        lines.push(format!("Mode: {mode}"));
     }
-    let effort = find("thought_level")
-        .or_else(|| options.iter().find(|option| option["id"] == "effort"));
-    if let Some(effort_level) = effort
-        .or_else(|| find("reasoning_effort"))
-        .and_then(current)
-    {
-        lines.push(format!("Reasoning effort: `{effort_level}`"));
+    if let Some(effort) = find("thought_level").or_else(|| find("reasoning_effort")).and_then(current) {
+        lines.push(format!("Reasoning effort: {effort}"));
     }
-    command_choices(&mut lines, model, "Available models:", "/model", 16);
-    if let Some(effort) = effort {
-        command_choices(
-            &mut lines,
-            effort,
-            "Available reasoning levels:",
-            "/effort",
-            8,
-        );
+    let available: Vec<_> = choices(model)
+        .iter()
+        .filter_map(|choice| {
+            let value = choice["value"].as_str()?;
+            if value.is_empty() || value.len() > 96 || value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return None;
+            }
+            let name = short(choice["name"].as_str().unwrap_or(value));
+            let selected = if model["currentValue"].as_str() == Some(value) { " (current)" } else { "" };
+            Some(format!("• {name} — /model {value}{selected}"))
+        })
+        .collect();
+    if !available.is_empty() {
+        lines.push("\nAvailable models:".into());
+        lines.extend(available.iter().take(16).cloned());
+        if available.len() > 16 {
+            lines.push(format!("… and {} more.", available.len() - 16));
+        }
     }
     lines.join("\n")
 }
 
 #[cfg(test)]
-mod model_settings_view_tests {
+mod telegram_model_view_tests {
     use super::*;
 
     #[test]
-    fn shows_grouped_settings_with_missing_labels_and_literal_identifiers() {
+    fn shows_current_settings_and_model_commands_without_raw_json() {
         let options = json!([
-            {"id":"model", "category":"model", "currentValue":"vendor/orbit_x", "options":[{"name":"Vendor","options":[
-                {"value":"vendor/orbit_x", "name":"Orbit X"}, {"value":"vendor/nova", "name":"  "},
-                {"value":"vendor/nova", "name":"Duplicate"}, {"value":"broken id"},
-                {"value":"bad`id"}, {"value":"status"}
-            ]}]},
-            {"id":"mode", "category":"mode", "currentValue":"plan"},
-            {"id":"effort", "currentValue":"low", "options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]}
+            {"id":"model", "category":"model", "currentValue":"sol", "options":[
+                {"value":"sol", "name":"GPT Sol"}, {"value":"astra", "name":"GPT Astra"}
+            ]},
+            {"id":"mode", "category":"mode", "currentValue":"workspace-write", "options":[
+                {"value":"workspace-write", "name":"Workspace access"}
+            ]},
+            {"id":"reasoning_effort", "category":"thought_level", "currentValue":"xhigh"}
         ]);
-        let text = model_settings_view(options.as_array().unwrap());
-        assert!(text.contains("Current model: `Orbit X`"));
-        assert!(text.contains("Mode: `plan`"));
-        assert!(text.contains("Reasoning effort: `Low`"));
-        assert!(text.contains("`/model vendor/orbit_x` (current)"));
-        assert!(text.contains("`vendor/nova` — `/model vendor/nova`"));
-        assert!(text.contains("`/effort high`"));
-        for unwanted in ["currentValue", "Duplicate", "broken id", "bad`id", "/model status"] {
-            assert!(!text.contains(unwanted), "{text}");
-        }
+        let text = telegram_model_view(options.as_array().unwrap());
+        assert!(text.contains("Current model: GPT Sol"));
+        assert!(text.contains("Mode: Workspace access"));
+        assert!(text.contains("Reasoning effort: xhigh"));
+        assert!(text.contains("GPT Astra — /model astra"));
+        assert!(!text.contains("currentValue"));
     }
 
     #[test]
-    fn reports_empty_and_partial_catalogs_and_bounds_long_lists() {
-        assert_eq!(model_settings_view(&[]), "This backend did not report any models.");
-        let model = json!({"id":"model"});
-        assert_eq!(model_settings_view(&[model]), "Current model: Not reported");
-        let choices: Vec<_> = (0..19).map(|n| json!({"value":format!("model-{n}")})).collect();
-        let model = json!({"id":"model","currentValue":"model-18","options":choices});
-        let text = model_settings_view(&[model]);
-        assert!(text.starts_with("Current model: `model-18`"));
-        assert_eq!(text.matches("/model ").count(), 16);
-        assert!(text.contains("… and 3 more choices."));
+    fn reports_unavailable_models_for_an_empty_catalog() {
+        assert_eq!(telegram_model_view(&[]), "This backend did not report any models.");
+    }
+}
+
+pub(super) fn effort_config_option(options: &[Value]) -> Option<&Value> {
+    options.iter().find(|option| {
+        option["id"] == "thought_level"
+            || option["category"] == "thought_level"
+            || option["id"] == "effort"
+    })
+}
+
+fn model_settings_label(value: &str) -> String {
+    value
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .map(|c| if c == '`' { '′' } else { c })
+        .collect()
+}
+
+fn choice_label(choice: &Value, value: &str) -> String {
+    let name = model_settings_label(choice["name"].as_str().unwrap_or_default());
+    if name.is_empty() {
+        model_settings_label(value)
+    } else {
+        name
+    }
+}
+
+fn current_config_label(option: &Value) -> Option<String> {
+    let value = option["currentValue"].as_str()?;
+    let label = config_choices(&option["options"])
+        .into_iter()
+        .find(|choice| choice["value"] == value)
+        .map_or_else(|| model_settings_label(value), |choice| choice_label(choice, value));
+    (!label.is_empty()).then_some(label)
+}
+
+fn advertised_mode_label(modes: &Value) -> Option<String> {
+    let current = modes["currentModeId"].as_str()?;
+    let label = modes["availableModes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|mode| mode["id"] == current)
+        .map_or_else(|| model_settings_label(current), |mode| choice_label(mode, current));
+    (!label.is_empty()).then_some(label)
+}
+
+fn append_model_commands(
+    lines: &mut Vec<String>,
+    option: &Value,
+    heading: &str,
+    command: &str,
+    max_rows: usize,
+) {
+    let mut seen = HashSet::new();
+    let mut count = 0;
+    for choice in config_choices(&option["options"]) {
+        let Some(value) = choice["value"].as_str() else {
+            continue;
+        };
+        if value.is_empty()
+            || value.len() > 96
+            || matches!(value, "list" | "status")
+            || value.chars().any(|c| c.is_whitespace() || c.is_control() || c == '`')
+            || !seen.insert(value)
+        {
+            continue;
+        }
+        if count == 0 {
+            lines.push(heading.to_owned());
+        }
+        count += 1;
+        if count <= max_rows {
+            let selected = if option["currentValue"] == value { " (current)" } else { "" };
+            lines.push(format!("• `{}` — `{command} {value}`{selected}", choice_label(choice, value)));
+        }
+    }
+    if count > max_rows {
+        lines.push(format!("… and {} more choices.", count - max_rows));
+    }
+}
+
+pub(super) fn model_settings_messages(options: &[Value], modes: &Value) -> Vec<String> {
+    let find = |key: &str| {
+        options.iter().find(|option| option["id"] == key || option["category"] == key)
+    };
+    let model = find("model");
+    let mut rows = vec![match model {
+        Some(option) => current_config_label(option).map_or_else(
+            || "Current model: Not reported".to_owned(),
+            |label| format!("Current model: `{label}`"),
+        ),
+        None => "This backend did not report any models.".to_owned(),
+    }];
+    if let Some(mode) = find("mode")
+        .and_then(current_config_label)
+        .or_else(|| advertised_mode_label(modes))
+    {
+        rows.push(format!("Mode: `{mode}`"));
+    }
+    let effort = effort_config_option(options);
+    if let Some(label) = effort.and_then(current_config_label) {
+        rows.push(format!("Reasoning effort: `{label}`"));
+    }
+    if let Some(option) = model {
+        append_model_commands(&mut rows, option, "Available models:", "/model", 16);
+    }
+    if let Some(option) = effort {
+        append_model_commands(&mut rows, option, "Available reasoning levels:", "/effort", 8);
+    }
+
+    // Leave room below all three connector limits. Each row is already
+    // bounded, so the connector never receives a partial copyable command.
+    const MAX_MESSAGE_BYTES: usize = 1600;
+    let mut messages = Vec::new();
+    let mut message = String::new();
+    for row in rows {
+        if message.len() + 1 + row.len() > MAX_MESSAGE_BYTES {
+            messages.push(std::mem::take(&mut message));
+        }
+        if !message.is_empty() {
+            message.push('\n');
+        }
+        message.push_str(&row);
+    }
+    messages.push(message);
+    messages
+}
+
+#[cfg(test)]
+mod chat_model_settings_tests {
+    use super::*;
+
+    #[test]
+    fn empty_and_partial_catalogs_keep_reported_settings() {
+        assert_eq!(
+            model_settings_messages(&[], &Value::Null),
+            ["This backend did not report any models."]
+        );
+        let options = [
+            json!({"id":"model"}),
+            json!({"category":"mode","currentValue":"linked","options":[{"value":"linked","name":"Linked Workspace"}]}),
+            json!({"id":"effort","currentValue":"medium"}),
+        ];
+        let modes = json!({"currentModeId":"stale","availableModes":[{"id":"stale","name":"Stale fallback"}]});
+        assert_eq!(
+            model_settings_messages(&options, &modes),
+            ["Current model: Not reported\nMode: `Linked Workspace`\nReasoning effort: `medium`"]
+        );
+    }
+
+    #[test]
+    fn options_list_skips_duplicate_and_noncopyable_values() {
+        let options = [json!({
+            "id":"model",
+            "currentValue":"vendor/one",
+            "options":[{"options":[
+                {"value":"vendor/one","name":"An unusual `label`"},
+                {"value":"vendor/one","name":"Repeated"},
+                {"value":"broken id"},
+                {"value":"broken\nrow"},
+                {"value":"status"},
+                {"value":"bad`value"}
+            ]}]
+        })];
+        let rendered = model_settings_messages(&options, &Value::Null).join("\n");
+        assert!(rendered.contains("An unusual ′label′"));
+        assert_eq!(rendered.matches("`/model vendor/one`").count(), 1);
+        for invalid in ["Repeated", "broken", "/model status", "bad`value"] {
+            assert!(!rendered.contains(invalid), "{rendered}");
+        }
     }
 }
 

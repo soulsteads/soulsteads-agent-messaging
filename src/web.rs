@@ -178,6 +178,10 @@ impl WebSink {
 }
 #[async_trait]
 impl Sink for WebSink {
+    fn preserve_established_web_session(&self) -> bool {
+        true
+    }
+
     fn owned(&self) -> Option<Arc<dyn Sink>> {
         Some(Arc::new(Self {
             state: self.state.clone(),

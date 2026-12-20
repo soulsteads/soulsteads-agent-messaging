@@ -1,5 +1,7 @@
 # Connect Matrix to an agent
 
+**[Agent Messaging](../README.md)**  /  [All guides](guide.md)
+
 This is a manual Linux user-service walkthrough for a **new, dedicated Matrix
 bot**, using an unencrypted room. It works alongside the
 [shared installation and service guide](MANUAL-SERVICE.md). The Telegram setup
@@ -93,9 +95,12 @@ option supports approval of supported operations, not every tool. Review the
 selected harness's policy before enabling it; do not grant blanket access to work
 around an unsupported approval flow.
 
-Send `/approve` or `/deny` from the requesting account where the notice appears:
-in its Matrix thread, or at room level if the notice is unthreaded. Approval
-notices stay in an explicit request thread even when `threadIsolation` is off.
+Send the command and ID from the requesting account in the thread where the
+notice appears, or at room level for an unthreaded notice. In Element, choose
+**Send as message** if the client prompts you after entering `/approve` or
+`/deny`. You can also type `//approve` or `//deny` followed by the same ID.
+Element sends the command with one slash. Approval notices stay in an explicit
+request thread even when `threadIsolation` is off.
 
 ## Build, install, and start
 
@@ -125,6 +130,26 @@ From the allowed account in the allowed room:
 
 Check both the chat and local service diagnostics; silence alone does not prove
 that a denied message never reached a harness. Record unperformed checks honestly.
+If the backend finishes without a usable reply, the bridge reports that outcome
+in the original conversation. A follow-up continues there using the same session.
+
+## Recover after cancellation or an interruption
+
+`/cancel` requests cancellation in the current thread. It cannot undo a tool
+call that already ran or prove that a provider or external service stopped.
+A bridge crash can also interrupt a reply after an action has already happened.
+
+1. Keep the saved thread binding, working directory, and native session history.
+   Do not clear the session or rewind Matrix sync as a recovery step.
+2. Check the actual file, service, or other destination before retrying. An
+   absent chat reply is not proof that the action failed.
+3. Once you know the outcome, continue in the existing thread. Do not resend
+   an instruction with side effects just because its reply is missing.
+
+The native Soulsteads backend's [pending follow-ups](SETUP.md#soulsteads-native-harness-opt-in-acp)
+are held in memory, not restored on restart. See the
+[service guide](MANUAL-SERVICE.md#operate-upgrade-and-remove) for backup and
+restart instructions.
 
 ## Display and conversation choices
 
@@ -162,6 +187,13 @@ Encrypted replies are not yet qualified for interoperability. Check a real reply
 from your own account before relying on an encrypted room.
 
 ## Matrix display options
+
+Matrix replies are plain text by default. To render an agent’s Markdown as rich
+text in clients such as Element, add `"formatHtml": true` inside your existing
+`"matrix"` configuration and restart Messaging. The event still carries a
+plain-text fallback for clients that do not display rich text. Leave it unset
+or set it to `false` to keep Markdown punctuation visible as text.
+
 
 These settings change how tool activity looks in Matrix. None of them change what
 the agent does, its permissions, or its final replies.

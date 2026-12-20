@@ -493,14 +493,19 @@ fn assert_routing(case: &ProtocolCase, request: &RecordedRequest, id: u64) -> Re
 }
 
 fn is_tool_activity(case: &ProtocolCase, request: &RecordedRequest) -> bool {
+    if request.method != "POST" || !request.path.ends_with(case.activity_path) {
+        return false;
+    }
     if case.kind == "discord" {
         return request.path.ends_with(case.activity_path)
-            && output_text(case, request) == Some(r"📖 Reading wire\.md");
+            && output_text(case, request) == Some(r"📖 Reading wire\.md — running");
     }
     if case.kind == "telegram" {
         return request.path.ends_with(case.activity_path)
-            && output_text(case, request) == Some("📖 Reading wire.md")
-            && request.body["entities"].as_array().is_none_or(Vec::is_empty);
+            && output_text(case, request) == Some("📖 Reading wire.md — running")
+            && request.body["entities"]
+                .as_array()
+                .is_none_or(Vec::is_empty);
     }
     if case.kind == "slack" {
         let block = &request.body["blocks"][0];
@@ -509,10 +514,10 @@ fn is_tool_activity(case: &ProtocolCase, request: &RecordedRequest) -> bool {
             && block["type"] == "rich_text"
             && title["type"] == "text"
             && title["style"]["bold"] != true
-            && title["text"] == "📖 Reading wire.md";
+            && title["text"] == "📖 Reading wire.md — running";
     }
     let expected = if case.kind == "mattermost" {
-        r"📖 Reading wire\.md"
+        r"📖 Reading wire\.md — running"
     } else {
         "> 📖 Reading"
     };
@@ -930,10 +935,10 @@ async fn advertised_controls(case: &ProtocolCase) -> Result<()> {
     let (mut running, root) = RunningReplay::start_with_controls(case, options).await?;
     let result: Result<()> = async {
         for &(id, command, expected) in CONTROL_COMMANDS {
-            let expected = if command == "/model two" {
-                "Current model:"
-            } else {
-                expected
+            let expected = match (case.kind, command) {
+                ("telegram", "/model two") => "Current model: two",
+                ("slack" | "discord" | "mattermost", "/model two") => "Current model:",
+                _ => expected,
             };
             let prior = running
                 .fixture
@@ -953,12 +958,9 @@ async fn advertised_controls(case: &ProtocolCase) -> Result<()> {
                 .await?;
             assert_routing(case, &response, id)?;
             if command == "/model two" {
-                let text = output_text(case, &response).context("Missing selection confirmation")?;
-                ensure!(
-                    text.lines().next().is_some_and(|line| line.contains("two"))
-                        && !text.contains("currentValue"),
-                    "{text}"
-                );
+                let reply = output_text(case, &response).context("Missing model reply")?;
+                ensure!(reply.lines().next().is_some_and(|line| line.contains("two")), "{reply}");
+                ensure!(!reply.contains("currentValue"), "{reply}");
             }
         }
         if case.kind == "slack" {
@@ -1001,77 +1003,6 @@ async fn advertised_controls(case: &ProtocolCase) -> Result<()> {
             .any(|request| request["method"] == "session/prompt"),
         "controls unexpectedly generated an ACP prompt: {methods:?}"
     );
-    Ok(())
-}
-
-async fn readable_model_view(case: &ProtocolCase, catalog: Value, expected: &[&str]) -> Result<()> {
-    let (mut running, root) = RunningReplay::start_with_controls(case, catalog).await?;
-    running.dispatch(case, "/model", 27).await;
-    let result = running
-        .fixture
-        .wait_for_request("/model response", |request| is_output(case, request))
-        .await;
-    let requests = running.cleanup().await?;
-    let response = result?;
-    assert_routing(case, &response, 27)?;
-    let text = output_text(case, &response).context("Missing /model reply text")?;
-    for value in expected {
-        ensure!(
-            text.contains(value),
-            "{} /model did not show {value:?}: {text}",
-            case.kind
-        );
-    }
-    ensure!(
-        !text.contains("currentValue") && !text.contains("backend-only description"),
-        "{} /model leaked raw catalog metadata: {text}",
-        case.kind
-    );
-    ensure!(requests.iter().filter(|r| is_output(case, r)).count() == 1);
-    let methods = rpc_audit(&root.path().join("rpc-audit.jsonl"), false)?;
-    ensure!(
-        methods.iter().all(|request| !matches!(
-            request["method"].as_str(),
-            Some("session/prompt" | "session/set_config_option")
-        )),
-        "read-only /model prompted or changed ACP settings: {methods:?}"
-    );
-    if std::env::var_os("SOULSTEADS_CAPTURE_MODEL_VIEW").is_some() {
-        println!(
-            "MODEL-VIEW {}",
-            json!({"platform": case.kind, "body": response.body})
-        );
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn model_view_is_readable_in_the_original_chat_thread() -> Result<()> {
-    let catalog = json!([
-        {"id":"backend-model","category":"model","type":"select","currentValue":"vendor/orbit_x",
-         "description":"backend-only description","options":[{"group":"Vendor","name":"Vendor",
-           "options":[{"value":"vendor/orbit_x","name":"Orbit X"},{"value":"vendor/nova","name":"Nova"}]}]},
-        {"id":"thinking","category":"thought_level","type":"select","currentValue":"low","options":[
-          {"value":"low","name":"Low"},{"value":"high","name":"High"}]},
-        {"id":"mode","category":"mode","type":"select","currentValue":"plan","options":[{"value":"plan","name":"Plan"}]}
-    ]);
-    let expected = [
-        "Current model:", "Orbit X", "Mode:", "Plan", "Reasoning effort:", "Low",
-        "Available models:", "/model vendor/orbit_x", "/model vendor/nova", "(current)",
-        "Available reasoning levels:", "/effort low", "/effort high",
-    ];
-    for case in &PROTOCOLS {
-        if case.kind == "telegram" {
-            continue;
-        }
-        readable_model_view(case, catalog.clone(), &expected).await?;
-        readable_model_view(
-            case,
-            json!([]),
-            &["This backend did not report any models."],
-        )
-        .await?;
-    }
     Ok(())
 }
 
@@ -1329,6 +1260,119 @@ async fn held_tool_activity(case: &ProtocolCase) -> Result<()> {
 }
 
 #[tokio::test]
+async fn mattermost_socket_typing_refreshes_only_while_the_thread_turn_is_held() -> Result<()> {
+    let case = PROTOCOLS
+        .iter()
+        .find(|case| case.kind == "mattermost")
+        .unwrap();
+    let (mut running, root) = RunningReplay::start(case, true).await?;
+    let result: Result<()> = async {
+        running.dispatch(case, "question", 302).await;
+        wait_for_file(&root.path().join("prompt-started"), "held ACP prompt start").await?;
+        let fixture = &running.fixture;
+        let start = fixture
+            .wait_for_socket_input("Mattermost typing", |frame| {
+                frame["action"] == "user_typing"
+            })
+            .await?;
+        let sequence = start["seq"].as_u64().context("typing sequence number")?;
+        ensure!(sequence > 1, "typing reused the authentication sequence");
+        let refresh = fixture
+            .wait_for_socket_input("Mattermost typing refresh", |frame| {
+                frame["action"] == "user_typing"
+                    && frame["seq"].as_u64().is_some_and(|seq| seq > sequence)
+            })
+            .await?;
+        for frame in [&start, &refresh] {
+            ensure!(frame["data"]["channel_id"] == ROOM, "{frame:?}");
+            ensure!(frame["data"]["parent_id"] == ROOT, "{frame:?}");
+        }
+        let last = refresh["seq"].as_u64().unwrap();
+        std::fs::write(root.path().join("prompt-release"), "release")?;
+        let reply = fixture
+            .wait_for_request("Mattermost terminal response", |request| {
+                is_output(case, request) && output_text(case, request) == Some(HELD_TEXT)
+            })
+            .await?;
+        assert_routing(case, &reply, 302)?;
+        ensure!(
+            fixture
+                .wait_for_socket_input("unexpected typing after reply", |frame| {
+                    frame["action"] == "user_typing"
+                        && frame["seq"].as_u64().is_some_and(|seq| seq > last)
+                })
+                .await
+                .is_err(),
+            "Mattermost typing continued after the reply"
+        );
+        Ok(())
+    }
+    .await;
+    let cleanup = running.cleanup().await;
+    result?;
+    cleanup?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn slack_socket_typing_sets_and_clears_thread_status_around_held_turn() -> Result<()> {
+    let case = PROTOCOLS.iter().find(|case| case.kind == "slack").unwrap();
+    let (mut running, root) = RunningReplay::start(case, true).await?;
+    let result: Result<()> = async {
+        running.dispatch(case, "question", 301).await;
+        wait_for_file(&root.path().join("prompt-started"), "held ACP prompt start").await?;
+        let started = running
+            .fixture
+            .wait_for_request("Slack thinking status", |request| {
+                request.path.ends_with("assistant.threads.setStatus")
+                    && request.body["status"] == "is thinking"
+            })
+            .await?;
+        ensure!(started.method == "POST", "{started:?}");
+        ensure!(started.body["channel_id"] == ROOM, "{started:?}");
+        ensure!(started.body["thread_ts"] == SLACK_THREAD, "{started:?}");
+        ensure!(
+            running.fixture.requests().await.iter().all(|request| {
+                request.path.ends_with("assistant.threads.setStatus")
+                    || !is_output(case, request)
+                    || output_text(case, request) != Some(HELD_TEXT)
+            }),
+            "terminal response escaped before turn release"
+        );
+
+        std::fs::write(root.path().join("prompt-release"), "release")?;
+        let terminal = running
+            .fixture
+            .wait_for_request("Slack terminal response", |request| {
+                is_output(case, request) && output_text(case, request) == Some(HELD_TEXT)
+            })
+            .await?;
+        let cleared = running
+            .fixture
+            .wait_for_request("Slack cleared thread status", |request| {
+                request.ordinal > started.ordinal
+                    && request.path.ends_with("assistant.threads.setStatus")
+                    && request.body["status"] == ""
+            })
+            .await?;
+        ensure!(cleared.method == "POST", "{cleared:?}");
+        ensure!(cleared.body["channel_id"] == ROOM, "{cleared:?}");
+        ensure!(cleared.body["thread_ts"] == SLACK_THREAD, "{cleared:?}");
+        ensure!(
+            started.ordinal < cleared.ordinal,
+            "expected typing start before clear, got {started:?}, {cleared:?}"
+        );
+        ensure!(terminal.ordinal > started.ordinal, "{terminal:?}");
+        Ok(())
+    }
+    .await;
+    let cleanup = running.cleanup().await;
+    result?;
+    cleanup?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn slack_wire_keeps_heading_separate_from_following_prose() -> Result<()> {
     let case = PROTOCOLS.iter().find(|case| case.kind == "slack").unwrap();
     let (mut running, root) = RunningReplay::start(case, true).await?;
@@ -1507,6 +1551,106 @@ async fn http_wire_replay_advertised_controls_use_real_ingress_without_prompts()
     for case in &PROTOCOLS {
         advertised_controls(case).await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn chat_model_overview_uses_advertised_modes_and_keeps_copyable_rows() -> Result<()> {
+    for case in PROTOCOLS.iter().filter(|case| case.kind != "telegram") {
+        let (mut running, root) = RunningReplay::start(case, false).await?;
+        running.dispatch(case, "/model", 171).await;
+        let result: Result<()> = async {
+            let reply = running
+                .fixture
+                .wait_for_request("model overview", |request| is_output(case, request))
+                .await?;
+            assert_routing(case, &reply, 171)?;
+            let text = output_text(case, &reply).context("Missing model overview")?;
+            ensure!(text.contains("Mode:") && text.contains("`build`"), "{text}");
+            ensure!(!text.contains("currentModeId"), "{text}");
+            Ok(())
+        }
+        .await;
+        let cleanup = running.cleanup().await;
+        result?;
+        cleanup?;
+        let audit = rpc_audit(&root.path().join("rpc-audit.jsonl"), false)?;
+        ensure!(
+            !audit.iter().any(|row| matches!(
+                row["method"].as_str(),
+                Some("session/prompt" | "session/set_mode" | "session/set_config_option")
+            )),
+            "model overview unexpectedly mutated or prompted the session: {audit:?}"
+        );
+
+        let ids: Vec<_> = (0..19)
+            .map(|i| format!("vendor/model-{i:02}-{}", "p".repeat(64)))
+            .collect();
+        let models: Vec<_> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| json!({"value":id,"name":format!("Model {i:02} {}", "界".repeat(48))}))
+            .collect();
+        let options = json!([
+            {"id":"backend-model","category":"model","currentValue":ids[0],"options":[{"name":"Vendor","options":models}]},
+            {"id":"effort","currentValue":"gentle","options":[{"value":"gentle","name":"Gentle"},{"value":"full","name":"Full"}]},
+            {"id":"alternate","category":"thought_level","currentValue":"other","options":[{"value":"other","name":"Ignored effort"}]}
+        ]);
+        let (mut running, root) = RunningReplay::start_with_controls(case, options).await?;
+        let result: Result<()> = async {
+            running.dispatch(case, "/model", 172).await;
+            running
+                .fixture
+                .wait_for_request("last model overview row", |request| {
+                    is_output(case, request)
+                        && output_text(case, request).is_some_and(|text| text.contains("`/effort full`"))
+                })
+                .await?;
+            let requests = running.fixture.requests().await;
+            let overview: Vec<_> = requests.iter().filter(|request| is_output(case, request)).collect();
+            ensure!(overview.len() > 1, "long overview fit in one reply");
+            let mut text = String::new();
+            for post in overview {
+                assert_routing(case, post, 172)?;
+                let body = output_text(case, post).context("Missing overview text")?;
+                ensure!(body.encode_utf16().count() <= 1900, "oversized reply");
+                text.push_str(body);
+                text.push('\n');
+            }
+            ensure!(text.contains("Reasoning effort: `Gentle`"), "{text}");
+            ensure!(!text.contains("Ignored effort") && !text.contains("currentValue"), "{text}");
+            ensure!(text.contains("and 3 more choices"), "{text}");
+            for (i, id) in ids.iter().enumerate() {
+                let count = text.matches(&format!("`/model {id}`")).count();
+                ensure!(count == usize::from(i < 16), "incomplete or duplicate row {id}");
+            }
+            running.dispatch(case, "/effort full", 173).await;
+            let reply = running
+                .fixture
+                .wait_for_request("effort setter result", |request| {
+                    is_output(case, request)
+                        && output_text(case, request).is_some_and(|body| body.contains(r#""currentValue":"full""#))
+                })
+                .await?;
+            assert_routing(case, &reply, 173)?;
+            Ok(())
+        }
+        .await;
+        let cleanup = running.cleanup().await;
+        result?;
+        cleanup?;
+        let audit = rpc_audit(&root.path().join("rpc-audit.jsonl"), false)?;
+        let sessions: Vec<_> = audit.iter().filter(|row| row["method"] == "session/new").collect();
+        let setters: Vec<_> = audit.iter().filter(|row| row["method"] == "session/set_config_option").collect();
+        ensure!(sessions.len() == 1, "overview and setter moved off the original session: {audit:?}");
+        ensure!(
+            setters.len() == 1
+                && setters[0]["params"]["configId"] == "effort"
+                && setters[0]["params"]["value"] == "full",
+            "the advertised effort did not match the setter: {audit:?}"
+        );
+        ensure!(!audit.iter().any(|row| row["method"] == "session/prompt"), "{audit:?}");
+    }
+    Ok(())
 }
 
 #[tokio::test]

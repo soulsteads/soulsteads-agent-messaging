@@ -1,5 +1,7 @@
 # Private Messaging workspace
 
+**[Agent Messaging](../README.md)**  /  [All guides](guide.md)
+
 **Using the published v0.5.0 binary?** To resume an agent conversation after
 restoring the Workspace, separately back up and restore the backend's native
 session history using the backend's supported method. The Workspace files alone
@@ -7,11 +9,21 @@ do not preserve that history. Follow the
 [v0.5.0 Workspace guide](https://github.com/soulsteads/soulsteads-agent-messaging/blob/v0.5.0/docs/PRIVATE-WORKSPACE.md)
 for its JSON store. The rest of this guide describes the SQLite-backed Workspace.
 
-The private workspace is an opt-in browser app for one owner. Choose an agent in the sidebar and start typing. Each enabled agent has one direct chat, shared across your authorized devices. Messaging opens or resumes the backend session for you. Opening an unused chat does not start a session; sending the first message does. Reloading the same tab returns to the selected agent when it is still available. Your default agent and live-progress preference are saved on the server.
+The private workspace is an opt-in browser app for one owner. Choose an agent in the sidebar and start typing. Each enabled agent has one direct chat, shared across your authorized devices. Messaging opens or resumes the backend session for you. Opening an unused chat does not start a session; sending the first message does. Bookmark a saved chat to reopen the exact conversation after signing in. Browser Back can restore an unsent draft in the same tab. Your default agent and live-progress preference are saved on the server.
 
 On upgrade, each agent's newest-created, unarchived conversation becomes its direct chat and keeps its original session binding. Other saved conversations remain available under **Earlier chats** as read-only transcripts. Nothing is merged, deleted, or imported from Matrix, Mattermost, or other connectors.
 
 This app is separate from `/chat` and the embedded widget. It does not import their sessions, accept widget client IDs, or expose a WebSocket. The browser uses same-origin HTTP requests to send messages and read progress. **Stop** asks the agent to cancel the current turn; it is not a kill switch.
+
+### Launch choices
+
+Open **Launch choices** on the selected agent before sending.
+
+- **Direct chat** previews the selected backend, configured transport and workspace. The first message starts the backend session. Later messages use this chat's saved binding. Account and model configuration remain with the backend. A configured adapter may differ from its interactive terminal client.
+- **Native terminal** gives local launch instructions for Pi, OpenCode or Codex. Open your terminal on the machine and in the project where you want to work. The installed client uses your terminal account, native settings and history. Agent Home also offers `soulsteads run-native CLIENT` for those clients.
+- **Home-managed profile** opens the existing explicit profile review where the host has authorized a link. Review the workspace, account, model and permissions before attaching. The action explains whether the next message starts a new Codex thread or reconnects to an exact saved one. Choose a separately configured agent when a direct chat already has history.
+
+Opening the chooser, switching its preview or reading terminal instructions leaves the current chat and draft in place. The browser starts a chat session only when you send a message.
 
 ### Tool activity
 
@@ -23,18 +35,249 @@ The workspace uses the same tool-notice pipeline and per-agent `toolMessages` se
 
 Tool activity is separate from Markdown replies. A small in-memory cache lets you inspect the latest turn's activity after it finishes, even if it finished between browser polls. Activity is not written to the chat history, can be evicted, and is cleared on gateway restart. Turn off **Show live progress** to hide the panel without hiding approval requests.
 
+For a direct Soulsteads Harness turn, **Tool activity** also shows reported
+worker and reviewer status for native delegation. A reserved role may be
+waiting for a provider slot. A returned reviewer has finished its separate
+review. The team status leaves independent check results unreported.
+An incomplete team may have finished workers and an unreported reviewer.
+When role progress is unavailable, the drawer shows the tool lifecycle and
+labels team status as unreported. The lead's reply remains separate. Workspace omits native `delegate_group`
+arguments and output excerpts even if `showArguments` or `showOutputFor`
+select them, because they can contain the workers' private tasks and
+artifacts. Other tool settings still apply. Team activity follows the same
+cache and visibility settings as tool activity.
+
 Agent Home profiles, connector credentials, backend configuration, and tool-approval policy remain host-managed. With `privateWorkspace.toolApprovals` set to `true`, supported ACP agents can ask the signed-in workspace owner to **Approve once** or **Deny** a tool request in chat. The setting defaults to `false`. Review the request before approving it: the workspace is not a sandbox, and tools that the harness already permits can run without asking. Decisions are specific to the pending request; there is no “always allow” control. Interactive agent questions are not supported.
+
+**Needs attention** lists direct chats with live tool approvals. Select a chat to inspect the request and decide there. If the sidebar reports **Approval status unavailable**, reopen the chat to check the current request when the connection returns.
+
+### Goal status
+
+For a Workspace agent that runs Workboard goals through Soulsteads Harness, add
+this optional object inside `privateWorkspace` in the gateway manifest.
+
+```json
+"goalStatus": {
+  "agent": "build",
+  "workboardOrigin": "https://workboard.example.org"
+}
+```
+
+Use the ID of an enabled Workspace agent with the `soulsteads` ACP backend as
+its default. If you set `workboardOrigin`, use the same Workboard origin the
+Harness verifier uses. Messaging accepts a canonical HTTPS origin or a
+loopback HTTP origin at `127.0.0.1`. Leave the origin out to show status without
+Workboard links. Confirm the complete manifest with `--check-config`.
+
+The card shows the latest accepted update for the chat's current or most
+recent turn. **Goal details** shows the goal ID, last Workboard observation,
+issue and submission revisions, attributed reviewer when available, and
+Harness budget. **Open submission** opens the exact Workboard submission in
+a new tab. Sign in to Workboard with an appropriately scoped account to view
+or review it. Workboard records independent decisions. Harness separately
+checks whether the current artifact files match the approved submission.
+
+**Waiting for actionable work** means there is no independent review to
+perform. Check the issue in Workboard for available work. When Harness confirms
+Workboard completion for a goal with no artifact configured, the card says
+**Workboard goal complete** and explains that no artifact was configured.
+For an issue assigned to another worker, Harness may report only the issue.
+
+Set `"localRecoveryStatus": true` inside that agent's `goalStatus` object to
+offer **Check Harness recovery** on the most recent interrupted turn. Set the
+`soulsteads` backend's `command` to the absolute canonical path of the trusted
+native `soulsteads-harness` executable and set `args` to
+`["--config", "/absolute/agent.toml", "--home", "/absolute/harness-state", "acp"]`.
+Set `agentHome` on that backend to the absolute canonical workspace directory.
+Keep the executable, config and Harness state outside that workspace under
+operator control. Enable this only for Harness installations that support
+`goal-status SESSION --format json`. Run `--check-config` after editing the
+manifest.
+
+After recovering the same native session externally, use **Check Harness
+recovery** to read the recorded Harness outcome, goal revision and time of the
+last Harness evidence record. That record can preserve an earlier observation
+when Workboard contact fails. The original reply and **Interrupted** status remain in the
+transcript. The check uses the stored binding from that turn in the running
+Messaging service. It becomes unavailable after a Messaging restart, loss of
+that binding, or when another turn takes its place. The label
+**Harness recorded verification** refers to the journal. Inspect Workboard
+and use Harness's independent artifact verifier to check present authority
+and file contents. Checking recovery never invokes a prompt or starts a run.
+
+If the artifact changed after review, the recorded approval applies to the
+earlier files. Submit the changed files and request fresh independent review in
+Workboard before relying on the result.
+
+Older observations may be marked historical after a read fails or a run
+ends without a terminal update. The status cache is bounded and resets when
+Messaging restarts. If status is unavailable, check the existing job in Workboard
+before sending again. Workspace reads status through the existing owner-authorized
+chat endpoint. Reading it does not start a run or contact Workboard.
 
 ## Slash commands
 
 Type `/` in the message box to browse workspace commands. Use the arrow keys and Enter or select a command with the pointer. Esc closes the menu without discarding the draft.
 
-- `/search` focuses the agent filter.
+- `/search` focuses **Find chats**, which searches agent names and earlier chat titles. Use Ctrl+K or Cmd+K from anywhere in the workspace. Press Enter to open a sole result, or use Down Arrow and Tab to browse multiple results.
 - `/file` drafts a request for a downloadable text file without sending it.
 - `/status` shows the current turn status. `/stop` (also `/cancel`) requests cancellation in the current chat, just like the **Stop** button.
 - `/help` (also `/commands`) shows the menu.
 
 The workspace handles these exact command names locally. Other slash-prefixed messages are sent to your selected agent like ordinary messages; agent-native command support depends on the backend. Matrix and Mattermost connector commands are not available in this workspace unless documented above.
+
+## Quickstart: private browser, no chat bot
+
+On Linux x86-64 (glibc 2.39+) with a systemd user session, install and sign
+in to your agent backend first. Then run:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh | bash
+```
+
+The script uses the installed Messaging binary or downloads and verifies
+the latest release. Native setup selects your installed backend, creates a
+private localhost Workspace, starts the user service, and shows the browser
+URL. Save the locally displayed access key privately; you can remove the
+private key file after saving it. With multiple installed backends, pick one
+or append `-s -- --backend codex` to the Bash invocation. Setup requires a
+Messaging release that includes `workspace setup`; v0.6.0 does not.
+
+To start without systemd, append `-s -- --foreground`. With the binary installed,
+you can also run `soulsteads-messaging workspace setup --help`. Existing
+configuration and keys are not replaced. No external chat account is configured.
+
+## Link a Hermes profile through Agent Home
+
+On Linux, add a Workspace-only agent for an existing Hermes profile. This uses
+Agent Home with `run-hermes --app-server` and native Codex 0.179.0. The selected
+profile remains in Hermes. Home reviews its instructions, skills, memory and
+tool policies, then prepares an isolated projection for each linked turn.
+Your other Workspace agents can continue using direct Codex or their own
+backends without installing Home.
+
+1. In a trusted local terminal, create a dedicated owner-only Codex state
+   directory outside Messaging state and the project. Sign in using Codex in
+   that directory. Keep a separate native state directory for each linked
+   agent. Keep the manifest and Home executable outside directories agents
+   can write to. Review Home and Codex from the same service environment and
+   `PATH` that Messaging will use.
+
+   ```sh
+   install -d -m 0700 /srv/private/reviewer-codex
+   CODEX_HOME=/srv/private/reviewer-codex codex login
+   /opt/bin/soulsteads run-hermes reviewer --app-server \
+     --source /srv/private/hermes --profile reviewer \
+     --workspace /srv/projects/sample-app \
+     --codex-home /srv/private/reviewer-codex \
+     --model gpt-6.2-sol --restriction high
+   ```
+
+2. Review the output and resolve any `blocking_capabilities`. In the gateway
+   manifest, add the agent below to `agents`, include `reviewer` in
+   `privateWorkspace.agents`, and create its existing mode-`0700` agent
+   directory under `stateDir`. Use the exact `privateWorkspace.owner` and
+   the reviewed `link.review_id`. The account label is a display name you
+   choose for the already approved Codex sign-in.
+
+   ```json
+   {
+     "id": "reviewer",
+     "config": {"acp": {"defaultBackend": "codex", "agentHome": "/srv/projects/sample-app"}},
+     "homeLink": {
+       "owner": "workspace-owner",
+       "label": "Release reviewer",
+       "accountLabel": "Approved Codex account",
+       "executable": "/opt/bin/soulsteads",
+       "name": "reviewer",
+       "source": "/srv/private/hermes",
+       "profile": "reviewer",
+       "codexHome": "/srv/private/reviewer-codex",
+       "model": "gpt-6.2-sol",
+       "restriction": "high",
+       "reviewId": "<copy link.review_id from Home preview>"
+     }
+   }
+   ```
+
+   Home defaults to `medium` when `restriction` is omitted. If you reviewed
+   explicit `--additional-write-root`, `--include-memory`, `--mcp-config`,
+   `--deny-read` or `--use-https-proxy` options, carry them over as
+   `additionalWriteRoot`, `includeMemory`, `mcpConfig`, `denyRead` (a list),
+   and `useHttpsProxy`. This agent must use built-in Codex with its reviewed
+   workspace and cannot also serve a chat connector or receive ACP model,
+   permission or MCP overrides. `--check-config` validates the manifest.
+
+3. Start Messaging, sign in as the Workspace owner and select the new agent.
+   Open **Review linked profile** to check the workspace, model, account label,
+   selection revision and capability warnings. The selection revision reflects
+   the inspected profile and project inputs. Open **More reviewed settings**
+   for the selected instructions, skills and effective permission policy.
+   Select **Link profile** to save the association. The first message starts a native
+   thread. Later messages and gateway restarts reopen that exact thread.
+   Linked tools use the reviewed native permission profile with escalation
+   disabled. Review and link selection can be inspected without starting a turn.
+
+**Unlink profile** disables new turns and preserves the saved conversation.
+Wait for any active turn to finish before unlinking. Select **Reconnect saved
+conversation** while the original approval is valid. When Home reports blocked
+capabilities, the browser shows the capability and a local remedy. Run the
+local Home review for the full finding, then reopen the Workspace preview.
+Reconnecting saves the link. Your next message reopens the saved native thread.
+
+Home approves the selected files and their identities. Reverting an edit can
+restore the text while producing a different review ID. If the original review
+is no longer valid, keep the existing Messaging conversation and its Codex
+history. Create a separate Workspace agent and dedicated Codex state directory
+using the setup above, then link the newly approved profile there. If the
+original approval is still valid and its native history is missing, restore the
+matching state from your Codex backup and reopen the original conversation.
+Keep both the Messaging binding and the native state when backing up or
+restoring a linked chat.
+
+If the connection drops after you link or unlink, Workspace reads the saved
+chat to check the change. If it still cannot confirm the result, select
+**Refresh chat to check link** and inspect the saved state before making another
+change. Your draft remains in the composer while you check.
+
+### Recover a saved Codex thread
+
+If Workspace cannot verify the saved binding, restore the original Messaging
+binding and matching native Codex history together from backup.
+
+When a first turn is interrupted, check the transcript before sending a new
+message. Messaging prepares native history before it saves a new binding and
+submits the message. If a recovered chat already has a saved binding, the next
+message uses that exact thread.
+
+An approved profile can still have unavailable native history. If Codex cannot
+reopen the saved thread, restore the matching native history to the original
+approved Codex directory while Messaging is stopped. Restart, return to the
+original chat and send a new message. If the chat is detached, reconnect under
+its original approval before sending. If the saved history has never existed or
+no matching backup is available, keep the original transcript and set up a
+separate linked agent with dedicated Codex state using the steps above.
+
+### Upgrade or roll back a linked chat
+
+Stop Messaging before upgrading. Take a paired private backup of the Workspace
+database and each agent's session store, and preserve the matching Codex native
+history and trusted configuration. The upgraded Workspace stores the linked
+approval and exact native binding with the chat revision in its SQLite database.
+Direct agents continue using their per-agent session stores.
+
+A previously active link asks you to review and reconnect under the original
+approval. This confirms a deliberate selection even if the old service was
+interrupted while changing it. A missing or inconsistent saved binding requires
+restoring a matching backup. The Workspace will preserve the transcript while
+you restore the binding or configure a separate linked agent.
+
+An older Messaging build rejects a Workspace containing the upgraded link
+record. To roll back, stop Messaging and preserve a separate snapshot of the
+newer Workspace, session stores and native state first. Start the old build
+with the paired pre-upgrade snapshot and its matching configuration. Keep the
+newer files together for a later return to the updated build. Avoid mixing
+state from the two snapshots.
 
 ## Run on this computer (no proxy)
 
@@ -130,3 +373,35 @@ An older binary cannot read the SQLite database. Downgrading requires explicitly
 Run `cargo test --locked --test private_workspace` on Unix. This exercises the real socket, loopback-origin configuration and the local agent fixture. Run `python3 tests/private_workspace_ingress.py` with `nginx` and `htpasswd` installed to separately check the example proxy's authentication and header forwarding against a disposable upstream. That test does not qualify any actual deployment.
 
 CI runs `node tests/fixtures/browser-workspace.mjs` with Playwright and Chromium on direct loopback HTTP. With `SOULSTEADS_WORKSPACE_TEST_HTTPS=1` the same test exercises the optional Nginx/HTTPS path, which also needs Nginx and OpenSSL. Both use temporary state and a local test agent at desktop and narrow widths.
+
+### Goal status acceptance
+
+1. Start an opted-in Harness goal from the owner's chat. Check the waiting
+   state against the exact issue and first submission in Workboard. Keep a
+   draft in the chat while opening the submission in a new tab.
+2. Close the owner's browser. Use an independent reviewer to request changes.
+   Reopen the Workspace in a fresh context after the corrected submission
+   arrives. Verify the submission ID and revisions against Workboard. Approve
+   the correction and close the issue in Workboard. Check that the Workspace
+   shows both the approval and the Harness file check.
+3. Repeat with an approved artifact changed on disk and with a required tool
+   permission denied. After each prompt ends, reopen the owner's chat and
+   compare the retained status with Harness and Workboard. A denied goal with
+   no admitted Workboard observation should show unavailable evidence without
+   submission details.
+4. Check the terminal read in a fresh signed-in browser, a different agent's
+   chat, and after sign-out. Read the same terminal chat several times and
+   compare Harness launches, provider requests, journal records, and Workboard
+   effects before and after. Restart Messaging and confirm that the chat
+   remains available with status unavailability.
+5. At desktop, 768px, and 320px widths, verify that the transcript and composer
+   stay reachable and `QA-1` stays together. Open details by keyboard, scroll
+   to the budget, and close the disclosure with Escape. At a short phone
+   height and 200% zoom, verify that **Close goal details** stays visible while
+   scrolling, and that dismissal returns focus to a visible disclosure.
+   Check the same flow with touch at a phone width.
+6. Send conflicting same-revision evidence and an older issue update at higher
+   wire ordinals. The accepted submission stays linked and a later valid
+   terminal result still appears. Verify issue-only completion for a goal
+   without configured artifacts and ensure the view omits another worker's
+   submission and reviewer.

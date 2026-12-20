@@ -1,4 +1,4 @@
-//! Bounded, per-turn tool activity shared by the Mattermost and Matrix renderers.
+//! Bounded, per-turn tool activity shared by the chat connectors.
 use serde_json::{Value, json};
 
 use super::{Presenter, is_console_tool, utf16_prefix};
@@ -12,7 +12,7 @@ const PREVIEW_LIMIT: usize = 144;
 #[derive(PartialEq)]
 enum RowKey {
     Call(String),
-    TelegramNotice(String),
+    RepeatedTool(String),
 }
 
 #[derive(Default)]
@@ -37,7 +37,10 @@ impl ChatActivity {
             return vec![];
         };
         let mut key = RowKey::Call(id.to_owned());
-        let position = self.rows.iter().position(|(candidate, _)| *candidate == key);
+        let position = self
+            .rows
+            .iter()
+            .position(|(candidate, _)| *candidate == key);
         let previous = position.map(|index| &self.rows[index].1);
         let terminal = terminal || previous.is_some_and(|row| row["kind"] == "terminal");
         let row = if terminal {
@@ -98,32 +101,60 @@ impl ChatActivity {
                 return vec![];
             };
             let presentation = &notice["toolPresentation"];
-            if presenter.is_correlated_telegram_notice(id, presentation)
+            if let Some(count) = presentation["repeatCount"].as_u64()
                 && let Some(first) = notice["activityId"].as_str()
                 && let Some(label) = presentation["tool"].as_str()
             {
-                key = RowKey::TelegramNotice(first.to_owned());
+                key = RowKey::RepeatedTool(first.to_owned());
                 let status = match presentation["status"].as_str() {
                     Some("completed") => "completed",
                     Some("failed") => "failed",
                     _ => "running",
                 };
-                // Keep the aggregate count attached even when the tool label
-                // needs shortening. Only the legacy label/status crosses here.
-                let (label, repeat) = label.rsplit_once(" (").filter(|(_, suffix)| {
-                    suffix.strip_suffix("x)").is_some_and(|count|
-                        !count.is_empty() && count.bytes().all(|byte| byte.is_ascii_digit()))
-                }).map_or((label, String::new()), |(label, count)| (label, format!(" ({count}")));
-                let header = format!("{}{}", bounded_notice(label), repeat);
-                json!({"kind":"notice","text":super::rich_tool_header(&header, status),"emphasized":true})
+                let mut row = json!({
+                    "kind":"notice","emphasized":true,"repeatLabel":bounded_notice(label),
+                    "repeatCount":count,"status":status,
+                    "repeatHasFailure":presentation["repeatHasFailure"] == true
+                });
+                set_repeated_notice_text(&mut row);
+                row
             } else {
                 let Some(text) = notice["message"].as_str() else {
                     return vec![];
                 };
-                json!({"kind":"notice","text":bounded_notice(text)})
+                if presentation["standardNotice"] == true {
+                    // `hermes` appends its legacy failure line. In a grouped
+                    // notice the explicit status is shown on the same row.
+                    let label = bounded_notice(text.strip_suffix("\n⚠️ failed").unwrap_or(text));
+                    let status = match previous.and_then(|row| row["status"].as_str()) {
+                        Some(status @ ("completed" | "failed")) => status,
+                        _ => match presentation["status"].as_str() {
+                            Some(status @ ("completed" | "failed")) => status,
+                            Some("pending") => "pending",
+                            _ => "running",
+                        },
+                    };
+                    let mut row = json!({"kind":"notice","label":label,"status":status});
+                    set_standard_notice_text(&mut row);
+                    row
+                } else {
+                    json!({"kind":"notice","text":bounded_notice(text)})
+                }
             }
         };
-        let position = self.rows.iter().position(|(candidate, _)| *candidate == key);
+        let position = self
+            .rows
+            .iter()
+            .position(|(candidate, _)| *candidate == key);
+        if let Some(index) = position
+            && row["repeatCount"].is_u64()
+            && self.rows[index].1["text"] == row["text"]
+        {
+            // A known failure can change the state while the heading stays
+            // "running". Save it for settlement without a redundant edit.
+            self.rows[index].1 = row;
+            return vec![];
+        }
         if position.is_some_and(|index| self.rows[index].1 == row)
             || (position.is_none() && self.rows.len() >= MAX_ROWS)
         {
@@ -142,10 +173,18 @@ impl ChatActivity {
     pub(super) fn finish(&mut self) -> Vec<Value> {
         let mut changed = std::collections::BTreeSet::new();
         for (index, (_, row)) in self.rows.iter_mut().enumerate() {
-            if row["kind"] == "terminal"
-                && matches!(row["status"].as_str(), Some("pending" | "running"))
-            {
-                row["status"] = "unreported".into();
+            if matches!(row["status"].as_str(), Some("pending" | "running")) {
+                if row["kind"] == "terminal" {
+                    row["status"] = "unreported".into();
+                } else if row["repeatCount"].is_u64() {
+                    row["status"] = "unreported".into();
+                    set_repeated_notice_text(row);
+                } else if row["label"].is_string() {
+                    row["status"] = "unreported".into();
+                    set_standard_notice_text(row);
+                } else {
+                    continue;
+                }
                 changed.insert(index / ROWS_PER_POST);
             }
         }
@@ -172,6 +211,34 @@ impl ChatActivity {
     }
 }
 
+fn set_standard_notice_text(row: &mut Value) {
+    let status = match row["status"].as_str() {
+        Some("completed") => "completed",
+        Some("failed") => "failed",
+        Some("unreported") => "outcome unavailable",
+        Some("pending") => "pending",
+        _ => "running",
+    };
+    row["text"] = format!("{} — {status}", super::string(row, "label")).into();
+}
+
+fn set_repeated_notice_text(row: &mut Value) {
+    let mut heading = super::string(row, "repeatLabel").to_owned();
+    if let Some(count) = row["repeatCount"].as_u64().filter(|count| *count > 1) {
+        heading.push_str(&format!(" ({count}x)"));
+    }
+    let status = match row["status"].as_str() {
+        Some("completed") => "completed",
+        Some("failed") => "failed",
+        Some("unreported") if row["repeatHasFailure"] == true => {
+            "failed; some outcomes unavailable"
+        }
+        Some("unreported") => "outcome unavailable",
+        _ => "running",
+    };
+    row["text"] = super::rich_tool_header(&heading, status).into();
+}
+
 fn bounded_notice(text: &str) -> String {
     let prefix = utf16_prefix(text, 80);
     if prefix.len() < text.len() {
@@ -187,7 +254,10 @@ pub(crate) enum DisplayRow<'a> {
         status: &'static str,
         command: Option<&'a str>,
     },
-    Notice { text: &'a str, emphasized: bool },
+    Notice {
+        text: &'a str,
+        emphasized: bool,
+    },
 }
 
 pub(crate) fn display_rows(presentation: &Value) -> Option<impl Iterator<Item = DisplayRow<'_>>> {
@@ -214,7 +284,10 @@ pub(crate) fn display_rows(presentation: &Value) -> Option<impl Iterator<Item = 
                 "notice" => row["text"]
                     .as_str()
                     .filter(|text| !text.is_empty())
-                    .map(|text| DisplayRow::Notice { text, emphasized: row["emphasized"] == true }),
+                    .map(|text| DisplayRow::Notice {
+                        text,
+                        emphasized: row["emphasized"] == true,
+                    }),
                 _ => None,
             }),
     )
@@ -244,6 +317,83 @@ fn literal_command_preview(command: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standard_tool_rows_keep_status_and_settle_interrupted_calls() {
+        let mut presenter = Presenter::new(json!({"mode":"events"}));
+        presenter.grouped_tool_repeats = true;
+        let mut group = ChatActivity::default();
+        let running = group.update(
+            &mut presenter,
+            &json!({
+                "sessionUpdate":"tool_call", "toolCallId":"read-1", "kind":"read",
+                "title":"Reading file.txt", "status":"in_progress"
+            }),
+        );
+        assert_eq!(
+            running[0]["toolPresentation"]["rows"][0]["status"],
+            "running"
+        );
+        let failed = group.update(
+            &mut presenter,
+            &json!({
+                "sessionUpdate":"tool_call_update", "toolCallId":"read-1",
+                "title":"Read file.txt", "status":"failed"
+            }),
+        );
+        assert_eq!(failed[0]["toolPresentation"]["rows"][0]["status"], "failed");
+        assert_eq!(
+            failed[0]["toolPresentation"]["rows"][0]["text"],
+            "📖 Reading — failed"
+        );
+
+        group.update(
+            &mut presenter,
+            &json!({
+                "sessionUpdate":"tool_call", "toolCallId":"search-1", "kind":"search",
+                "title":"Searching", "status":"in_progress"
+            }),
+        );
+        let settled = group.finish();
+        assert_eq!(settled.len(), 1);
+        assert_eq!(
+            settled[0]["toolPresentation"]["rows"][1]["status"],
+            "unreported"
+        );
+        assert_eq!(
+            settled[0]["toolPresentation"]["rows"][1]["text"],
+            "🔎 Searching files — outcome unavailable"
+        );
+    }
+
+    #[test]
+    fn additional_acp_operations_use_labels_without_disclosing_raw_input() {
+        for (kind, label) in [
+            ("delete", "Deleting"),
+            ("move", "Moving"),
+            ("fetch", "Fetching"),
+            ("think", "Planning"),
+            ("switch_mode", "Switching mode"),
+        ] {
+            let mut presenter = Presenter::new(json!({"mode":"events","showArguments":true}));
+            presenter.grouped_tool_repeats = true;
+            let mut group = ChatActivity::default();
+            let pages = group.update(
+                &mut presenter,
+                &json!({
+                    "sessionUpdate":"tool_call","toolCallId":"fixture","kind":kind,
+                    "title":"sensitive-title","status":"pending",
+                    "rawInput":{"content":"sensitive-content"}
+                }),
+            );
+            let rows = &pages[0]["toolPresentation"]["rows"];
+            assert!(
+                rows.to_string().contains(&format!("{label} — pending")),
+                "{rows}"
+            );
+            assert!(!rows.to_string().contains("sensitive-"));
+        }
+    }
 
     #[test]
     fn same_label_calls_keep_identity_and_no_outcome_is_invented() {
@@ -325,27 +475,136 @@ mod tests {
     }
 
     #[test]
-    fn telegram_repeat_can_update_an_existing_row_at_capacity() {
+    fn repeated_tool_can_update_an_existing_row_at_capacity() {
         let mut presenter = Presenter::new(json!({})).with_connector_presentation(true);
-        presenter.compact_tool_notices = true;
+        presenter.grouped_tool_repeats = true;
         let mut group = ChatActivity::default();
-        let call = |id, status| json!({"sessionUpdate":"tool_call","toolCallId":id,
+        let call = |id, status| {
+            json!({"sessionUpdate":"tool_call","toolCallId":id,
             "title":"github.get_pr_info","kind":"other","status":status,
-            "rawInput":{"type":"mcpToolCall","server":"fixture","tool":"github.get_pr_info"}});
+            "rawInput":{"type":"mcpToolCall","server":"fixture","tool":"github.get_pr_info"}})
+        };
         group.update(&mut presenter, &call("a", "in_progress"));
         for i in 1..MAX_ROWS {
-            group.update(&mut presenter, &json!({"sessionUpdate":"tool_call",
-                "toolCallId":format!("shell-{i}"), "kind":"execute","status":"completed"}));
+            group.update(
+                &mut presenter,
+                &json!({"sessionUpdate":"tool_call",
+                "toolCallId":format!("shell-{i}"), "kind":"execute","status":"completed"}),
+            );
         }
         assert_eq!(group.rows.len(), MAX_ROWS);
         let repeated = group.update(&mut presenter, &call("b", "in_progress"));
-        assert!(repeated[0]["toolPresentation"]["rows"][0]["text"]
-            .as_str().unwrap().contains("(2x) — running"));
-        assert!(group.update(&mut presenter, &call("a", "completed")).is_empty());
+        assert!(
+            repeated[0]["toolPresentation"]["rows"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("(2x) — running")
+        );
+        assert!(
+            group
+                .update(&mut presenter, &call("a", "completed"))
+                .is_empty()
+        );
         let settled = group.update(&mut presenter, &call("b", "completed"));
-        assert!(settled[0]["toolPresentation"]["rows"][0]["text"]
-            .as_str().unwrap().contains("(2x) — completed"));
+        assert!(
+            settled[0]["toolPresentation"]["rows"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("(2x) — completed")
+        );
         assert_eq!(group.rows.len(), MAX_ROWS);
+    }
+
+    #[test]
+    fn repeat_identity_includes_mcp_server_dynamic_namespace_and_tool_kind() {
+        let mut presenter = Presenter::new(json!({}));
+        presenter.grouped_tool_repeats = true;
+        let mut group = ChatActivity::default();
+        for (id, scope, kind, field) in [
+            ("a", "alpha", "mcpToolCall", "server"),
+            ("b", "beta", "mcpToolCall", "server"),
+            ("c", "alpha", "dynamicToolCall", "namespace"),
+            ("d", "alpha", "mcpToolCall", "server"),
+            ("e", "alpha", "dynamicToolCall", "namespace"),
+            ("f", "beta", "dynamicToolCall", "namespace"),
+            ("g", "beta", "dynamicToolCall", "namespace"),
+            ("h", "beta", "dynamicToolCall", "namespace"),
+        ] {
+            group.update(&mut presenter, &json!({
+                "sessionUpdate":"tool_call","toolCallId":id,"title":"read-record",
+                "status":"in_progress","rawInput":{"type":kind,(field):scope,"tool":"read-record"}
+            }));
+        }
+        assert_eq!(group.rows.len(), 4);
+        for (index, suffix) in [
+            " (2x) — running",
+            " — running",
+            " (2x) — running",
+            " (3x) — running",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                group.rows[index].1["text"],
+                format!("⚙️ read-record{suffix}")
+            );
+        }
+        for (id, status) in [
+            ("a", "failed"),
+            ("d", "completed"),
+            ("c", "completed"),
+            ("e", "completed"),
+            ("f", "completed"),
+            ("g", "failed"),
+            ("h", "completed"),
+        ] {
+            group.update(
+                &mut presenter,
+                &json!({"sessionUpdate":"tool_call_update","toolCallId":id,"status":status}),
+            );
+        }
+        assert_eq!(group.rows[0].1["text"], "⚙️ read-record (2x) — failed");
+        assert_eq!(group.rows[1].1["text"], "⚙️ read-record — running");
+        assert_eq!(group.rows[2].1["text"], "⚙️ read-record (2x) — completed");
+        assert_eq!(group.rows[3].1["text"], "⚙️ read-record (3x) — failed");
+    }
+
+    #[test]
+    fn repeated_tools_settle_missing_outcomes_without_losing_known_failures() {
+        for (known, expected) in [
+            ("completed", "outcome unavailable"),
+            ("failed", "failed; some outcomes unavailable"),
+        ] {
+            let mut presenter = Presenter::new(json!({}));
+            presenter.grouped_tool_repeats = true;
+            let mut group = ChatActivity::default();
+            for id in ["a", "b"] {
+                group.update(&mut presenter, &json!({
+                    "sessionUpdate":"tool_call","toolCallId":id,"title":"fetch","status":"in_progress",
+                    "rawInput":{"type":"mcpToolCall","server":"fixture","tool":"fetch"}
+                }));
+            }
+            assert!(
+                group
+                    .update(
+                        &mut presenter,
+                        &json!({"sessionUpdate":"tool_call_update","toolCallId":"a","status":known})
+                    )
+                    .is_empty()
+            );
+            let edits = group.finish();
+            assert_eq!(edits.len(), 1);
+            assert_eq!(edits[0]["activityId"], "chat-tools:0");
+            assert_eq!(edits[0]["type"], "activity_update");
+            let row = &edits[0]["toolPresentation"]["rows"][0];
+            assert_eq!(row["status"], "unreported");
+            assert_eq!(row["text"], format!("⚙️ fetch (2x) — {expected}"));
+            assert!(
+                group.finish().is_empty(),
+                "do not emit duplicate settlement"
+            );
+        }
     }
 
     #[test]

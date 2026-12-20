@@ -1,5 +1,7 @@
 # Connect Mattermost to an agent
 
+**[Agent Messaging](../README.md)**  /  [All guides](guide.md)
+
 This is a manual Linux user-service walkthrough for a **new, dedicated Mattermost
 bot**. Use it with the [shared installation and service guide](MANUAL-SERVICE.md).
 The connector uses the Mattermost API and WebSocket connection; it does not need

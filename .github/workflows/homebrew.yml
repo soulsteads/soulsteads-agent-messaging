@@ -1,0 +1,55 @@
+name: Homebrew install
+
+on:
+  pull_request:
+    paths:
+      - Formula/soulsteads-agent-messaging.rb
+      - .github/workflows/homebrew.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    name: Homebrew install (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-arm64
+            runner: macos-15
+            arch: arm64
+          - platform: macos-x86_64
+            runner: macos-15-intel
+            arch: x86_64
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+            arch: x86_64
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          # The scratch bare tap needs the checked-out commit's parents.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install and test the pinned release
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$EXPECTED_ARCH"
+          if [[ "$(uname -s)" == Linux ]]; then
+            eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          fi
+          # Exercise the documented custom-URL tap with the checked-out commit.
+          tap_repo="$RUNNER_TEMP/messaging-tap.git"
+          git init --bare --initial-branch=main "$tap_repo"
+          git push "$tap_repo" HEAD:refs/heads/main
+          brew tap soulsteads/messaging "file://$tap_repo"
+          tap_dir=$(brew --repository soulsteads/messaging)
+          test "$(git -C "$tap_dir" rev-parse HEAD)" = "$(git rev-parse HEAD)"
+          brew install soulsteads/messaging/soulsteads-agent-messaging
+          brew test soulsteads/messaging/soulsteads-agent-messaging
