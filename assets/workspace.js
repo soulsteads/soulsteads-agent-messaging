@@ -4,6 +4,7 @@ const $ = id => document.getElementById(id);
 const state = {
   rows: [], selected: null, settings: null, agents: [], agentOptions: {},
   busy: false, locked: false, polling: false, follow: false,
+  accessNotice: '',
   selection: 0, writeUnconfirmed: false, draftAtCapacity: false,
   directChanged: false,
   activityKey: '', activityTurn: '', approvalKey: '', submittedApprovals: new Map(), liveUnavailable: false, streamText: '',
@@ -25,6 +26,7 @@ const endpoint = id => `${sessions}/${encodeURIComponent(id)}`;
 const chatEndpoint = agent => `/api/agents/${encodeURIComponent(agent)}/chat`;
 const homeEndpoint = agent => `/api/agents/${encodeURIComponent(agent)}/home`;
 const status = (text, {quiet = false, turnNotice = null} = {}) => {
+  if (state.accessNotice) return;
   state.statusNotice = {turnNotice};
   const notice = $('status');
   notice.classList.toggle('sr-only', !text || quiet);
@@ -44,6 +46,9 @@ function hasReply(turn) { return /[^\p{White_Space}\uFEFF]/u.test(turn?.reply ??
 
 function turnStatus(turn) {
   if (!turn) return '';
+  if (turn.reply_truncated && !hasReply(turn)) {
+    return `${turnLabels[turn.state]} Saved reply truncated. No reply text was retained.`;
+  }
   if ((turn.state === 'stopped' || turn.state === 'completed') && !hasReply(turn)) {
     return 'Agent returned no reply. Check the transcript before sending again.';
   }
@@ -58,12 +63,16 @@ async function api(url, method = 'GET', body, pollTag, signal = AbortSignal.time
     ...(pollTag ? {headers: {'If-None-Match': pollTag}} : {}),
   });
   if (response.status === 401 || response.status === 403) {
-    const discardedDraft = hasAnyDraft();
-    clearWorkspace();
-    const message = document.querySelector('.sign-out')
-      ? 'Workspace access denied. Reload this page to sign in again.'
-      : 'Workspace access denied. Sign in through the private proxy and reload.';
-    throw new Error(discardedDraft ? message + ' Your unsent draft was cleared when access ended.' : message);
+    if (!state.locked) {
+      const message = document.querySelector('.sign-out')
+        ? 'Workspace access denied. Reload this page to sign in again.'
+        : 'Workspace access denied. Sign in through the private proxy and reload.';
+      const notice = hasAnyDraft() ? message + ' Your unsent draft was cleared when access ended.' : message;
+      clearWorkspace();
+      status(notice);
+      state.accessNotice = notice;
+    }
+    throw new Error(state.accessNotice || 'Workspace access denied.');
   }
   if (pollTag && response.status === 304) return {row: null, tag: pollTag};
   if (!response.ok) {
@@ -1913,7 +1922,18 @@ for (const command of workspaceCommands) {
   $('command-options').append(button);
 }
 
-$('message').addEventListener('input', event => { if (event.isComposing) syncDraftWarning(); else updateCommandInput(); });
+$('message').addEventListener('input', event => {
+  if (event.isComposing) syncDraftWarning();
+  else updateCommandInput();
+  const input = event.currentTarget;
+  if (!narrowScreen.matches || document.activeElement !== input) return;
+  const row = input.parentElement;
+  const bounds = row.getBoundingClientRect();
+  const viewport = window.visualViewport;
+  const bottom = viewport ? viewport.offsetTop + viewport.height : innerHeight;
+  // Wrapping text can grow a focused row after the browser has scrolled it into view.
+  if (bounds.top < bottom && bounds.bottom > bottom) window.scrollBy(0, Math.ceil(bounds.bottom - bottom));
+});
 $('message').addEventListener('compositionend', updateCommandInput);
 $('message').addEventListener('focus', drawCommands);
 $('prompt').addEventListener('focusout', event => {

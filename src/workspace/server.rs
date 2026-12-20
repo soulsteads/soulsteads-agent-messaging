@@ -2037,8 +2037,10 @@ async fn run_turn(
     let collected = Arc::new(move |text: &str, stop: Option<&str>| {
         let mut reply = String::new();
         let reply_truncated = append_limited(&mut reply, text, MAX_REPLY);
-        // Match the workspace renderer: Unicode whitespace and BOMs alone are blank.
-        let has_reply = reply.chars().any(|c| !c.is_whitespace() && c != '\u{feff}');
+        // A capped transcript prefix can be blank even if the collected reply contains text.
+        let has_reply = text
+            .chars()
+            .any(|c| valid_transcript_char(c) && !c.is_whitespace() && c != '\u{feff}');
         let state = match stop {
             Some("end_turn") if has_reply => TurnState::Completed,
             Some("cancelled") => TurnState::Cancelled,

@@ -272,8 +272,11 @@ try {
       {id: archiveId, agent: 'research', title: 'Previous project', archived: true, revision: 2},
       {id: longChatId, agent: 'history', title: 'History fixture', archived: false, revision: 62},
     ],
-    turns: [...archivedTurns.map((turn, index) => index === 60
-      ? {...turn, reply: `${turn.reply}\n\n${underscoreSample}`} : turn), ...archivedTurns.map((turn, index) => ({
+    turns: [...archivedTurns.map((turn, index) => {
+      if (index === 59) return {...turn, reply: ' '.repeat(64 * 1024), reply_truncated: true};
+      if (index === 60) return {...turn, reply: `${turn.reply}\n\n${underscoreSample}`};
+      return turn;
+    }), ...archivedTurns.map((turn, index) => ({
       ...turn, id: deterministicId(index + archivedTurns.length), conversation: longChatId,
       reply: turn.reply + (index === 37 ? '\n\n```file history-notes.txt\nFirst-page attachment.\n```' : ''),
     }))],
@@ -607,6 +610,10 @@ try {
     'Opaque cursor pages are older-only and remain chronologically ascending');
   assert.equal(firstOlderPage.before, deterministicId(13));
   await says(page, '#transcript', 'Legacy reply 61');
+  const clippedReply = page.locator(`#transcript [data-turn-id="${deterministicId(59)}"]`);
+  assert.equal(await clippedReply.locator('.chat-status .message').textContent(),
+    'Turn completed. Saved reply truncated. No reply text was retained.');
+  assert.equal(await clippedReply.locator('.chat-agent').count(), 0);
   const archivedReply = page.locator(`#transcript [data-turn-id="${deterministicId(60)}"] .chat-agent .message`);
   const renderedUnderscores = await archivedReply.evaluate(node => ({
     literal: node.querySelectorAll('p')[1].textContent,
@@ -1094,12 +1101,22 @@ try {
     'A transcript refresh must preserve focus on the same available download');
 
   // A retained draft stays guarded, with an in-view explanation and recovery action.
-  await page.setViewportSize({width: 390, height: 430});
+  await resizeHistory({width: 390, height: 430});
   const guardedDraft = page.getByLabel('Message', {exact: true});
+  await guardedDraft.fill('Short draft');
+  await guardedDraft.evaluate(field => {
+    // Start with a visible single-line draft near the bottom, before typing wraps it.
+    window.scrollBy(0, Math.ceil(field.getBoundingClientRect().bottom - innerHeight) + 2);
+  });
+  const compactComposer = await guardedDraft.boundingBox();
   await guardedDraft.fill('Keep this draft until I refresh');
   const beforeGuardComposer = await guardedDraft.boundingBox();
-  assert.ok(beforeGuardComposer.y >= 0 && beforeGuardComposer.y + beforeGuardComposer.height <= 430,
-    'After several turns, the composer remains in view with a keyboard-sized viewport');
+  const keyboardSizedSend = await send.boundingBox();
+  assert.ok(beforeGuardComposer.height > compactComposer.height, 'The draft wraps and grows the composer');
+  for (const control of [beforeGuardComposer, keyboardSizedSend]) {
+    assert.ok(control.y >= 0 && control.y + control.height <= 430,
+      'After several turns, the composer and Send remain in view with a keyboard-sized viewport');
+  }
   assert.equal(await page.locator('.transcript-scroll').evaluate(el => el.scrollHeight > el.clientHeight), true,
     'The long chat now scrolls within its own history');
   await mobile.getByLabel('Message', {exact: true}).fill('Competing device update for draft guard');
@@ -1504,6 +1521,12 @@ try {
   await reloadGuardDraft.click();
   await reloadGuardDraft.fill('Clear private draft on authorization loss');
 
+  // Let background approval polling observe access loss before the active chat poll can do so.
+  const chatPollPattern = '**/api/agents/*/chat';
+  const blockChatPoll = route => route.abort();
+  await draftPage.route(chatPollPattern, blockChatPoll);
+  const deniedAttention = draftPage.waitForResponse(response =>
+    new URL(response.url()).pathname === '/api/attention' && response.status() === 401, {timeout: 20000});
   // Rotation invalidates both the old key and the current browser session.
   await stop(gateway);
   accessKey = run(binary, [...issueArgs, '--rotate'], {env: {}}).toString().trim();
@@ -1512,9 +1535,12 @@ try {
   assert.equal((await context.request.get('/api/workspace')).status(), 401);
   assert.equal((await guest.request.post('/login', {form, headers: {Origin: origin}})).status(), 401);
   await draftPage.bringToFront();
+  await deniedAttention;
+  await says(draftPage, '#status', 'Reload this page to sign in again.');
   await says(draftPage, '#status', 'Your unsent draft was cleared when access ended.');
   assert.equal(await reloadGuardDraft.isVisible(), false);
   assert.equal(await draftPage.locator('#message').inputValue(), '');
+  await draftPage.unroute(chatPollPattern, blockChatPoll);
   await draftPage.reload();
   assert.equal(new URL(draftPage.url()).pathname, '/login');
   assert.equal((await signIn(draftPage)).status(), 303);

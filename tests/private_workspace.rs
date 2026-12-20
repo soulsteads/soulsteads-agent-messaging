@@ -1255,6 +1255,12 @@ async fn workspace_does_not_complete_or_retry_a_turn_without_a_reply() {
     let mut f = Fixture::new();
     let script = f.root.path().join("script.json");
     let counter = f.root.path().join("prompt-count");
+    let blank_prefix = " \t".repeat(32 * 1024);
+    let visible = "Verified response";
+    let visible_prefix = format!(
+        "{visible}{}",
+        " ".repeat(blank_prefix.len() - visible.len())
+    );
     let actions = json!([
         {"stopReason":"end_turn"},
         {"stopReason":"end_turn", "text":" \t\n "},
@@ -1263,6 +1269,10 @@ async fn workspace_does_not_complete_or_retry_a_turn_without_a_reply() {
         {"stopReason":"end_turn", "text":"\u{feff}Verified response\u{feff}"},
         {"error":true},
         {"stopReason":"end_turn", "text":"Verified response"},
+        {"stopReason":"end_turn", "text":format!("{blank_prefix}Text after the saved limit")},
+        {"stopReason":"end_turn", "text":format!("{blank_prefix}\u{2003}\u{feff}")},
+        {"stopReason":"end_turn", "text":format!("{blank_prefix}\u{7} ")},
+        {"stopReason":"end_turn", "text":format!("{visible_prefix}More text")},
     ]);
     fs::write(&script, actions.to_string()).unwrap();
     f.manifest["agents"][0]["config"]["acp"]["args"] = json!([]);
@@ -1275,15 +1285,19 @@ async fn workspace_does_not_complete_or_retry_a_turn_without_a_reply() {
     let (service, client) = f.start().await;
     let mut latest = Value::Null;
     let expected = [
-        ("stopped", ""),
-        ("stopped", " \t\n "),
-        ("stopped", "\u{feff}"),
-        ("stopped", "\u{feff}\u{2003}\u{a0}"),
-        ("completed", "\u{feff}Verified response\u{feff}"),
-        ("interrupted", ""),
-        ("completed", "Verified response"),
+        ("stopped", "", false),
+        ("stopped", " \t\n ", false),
+        ("stopped", "\u{feff}", false),
+        ("stopped", "\u{feff}\u{2003}\u{a0}", false),
+        ("completed", "\u{feff}Verified response\u{feff}", false),
+        ("interrupted", "", false),
+        ("completed", "Verified response", false),
+        ("completed", blank_prefix.as_str(), true),
+        ("stopped", blank_prefix.as_str(), true),
+        ("stopped", blank_prefix.as_str(), true),
+        ("completed", visible_prefix.as_str(), true),
     ];
-    for (index, (state, reply)) in expected.into_iter().enumerate() {
+    for (index, (state, reply, truncated)) in expected.into_iter().enumerate() {
         let sent = call(
             &client,
             Method::POST,
@@ -1304,6 +1318,7 @@ async fn workspace_does_not_complete_or_retry_a_turn_without_a_reply() {
         assert_eq!(settled["id"], sent["id"]);
         assert_eq!(settled["state"], state);
         assert_eq!(settled["reply"].as_str().unwrap_or_default(), reply);
+        assert_eq!(settled["reply_truncated"], truncated);
         assert_eq!(detail["turns"].as_array().unwrap().len(), index + 1);
         assert_eq!(
             fs::read_to_string(&counter).unwrap(),
