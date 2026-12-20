@@ -252,10 +252,15 @@ details form { margin-top: .7rem; }
   padding: 0 var(--panel-inset) .65rem;
   font-size: .825rem;
   overflow-wrap: anywhere;
+  container: execution / inline-size;
 }
 .execution-body dl { display: grid; grid-template-columns: minmax(0, 8rem) minmax(0, 1fr); gap: .25rem .65rem; margin: 0 0 .5rem; }
 .execution-body dt, .execution-body p { color: var(--muted); }
 .execution-body dd { margin: 0; unicode-bidi: plaintext; }
+@container execution (max-width: 13em) {
+  .execution-body dl { grid-template-columns: minmax(0, 1fr); }
+  .execution-body dt:not(:first-child):not([hidden]) { margin-block-start: .35em; }
+}
 #goal-status {
   flex: none;
   margin: .55rem var(--panel-inset) .15rem;
