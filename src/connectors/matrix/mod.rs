@@ -556,7 +556,7 @@ impl Sink for MatrixSink {
     }
     async fn emit_approval_notice(&self, mut text: String) -> Result<()> {
         text.push_str(
-            "\n\nIn Element, choose \"Send as message\" if prompted, or enter //approve or //deny with the same ID.",
+            "\n\nThe lines above are ordinary messages in Element. For the older slash forms, choose \"Send as message\" if prompted, or enter //approve or //deny with the same ID.",
         );
         self.send_message_to(
             RoomMessageEventContent::notice_plain(text),

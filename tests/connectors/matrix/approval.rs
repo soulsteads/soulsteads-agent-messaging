@@ -90,7 +90,7 @@ async fn native_approval_case(fail: bool, cancel: bool, mode: ThreadMode) {
                 } else if path.contains("/send/") {
                     let bytes = axum::body::to_bytes(request.into_body(), 1024*1024).await.unwrap();
                     let content: Value = serde_json::from_slice(&bytes).unwrap();
-                    if content["body"].as_str().is_some_and(|b| b.contains("/approve ")) {
+                    if content["body"].as_str().is_some_and(|b| b.contains("!approve ")) {
                         notices.lock().await.push(content);
                         entered.add_permits(1);
                         release.acquire().await.unwrap().forget();
@@ -118,7 +118,7 @@ async fn native_approval_case(fail: bool, cancel: bool, mode: ThreadMode) {
     let configuration = crate::config::load(&json!({"rateLimitSeconds":0,"sessionStorePath":directory.path().join("store.json"),
         "toolMessages":{"mode":"off"},
         "acp":{"command":"/usr/bin/python3","args":[concat!(env!("CARGO_MANIFEST_DIR"),"/tests/fixtures/matrix-approval-peer.py")],"env":{"APPROVAL_AUDIT":audit}},
-        "matrix":{"homeserver":base,"userId":"@bot:local","accessToken":"fixture","encryption":{"enabled":false},"respondToAllMessages":true,"interactivePermissions":true,"threadIsolation":isolation,"allowedUsers":["@human:local"],"allowedRooms":["!room:local"],"strictAllowedRooms":true}
+        "matrix":{"homeserver":base,"userId":"@bot:local","accessToken":"fixture","encryption":{"enabled":false},"respondToAllMessages":true,"interactivePermissions":true,"threadIsolation":isolation,"allowedUsers":["@human:local","@other:local"],"allowedRooms":["!room:local"],"strictAllowedRooms":true}
     }).to_string(), &BTreeMap::new()).unwrap();
     let bridge = Arc::new(
         Bridge::new(
@@ -171,13 +171,14 @@ async fn native_approval_case(fail: bool, cancel: bool, mode: ThreadMode) {
         assert_eq!(notice["m.relates_to"]["event_id"], "$root");
     }
     let id = notice_body
-        .split("/approve ")
+        .split("!approve ")
         .nth(1)
         .unwrap()
         .split_whitespace()
         .next()
         .unwrap();
-    let approve = format!("/approve {id}");
+    assert!(notice_body.contains(&format!("!deny {id}")));
+    let approve = format!("!approve {id}");
     let controls = DecisionSink {
         raw_thread: if room_level { "" } else { "$root" },
         recorded: AtomicBool::new(false),
@@ -227,6 +228,10 @@ async fn native_approval_case(fail: bool, cancel: bool, mode: ThreadMode) {
                         .unwrap();
                     assert!(!wrong.recorded.load(Ordering::SeqCst));
                 }
+                let mut wrong_sender = decision_event(approve.clone(), controls.raw_thread);
+                wrong_sender.user = "@other:local".into();
+                bridge.handle(wrong_sender, &controls).await.unwrap();
+                assert!(!controls.recorded.load(Ordering::SeqCst));
                 bridge
                     .handle(
                         decision_event(approve.clone(), controls.raw_thread),
