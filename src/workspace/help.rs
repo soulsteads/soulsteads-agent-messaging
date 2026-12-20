@@ -15,10 +15,19 @@ pub(super) async fn page() -> Html<&'static str> {
 }
 
 fn render_guide() -> String {
-    let source = GUIDE.replace(
-        "## Browser sign-in\n",
-        "## Browser sign-in {#browser-sign-in}\n",
-    );
+    let source = GUIDE
+        .replace(
+            "## Browser sign-in\n",
+            "## Browser sign-in {#browser-sign-in}\n",
+        )
+        .replace(
+            "## Link a Hermes profile through Agent Home\n",
+            "## Link a Hermes profile through Agent Home {#link-home-profile}\n",
+        )
+        .replace(
+            "### Recover a saved Codex thread\n",
+            "### Recover a saved Codex thread {#recover-home-thread}\n",
+        );
     let github = Url::parse(GITHUB_DOCS).expect("static GitHub docs URL");
     let events =
         Parser::new_ext(&source, Options::ENABLE_HEADING_ATTRIBUTES).map(|event| match event {
