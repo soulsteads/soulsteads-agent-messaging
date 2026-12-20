@@ -81,6 +81,7 @@
   var registeredSocket = null // The relay sends "connected" after registration.
   var state = loadState()
   var clientId = state.clientId || uid()
+  var thumbnailOwner = state.thumbnailOwner || clientId
   var messages = state.messages || []
   var isOpen = MODE === "embedded" // embedded starts open
   var isProcessing = false
@@ -98,6 +99,7 @@
   // DOM refs
   var root, bubble, panel, msgsEl, inputEl, sendBtn, statusEl, thinkingEl
   var imageInputEl, imagePreviewEl, imageErrorEl
+  var replyUnconfirmed = false
   var pageStatus, pageReconnect, pageClear, pageFeedback, relayClear
   var activityEls = Object.create(null)
 
@@ -114,18 +116,21 @@
     catch (e) { return {} }
   }
 
+  function serializedState(savedMessages) {
+    var saved = { clientId: clientId, messages: savedMessages }
+    if (thumbnailOwner !== clientId) saved.thumbnailOwner = thumbnailOwner
+    return JSON.stringify(saved)
+  }
+
   function saveState() {
     try {
-      localStorage.setItem(STORE_KEY, JSON.stringify({
-        clientId: clientId,
-        messages: messages.slice(-50),
-      }))
+      localStorage.setItem(STORE_KEY, serializedState(messages.slice(-50)))
       removeUnreferencedThumbnails()
     } catch (e) { /* quota etc */ }
   }
 
   function currentThumbnailPrefix() {
-    return THUMBNAIL_KEY_PREFIX + clientId + ":"
+    return THUMBNAIL_KEY_PREFIX + thumbnailOwner + ":"
   }
 
   function storedThumbnailEntries() {
@@ -552,14 +557,28 @@
     statusEl.setAttribute("aria-hidden", "true")
     controls.hidden = false
     pageReconnect.onclick = function () {
-      if (isProcessing || !canReconnect()) return
+      var recover = replyUnconfirmed && relayConnected()
+      if (!recover && (isProcessing || !canReconnect())) return
+      if (recover && !window.confirm("The last reply is unconfirmed. Start a fresh relay conversation? The old request will not be resent or stopped. This keeps your draft and transcript, but the agent starts without the old conversation context.")) return
       var focusComposer = document.activeElement === pageReconnect
       var previous = ws
       ws = null // Ignore events from the replaced socket.
       registeredSocket = null
       if (previous) previous.close()
       reconnAttempts = 0
-      pageFeedback.textContent = ""
+      if (recover) {
+        clientId = uid()
+        hideThinking()
+        rememberCurrentReply()
+        curBotEl = null
+        curBotText = ""
+        curBotSupplementalText = ""
+        finishProcessing()
+        saveState()
+        pageFeedback.textContent = "Fresh relay conversation. The previous reply could not be confirmed."
+      } else {
+        pageFeedback.textContent = ""
+      }
       connect()
       if (focusComposer) inputEl.focus()
     }
@@ -598,7 +617,11 @@
   function syncControls() {
     var busy = isProcessing
     sendBtn.disabled = busy || !relayConnected()
-    if (pageReconnect) pageReconnect.disabled = busy || !canReconnect()
+    if (pageReconnect) {
+      var recover = replyUnconfirmed && relayConnected()
+      pageReconnect.textContent = recover ? "Start fresh relay conversation" : "Reconnect"
+      pageReconnect.disabled = !recover && (busy || !canReconnect())
+    }
     if (pageClear) pageClear.disabled = busy
     if (relayClear) relayClear.disabled = busy || !relayConnected()
   }
@@ -609,7 +632,7 @@
       return
     }
     try {
-      localStorage.setItem(STORE_KEY, JSON.stringify({ clientId: clientId, messages: [] }))
+      localStorage.setItem(STORE_KEY, serializedState([]))
     } catch (e) {
       pageFeedback.textContent = "Could not clear the saved transcript. Browser storage is unavailable."
       return
@@ -1069,7 +1092,10 @@
 
   function setStatus(t) {
     if (statusEl) statusEl.textContent = t
-    if (pageStatus) pageStatus.textContent = t === "Online" && !relayConnected() ? "Connecting..." : t
+    if (pageStatus) {
+      pageStatus.textContent = t === "Online" && !relayConnected() ? "Connecting..." :
+        t === "Online" && replyUnconfirmed ? "Online — previous reply unconfirmed" : t
+    }
     syncControls()
   }
 
@@ -1090,6 +1116,8 @@
     processingTimer = setTimeout(function () {
       processingTimer = null
       hideThinking()
+      // A local timer cannot resolve an interrupted request.
+      if (replyUnconfirmed) return
       curBotEl = null
       curBotText = ""
       curBotSupplementalText = ""
@@ -1101,6 +1129,10 @@
   function finishProcessing() {
     clearProcessingTimer()
     isProcessing = false
+    if (replyUnconfirmed) {
+      replyUnconfirmed = false
+      if (relayConnected()) setStatus("Online")
+    }
     sendBtn.disabled = false
     syncControls()
   }
@@ -1156,6 +1188,7 @@
       clearConnectTimer()
       ws = null
       registeredSocket = null
+      if (STANDALONE && isProcessing) replyUnconfirmed = true
       setStatus("Disconnected")
       scheduleReconn()
     }
@@ -1172,6 +1205,13 @@
       reconnTimer = null
       connect()
     }, delay)
+  }
+
+  function rememberCurrentReply() {
+    var persistedText = curBotText + curBotSupplementalText
+    if (!persistedText) return false
+    messages.push({ role: "bot", text: persistedText, ts: Date.now() })
+    return true
   }
 
   // ==========================================================================
@@ -1278,11 +1318,7 @@
           // Move bot text bubble to the bottom (after activities) so it's visible
           msgsEl.insertBefore(curBotEl, thinkingEl)
           scrollDown()
-          var persistedText = curBotText + curBotSupplementalText
-          if (persistedText) {
-            messages.push({ role: "bot", text: persistedText, ts: Date.now() })
-            saveState()
-          }
+          if (rememberCurrentReply()) saveState()
         }
         curBotEl = null
         curBotText = ""
