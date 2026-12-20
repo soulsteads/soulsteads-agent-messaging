@@ -2,7 +2,10 @@
 
 use super::{
     Bridge, Conversation, ConversationSlot, Event, MatrixTurn, SessionOpen, Sink,
-    controls::{MATRIX_COMMAND_MENU, matrix_session_control, telegram_model_view},
+    controls::{
+        MATRIX_COMMAND_MENU, effort_config_option, matrix_session_control, model_settings_messages,
+        telegram_model_view,
+    },
     finish_response, observe_response,
 };
 use crate::{backend::Client, config::boolean};
@@ -466,19 +469,23 @@ impl Bridge {
                     client.set_option(id, value).await?;
                 }
             } else if !argument.is_empty() && !["list", "status"].contains(&argument) {
-                let option = options
-                    .iter()
-                    .find(|item| {
-                        item["id"] == kind
-                            || item["category"] == kind
-                            || (kind == "thought_level" && item["id"] == "effort")
-                    })
-                    .context("ACP does not advertise this option")?;
+                let option = if command == "/effort" {
+                    effort_config_option(&options)
+                } else {
+                    options.iter().find(|item| item["id"] == kind || item["category"] == kind)
+                }
+                .context("ACP does not advertise this option")?;
                 client
                     .set_option(option["id"].as_str().unwrap_or(kind), argument)
                     .await?;
             }
             let options = client.config_options().await;
+            if command == "/model" && matches!(event.platform.as_str(), "slack" | "discord" | "mattermost") {
+                for text in model_settings_messages(&options, &client.modes().await) {
+                    sink.emit(json!({"type":"response","text":text})).await?;
+                }
+                return Ok(());
+            }
             let text = if event.platform == "telegram" && command == "/model" {
                 telegram_model_view(&options)
             } else {
