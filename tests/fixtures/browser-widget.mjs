@@ -96,7 +96,11 @@ async function assertHeaderFocus(button) {
 }
 try {
   await start()
-  browser=await chromium.launch({headless:true,args:['--no-sandbox'],executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE||undefined})
+  browser=await chromium.launch({headless:true,chromiumSandbox:true,executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE||undefined})
+  const sandbox=await browser.newPage()
+  await sandbox.goto('chrome://sandbox')
+  assert.match(await sandbox.locator('body').innerText(),/You are adequately sandboxed/)
+  await sandbox.close()
   const context=await browser.newContext()
   const page=await context.newPage()
   await page.addInitScript(()=>{
@@ -120,7 +124,13 @@ try {
   const clearBrowserTranscript=page.getByRole('button',{name:'Clear browser transcript',exact:true})
   const resetRelay=page.getByRole('button',{name:'Reset relay conversation',exact:true})
   const browserControls=page.getByRole('group',{name:'Browser chat controls'})
-  assert.equal(await page.getByRole('heading',{name:'Messaging',level:1}).count(),1)
+  const name='Soulsteads · Agent Messaging'
+  assert.equal(await page.getByRole('heading',{name,level:1,exact:true}).count(),1)
+  assert.equal(await page.getByRole('main',{name,exact:true}).count(),1)
+  const favicon=await page.request.get(`${origin}/favicon.svg`)
+  assert.equal(favicon.status(),200)
+  assert.match(favicon.headers()['content-type'],/^image\/svg\+xml/)
+  assert.equal(await favicon.text(),await readFile(new URL('../../assets/favicon.svg',import.meta.url),'utf8'))
   assert.equal(await browserControls.isVisible(),true)
   assert.equal(await browserControls.getByRole('status').textContent(),'Online')
   assert.match(await page.locator('#ss-chat-scope-note').textContent(),/not a signed-in account/i)

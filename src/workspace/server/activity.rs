@@ -18,10 +18,37 @@ pub(super) struct ActivityLog {
     notices: Vec<(String, Value)>,
     output: Vec<ToolOutput>,
     incomplete: bool,
+    teams: Vec<Value>,
 }
 
 impl ActivityLog {
     pub(super) fn record(&mut self, event: &Value) -> bool {
+        if event["type"] == "team_activity_limit" {
+            self.mark_incomplete();
+            return true;
+        }
+        if event["type"] == "team_activity" {
+            let Some(slot) = event["slot"]
+                .as_u64()
+                .and_then(|slot| usize::try_from(slot).ok())
+            else {
+                return false;
+            };
+            let mut row = json!({"status":event["status"],"roles":event["roles"]});
+            if let Some(status) = event.get("toolStatus") {
+                row["toolStatus"] = status.clone();
+            }
+            if let Some(previous) = self.teams.get_mut(slot) {
+                *previous = row;
+            } else if slot == self.teams.len()
+                && self.teams.len() + self.notices.len() < crate::tools::WORKSPACE_TOOL_LIMIT
+            {
+                self.teams.push(row);
+            } else {
+                self.mark_incomplete();
+            }
+            return true;
+        }
         let Some(id) = event["activityId"].as_str() else {
             return false;
         };
@@ -34,7 +61,7 @@ impl ActivityLog {
                 }
                 if let Some((_, row)) = self.notices.iter_mut().find(|(key, _)| key == id) {
                     row.clone_from(p);
-                } else if self.notices.len() < limit {
+                } else if self.notices.len() + self.teams.len() < limit {
                     self.notices.push((id.into(), p.clone()));
                 }
             }
@@ -69,7 +96,10 @@ impl ActivityLog {
     }
 
     pub(super) fn has_details(&self) -> bool {
-        !self.notices.is_empty() || !self.output.is_empty() || self.incomplete
+        !self.notices.is_empty()
+            || !self.output.is_empty()
+            || !self.teams.is_empty()
+            || self.incomplete
     }
 
     pub(super) fn mark_incomplete(&mut self) {
@@ -101,7 +131,11 @@ impl ActivityLog {
                 _ => {}
             }
         }
-        json!({"activity":rows,"toolOutput":self.output,"completedTools":completed,"activityIncomplete":self.incomplete})
+        let mut view = json!({"activity":rows,"toolOutput":self.output,"completedTools":completed,"activityIncomplete":self.incomplete});
+        if !self.teams.is_empty() {
+            view["teams"] = json!(self.teams);
+        }
+        view
     }
 }
 

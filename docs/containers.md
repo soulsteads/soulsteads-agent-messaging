@@ -53,8 +53,45 @@ provision a dedicated private mount writable by the mapped UID with those
 directories and `/data/workspace` and `/data/sessions` pre-created. Do not
 use `/` as HOME, make the directory world-writable, or mount a host home.
 Keep authentication external to the build: log in under the runtime HOME
-or mount only the specific private harness state required. The offline smoke
-checks startup, not account login or model responses.
+or mount only the specific private harness state required. The offline smoke checks native startup and a Pi
+tool round trip against a disposable local fixture, not real provider login or
+model quality.
+
+### Migrating an environment-backed Pi custom provider to v1
+
+In Pi's runtime `models.json` (under `$PI_CODING_AGENT_DIR` if set,
+otherwise `$HOME/.pi/agent`), replace `"apiKey": "PROVIDER_API_KEY"`
+with `"apiKey": "$PROVIDER_API_KEY"` or
+`"apiKey": "${PROVIDER_API_KEY}"` **only if the old entry was meant to
+read an environment variable**. Pi v1 sends the bare name literally.
+Keep intentional literal or local dummy keys unchanged. Existing OAuth and
+stored logins do not need this migration.
+
+Supply the variable at runtime from a private environment file, not in the
+image or source checkout. Messaging forwards provider variables to an ACP
+backend only when configured for that backend. For Pi, add this to its
+entry in the bridge configuration:
+
+```json
+{
+  "acp": {
+    "defaultBackend": "pi",
+    "backends": {
+      "pi": {
+        "command": "pi-acp-rust",
+        "args": [],
+        "env": { "PROVIDER_API_KEY": "{env:PROVIDER_API_KEY}" }
+      }
+    }
+  }
+}
+```
+
+The two references are intentionally different: Messaging resolves
+`{env:PROVIDER_API_KEY}` when building the Pi process environment, while
+Pi resolves `$PROVIDER_API_KEY` from that environment at request time.
+A stored Pi credential or an explicit runtime flag can take precedence;
+see [Pi v1.10.0 model configuration](https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/docs/models.md#configure-a-compatible-endpoint).
 
 ## Configure and check the bridge
 

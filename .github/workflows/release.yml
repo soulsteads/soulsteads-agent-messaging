@@ -109,6 +109,51 @@ jobs:
           compression-level: 0
           retention-days: 7
 
+  build-linux-arm64:
+    name: Qualify Linux ARM64 bundle (build only)
+    if: github.event_name != 'release'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Test release asset validation offline
+        run: python3 -B -m unittest discover -s tests -p 'test_release_assets.py' -v
+      - name: Prepare native Rust build environment
+        run: |
+          test "$(uname -m)" = aarch64
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config cmake libssl-dev
+          rustup toolchain install 1.100.0 --profile minimal --target aarch64-unknown-linux-gnu
+          rustup default 1.100.0
+      - name: Build and verify Linux ARM64 licensed bundle
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/.ci-release-target
+        run: |
+          target=aarch64-unknown-linux-gnu
+          bundle=soulsteads-agent-messaging-linux-aarch64
+          scripts/build-release-bundle.sh "$RUNNER_TEMP" "$target"
+          executable="$RUNNER_TEMP/$bundle/soulsteads-messaging"
+          test -x "$executable"
+          "$executable" --help > /dev/null
+          test -s "$RUNNER_TEMP/$bundle/LICENSE"
+          test -s "$RUNNER_TEMP/$bundle/NOTICE"
+          test -s "$RUNNER_TEMP/$bundle/dependency-notices/INDEX.tsv"
+          archive="$RUNNER_TEMP/$bundle.tar.gz"
+          tar -czf "$archive" -C "$RUNNER_TEMP" "$bundle"
+          tar -tzf "$archive" | grep -Fx "$bundle/soulsteads-messaging"
+          tar -tzf "$archive" | grep -Fx "$bundle/LICENSE"
+          tar -tzf "$archive" | grep -Fx "$bundle/NOTICE"
+          tar -tzf "$archive" | grep -Fx "$bundle/dependency-notices/INDEX.tsv"
+          proof=$(mktemp -d "$RUNNER_TEMP/messaging-arm64.XXXXXXXX")
+          (cd "$RUNNER_TEMP" && sha256sum "$bundle.tar.gz" > "$proof/SHA256SUMS" && sha256sum --strict --check "$proof/SHA256SUMS")
+          tar -xzf "$archive" -C "$proof"
+          diff -qr "$RUNNER_TEMP/$bundle" "$proof/$bundle"
+          mkdir -m 700 "$proof/home"
+          HOME="$proof/home" "$proof/$bundle/soulsteads-messaging" --help > /dev/null
+
   publish:
     name: Attach assets to the published release
     if: github.event_name == 'release' && github.event.action == 'published'

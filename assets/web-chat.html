@@ -55,8 +55,8 @@ a:hover { color: var(--accent-hover); }
 </style>
 </head>
 <body>
-  <main class="ss-chat-page" aria-label="Soulsteads Messaging chat">
-    <h1><img src="/favicon.svg" width="32" height="32" alt=""> Soulsteads · Agent Messaging</h1>
+  <main class="ss-chat-page" aria-labelledby="ss-chat-title">
+    <h1 id="ss-chat-title"><img src="/favicon.svg" width="32" height="32" alt=""> Soulsteads · Agent Messaging</h1>
     <p id="ss-chat-scope-note">This is a browser chat, not a signed-in account. The browser saves a local transcript; the relay keeps its own conversation. You can draft while offline, then send when the relay is online.</p>
     <div id="ss-chat-controls" role="group" aria-label="Browser chat controls" aria-describedby="ss-chat-scope-note" hidden>
       <span id="ss-chat-connection-status" role="status">Connecting...</span>
