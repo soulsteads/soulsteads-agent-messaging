@@ -480,7 +480,22 @@ async fn web_http_origin_widget_websocket_acp_and_reconnect() {
     assert!(!page.contains("OpenCodeChat.init"));
     assert!(page.contains("lang=\"en\""));
     assert!(page.contains("<main class=\"ss-chat-page\""));
-    assert!(page.contains("aria-label=\"Soulsteads Messaging chat\""));
+    assert!(page.contains("aria-labelledby=\"ss-chat-title\""));
+    assert!(page.contains("<h1 id=\"ss-chat-title\">"));
+    let favicon = http
+        .get(format!("http://{address}/favicon.svg"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(favicon.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        favicon.headers()["content-type"],
+        "image/svg+xml; charset=utf-8"
+    );
+    assert_eq!(
+        favicon.text().await.unwrap(),
+        include_str!("../assets/favicon.svg")
+    );
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let mut denied = format!("ws://{address}/ws").into_client_request().unwrap();
     denied

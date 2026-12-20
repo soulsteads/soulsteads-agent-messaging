@@ -1,5 +1,7 @@
 # Private Messaging workspace
 
+**[Agent Messaging](../README.md)**  /  [All guides](guide.md)
+
 **Using the published v0.5.0 binary?** To resume an agent conversation after
 restoring the Workspace, separately back up and restore the backend's native
 session history using the backend's supported method. The Workspace files alone

@@ -1,5 +1,7 @@
 # Give your agent long-term memory with Hindsight
 
+**[Agent Messaging](../README.md)**  /  [All guides](guide.md)
+
 [Hindsight](https://hindsight.vectorize.io) is a separate, optional memory
 service for coding agents. Once it is set up, your agent can remember what it
 learned in earlier sessions and recall it later. This guide covers Claude Code,
