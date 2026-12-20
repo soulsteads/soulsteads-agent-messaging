@@ -462,6 +462,56 @@ fn rendered_tool_literal(header: String, literal: Option<&str>) -> Rendered {
     Rendered { text, entities }
 }
 
+fn rendered_chat_tool_group(presentation: &Value) -> Option<Rendered> {
+    use crate::tools::chat_activity::{DisplayRow, display_rows};
+    let mut rendered = Rendered { text: String::new(), entities: vec![] };
+    for row in display_rows(presentation)? {
+        let next = match row {
+            DisplayRow::Terminal { status, command } =>
+                rendered_tool_literal(format!("💻 terminal · {status}"), command),
+            DisplayRow::Notice { text, emphasized: true } =>
+                rendered_tool_literal(text.replace('@', "＠"), None),
+            DisplayRow::Notice { text, emphasized: false } => Rendered {
+                text: text.replace('@', "＠"), entities: vec![],
+            }
+        };
+        if !rendered.text.is_empty() { rendered.text.push_str("\n\n"); }
+        let offset = rendered.text.len();
+        rendered.text.push_str(&next.text);
+        rendered.entities.extend(next.entities.into_iter().map(|mut entity| {
+            entity.start += offset;
+            entity.end += offset;
+            entity
+        }));
+    }
+    (!rendered.text.is_empty()).then_some(rendered)
+}
+
+pub(crate) async fn sync_chat_tool_group(
+    platform: &Platform,
+    event: &Event,
+    presentation: &Value,
+    replace: Option<&str>,
+) -> Result<String> {
+    let rendered = rendered_chat_tool_group(presentation)
+        .ok_or_else(|| anyhow::anyhow!("Invalid Telegram activity group"))?;
+    if let Some(id) = replace {
+        if let Err(error) = edit_tool_chunk(platform, event, id, &rendered).await
+            && !error.downcast_ref::<TelegramApiRejection>().is_some_and(|rejection| {
+                rejection.kind == TelegramApiRejectionKind::Unchanged
+            })
+        {
+            return Err(error);
+        }
+        return Ok(id.to_owned());
+    }
+    let id = send_tool_chunk(platform, event, &rendered).await?;
+    if !id.parse::<i64>().is_ok_and(|id| id > 0) {
+        return Err(anyhow::anyhow!("Telegram did not acknowledge the activity group"));
+    }
+    Ok(id)
+}
+
 pub(crate) async fn sync_tool_activity(
     platform: &Platform,
     event: &Event,
@@ -569,7 +619,7 @@ pub(crate) async fn upload(
 ) -> Result<()> {
     let client = platform.client()?;
     platform
-        .upload_multipart(&client, "sendDocument", name, bytes, |part| {
+        .upload_multipart(&client, "sendDocument", name, None, bytes, |part| {
             let form = reqwest::multipart::Form::new()
                 .text("chat_id", event.room.clone())
                 .part("document", part);

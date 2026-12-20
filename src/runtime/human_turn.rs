@@ -236,10 +236,6 @@ impl Bridge {
                 {
                     return sink.emit(json!({"type":"response","text":"Sorry, the backend did not accept your additional message."})).await;
                 }
-                if let Some(turn) = &turn {
-                    turn.forwarded
-                        .store(true, std::sync::atomic::Ordering::SeqCst);
-                }
                 state.message_count += 1;
                 state.input_chars += event.text.encode_utf16().count();
                 let client = state.client.clone().unwrap();
@@ -410,6 +406,12 @@ impl Bridge {
         if state.backend != backend {
             self.revoke_local_client(&event.platform, context);
         }
+        let preserve_web_binding = event.platform == "web"
+            && sink.preserve_established_web_session()
+            && self
+                .store
+                .get(&event.platform, context, &backend)?
+                .is_some();
         let mut client = if command == "/backend"
             && backend == "pi"
             && (state.backend != backend || state.client.is_none())
@@ -519,7 +521,7 @@ impl Bridge {
                 }
                 drop(dispatch);
             }
-            let submission = self.resolve_human_prompt(&client, event, sink).await?;
+            let submission = self.resolve_human_prompt(&client, event, sink, &backend).await?;
             let (result, tool_results, had_activity, observation, delivery) = self
                 .prompt_attempt(&client, &submission, sink, None, None)
                 .await?;
@@ -545,19 +547,24 @@ impl Bridge {
                     && delivery.uploaded == 0
                     && delivery.processed == 0
                 {
-                    if retried {
-                        let mut state = conversation.lock().await;
-                        self.revoke_local_client(&event.platform, context);
-                        self.store
-                            .remove(&event.platform, context, Some(&backend))?;
-                        if let Some(previous) = state.client.take() {
-                            let _ = previous.shutdown().await;
-                        }
-                        *state = Conversation::default();
-                        drop(state);
-                        sink.emit(json!({"type":"session_state","state":"stale-invalidated"}))
-                            .await?;
-                        let delivered = sink.emit(json!({"type":"error","message":"The AI service completed without returning a usable response. Please try again."})).await;
+                    if preserve_web_binding || retried {
+                        let message = if preserve_web_binding {
+                            "The agent returned no usable reply. Your current session was kept; the message was not resent."
+                        } else {
+                            let mut state = conversation.lock().await;
+                            self.revoke_local_client(&event.platform, context);
+                            self.store
+                                .remove(&event.platform, context, Some(&backend))?;
+                            if let Some(previous) = state.client.take() {
+                                let _ = previous.shutdown().await;
+                            }
+                            *state = Conversation::default();
+                            drop(state);
+                            sink.emit(json!({"type":"session_state","state":"stale-invalidated"}))
+                                .await?;
+                            "The AI service completed without returning a usable response. Please try again."
+                        };
+                        let delivered = sink.emit(json!({"type":"error","message":message})).await;
                         let mut observation = observation;
                         observation["failed"] = true.into();
                         observation["usableOutput"] = false.into();
@@ -663,47 +670,15 @@ impl Bridge {
             if !clean.is_empty() || has_markers || result.output.image_count > 0 {
                 break (result, tool_results, observation, delivery);
             }
-            if retried
-                || had_activity
-                || turn
-                    .as_ref()
-                    .is_some_and(|turn| turn.forwarded.load(std::sync::atomic::Ordering::SeqCst))
-            {
-                return finish_response(sink, "Sorry, the ACP backend completed without returning a usable response. Please try again.", observation, delivery.uploaded).await;
-            }
-            let mut observation = observation;
-            observation["retry"] = true.into();
-            observation["deliveredChars"] = 0.into();
-            observation["uploadedImages"] = 0.into();
-            crate::debug_log::observation(&observation);
-            let _ = sink.emit(observation).await;
-            drop(completion_guard.take());
-            let mut state = conversation.lock().await;
-            self.revoke_local_client(&event.platform, context);
-            self.store
-                .remove(&event.platform, context, Some(&backend))?;
-            if let Some(previous) = state.client.take() {
-                let _ = previous.shutdown().await;
-            }
-            *state = Conversation::default();
-            client = self
-                .open(&event.platform, context, &backend, &mut state)
-                .await?;
-            state.input_chars += event.text.encode_utf16().count();
-            drop(state);
-            let local = self
-                .issue_local_client(event, context, &backend, &client, sink)
-                .await;
-            #[cfg(feature = "agent-network")]
-            {
-                drop(tool_scope.take());
-                tool_scope = self
-                    .activate_human_tool_scope(conversation, local, &human_root_ask_budget)
-                    .await;
-            }
-            #[cfg(not(feature = "agent-network"))]
-            let _ = local;
-            retried = true;
+            // A quiet Matrix turn can have taken effect despite producing no reply.
+            // Keep its binding so a follow-up can resolve the outcome.
+            return finish_response(
+                sink,
+                "The ACP backend completed without returning a usable response. You can send a follow-up in this conversation.",
+                observation,
+                delivery.uploaded,
+            )
+            .await;
         };
         let _completion_guard = completion_guard;
         let mut state = conversation.lock().await;

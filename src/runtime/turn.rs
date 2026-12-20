@@ -14,6 +14,7 @@ impl Bridge {
         client: &'a Client,
         event: &'a Event,
         sink: &dyn Sink,
+        backend: &str,
     ) -> Result<ResolvedPrompt<'a>> {
         let session = client.session_id().await;
         let permissions = matches!(event.platform.as_str(), "matrix" | "telegram")
@@ -41,6 +42,17 @@ impl Bridge {
             platform: event.platform.clone(),
             terminal_thread: self.config["matrix"]["terminalThread"].clone(),
             matrix_full_paths: self.config["matrix"]["showFullPaths"] == true,
+            workspace_teams: false,
+            chat_tool_groups: matches!(
+                event.platform.as_str(),
+                "matrix" | "mattermost" | "telegram" | "discord" | "slack"
+            )
+            .then_some(
+                self.config["toolMessages"]["showCommandPreview"] != false
+                    && (event.platform != "telegram"
+                        || backend != "opencode"
+                        || self.config["toolMessages"]["showOpenCodeCommandPreview"] != false),
+            ),
         };
         Ok(ResolvedPrompt::human(
             &event.text,
@@ -54,6 +66,7 @@ impl Bridge {
         _client: &'a Client,
         event: &'a Event,
         tool_approvals: bool,
+        workspace_teams: bool,
     ) -> Result<ResolvedPrompt<'a>> {
         let permissions = tool_approvals;
         Ok(ResolvedPrompt::human(
@@ -70,6 +83,8 @@ impl Bridge {
                 platform: "workspace".into(),
                 terminal_thread: Value::Null,
                 matrix_full_paths: false,
+                workspace_teams,
+                chat_tool_groups: None,
             },
         ))
     }
@@ -89,7 +104,9 @@ impl Bridge {
                 || submission.presentation.live_updates
                 || !submission.presentation.tool_messages.is_null()
                 || !submission.presentation.terminal_thread.is_null()
-                || submission.presentation.matrix_full_paths)
+                || submission.presentation.workspace_teams
+                || submission.presentation.matrix_full_paths
+                || submission.presentation.chat_tool_groups.is_some())
         {
             bail!("non-human prompt retained human interaction or presentation authority");
         }
@@ -121,7 +138,9 @@ impl Bridge {
             &submission.presentation.platform,
             submission.presentation.terminal_thread.clone(),
         )
-        .with_matrix_full_paths(submission.presentation.matrix_full_paths);
+        .with_workspace_teams(submission.presentation.workspace_teams)
+        .with_matrix_full_paths(submission.presentation.matrix_full_paths)
+        .with_chat_tool_groups(submission.presentation.chat_tool_groups);
         let result = {
             let (finish_presentation, mut prompt_finished) = tokio::sync::oneshot::channel();
             // Progress and broker notices can contend for the same connector send lock.
@@ -211,13 +230,19 @@ impl Bridge {
                     }
                 }
                 Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
-                    presentation_lost = true
+                    if !presentation_lost && submission.presentation.live_updates {
+                        let _ = sink.emit(json!({"type":"error","message":"Activity stream overflow; final response remains intact."})).await;
+                    }
+                    presentation_lost = true;
                 }
                 Err(_) => break,
             }
         }
         if submission.presentation.live_updates {
             deliver_inline(client, sink, &mut delivery, usize::MAX).await;
+            for activity in presenter.finish() {
+                let _ = sink.emit(activity).await;
+            }
         }
         let (output, stop_reason, model) = client.prompt_observation().await;
         let partial = result

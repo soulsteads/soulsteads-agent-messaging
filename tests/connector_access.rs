@@ -53,3 +53,49 @@ fn embedded_bridge_enforces_the_same_access_boundary() {
         .is_ok()
     );
 }
+
+#[test]
+fn validates_conversation_policy_without_echoing_invalid_values() {
+    let mut config = defaults();
+    config["discord"]["enabled"] = json!(true);
+    config["discord"]["allowedUsers"] = json!(["operator"]);
+    for invalid in [
+        json!(null),
+        json!("123"),
+        json!([123]),
+        json!(["123", "not-an-id"]),
+        json!(["0"]),
+        json!(["0123"]),
+        json!([" 123"]),
+        json!(["+123"]),
+        json!(["18446744073709551616"]),
+    ] {
+        config["discord"]["allowedChannels"] = invalid;
+        assert_eq!(
+            validate_connector_access(&config, &BTreeMap::new())
+                .unwrap_err()
+                .to_string(),
+            "discord.allowedChannels must be an array of Discord channel ID strings"
+        );
+    }
+    for valid in [json!([]), json!(["123", "18446744073709551615"])] {
+        config["discord"]["allowedChannels"] = valid;
+        assert!(validate_connector_access(&config, &BTreeMap::new()).is_ok());
+    }
+
+    config["slack"]["enabled"] = json!(true);
+    config["slack"]["allowedUsers"] = json!(["operator"]);
+    for invalid in [json!("false"), json!(null), json!(0)] {
+        config["slack"]["allowDirectMessages"] = invalid;
+        assert_eq!(
+            validate_connector_access(&config, &BTreeMap::new())
+                .unwrap_err()
+                .to_string(),
+            "slack.allowDirectMessages must be a boolean"
+        );
+    }
+    for valid in [json!(false), json!(true)] {
+        config["slack"]["allowDirectMessages"] = valid;
+        assert!(validate_connector_access(&config, &BTreeMap::new()).is_ok());
+    }
+}

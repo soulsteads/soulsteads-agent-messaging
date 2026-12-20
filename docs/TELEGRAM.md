@@ -1,5 +1,7 @@
 # Connect Telegram to an agent
 
+**[Agent Messaging](../README.md)**  /  [All guides](guide.md)
+
 Follow [shared setup](SETUP.md#before-you-start) to install Soulsteads Messaging and configure an agent backend.
 
 ## Create the bot in Telegram
@@ -178,9 +180,13 @@ bot-wide menu or group menus. This setting does not grant access or change how
 commands run. Turning it off stops synchronization but does not remove a menu
 already registered with Telegram.
 
-Set `toolMessages.showOpenCodeCommandPreview` to `true` to show supported
-read-only shell commands in native OpenCode tool notices. It defaults to `false`.
-This is separate from `showArguments`: you can leave general tool arguments off.
-Unsupported commands show status only.
+The default grouped events view shows a shortened first line of command text
+and status, including OpenCode. **Command text is not redacted and may contain
+credentials.** For shared or sensitive rooms, set
+`toolMessages.showCommandPreview: false` to hide commands while keeping status,
+or set `toolMessages.showOpenCodeCommandPreview: false` to hide only the
+Telegram OpenCode previews.
+Separate tool output is off unless selected with `toolMessages.showOutputFor`;
+previews do not enable it or expose general tool arguments.
 
 For optional Skillstore approval messages, see the [Telegram review inbox](SKILL-REVIEWS.md).

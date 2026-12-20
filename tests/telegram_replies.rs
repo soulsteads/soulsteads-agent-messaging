@@ -350,7 +350,9 @@ async fn telegram_rendered_code_prefers_complete_lines() {
         assert_eq!(call["parse_mode"], "HTML");
         assert!(visible_text(call).encode_utf16().count() <= 4096);
         let html = call["text"].as_str().unwrap();
-        let (_, rest) = html.split_once("<pre><code>").unwrap();
+        let (_, rest) = html
+            .split_once("<pre><code class=\"language-rust\">")
+            .expect("missing Rust language on a code chunk");
         let (rows, _) = rest.split_once("</code></pre>").unwrap();
         assert!(rows.starts_with("    let row_"));
         assert!(rows.ends_with(";\n"));
@@ -382,6 +384,51 @@ async fn telegram_rendered_code_preserves_blank_line_between_full_messages() {
     assert!(rendered_code.contains("a\n\nb"), "blank code line was lost");
     assert_eq!(rendered_code, code);
     assert_eq!(visible.concat(), format!("{code}\n\nFooter."));
+}
+
+#[tokio::test]
+async fn telegram_rendered_code_language_preserves_quoted_chunks() {
+    for rows in [1, 255] {
+        let code: String = (0..rows)
+            .map(|row| format!("    let row_{row:03} = \"format control 🌱\";\n"))
+            .collect();
+        let quoted: String = code.lines().map(|line| format!("> {line}\n")).collect();
+        let calls = rendered_reply_requests(&format!(
+            "> ```rust title=example\n{quoted}> ```\n\nOutside."
+        ))
+        .await;
+        assert_eq!(calls.len() > 1, rows > 1);
+        let mut actual = String::new();
+        for call in &calls {
+            assert_eq!(call["parse_mode"], "HTML");
+            let html = call["text"].as_str().unwrap();
+            let Some((_, rest)) =
+                html.split_once("<blockquote><pre><code class=\"language-rust\">")
+            else {
+                assert_eq!(html, "Outside.", "missing language or quote on code chunk");
+                continue;
+            };
+            let (body, after) = rest.split_once("</code></pre></blockquote>").unwrap();
+            assert!(!body.contains("Outside.") && !after.contains("<blockquote>"));
+            actual.push_str(body);
+        }
+        assert_eq!(actual, code);
+        assert!(visible_text(calls.last().unwrap()).ends_with("Outside."));
+    }
+}
+
+#[tokio::test]
+async fn telegram_rendered_code_without_a_safe_language_stays_unlabeled() {
+    for source in [
+        "```\nvalue\n```",
+        "    value\n",
+        "```rust\"malformed\nvalue\n```",
+    ] {
+        let calls = rendered_reply_requests(source).await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["parse_mode"], "HTML");
+        assert_eq!(calls[0]["text"], "<pre><code>value\n</code></pre>");
+    }
 }
 
 #[tokio::test]
@@ -509,7 +556,10 @@ async fn telegram_rendered_reply_does_not_send_a_fenced_newline_alone() {
         assert!(calls.iter().all(|call| {
             let visible = visible_text(call);
             call["parse_mode"] == "HTML"
-                && call["text"].as_str().unwrap().starts_with("<pre><code>")
+                && call["text"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("<pre><code class=\"language-text\">")
                 && !visible.trim().is_empty()
                 && visible.encode_utf16().count() <= 4096
         }));

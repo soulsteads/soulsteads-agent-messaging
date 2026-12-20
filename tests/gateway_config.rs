@@ -3,8 +3,14 @@
 use serde_json::{Value, json};
 use soulsteads_messaging::{config, gateway::Gateway, runtime::Bridge, web};
 use std::{
-    collections::BTreeMap, fs, future::IntoFuture, os::unix::fs::DirBuilderExt, path::Path,
-    process::Command, sync::Arc, time::Duration,
+    collections::BTreeMap,
+    fs,
+    future::IntoFuture,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    path::Path,
+    process::Command,
+    sync::Arc,
+    time::Duration,
 };
 use tokio_tungstenite::{
     connect_async,
@@ -13,6 +19,55 @@ use tokio_tungstenite::{
 
 fn private_directory(path: &Path) {
     fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reviewed_home_requires_exact_owner_dedicated_state_and_builtin_codex() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    for name in [
+        "state",
+        "state/research",
+        "workspace",
+        "project",
+        "native-session",
+    ] {
+        private_directory(&root.join(name));
+    }
+    let environment = BTreeMap::from([("HOME".into(), root.join("ambient").display().to_string())]);
+    let manifest = json!({
+        "stateDir": root.join("state"),
+        "privateWorkspace": {"directory":root.join("workspace"),"owner":"fixture-owner",
+            "origin":"https://workspace.example.org","agents":["research"]},
+        "agents": [{"id":"research","config":{"acp":{"defaultBackend":"codex","agentHome":root.join("project")}},
+            "homeLink":{"owner":"fixture-owner","executable":root.join("uninstalled-home"),"source":root.join("hermes"),
+                "name":"reviewer","profile":"default","codexHome":root.join("native-session"),"label":"Reviewer",
+                "accountLabel":"Approved Codex", "model":"fixture-model", "reviewId":"a".repeat(64)}}],
+    });
+    Gateway::load(manifest.clone(), &environment).unwrap_or_else(|error| panic!("{error:#}"));
+    for (pointer, value) in [
+        ("/agents/0/homeLink/owner", json!("different-owner")),
+        (
+            "/agents/0/homeLink/codexHome",
+            json!(root.join("ambient/.codex")),
+        ),
+        (
+            "/agents/0/homeLink/executable",
+            json!(root.join("project/home")),
+        ),
+        ("/agents/0/config/acp/defaultBackend", json!("opencode")),
+        ("/agents/0/config/web", json!({"enabled":true})),
+    ] {
+        let mut changed = manifest.clone();
+        let (parent, property) = pointer.rsplit_once('/').unwrap();
+        changed.pointer_mut(parent).unwrap()[property] = value;
+        assert!(
+            Gateway::load(changed, &environment).is_err(),
+            "admitted {pointer}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -308,4 +363,43 @@ fn check_config_rejects_aliased_agent_state() {
     );
     assert!(String::from_utf8_lossy(&result.stderr).contains("agent state directory"));
     assert_eq!(fs::read_dir(state.join("first")).unwrap().count(), 0);
+}
+
+#[test]
+fn preflight_checks_absolute_backend_without_spawning_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let executable = root.path().join("private-absolute-backend");
+    let marker = root.path().join("launched");
+    let path = root.path().join("bridge.json");
+    let check = |command: &Path| {
+        fs::write(
+            &path,
+            json!({"acp":{"command":command,"args":[marker]}}).to_string(),
+        )
+        .unwrap();
+        Command::new(env!("CARGO_BIN_EXE_soulsteads-messaging"))
+            .current_dir(root.path())
+            .env_clear()
+            .args(["--check-config", "--config"])
+            .arg(&path)
+            .output()
+            .unwrap()
+    };
+    let output = check(&executable);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("backend executable"), "{stderr}");
+    assert!(!stderr.contains("private-absolute-backend"), "{stderr}");
+    assert!(output.stdout.is_empty());
+
+    fs::write(&executable, "#!/bin/sh\nprintf 'ran' > \"$1\"\n").unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(check(&executable).status.success());
+    assert!(!marker.exists(), "offline preflight executed the backend");
+    assert!(
+        check(Path::new("relative-or-path-command"))
+            .status
+            .success()
+    );
 }

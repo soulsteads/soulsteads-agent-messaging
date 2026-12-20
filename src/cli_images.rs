@@ -14,6 +14,7 @@ use std::{
 struct Response {
     text: String,
     streamed: bool,
+    rejected: bool,
 }
 
 #[cfg_attr(
@@ -69,6 +70,10 @@ impl Console {
             patterns,
             renderer: discover_renderer(),
         }
+    }
+
+    pub(super) fn rejected(&self) -> bool {
+        self.response.lock().unwrap().rejected
     }
 
     pub(super) async fn finish(&self, root: &Path) {
@@ -127,6 +132,7 @@ impl Sink for Console {
                 println!("{}", event["text"].as_str().unwrap_or(""));
             }
             "error" | "permission_denied" => {
+                self.response.lock().unwrap().rejected = true;
                 eprintln!("{}", event["message"].as_str().unwrap_or("Request failed"));
             }
             "activity" => println!("{}", event["message"].as_str().unwrap_or("")),
