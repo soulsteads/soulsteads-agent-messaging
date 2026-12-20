@@ -1,5 +1,7 @@
 # Local agent tools
 
+**[Agent Messaging](../README.md)**  /  [All guides](guide.md)
+
 An optional Codex or OpenCode integration lets one Messaging-managed conversation ask another
 configured agent a question. It reuses the existing conversation owner and
 `Bridge::direct_request`; it does not launch a second agent runtime.
@@ -247,6 +249,11 @@ cargo test --locked --no-default-features --features agent-network --test agent_
 cargo test --locked --features agent-network
 cargo test --locked
 ```
+
+On GitHub, open **Actions → Rust agent-network (manual) → Run workflow** and
+choose the branch to test. The full feature-enabled suite is opt-in; PRs and
+pushes do not run it automatically. Run it when changing local agent tools or
+qualifying a feature-enabled build.
 
 A separate live check exercised the compiled bridge's WebSocket ingress, two
 actual Codex sessions, and native MCP calls to both tools. Builder obtained a

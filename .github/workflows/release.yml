@@ -8,6 +8,9 @@ on:
     paths:
       - .github/workflows/release.yml
       - scripts/build-linux-bundle.sh
+      - scripts/build-release-bundle.sh
+      - scripts/publish-release-assets.sh
+      - scripts/release-version.py
       - scripts/build-deb.sh
       - scripts/package-deb.py
       - tests/test_debian_package.py
@@ -17,6 +20,7 @@ on:
       - build.rs
       - src/**
       - assets/**
+      - docs/PRIVATE-WORKSPACE.md
       - LICENSE
       - NOTICE
       - scripts/release-notices/**
@@ -37,27 +41,56 @@ jobs:
           persist-credentials: false
       - name: Test release asset validation offline
         run: python3 -B -m unittest discover -s tests -p 'test_release_assets.py' -v
+      - name: Resolve the packaged version
+        env:
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version_tag=$(python3 scripts/release-version.py Cargo.toml "$EVENT_TAG")
+          echo "LINUX_ARCHIVE=soulsteads-agent-messaging-$version_tag-linux-x86_64.tar.gz" >> "$GITHUB_ENV"
       - name: Prepare Rust build environment
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential pkg-config cmake libssl-dev
           rustup toolchain install 1.100.0 --profile minimal --target x86_64-unknown-linux-gnu
+          rustup default 1.100.0
+      - name: Cache compiled Linux release dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: messaging-release-linux-v1
+          key: x86_64-unknown-linux-gnu
+          workspaces: . -> .ci-release-target
+          env-vars: CARGO CC CFLAGS CXX CMAKE RUST ImageOS
+          cache-bin: 'false'
+          save-if: ${{ (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
       - name: Build and package the licensed default Linux binary
         shell: bash
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/.ci-release-target
         run: |
           scripts/build-linux-bundle.sh "$RUNNER_TEMP"
           mkdir -p dist
-          tar -czf "dist/soulsteads-agent-messaging-linux-x86_64.tar.gz" -C "$RUNNER_TEMP" "soulsteads-agent-messaging-linux-x86_64"
-      - name: Generate and verify asset checksums
-        working-directory: dist
-        run: |
-          sha256sum * > SHA256SUMS
-          sha256sum --strict --check SHA256SUMS
+          tar -czf "dist/$LINUX_ARCHIVE" -C "$RUNNER_TEMP" "soulsteads-agent-messaging-linux-x86_64"
       - name: Build and verify Debian package
-        if: github.event_name != 'release'
         run: |
           python3 -B tests/test_debian_package.py
           python3 -B scripts/package-deb.py "$RUNNER_TEMP/soulsteads-agent-messaging-linux-x86_64" "$RUNNER_TEMP/debian"
+          shopt -s nullglob
+          packages=("$RUNNER_TEMP"/debian/*.deb)
+          [[ ${#packages[@]} -eq 1 ]]
+          test "$(dpkg-deb -f "${packages[0]}" Architecture)" = amd64
+          dpkg-deb -x "${packages[0]}" "$RUNNER_TEMP/debian-check"
+          installed="$RUNNER_TEMP/debian-check/usr/bin/soulsteads-messaging"
+          cmp -- "$installed" "$RUNNER_TEMP/soulsteads-agent-messaging-linux-x86_64/soulsteads-messaging"
+          "$installed" --help > /dev/null
+          cp "${packages[0]}" dist/
+      - name: Generate and verify asset checksums
+        working-directory: dist
+        run: |
+          shopt -s nullglob
+          packages=(soulsteads-agent-messaging_*_amd64.deb)
+          [[ ${#packages[@]} -eq 1 ]]
+          sha256sum -- "$LINUX_ARCHIVE" "${packages[0]}" > SHA256SUMS
+          sha256sum --strict --check SHA256SUMS
       - name: Save Debian package for testing
         if: github.event_name != 'release'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -76,6 +109,51 @@ jobs:
           compression-level: 0
           retention-days: 7
 
+  build-linux-arm64:
+    name: Qualify Linux ARM64 bundle (build only)
+    if: github.event_name != 'release'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Test release asset validation offline
+        run: python3 -B -m unittest discover -s tests -p 'test_release_assets.py' -v
+      - name: Prepare native Rust build environment
+        run: |
+          test "$(uname -m)" = aarch64
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config cmake libssl-dev
+          rustup toolchain install 1.100.0 --profile minimal --target aarch64-unknown-linux-gnu
+          rustup default 1.100.0
+      - name: Build and verify Linux ARM64 licensed bundle
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/.ci-release-target
+        run: |
+          target=aarch64-unknown-linux-gnu
+          bundle=soulsteads-agent-messaging-linux-aarch64
+          scripts/build-release-bundle.sh "$RUNNER_TEMP" "$target"
+          executable="$RUNNER_TEMP/$bundle/soulsteads-messaging"
+          test -x "$executable"
+          "$executable" --help > /dev/null
+          test -s "$RUNNER_TEMP/$bundle/LICENSE"
+          test -s "$RUNNER_TEMP/$bundle/NOTICE"
+          test -s "$RUNNER_TEMP/$bundle/dependency-notices/INDEX.tsv"
+          archive="$RUNNER_TEMP/$bundle.tar.gz"
+          tar -czf "$archive" -C "$RUNNER_TEMP" "$bundle"
+          tar -tzf "$archive" | grep -Fx "$bundle/soulsteads-messaging"
+          tar -tzf "$archive" | grep -Fx "$bundle/LICENSE"
+          tar -tzf "$archive" | grep -Fx "$bundle/NOTICE"
+          tar -tzf "$archive" | grep -Fx "$bundle/dependency-notices/INDEX.tsv"
+          proof=$(mktemp -d "$RUNNER_TEMP/messaging-arm64.XXXXXXXX")
+          (cd "$RUNNER_TEMP" && sha256sum "$bundle.tar.gz" > "$proof/SHA256SUMS" && sha256sum --strict --check "$proof/SHA256SUMS")
+          tar -xzf "$archive" -C "$proof"
+          diff -qr "$RUNNER_TEMP/$bundle" "$proof/$bundle"
+          mkdir -m 700 "$proof/home"
+          HOME="$proof/home" "$proof/$bundle/soulsteads-messaging" --help > /dev/null
+
   publish:
     name: Attach assets to the published release
     if: github.event_name == 'release' && github.event.action == 'published'
@@ -87,6 +165,10 @@ jobs:
     concurrency:
       group: release-assets-${{ github.event.release.id }}
     steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: release-assets
@@ -99,69 +181,4 @@ jobs:
           RELEASE_ID: ${{ github.event.release.id }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
-          archive=soulsteads-agent-messaging-linux-x86_64.tar.gz
-          files=("$archive" SHA256SUMS)
-          shopt -s dotglob nullglob
-          entries=(*)
-          if [[ ${#entries[@]} -ne ${#files[@]} ]]; then
-            echo 'Expected exactly the release archive and SHA256SUMS.' >&2
-            exit 1
-          fi
-          for file in "${files[@]}"; do
-            if [[ ! -f "$file" || -L "$file" ]]; then
-              printf 'Expected a regular, non-symlink release asset: %s\n' "$file" >&2
-              exit 1
-            fi
-          done
-          # Compare the complete manifest without opening paths named by it.
-          if ! sha256sum -- "$archive" | cmp -s -- SHA256SUMS -; then
-            echo 'SHA256SUMS must contain exactly the matching checksum for the release archive.' >&2
-            exit 1
-          fi
-          [[ "$RELEASE_ID" =~ ^[0-9]+$ ]]
-          release=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID")
-          jq -e --arg tag "$RELEASE_TAG" '.tag_name == $tag and .draft == false' <<< "$release" > /dev/null
-          if jq -e '.immutable == true' <<< "$release" > /dev/null; then
-            echo 'This release is immutable; GitHub requires assets to be attached before publication.' >&2
-            exit 1
-          fi
-
-          # Confirm the tag has not moved since the event. Annotated tags have a peeled ref.
-          ref="refs/tags/$RELEASE_TAG"
-          refs=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" "$ref" "$ref^{}")
-          object=$(awk -v ref="$ref" '$2 == ref { print $1 }' <<< "$refs")
-          peeled=$(awk -v ref="$ref^{}" '$2 == ref { print $1 }' <<< "$refs")
-          [[ "${peeled:-$object}" == "$GITHUB_SHA" ]]
-
-          # Read from the immutable artifact handoff, and upload to the exact event release ID.
-          # Resume interrupted uploads only when already-present bytes are identical.
-          existing=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100")
-          for file in "${files[@]}"; do
-            expected="sha256:$(sha256sum -- "$file" | cut -d ' ' -f 1)"
-            prior=$(jq -c --arg name "$file" 'flatten | map(select(.name == $name))' <<< "$existing")
-            if [[ "$prior" == '[]' ]]; then
-              continue
-            fi
-            if ! jq -e --arg digest "$expected" 'length == 1 and .[0].digest == $digest and .[0].state == "uploaded"' <<< "$prior" > /dev/null; then
-              printf 'Asset already exists with different or unverified bytes: %s\n' "$file" >&2
-              exit 1
-            fi
-          done
-          for file in "${files[@]}"; do
-            if jq -e --arg name "$file" 'flatten | any(.name == $name)' <<< "$existing" > /dev/null; then
-              continue
-            fi
-            asset_name=$(jq -rn --arg name "$file" '$name | @uri')
-            asset_query="name=$asset_name"
-            if [[ "$file" == "$archive" ]]; then
-              asset_label=$(jq -rn --arg label 'Licensed default Linux binary (x86_64)' '$label | @uri')
-              asset_query+="&label=$asset_label"
-            fi
-            expected="sha256:$(sha256sum -- "$file" | cut -d ' ' -f 1)"
-            curl --silent --show-error --fail-with-body --max-time 180 \
-              -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/octet-stream' \
-              --data-binary "@$file" \
-              "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?$asset_query" \
-              | jq -e --arg name "$file" --arg digest "$expected" \
-                  '.name == $name and .digest == $digest and .state == "uploaded"' > /dev/null
-          done
+          "$GITHUB_WORKSPACE/scripts/publish-release-assets.sh" linux-x86_64

@@ -1,5 +1,7 @@
 # Review Skillstore proposals in Telegram
 
+**[Agent Messaging](../README.md)**  /  [All guides](guide.md)
+
 Agent Messaging can check a configured Skillstore registry for open proposals
 and announce them in one private Telegram chat. The reviewer can inspect the
 diff and approve or reject the proposal from that chat.

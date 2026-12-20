@@ -104,8 +104,104 @@
     parent.appendChild(link)
   }
 
+  // Underscores can delimit emphasis at a word boundary, not inside an
+  // identifier. Use Unicode neighbors so this also holds outside ASCII.
+  var PUNCTUATION = /[\p{P}\p{S}]/u
+
+  function codePointAt(text, index) {
+    return index < 0 || index >= text.length ? "" : String.fromCodePoint(text.codePointAt(index))
+  }
+
+  function underscorePairs(text) {
+    var pairs = new Map()
+    if (!text.includes("_")) return pairs
+    var runs = []
+    var protectedUntil = 0
+    var urlCloser = -1
+    var tokens = /`[^`]+`|<[^>]*(?:>|$)|\[|https?:\/\/|_+/gi
+    for (var match of text.matchAll(tokens)) {
+      var start = match.index
+      if (start < protectedUntil) continue
+      if (match[0].charAt(0) !== "_") {
+        // Inline code, inert HTML, and links are opaque to outer delimiters.
+        // Link labels are rendered recursively when the link is rendered.
+        var link = match[0] === "[" ? markdownLinkAt(text, start) : plainUrlAt(text, start)
+        if (link) {
+          protectedUntil = start + link.length
+          if (match[0] !== "[") {
+            // A terminal run in a bare URL is only a possible closer. It
+            // stays part of the URL unless paired with an outer opener;
+            // the actual URL parser remains unchanged.
+            var ending = /_+$/.exec(link.url)
+            if (ending && ending[0].length <= 3 && !isEscaped(text, start + ending.index)) {
+              urlCloser = protectedUntil = start + ending.index
+            }
+          }
+        }
+        continue
+      }
+
+      var length = match[0].length
+      // A backslash makes only the first underscore literal. Any remaining
+      // underscores can still delimit emphasis after that literal character.
+      if (isEscaped(text, start)) {
+        start++
+        length--
+      }
+      if (length === 0 || length > 3) continue
+      var previous = start - 1
+      if (text.charCodeAt(previous) >= 0xdc00 && text.charCodeAt(previous) <= 0xdfff
+          && text.charCodeAt(previous - 1) >= 0xd800 && text.charCodeAt(previous - 1) <= 0xdbff) previous--
+      var before = codePointAt(text, previous)
+      var after = codePointAt(text, start + length)
+      var beforeSpace = !before || /\s/.test(before)
+      var afterSpace = !after || /\s/.test(after)
+      var beforePunctuation = PUNCTUATION.test(before)
+      var afterPunctuation = PUNCTUATION.test(after)
+      var left = !afterSpace && (!afterPunctuation || beforeSpace || beforePunctuation)
+      var right = !beforeSpace && (!beforePunctuation || afterSpace || afterPunctuation)
+      runs.push({ start: start, length: length, urlCloser: start === urlCloser,
+        opens: start !== urlCloser && left && (!right || beforePunctuation),
+        closes: right && (!left || afterPunctuation) })
+    }
+
+    // Pair each closer with the nearest unmatched opener of the same
+    // length. Otherwise an earlier literal underscore can steal the closer
+    // from a valid opener immediately following an escaped underscore.
+    var openers = [[], [], [], []]
+    for (var run of runs) {
+      var pending = openers[run.length]
+      var opener = pending[pending.length - 1]
+      // Do not close outer emphasis through a different inner opener
+      // just because the URL happens to end in underscores.
+      var crossesInner = run.urlCloser && opener && openers.some(function (other) {
+        return other.length && other[other.length - 1].start > opener.start
+      })
+      if (run.closes && opener && !crossesInner && run.start > opener.start + opener.length) {
+        var pair = { end: run.start, length: run.length }
+        if (run.urlCloser) {
+          // Prefer a later explicit closer over chopping the URL's own
+          // underscore (e.g. _See a URL ending in /docs_ for details_).
+          if (!opener.fallback) opener.fallback = pair
+        } else {
+          pending.pop()
+          pairs.set(opener.start, pair)
+        }
+      } else if (run.opens) {
+        pending.push(run)
+      }
+    }
+    for (var stack of openers) {
+      for (var unmatched of stack) {
+        if (unmatched.fallback) pairs.set(unmatched.start, unmatched.fallback)
+      }
+    }
+    return pairs
+  }
+
   function appendInline(parent, text, documentRef) {
     var plain = ""
+    var underscores = underscorePairs(text)
 
     function flushPlain() {
       if (!plain) return
@@ -147,8 +243,29 @@
         continue
       }
 
+      if (text.charAt(index) === "\\" && text.charAt(index + 1) === "_" && !isEscaped(text, index)) {
+        plain += "_"
+        index += 2
+        continue
+      }
+
+      var underscore = underscores.get(index)
+      if (underscore) {
+        flushPlain()
+        var formatted = documentRef.createElement(underscore.length === 2 ? "strong" : "em")
+        var content = formatted
+        if (underscore.length === 3) {
+          content = documentRef.createElement("strong")
+          formatted.appendChild(content)
+        }
+        appendInline(content, text.slice(index + underscore.length, underscore.end), documentRef)
+        parent.appendChild(formatted)
+        index = underscore.end + underscore.length
+        continue
+      }
+
       var marker = text.slice(index, index + 2)
-      if (marker === "**" || marker === "__") {
+      if (marker === "**") {
         var strongEnd = text.indexOf(marker, index + 2)
         if (strongEnd > index + 2) {
           flushPlain()
@@ -161,7 +278,7 @@
       }
 
       var emphasisMarker = text.charAt(index)
-      if (emphasisMarker === "*" || emphasisMarker === "_") {
+      if (emphasisMarker === "*") {
         var emphasisEnd = text.indexOf(emphasisMarker, index + 1)
         if (emphasisEnd > index + 1) {
           flushPlain()

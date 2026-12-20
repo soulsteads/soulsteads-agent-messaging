@@ -17,7 +17,7 @@ await new Promise(resolve => reservation.close(resolve))
 const origin = `http://127.0.0.1:${port}`
 const script = path.join(directory, 'script.json')
 const audit = path.join(directory, 'audit.jsonl')
-const text = '## Browser answer\nhttps://maps.google.com/?q=1,2\n\n| Name | Value |\n| --- | --- |\n| safe | **bold** |\n\n<script>window.injected=true</script>'
+const text = '## Browser answer\nhttps://maps.google.com/?q=1,2\n\n| Name | Value |\n| --- | --- |\n| safe | **bold** |\n\nMESSAGING_WORKSPACE_OK and _intentional_; \\__word_.\n\n<script>window.injected=true</script>'
 await writeFile(script, JSON.stringify([
   { updates: [
     ...[
@@ -34,6 +34,7 @@ await writeFile(script, JSON.stringify([
   {text:'recovered after cancellation and error',stopReason:'end_turn'},
   {text:'same relay conversation after browser clear',stopReason:'end_turn'},
   {text:'reply to the deliberately sent draft',stopReason:'end_turn'},
+  {text:'reply to the floating widget draft',stopReason:'end_turn'},
 ]))
 const configuration = {
   rateLimitSeconds:0, sessionStorePath:path.join(directory,'store.json'),
@@ -95,7 +96,11 @@ async function assertHeaderFocus(button) {
 }
 try {
   await start()
-  browser=await chromium.launch({headless:true,args:['--no-sandbox'],executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE||undefined})
+  browser=await chromium.launch({headless:true,chromiumSandbox:true,executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE||undefined})
+  const sandbox=await browser.newPage()
+  await sandbox.goto('chrome://sandbox')
+  assert.match(await sandbox.locator('body').innerText(),/You are adequately sandboxed/)
+  await sandbox.close()
   const context=await browser.newContext()
   const page=await context.newPage()
   await page.addInitScript(()=>{
@@ -119,7 +124,13 @@ try {
   const clearBrowserTranscript=page.getByRole('button',{name:'Clear browser transcript',exact:true})
   const resetRelay=page.getByRole('button',{name:'Reset relay conversation',exact:true})
   const browserControls=page.getByRole('group',{name:'Browser chat controls'})
-  assert.equal(await page.getByRole('heading',{name:'Messaging',level:1}).count(),1)
+  const name='Soulsteads · Agent Messaging'
+  assert.equal(await page.getByRole('heading',{name,level:1,exact:true}).count(),1)
+  assert.equal(await page.getByRole('main',{name,exact:true}).count(),1)
+  const favicon=await page.request.get(`${origin}/favicon.svg`)
+  assert.equal(favicon.status(),200)
+  assert.match(favicon.headers()['content-type'],/^image\/svg\+xml/)
+  assert.equal(await favicon.text(),await readFile(new URL('../../assets/favicon.svg',import.meta.url),'utf8'))
   assert.equal(await browserControls.isVisible(),true)
   assert.equal(await browserControls.getByRole('status').textContent(),'Online')
   assert.match(await page.locator('#ss-chat-scope-note').textContent(),/not a signed-in account/i)
@@ -277,6 +288,9 @@ try {
   await page.waitForFunction(()=>window.fixtureWireEvents.some(event=>event.type==='done'))
   assert.equal(await page.locator('.oc-msg--bot').count(),1,'one completed prompt must render one bot bubble')
   assert.equal(await page.locator('.oc-msg--bot a').getAttribute('href'),'https://maps.google.com/?q=1,2')
+  assert.equal(await page.locator('.oc-msg--bot p').filter({hasText: 'and intentional;'}).textContent(),
+    'MESSAGING_WORKSPACE_OK and intentional; _word.')
+  assert.deepEqual(await page.locator('.oc-msg--bot p em').allTextContents(), ['intentional', 'word'])
   assert.equal(await page.locator('.oc-msg--bot td strong').textContent(),'bold')
   assert.equal(await page.evaluate(()=>window.injected),undefined)
   for (const text of ['📚 Loading skill', '📖 Reading', '🔎 Searching files']) {
@@ -504,6 +518,43 @@ try {
   assert.deepEqual(draftPrompts, ['keep this offline draft'])
   await firstChat.close()
   outcomes.push('offline or stalled relay registration preserves drafts and allows retry without sending')
+  const offlineWidget = await browser.newPage({viewport:{width:390,height:844}})
+  await offlineWidget.clock.install()
+  let widgetOnline = false
+  const widgetPrompts = []
+  await offlineWidget.routeWebSocket('**/ws?*', client => {
+    if (!widgetOnline) {
+      client.close({code:1013, reason:'fixture relay offline'})
+      return
+    }
+    const relay = client.connectToServer()
+    client.onMessage(message => {
+      const event = JSON.parse(String(message))
+      if (event.type === 'message') widgetPrompts.push(event.text)
+      relay.send(message)
+    })
+  })
+  await offlineWidget.goto(`${origin}/test`)
+  await offlineWidget.getByRole('button',{name:'Open chat'}).click()
+  await offlineWidget.waitForFunction(() => document.getElementById('oc-status').textContent.startsWith('Reconnecting in'))
+  const widgetDraft = offlineWidget.getByRole('textbox', {name:'Message'})
+  const widgetSend = offlineWidget.getByRole('button', {name:'Send message'})
+  const widgetText = 'keep the floating draft editable'
+  await widgetDraft.fill(widgetText)
+  await widgetDraft.press('Enter')
+  assert.equal(await widgetSend.isDisabled(), true)
+  assert.equal(await widgetDraft.inputValue(), widgetText)
+  assert.equal(await offlineWidget.locator('.oc-msg--user').count(), 0)
+  widgetOnline = true
+  await offlineWidget.clock.fastForward(1000)
+  await offlineWidget.waitForFunction(() => document.getElementById('oc-status').textContent === 'Online')
+  assert.equal(await widgetDraft.inputValue(), widgetText)
+  assert.deepEqual(widgetPrompts, [])
+  await widgetDraft.press('Enter')
+  await offlineWidget.getByText('reply to the floating widget draft', {exact:true}).waitFor()
+  assert.deepEqual(widgetPrompts, [widgetText])
+  await offlineWidget.close()
+  outcomes.push('floating widget keeps offline draft without a phantom send or automatic replay')
   await context.close()
   console.log(JSON.stringify({directory,binary,outcomes,passed:outcomes.length}))
 } finally {

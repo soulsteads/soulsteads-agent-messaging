@@ -173,7 +173,14 @@ async fn copilot_acp_tools_reach_native_telegram_with_independent_privacy_gates(
 
     const ARGUMENT: &str = "copilot-argument 😀 ``` <b>literal</b>";
     const OUTPUT: &str = "copilot-output 😀 `@here` <b>literal</b>";
-    for mode in ["events", "trace", "status", "hermes"] {
+    for (mode, command_preview) in [
+        ("events", None),
+        ("events", Some(false)),
+        ("events", Some(true)),
+        ("trace", None),
+        ("status", None),
+        ("hermes", None),
+    ] {
         for show_calls in [false, true] {
             for show_arguments in [false, true] {
                 for show_output in [false, true] {
@@ -187,7 +194,7 @@ async fn copilot_acp_tools_reach_native_telegram_with_independent_privacy_gates(
                         ],
                         "text":"copilot-final-answer", "stopReason":"end_turn"
                     }]).to_string()).unwrap();
-                    let configuration = config::load(&json!({
+                    let mut settings = json!({
                         "rateLimitSeconds":0,
                         "sessionStorePath":root.path().join("store.json"),
                         "toolMessages":{
@@ -206,7 +213,12 @@ async fn copilot_acp_tools_reach_native_telegram_with_independent_privacy_gates(
                                 }
                             }}
                         }
-                    }).to_string(), &BTreeMap::new()).unwrap();
+                    });
+                    if let Some(visible) = command_preview {
+                        settings["toolMessages"]["showCommandPreview"] = json!(visible);
+                    }
+                    let configuration =
+                        config::load(&settings.to_string(), &BTreeMap::new()).unwrap();
                     let bridge =
                         Bridge::new(configuration, BTreeMap::new(), root.path().join("sessions"))
                             .unwrap();
@@ -292,12 +304,19 @@ async fn copilot_acp_tools_reach_native_telegram_with_independent_privacy_gates(
                             "{mode}: {requests:?}"
                         );
                     }
+                    // Grouped events use their own command-preview gate. Other modes
+                    // retain the general argument visibility rule.
+                    let command_visible = if mode == "events" {
+                        command_preview.unwrap_or(true)
+                    } else {
+                        show_arguments
+                    };
                     assert_eq!(
                         bodies
                             .iter()
                             .any(|body| body["text"].as_str().unwrap().contains(ARGUMENT)),
-                        show_calls && show_arguments,
-                        "{mode}: {requests:?}"
+                        show_calls && command_visible,
+                        "{mode}, preview={command_preview:?}, calls={show_calls}, arguments={show_arguments}, output={show_output}: {requests:?}"
                     );
                     let outputs: Vec<_> = bodies
                         .iter()
