@@ -383,9 +383,13 @@ async fn start_gateway(
     let mut workspace_agents = BTreeMap::new();
     for agent in gateway.agents {
         #[allow(unused_mut)]
-        let mut bridge =
-            Bridge::new_for_gateway(agent.config, env.clone(), agent.state.join("sessions"))
-                .with_context(|| format!("Invalid bridge configuration for agent {}", agent.id))?;
+        let mut bridge = Bridge::new_for_gateway(
+            agent.config,
+            env.clone(),
+            agent.state.join("sessions"),
+            agent.home_link,
+        )
+        .with_context(|| format!("Invalid bridge configuration for agent {}", agent.id))?;
         if check_only {
             verify_backend_executable(&bridge, Some(&agent.id))?;
         }

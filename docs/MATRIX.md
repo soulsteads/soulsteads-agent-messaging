@@ -93,9 +93,12 @@ option supports approval of supported operations, not every tool. Review the
 selected harness's policy before enabling it; do not grant blanket access to work
 around an unsupported approval flow.
 
-Send `/approve` or `/deny` from the requesting account where the notice appears:
-in its Matrix thread, or at room level if the notice is unthreaded. Approval
-notices stay in an explicit request thread even when `threadIsolation` is off.
+Send the command and ID from the requesting account in the thread where the
+notice appears, or at room level for an unthreaded notice. In Element, choose
+**Send as message** if the client prompts you after entering `/approve` or
+`/deny`. You can also type `//approve` or `//deny` followed by the same ID.
+Element sends the command with one slash. Approval notices stay in an explicit
+request thread even when `threadIsolation` is off.
 
 ## Build, install, and start
 
@@ -125,6 +128,8 @@ From the allowed account in the allowed room:
 
 Check both the chat and local service diagnostics; silence alone does not prove
 that a denied message never reached a harness. Record unperformed checks honestly.
+If the backend finishes without a usable reply, the bridge reports that outcome
+in the original conversation. A follow-up continues there using the same session.
 
 ## Display and conversation choices
 
