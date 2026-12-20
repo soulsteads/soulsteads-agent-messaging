@@ -406,6 +406,12 @@ impl Bridge {
         if state.backend != backend {
             self.revoke_local_client(&event.platform, context);
         }
+        let preserve_web_binding = event.platform == "web"
+            && sink.preserve_established_web_session()
+            && self
+                .store
+                .get(&event.platform, context, &backend)?
+                .is_some();
         let mut client = if command == "/backend"
             && backend == "pi"
             && (state.backend != backend || state.client.is_none())
@@ -541,19 +547,24 @@ impl Bridge {
                     && delivery.uploaded == 0
                     && delivery.processed == 0
                 {
-                    if retried {
-                        let mut state = conversation.lock().await;
-                        self.revoke_local_client(&event.platform, context);
-                        self.store
-                            .remove(&event.platform, context, Some(&backend))?;
-                        if let Some(previous) = state.client.take() {
-                            let _ = previous.shutdown().await;
-                        }
-                        *state = Conversation::default();
-                        drop(state);
-                        sink.emit(json!({"type":"session_state","state":"stale-invalidated"}))
-                            .await?;
-                        let delivered = sink.emit(json!({"type":"error","message":"The AI service completed without returning a usable response. Please try again."})).await;
+                    if preserve_web_binding || retried {
+                        let message = if preserve_web_binding {
+                            "The agent returned no usable reply. Your current session was kept; the message was not resent."
+                        } else {
+                            let mut state = conversation.lock().await;
+                            self.revoke_local_client(&event.platform, context);
+                            self.store
+                                .remove(&event.platform, context, Some(&backend))?;
+                            if let Some(previous) = state.client.take() {
+                                let _ = previous.shutdown().await;
+                            }
+                            *state = Conversation::default();
+                            drop(state);
+                            sink.emit(json!({"type":"session_state","state":"stale-invalidated"}))
+                                .await?;
+                            "The AI service completed without returning a usable response. Please try again."
+                        };
+                        let delivered = sink.emit(json!({"type":"error","message":message})).await;
                         let mut observation = observation;
                         observation["failed"] = true.into();
                         observation["usableOutput"] = false.into();

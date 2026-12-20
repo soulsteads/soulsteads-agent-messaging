@@ -304,6 +304,11 @@ pub trait Sink: Send + Sync {
 
     async fn emit(&self, event: Value) -> Result<()>;
 
+    /// A browser may still show history tied to the current backend binding.
+    fn preserve_established_web_session(&self) -> bool {
+        false
+    }
+
     /// Called for completed assistant text, not notices or partial responses.
     async fn emit_final_answer(&self, text: &str) -> Result<()> {
         self.emit(json!({"type":"response","text":text})).await
@@ -1914,8 +1919,6 @@ impl Bridge {
         rates.insert(rate_key, Instant::now());
         Ok(true)
     }
-
-
 }
 
 #[cfg(unix)]
