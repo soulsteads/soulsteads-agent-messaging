@@ -345,6 +345,53 @@ For an HTTPS deployment with Nginx, use [the browser-login example](examples/pri
 
 Open the workspace origin and paste the key into **Workspace access key**. The key is used only to sign in; subsequent requests use a browser session that lasts up to eight hours, is revoked on gateway restart, and can be ended per browser with **Sign out**. This is a single-owner sign-in, not a multi-user account system. It applies only to the private workspace, not the legacy `/chat` page or widget.
 
+## Configure the gateway from Workspace
+
+**Configuration** is available by default in the signed-in, direct loopback
+Workspace (`browserLogin: true` and `http://127.0.0.1:PORT`) when the service
+starts with `--config /absolute/path/to/gateway.json --serve`. Use an owned,
+regular mode-`0600` manifest in a separate, owned mode-`0700` directory.
+Saving requires a writable directory; symlinks and hard links are not supported.
+The panel is not available through the HTTPS proxy or the public widget.
+
+To turn the panel and its API off, set `"configurationEditor": false` inside
+`privateWorkspace` and restart the service. An explicit `true` is optional and
+makes startup fail if the editor cannot initialize instead of continuing without it.
+
+Open **Configuration** in the Workspace header and select an agent. Open a
+connector card to edit Telegram, Matrix, Mattermost, Slack, Discord, WhatsApp, or
+Workspace chat attachment settings. Use **Agent backend** to choose a
+host-provisioned default for new sessions. **Backend session defaults** can
+also select a model or reasoning effort by ID. Find the IDs with `/model` or
+`/effort` in a chat. The harness must advertise the setting when a new
+session opens; unsupported values fail before a prompt is sent. Leave a field
+blank to use the harness default. Existing chats keep their backend and settings.
+You do not need a separate Web widget listener.
+
+The editor validates and saves changes without starting connectors or
+restarting the service. Use the normal host restart when ready. Reload and
+review your edits if the manifest changed on the host.
+
+Credentials, executable paths, unrestricted access policies, and listener
+addresses stay on the host. See [gateway bindings](SETUP.md#run-multiple-agents-in-one-gateway)
+for Slack/Discord token references and host-side WhatsApp pairing.
+
+## Connect Workspace agents to each other
+
+Build with `--features agent-network` to enable the **Agent Network** setup
+section in **Configuration**. Use the signed-in direct loopback Workspace.
+Choose Codex or OpenCode with ACP as the participating agents' default backends,
+and start a direct chat with each agent so there is a conversation to enroll.
+
+Select the agents to include. For each recipient, select only the senders
+that should be allowed to ask it a question. An empty list grants nobody access.
+Save and restart as usual, then reopen each enrolled chat to attach its session.
+A peer request uses the recipient's own session and separate store. Busy,
+unattached, or revoked peers will not run a request. A sender receives one
+ask attempt per human turn; peers do not start nested asks or queue reviews.
+The setup does not expose a public API or another web page. Existing standalone
+agent tool setups keep their behavior.
+
 ## Data and recovery
 
 - The workspace stores titles, conversation-to-agent bindings, preferences, and saved text turns in an embedded SQLite database. It keeps the historical filename `workspace.json`, but the active file is no longer JSON. The file remains owner-only (`0600`). Do not edit it or use a second writer. The selected agent's `sessions.json` separately owns native session bindings, in namespaces separate from the widget. An agent removed from the allowlist becomes inaccessible; adding it back does not transfer its history. Do not reuse an agent ID for a different trust boundary.

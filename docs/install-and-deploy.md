@@ -18,8 +18,8 @@ in an environment file, not in chat or Git.
 
 ### Homebrew (macOS and Linux)
 
-With [Homebrew](https://brew.sh/) installed, run this on Apple Silicon or Intel
-macOS, or on x86-64 Linux with system glibc 2.39 or newer:
+The [Homebrew](https://brew.sh/) package supports Apple Silicon and Intel Macs,
+plus x86-64 and ARM64 Linux with system glibc 2.39 or newer. Run both commands below to install it.
 
 ```sh
 brew tap soulsteads/messaging https://github.com/soulsteads/soulsteads-agent-messaging.git && brew install soulsteads/messaging/soulsteads-agent-messaging

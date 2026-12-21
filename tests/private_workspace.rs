@@ -799,7 +799,7 @@ async fn workspace_preflight_matches_loopback_startup_readiness() {
     fs::write(&f.config, manifest.to_string()).unwrap();
     drop(lease);
     drop(legacy_lease);
-    for mode in ["--check-config", "--serve"] {
+    for mode in ["--check-config", "--check-startup", "--serve"] {
         let output = tokio::time::timeout(
             Duration::from_secs(5),
             tokio::process::Command::from(f.command(mode))
@@ -813,6 +813,10 @@ async fn workspace_preflight_matches_loopback_startup_readiness() {
         assert_eq!(output.status.code(), Some(1), "{mode}: {diagnostic}");
         assert!(
             diagnostic.contains("privateWorkspace.origin") && diagnostic.contains("web.port"),
+            "{mode}: {diagnostic}"
+        );
+        assert!(
+            !diagnostic.contains(&workspace_origin),
             "{mode}: {diagnostic}"
         );
         assert!(output.stdout.is_empty());
@@ -966,6 +970,7 @@ fn workspace_browser_login_refuses_missing_or_unsafe_verifiers_before_startup() 
     let f = Fixture::new();
     let mut manifest = f.manifest.clone();
     manifest["privateWorkspace"]["browserLogin"] = json!(true);
+    manifest["agents"].as_array_mut().unwrap().truncate(1);
     fs::write(&f.config, manifest.to_string()).unwrap();
     let path = f.dir.join("workspace-access-key.sha256");
     let refused = || {
@@ -975,15 +980,50 @@ fn workspace_browser_login_refuses_missing_or_unsafe_verifiers_before_startup() 
         assert!(!f.dir.join("workspace.sock").exists());
         String::from_utf8(output.stderr).unwrap()
     };
+    let offline_refused = || {
+        let output = f.command("--check-startup").output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(!f.dir.join("workspace.json").exists());
+        assert!(!f.dir.join("workspace.sock").exists());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains("platform=workspace category=login-verifier"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("not a verifier"), "{stderr}");
+    };
     assert!(refused().contains("Missing workspace access key"));
+    offline_refused();
     fs::write(&path, b"not a verifier").unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     assert!(refused().contains("Invalid workspace access-key verifier"));
+    offline_refused();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(refused().contains("Unsafe or oversized journal"));
+    offline_refused();
     fs::remove_file(&path).unwrap();
     std::os::unix::fs::symlink(&f.config, &path).unwrap();
     assert!(refused().contains("Private workspace:"));
+    offline_refused();
+    fs::remove_file(&path).unwrap();
+    let issued = Command::new(BINARY)
+        .env_clear()
+        .args(["workspace", "issue-key", "--directory"])
+        .arg(&f.dir)
+        .output()
+        .unwrap();
+    assert!(issued.status.success());
+    let prior = fs::read(&path).unwrap();
+    let offline = f.command("--check-startup").output().unwrap();
+    assert!(
+        offline.status.success(),
+        "{}",
+        String::from_utf8_lossy(&offline.stderr)
+    );
+    assert!(!f.dir.join("workspace.json").exists());
+    assert!(!f.dir.join("workspace.sock").exists());
+    assert_eq!(fs::read(&path).unwrap(), prior);
+    assert_eq!(fs::read_dir(&f.dir).unwrap().count(), 1);
     assert_eq!(fs::read_to_string(&f.config).unwrap(), manifest.to_string());
 }
 
@@ -2302,9 +2342,10 @@ async fn workspace_script_loads_the_shared_message_renderer_first() {
     assert_eq!(
         script,
         format!(
-            "{}\n{}",
+            "{}\n{}\n{}",
             include_str!("../assets/web-message-renderer.js"),
             include_str!("../assets/workspace.js"),
+            include_str!("../assets/workspace-configuration.js"),
         )
     );
     service.stop().await;

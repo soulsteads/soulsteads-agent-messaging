@@ -28,7 +28,7 @@
 
 * { box-sizing: border-box; }
 body { display: flex; flex-direction: column; min-block-size: 100dvh; margin: 0; }
-body:has(#workspace:not([hidden])) { block-size: var(--workspace-height, 100dvh); min-block-size: 0; }
+body:has(#workspace:not([hidden])):not(:has(#workspace-configuration:not([hidden]))) { block-size: var(--workspace-height, 100dvh); min-block-size: 0; }
 [hidden] { display: none !important; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .wrap { width: min(81rem, 100%); margin-inline: auto; padding-inline: clamp(.85rem, 3vw, 2rem); }
@@ -600,6 +600,61 @@ pre, .message { white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0
 .workspace-help a { color: var(--brand-strong); }
 .workspace-help pre { overflow-x: auto; padding: .85rem; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
 .workspace-help .help-intro { color: var(--muted); font-size: .875rem; }
+
+/* Configuration is an in-app page, not a scrolling form inside the agent rail. */
+.dashboard:has(.configuration-view:not([hidden])) > #workspace { display: none; }
+.configuration-view { width: min(100%, 66rem); margin: 0 auto; padding-block: .4rem 1.5rem; }
+.configuration-entry[aria-pressed=true] { border-color: var(--brand); background: var(--brand-soft); color: var(--brand-strong); }
+.configuration-header { display: flex; align-items: end; justify-content: space-between; gap: 1rem; padding-block-end: 1.3rem; border-bottom: 1px solid var(--line); }
+.configuration-header h2 { font-size: clamp(1.8rem, 5vw, 2.45rem); line-height: 1.15; }
+.configuration-kicker { margin: .85rem 0 .25rem; color: var(--brand-strong); font-size: .72rem; font-weight: 750; letter-spacing: .11em; }
+.configuration-intro, .configuration-toolbar p, .configuration-card p, .connector-card p { color: var(--muted); }
+.configuration-intro { margin-top: .4rem; }
+.configuration-back { min-height: var(--control-size); padding-inline: .3rem; background: transparent; border-color: transparent; color: var(--brand-strong); }
+.configuration-back:hover { background: var(--brand-soft); }
+.configuration-notice { margin-block: 1rem; padding: .65rem .8rem; border: 1px solid var(--line); border-radius: .6rem; color: var(--brand-strong); background: var(--brand-soft); }
+.configuration-view [role=status]:empty { display: none; }
+.configuration-toolbar { display: flex; justify-content: space-between; align-items: end; gap: 1.25rem; margin-block: 1.25rem .85rem; }
+.configuration-toolbar h3, .configuration-card h3 { font-size: 1.2rem; }
+.configuration-agent { display: grid; gap: .2rem; min-width: min(14rem, 100%); }
+.configuration-view :is(select, input:not([type=checkbox]), textarea) { width: 100%; min-width: 0; min-height: var(--control-size); padding: .45rem .65rem; border: 1px solid var(--control); border-radius: .5rem; background: var(--surface); color: inherit; font: inherit; }
+.connector-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15.5rem), 1fr)); gap: .8rem; }
+.connector-card { padding: .95rem; display: grid; align-content: start; gap: .35rem; }
+.connector-card h4 { margin: .25rem 0 0; font-size: 1rem; }
+.connector-card p { font-size: .85rem; }
+.connector-card button { justify-self: start; margin-top: .35rem; }
+.connector-card-top, .connector-title-row { display: flex; align-items: center; gap: .55rem; }
+.connector-card-top { justify-content: space-between; }
+.connector-mark { display: grid; place-items: center; flex: none; width: 2.3rem; height: 2.3rem; border-radius: .7rem; background: var(--brand-soft); color: var(--brand-strong); font-size: .72rem; font-weight: 800; letter-spacing: .04em; }
+.connector-mark[data-connector=telegram] { background: #e2f0ff; color: #144c87; }
+.connector-mark[data-connector=matrix] { background: #e9ecf0; color: #263646; }
+.connector-mark[data-connector=mattermost] { background: #eee9fd; color: #503888; }
+.connector-mark[data-connector=slack] { background: #f4e7ee; color: #74375d; }
+.connector-mark[data-connector=discord] { background: #ebeaff; color: #48419a; }
+.connector-chip { border-radius: 1rem; background: #eef1f4; color: #485a6d; padding: .22rem .48rem; font-size: .72rem; font-weight: 700; white-space: nowrap; }
+.connector-chip[data-tone=ready] { background: var(--brand-soft); color: var(--brand-strong); }
+.connector-chip[data-tone=attention] { background: #fff2d9; color: #775000; }
+.configuration-card { margin-block-start: 1rem; padding: clamp(.9rem, 3vw, 1.4rem); }
+.configuration-card > p { margin-top: .32rem; }
+.configuration-card form { margin-top: .8rem; }
+.configuration-card fieldset { display: grid; gap: .6rem; min-width: 0; margin: 0; padding: 0; border: 0; }
+.configuration-card label { display: grid; gap: .25rem; min-width: 0; }
+.configuration-field small { display: block; margin-top: .2rem; color: var(--muted); }
+.configuration-card textarea { resize: vertical; }
+.configuration-card select[multiple] { min-height: 5rem; }
+.configuration-card .configuration-check { display: flex; align-items: center; justify-content: space-between; min-height: var(--control-size); gap: .75rem; border-bottom: 1px solid var(--line); padding: .35rem .4rem .35rem 0; cursor: pointer; }
+.configuration-check input { flex: none; width: 1.25rem; height: 1.25rem; margin: 0; accent-color: var(--brand); }
+.configuration-backend select { max-width: 28rem; }
+.connector-detail { max-width: 46rem; }
+.connector-title-row { margin: .45rem 0 .25rem; }
+.connector-detail .connector-instructions { margin-block: .85rem 1rem; border-radius: .5rem; padding: .55rem .7rem; background: var(--tint); }
+.configuration-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem 1rem; margin-top: .4rem; }
+.configuration-actions p { flex-basis: 100%; }
+@media (max-width: 40rem) {
+  .configuration-header, .configuration-toolbar { align-items: stretch; flex-direction: column; gap: .65rem; }
+  .configuration-header > button, .configuration-agent { width: fit-content; }
+  .configuration-agent { width: 100%; }
+}
 
 .workspace-help {
   background: var(--surface);

@@ -6,6 +6,10 @@ An optional Codex or OpenCode integration lets one Messaging-managed conversatio
 configured agent a question. It reuses the existing conversation owner and
 `Bridge::direct_request`; it does not launch a second agent runtime.
 
+For explicit cross-agent setup in a private gateway Workspace, see
+[Connect Workspace agents to each other](PRIVATE-WORKSPACE.md#connect-workspace-agents-to-each-other).
+The standalone example below remains supported.
+
 ## Scope
 
 - `list_agents` returns only recipients that allow the current caller, with their

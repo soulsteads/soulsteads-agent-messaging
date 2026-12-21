@@ -19,9 +19,10 @@ const COOKIE: &str = "__Host-messaging-workspace";
 const LIFETIME: Duration = Duration::from_secs(8 * 60 * 60);
 const MAX_SESSIONS: usize = 32;
 const ACCESS_KEY_PREFIX: &str = "swk_";
-const VERIFIER_FILE: &str = "workspace-access-key.sha256";
+pub(super) const VERIFIER_FILE: &str = "workspace-access-key.sha256";
 const VERIFIER_CONTEXT: &[u8] = b"soulsteads-messaging/workspace-access-key/v1";
 const ENCODED_LEN: usize = 43;
+pub(super) const VERIFIER_LIMIT: usize = ENCODED_LEN;
 const MISSING_VERIFIER: &str = "Missing workspace access key; run workspace issue-key --directory <privateWorkspace.directory> while stopped";
 type TokenDigest = [u8; 32];
 

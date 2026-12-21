@@ -21,22 +21,34 @@ mod platform {
     pub(crate) struct Disk {
         path: PathBuf,
         directory: File,
-        filename: &'static str,
+        filename: String,
         limit: usize,
         pending_publication: AtomicBool,
         #[cfg(test)]
         fail_directory_sync: AtomicBool,
     }
     impl Disk {
-        pub(crate) fn open(path: &Path, filename: &'static str, limit: usize) -> Result<Self> {
-            let directory = Self::open_directory(path)?;
-            directory
+        pub(crate) fn open(path: &Path, filename: impl Into<String>, limit: usize) -> Result<Self> {
+            let disk = Self::open_bound(path, filename, limit)?;
+            disk.directory
                 .try_lock()
                 .context("Journal directory is already in use")?;
+            disk.rebind()?;
+            Ok(disk)
+        }
+
+        /// Read one admitted owner-only snapshot without acquiring the writer
+        /// lock. Never returns a writable journal handle to the caller.
+        pub(crate) fn read_snapshot(path: &Path, filename: &str, limit: usize) -> Result<Option<Vec<u8>>> {
+            Self::open_bound(path, filename, limit)?.read()
+        }
+
+        fn open_bound(path: &Path, filename: impl Into<String>, limit: usize) -> Result<Self> {
+            let directory = Self::open_directory(path)?;
             let disk = Self {
                 path: path.into(),
                 directory,
-                filename,
+                filename: filename.into(),
                 limit,
                 pending_publication: AtomicBool::new(false),
                 #[cfg(test)]
@@ -90,7 +102,7 @@ mod platform {
         }
 
         pub(crate) fn read(&self) -> Result<Option<Vec<u8>>> {
-            self.read_private(self.filename, self.limit)
+            self.read_private(&self.filename, self.limit)
         }
 
         pub(crate) fn read_private(&self, filename: &str, limit: usize) -> Result<Option<Vec<u8>>> {
@@ -98,7 +110,7 @@ mod platform {
         }
 
         pub(crate) fn read_prefix(&self, limit: usize) -> Result<Option<Vec<u8>>> {
-            self.read_bounded(self.filename, limit, true)
+            self.read_bounded(&self.filename, limit, true)
         }
 
         fn read_bounded(
@@ -169,12 +181,12 @@ mod platform {
         }
 
         pub(crate) fn write(&self, bytes: &[u8], initialize: bool) -> Result<()> {
-            self.write_private(self.filename, bytes, initialize)
+            self.write_private(&self.filename, bytes, initialize)
         }
 
         pub(crate) fn write_private(
             &self,
-            filename: &'static str,
+            filename: &str,
             bytes: &[u8],
             initialize: bool,
         ) -> Result<()> {
@@ -189,7 +201,7 @@ mod platform {
 
         pub(crate) fn publish_private(
             &self,
-            filename: &'static str,
+            filename: &str,
             tmp: tempfile::NamedTempFile,
             initialize: bool,
         ) -> Result<()> {
