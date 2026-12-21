@@ -64,7 +64,10 @@ async fn upgrade(
     socket: WebSocketUpgrade,
 ) -> Response {
     if state.kind == "discord" {
-        assert_eq!(uri.path_and_query().unwrap().as_str(), "/?v=10&encoding=json");
+        assert_eq!(
+            uri.path_and_query().unwrap().as_str(),
+            "/?v=10&encoding=json"
+        );
         // A rejected upgrade must be visible and then retried, never mistaken
         // for READY. A response body must not escape into diagnostics.
         if state.gateway_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -106,6 +109,12 @@ async fn conversation(mut socket: WebSocket, state: Fixture) {
             .send(Message::Text(dispatch.to_string().into()))
             .await
             .unwrap();
+    }
+    if state.kind == "mattermost" && !state.admission_probe {
+        // Mattermost broadcasts remote-user typing independently of posts.
+        // It must be tolerated without treating it as a prompt or reply.
+        socket.send(Message::Text(json!({"event":"typing","data":{"user_id":"human","parent_id":"ROOT"},"broadcast":{"channel_id":"ROOM"}}).to_string().into())).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
     }
     if state.admission_probe {
         socket.send(Message::Text(json!({"event":"posted","data":{"post":json!({"id":"denied", "channel_id":"DENIED", "user_id":"human", "message":"!oc must not run", "root_id":"DENIED_ROOT"}).to_string(),"channel_type":"O"}}).to_string().into())).await.unwrap();
@@ -180,10 +189,12 @@ async fn conversation(mut socket: WebSocket, state: Fixture) {
     }
     if connection == 0 && !state.admission_probe {
         if state.kind == "discord" {
-            let _ = socket.send(Message::Close(Some(CloseFrame {
-                code: 1001,
-                reason: "fixture-private-close-reason".into(),
-            }))).await;
+            let _ = socket
+                .send(Message::Close(Some(CloseFrame {
+                    code: 1001,
+                    reason: "fixture-private-close-reason".into(),
+                })))
+                .await;
         } else {
             let _ = socket.close().await;
         }
@@ -273,14 +284,15 @@ async fn gateways_auth_ack_reconnect_resume_dispatch_acp_and_shutdown() {
                 }
             }
             _ => {
-                assert_eq!(state.gateway_attempts.load(Ordering::SeqCst), 3,
-                    "one rejected canonical upgrade, one open, one resume");
+                assert_eq!(
+                    state.gateway_attempts.load(Ordering::SeqCst),
+                    3,
+                    "one rejected canonical upgrade, one open, one resume"
+                );
                 assert_eq!(state.connections.load(Ordering::SeqCst), 2);
                 if withhold_discord_ack {
                     assert!(
-                        inputs
-                            .iter()
-                            .any(|input| input["op"] == 1),
+                        inputs.iter().any(|input| input["op"] == 1),
                         "the first ready connection must send a heartbeat"
                     );
                 }
@@ -288,13 +300,9 @@ async fn gateways_auth_ack_reconnect_resume_dispatch_acp_and_shutdown() {
                     inputs[0]["op"], 2,
                     "Identify must follow HELLO; no premature heartbeat"
                 );
-                assert!(
-                    inputs
-                        .iter()
-                        .any(|input| input["op"] == 6
-                            && input["d"]["session_id"] == "resume-fixture"
-                            && input["d"]["seq"] == 8)
-                );
+                assert!(inputs.iter().any(|input| input["op"] == 6
+                    && input["d"]["session_id"] == "resume-fixture"
+                    && input["d"]["seq"] == 8));
             }
         }
         bridge.shutdown().await.unwrap();

@@ -14,9 +14,50 @@ fn fixture() -> (tempfile::TempDir, Workspace) {
         tool_approvals: false,
         browser_login: false,
         configuration_editor: None,
+        goal_status: None,
     };
     let workspace = Workspace::bind(config, BTreeMap::new()).unwrap();
     (dir, workspace)
+}
+
+#[test]
+fn goal_status_only_turns_use_the_bounded_activity_cache() {
+    let terminal = crate::goal_status::tests::verified();
+    let status = crate::goal_status::Status::default();
+    let active = crate::goal_status::Active {
+        session: terminal["sessionId"].as_str().unwrap().into(),
+        status: status.clone(),
+    };
+    active.accept(&terminal, true);
+    let goal = status.latest().unwrap().after_turn();
+    let mut workers = Workers::default();
+    let conversation = Uuid::new_v4();
+    let original = Uuid::new_v4();
+    workers.remember_activity(CachedActivity {
+        conversation,
+        turn: original,
+        log: ActivityLog::default(),
+        home_failure: None,
+        goal: Some(goal.clone()),
+        recovery: None,
+        goal_absent: false,
+    });
+    assert_eq!(workers.recent_activity.front().unwrap().goal.as_ref(), Some(&goal));
+    assert!(workers.activity_turn_ids(conversation).is_empty());
+
+    for _ in 0..MAX_RECENT_ACTIVITY {
+        workers.remember_activity(CachedActivity {
+            conversation: Uuid::new_v4(),
+            turn: Uuid::new_v4(),
+            log: ActivityLog::default(),
+            home_failure: None,
+            goal: Some(goal.clone()),
+            recovery: None,
+            goal_absent: false,
+        });
+    }
+    assert_eq!(workers.recent_activity.len(), MAX_RECENT_ACTIVITY);
+    assert!(workers.recent_activity.iter().all(|entry| entry.turn != original));
 }
 
 #[test]
@@ -132,6 +173,8 @@ async fn terminal_result_survives_a_transient_journal_write_failure() {
         progress: Mutex::default(),
         cancel: watch::channel(false).0,
         approvals: Mutex::default(),
+        goal: None,
+        recovery_opted_in: false,
     });
     let worker = core.register(turn, sink);
     core.journal_with(move |doc, tx| {
@@ -142,6 +185,7 @@ async fn terminal_result_survives_a_transient_journal_write_failure() {
             archived: false,
             revision: 2,
             creation: None,
+            home_link: None,
         });
         tx.insert(&Turn {
             id: turn,
@@ -191,10 +235,10 @@ async fn admission_with_lost_commit_ack_does_not_duplicate_turn_or_conversation(
             &core,
             "fixture".into(),
             Value::Null,
-            |_| image_budget(crate::backend::Transport::Acp),
+            |_, _| image_budget(crate::backend::Transport::Acp),
             turn,
             input(),
-            |_| Ok(()),
+            |_, _| Ok(()),
         )
     };
     core.write_fault.store(2, Ordering::SeqCst);
@@ -213,6 +257,86 @@ async fn admission_with_lost_commit_ack_does_not_duplicate_turn_or_conversation(
 }
 
 #[tokio::test]
+async fn workspace_native_binding_publication_checks_the_owning_turn_and_commit() {
+    for fault in [1, 2] {
+        let (_dir, workspace) = fixture();
+        let core = workspace.core;
+        let id = Uuid::new_v4();
+        let turn = Uuid::new_v4();
+        let sink = Arc::new(TurnSink {
+            progress: Mutex::default(),
+            cancel: watch::channel(false).0,
+            approvals: Mutex::default(),
+            goal: None,
+            recovery_opted_in: false,
+        });
+        let _worker = core.register(turn, sink);
+        let selection = WorkspaceHomeLink {
+            approval: Some(format!("home-codex-sha256:{}", "a".repeat(64))),
+            state: HomeState::Active,
+            binding: HomeBinding::Pending,
+        };
+        let initial = selection.clone();
+        core.journal_with(move |doc, tx| {
+            doc.conversations.push(Conversation {
+                id,
+                agent: "fixture".into(),
+                title: "Fixture".into(),
+                archived: false,
+                revision: 2,
+                creation: None,
+                home_link: Some(initial),
+            });
+            tx.insert(&Turn {
+                id: turn,
+                conversation: id,
+                state: TurnState::Running,
+                text: "Fixture pending".into(),
+                attachments: 0,
+                reply: String::new(),
+                reply_truncated: false,
+            })
+            .map_err(storage)?;
+            Ok(((), true))
+        })
+        .await
+        .unwrap();
+        let binding = HomeBinding::Native {
+            thread: Uuid::new_v4(),
+            workspace: PathBuf::from("/fixture/project"),
+        };
+        assert_eq!(
+            core.publish_home_binding(id, Uuid::new_v4(), selection.clone(), binding.clone())
+                .await,
+            Err(CONFLICT)
+        );
+        core.write_fault.store(fault, Ordering::SeqCst);
+        assert_eq!(
+            core.publish_home_binding(id, turn, selection.clone(), binding.clone())
+                .await,
+            Err(STORAGE)
+        );
+        let current = core
+            .journal(|doc| {
+                assert_eq!(doc.conversations[0].revision, 2);
+                Ok((doc.conversations[0].home_link.clone().unwrap(), false))
+            })
+            .await
+            .unwrap();
+        assert_eq!(current.approval, selection.approval);
+        assert_eq!(current.state, selection.state);
+        assert_eq!(
+            current.binding,
+            if fault == 1 {
+                HomeBinding::Pending
+            } else {
+                binding
+            }
+        );
+    }
+}
+
+#[tokio::test]
 async fn journal_recovers_abandoned_turns_after_write_failures() {
     for fault in [1, 2] {
         let dir = tempfile::Builder::new()
@@ -227,6 +351,7 @@ async fn journal_recovers_abandoned_turns_after_write_failures() {
             tool_approvals: false,
             browser_login: false,
             configuration_editor: None,
+            goal_status: None,
         };
         let workspace = Workspace::bind(config, BTreeMap::new()).unwrap();
         let core = workspace.core;
@@ -237,6 +362,8 @@ async fn journal_recovers_abandoned_turns_after_write_failures() {
             progress: Mutex::default(),
             cancel,
             approvals: Mutex::default(),
+            goal: None,
+            recovery_opted_in: false,
         });
         let worker = core.register(turn, sink);
         if fault == 2 {
@@ -251,6 +378,7 @@ async fn journal_recovers_abandoned_turns_after_write_failures() {
                     archived: false,
                     revision: 2,
                     creation: None,
+                    home_link: None,
                 });
                 tx.insert(&Turn {
                     id: turn,

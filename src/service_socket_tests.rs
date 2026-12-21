@@ -37,7 +37,11 @@ fn auth(headers: &HeaderMap, value: &str) {
 
 async fn slack_identity(headers: HeaderMap) -> Json<Value> {
     auth(&headers, &format!("Bearer {SLACK_BOT}"));
-    Json(json!({"ok":true,"user_id":"UBOT","team_id":"TFIXTURE"}))
+    Json(json!({"ok":true,"user_id":"UBOT","team_id":"TFIXTURE","bot_id":"BFIXTURE"}))
+}
+async fn slack_bot_info(headers: HeaderMap) -> Json<Value> {
+    auth(&headers, &format!("Bearer {SLACK_BOT}"));
+    Json(json!({"ok":true,"bot":{"id":"BFIXTURE","app_id":"AFIXTURE"}}))
 }
 async fn slack_open(State(f): State<Fixture>, headers: HeaderMap) -> Json<Value> {
     auth(&headers, &format!("Bearer {SLACK_APP}"));
@@ -86,12 +90,16 @@ async fn receive(socket: &mut WebSocket) -> Option<Value> {
 async fn slack_ws(State(f): State<Fixture>, upgrade: WebSocketUpgrade) -> Response {
     upgrade
         .on_upgrade(move |mut socket| async move {
-            send(&mut socket, json!({"type":"hello"})).await;
+            send(
+                &mut socket,
+                json!({"type":"hello","connection_info":{"app_id":"AFIXTURE"}}),
+            )
+            .await;
             send(
                 &mut socket,
                 json!({
                     "type":"events_api","envelope_id":"fixture-envelope","payload":{
-                      "type":"event_callback","team_id":"TFIXTURE","event":{
+                      "type":"event_callback","team_id":"TFIXTURE","api_app_id":"AFIXTURE","event":{
                         "type":"message","channel_type":"channel","channel":"CROOM","user":"UHUMAN",
                         "text":"!oc hello","ts":"1740000001.000001","thread_ts":THREAD
                       }
@@ -133,6 +141,7 @@ async fn slack_and_discord_share_one_authenticated_workspace() {
     };
     let router = Router::new()
         .route("/api/auth.test", post(slack_identity))
+        .route("/api/bots.info", get(slack_bot_info))
         .route("/api/apps.connections.open", post(slack_open))
         .route("/api/chat.postMessage", post(slack_reply))
         .route("/api/v10/users/@me", get(discord_identity))
@@ -177,9 +186,13 @@ async fn slack_and_discord_share_one_authenticated_workspace() {
                 && agent.config["slack"]["appToken"].is_null()
         );
         assert!(agent.config["discord"]["botToken"].is_null());
-        let mut bridge =
-            Bridge::new_for_gateway(agent.config, BTreeMap::new(), agent.state.join("sessions"))
-                .unwrap();
+        let mut bridge = Bridge::new_for_gateway(
+            agent.config,
+            BTreeMap::new(),
+            agent.state.join("sessions"),
+            agent.home_link,
+        )
+        .unwrap();
         bridge.bind_workspace_state(&agent.state).unwrap();
         let bridge = Arc::new(bridge);
         let agents = [ServiceAgent {

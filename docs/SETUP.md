@@ -1,5 +1,7 @@
 # Setup
 
+**[Agent Messaging](../README.md)**  /  [All guides](guide.md)
+
 Install and sign in to the agent you want to use, then choose a connector below.
 Telegram has a guided installer; the other connectors use manual configuration.
 For your first reply, use a private chat or test channel, allow only intended
@@ -158,6 +160,8 @@ the interactive console still require a single-agent configuration.
 - **Bindings:** This mode supports Telegram, Matrix, Mattermost, Slack,
   Discord, and Web. Provide explicit Matrix access tokens. For Slack, set
   `slack.botToken` and `slack.appToken`; for Discord, set `discord.botToken`.
+  The gateway Slack bot also needs `users:read`: the service checks that the
+  installed bot and Socket Mode connection belong to the same Slack app.
   Put `{env:NAME}` references in each agent entry; standalone token environment
   variables are not inherited across agents. Use distinct bot accounts and avoid
   overlapping room/trigger rules that would let two agents answer the same
@@ -398,13 +402,18 @@ See [Matrix display options](MATRIX.md#matrix-display-options).
 
 Create a bot account, add it to a channel, and verify a reply. See the [Mattermost setup guide](MATTERMOST.md).
 
-### Shell activity across chat apps
+<a id="shell-activity-across-chat-apps"></a>
 
-In the default `toolMessages.mode: "events"` mode, Pi, OpenCode, Codex, and
-Claude Code use the same grouped activity on Matrix, Mattermost, Telegram,
-Discord, and Slack. Each app formats its own post. The bridge edits each
+### Tool activity across chat apps
+
+In the default `toolMessages.mode: "events"` mode, the bridge uses shared
+activity labels for standard ACP tool calls, including terminal execution,
+reading, writing, editing, and searching. Each app formats its own post.
+Where grouped activity is supported, the bridge edits each
 activity page rather than posting a new notice for every status. Final replies
 stay separate and follow the configured thread routing.
+Each standard operation reports its own running and terminal status. If a
+backend does not send a terminal status, the notice says **outcome unavailable**.
 Repeated MCP calls from the same server, and repeated dynamic calls from
 the same namespace, share one notice per tool name with a count and status.
 It stays running while any call is active, then shows failed if any call

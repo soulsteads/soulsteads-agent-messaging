@@ -41,8 +41,7 @@ async fn web_completed_stream_has_one_text_delivery_and_commands_do_not_inherit_
         {"text":"second answer","stopReason":"end_turn"},
         {"updates":[image_update.clone()],"text":"mixed answer","stopReason":"end_turn"},
         {"updates":[image_update],"stopReason":"end_turn"},
-        // Empty Web completion now consumes exactly two bounded attempts.
-        {"stopReason":"end_turn"},
+        // An established Web session sends the empty prompt once.
         {"stopReason":"end_turn"},
         {"error":true},
         {"text":"recovered answer","stopReason":"end_turn"}
@@ -74,7 +73,7 @@ async fn web_completed_stream_has_one_text_delivery_and_commands_do_not_inherit_
         ("second", "second answer", 0, false),
         ("mixed", "mixed answer", 1, false),
         ("image only", "", 1, false),
-        ("empty", "The AI returned no text response.", 0, false),
+        ("empty", "", 0, false),
         ("error", "", 0, false),
         ("recovery", "recovered answer", 0, false),
         ("/status", "", 0, true),
@@ -119,12 +118,19 @@ async fn web_completed_stream_has_one_text_delivery_and_commands_do_not_inherit_
         } else if input == "error" || input == "empty" {
             assert!(events.iter().any(|item| item["type"] == "error"));
             if input == "empty" {
-                assert!(
-                    events.iter().any(|item| item["type"] == "session_state"
-                        && item["state"] == "stale-invalidated")
-                );
-                assert!(events.iter().any(|item| item["type"] == "error" && item["message"] == "The AI service completed without returning a usable response. Please try again."));
+                assert!(events.iter().all(|item| {
+                    item["type"] != "session_state" || item["state"] != "stale-invalidated"
+                }));
+                assert!(events.iter().any(|item| {
+                    item["type"] == "error"
+                        && item["message"]
+                            == "The agent returned no usable reply. Your current session was kept; the message was not resent."
+                }));
                 assert!(responses.is_empty());
+                assert_eq!(
+                    std::fs::read_to_string(directory.path().join("counter")).unwrap(),
+                    "5"
+                );
             }
             assert!(
                 events
@@ -148,6 +154,10 @@ async fn web_completed_stream_has_one_text_delivery_and_commands_do_not_inherit_
             assert_eq!(responses[0]["text"], expected);
         }
     }
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join("counter")).unwrap(),
+        "7"
+    );
     socket.close(None).await.unwrap();
     bridge.shutdown().await.unwrap();
     server.abort();
@@ -480,7 +490,22 @@ async fn web_http_origin_widget_websocket_acp_and_reconnect() {
     assert!(!page.contains("OpenCodeChat.init"));
     assert!(page.contains("lang=\"en\""));
     assert!(page.contains("<main class=\"ss-chat-page\""));
-    assert!(page.contains("aria-label=\"Soulsteads Messaging chat\""));
+    assert!(page.contains("aria-labelledby=\"ss-chat-title\""));
+    assert!(page.contains("<h1 id=\"ss-chat-title\">"));
+    let favicon = http
+        .get(format!("http://{address}/favicon.svg"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(favicon.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        favicon.headers()["content-type"],
+        "image/svg+xml; charset=utf-8"
+    );
+    assert_eq!(
+        favicon.text().await.unwrap(),
+        include_str!("../assets/favicon.svg")
+    );
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let mut denied = format!("ws://{address}/ws").into_client_request().unwrap();
     denied

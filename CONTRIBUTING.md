@@ -1,4 +1,24 @@
-# Contributing
+# Contributing to Agent Messaging
+
+You’re welcome here. You don’t need to know the whole codebase or write code to help: a clear bug report, a tested example, or a documentation correction is enough.
+
+## A good first contribution
+
+Try a message in a connector you already use. An example of formatting that looks wrong, a setup step that tripped you up, or a small regression test is a useful first contribution.
+
+Use the [setup guide](docs/SETUP.md#find-your-platform) for the connector you want to test.
+
+If you’re not sure where to start, open an [issue](https://github.com/soulsteads/soulsteads-agent-messaging/issues) with what you tried and what you’d like to change. For a small, obvious fix, it’s fine to open a pull request directly. For a larger design or behavior change, start a discussion in an issue before investing a lot of time.
+
+## Send a pull request
+
+1. Fork the repository and create a branch from `main`.
+2. Keep the change focused. Include a test or docs update where it will help the next person.
+3. Open a PR against `main`. Say what changed, why, and what you verified. Link the issue if there is one. A draft PR is fine, especially if you want feedback early.
+
+Name the chat app and backend, and say whether you used the real client or a simulator. If it is a display bug, share a redacted screenshot or small sample message.
+
+For a bug report, include the version or commit, the steps to reproduce, and what you expected instead. Use disposable data. Don’t post access tokens, private logs, or security-sensitive reproductions in a public issue; ask a maintainer how to share them privately.
 
 Start with the [architecture guide](docs/ARCHITECTURE.md) for the message
 lifecycle and session boundaries. For connector setup and manual smoke checks,
@@ -41,3 +61,4 @@ reflects the build host’s library ABI; use one of the stated distributions for
 portable artifacts. The release workflow also builds a downloadable test `.deb`
 on pull requests or manual runs, without attaching it to a GitHub Release.
 
+You don’t need to run the whole CI matrix for a first PR. If you couldn’t run a relevant check, just say which one and why. See the [CI workflow](.github/workflows/rust.yml) for the full setup. Contributions follow the repository’s [license](LICENSE).

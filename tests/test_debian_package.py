@@ -18,6 +18,7 @@ EXTRA = ['MPL-SOURCE.md']
 )
 class DebianPackageTests(unittest.TestCase):
     def setUp(self):
+        self.architecture = subprocess.check_output(['dpkg', '--print-architecture'], text=True).strip()
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.bundle = self.root / 'bundle'
         self.bundle.mkdir()
@@ -43,8 +44,8 @@ class DebianPackageTests(unittest.TestCase):
         script = ROOT / 'scripts/package-deb.py'
         package = self.build_package(self.pack_command(script, root / 'output'))
         version = subprocess.check_output(['dpkg-deb', '-f', package, 'Version'], text=True).strip()
-        self.assertEqual(package.name, f'{PACKAGE}_{version}_amd64.deb')
-        self.assertEqual(subprocess.check_output(['dpkg-deb', '-f', package, 'Architecture'], text=True).strip(), 'amd64')
+        self.assertEqual(package.name, f'{PACKAGE}_{version}_{self.architecture}.deb')
+        self.assertEqual(subprocess.check_output(['dpkg-deb', '-f', package, 'Architecture'], text=True).strip(), self.architecture)
         self.assertIn('libc6 (>= ', subprocess.check_output(['dpkg-deb', '-f', package, 'Depends'], text=True))
         extracted = root / 'extracted'
         subprocess.run(['dpkg-deb', '-x', package, extracted], check=True)
@@ -64,6 +65,27 @@ class DebianPackageTests(unittest.TestCase):
         self.assertNotEqual(blocked.returncode, 0)
         self.assertFalse(list((root / 'bad-output').glob('*.deb')))
 
+    def test_existing_package_is_preserved(self):
+        output = self.root / 'existing'
+        command = self.pack_command(ROOT / 'scripts/package-deb.py', output)
+        package = self.build_package(command)
+        content = package.read_bytes()
+        result = subprocess.run(command, cwd=self.root, text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Refusing to replace existing package', result.stderr)
+        self.assertEqual(package.read_bytes(), content)
+
+    def test_arm64_machine_is_recognized(self):
+        binary = self.bundle / BINARY
+        header = bytearray(binary.read_bytes())
+        # The packager derives the control architecture from e_machine.
+        header[18:20] = (183).to_bytes(2, 'little')
+        binary.write_bytes(header)
+        output = self.root / 'arm-check'
+        package = self.build_package(self.pack_command(ROOT / 'scripts/package-deb.py', output))
+        self.assertTrue(package.name.endswith('_arm64.deb'))
+        self.assertEqual(subprocess.check_output(['dpkg-deb', '-f', package, 'Architecture'], text=True).strip(), 'arm64')
+
     def test_prerelease_packages_sort_before_the_final_release(self):
         # Run the real script with fixture manifests without editing the checkout.
         script = self.root / 'scripts/package-deb.py'
@@ -82,7 +104,7 @@ class DebianPackageTests(unittest.TestCase):
                 package = self.build_package(self.pack_command(script, output))
                 version = subprocess.check_output(['dpkg-deb', '-f', package, 'Version'], text=True).strip()
                 self.assertEqual(version, expected)
-                self.assertEqual(package.name, f'{PACKAGE}_{expected}_amd64.deb')
+                self.assertEqual(package.name, f'{PACKAGE}_{expected}_{self.architecture}.deb')
                 if expected != final:
                     subprocess.run(['dpkg', '--compare-versions', version, 'lt', final], check=True)
 

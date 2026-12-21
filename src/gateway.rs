@@ -1,4 +1,5 @@
 //! Local configuration for a set of independently bound agents.
+pub use crate::home_link::HomeLink;
 use crate::{config, private_journal::Disk};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -29,16 +30,18 @@ struct Manifest {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct AgentConfig {
     id: String,
     config: Value,
+    home_link: Option<HomeLink>,
 }
 
 pub struct Agent {
     pub id: String,
     pub config: Value,
     pub state: PathBuf,
+    pub home_link: Option<HomeLink>,
 }
 
 pub struct Gateway {
@@ -50,7 +53,7 @@ pub struct Gateway {
 impl Gateway {
     pub fn load(value: Value, environment: &BTreeMap<String, String>) -> Result<Self> {
         let Manifest { state_dir, agents, private_workspace } = serde_json::from_value(value).map_err(|_| {
-            anyhow::anyhow!("Expected stateDir, an agents list of {{id, config}} entries, and optional privateWorkspace")
+            anyhow::anyhow!("Expected stateDir, an agents list of {{id, config, homeLink?}} entries, and optional privateWorkspace")
         })?;
         ensure!(!agents.is_empty(), "agents must not be empty");
         if private_workspace.is_some() {
@@ -67,7 +70,12 @@ impl Gateway {
         let mut socket_tokens = BTreeSet::new();
         let mut web_ports = BTreeMap::new();
         let mut result = Vec::with_capacity(agents.len());
-        for AgentConfig { id, config } in agents {
+        for AgentConfig {
+            id,
+            config,
+            home_link,
+        } in agents
+        {
             ensure!(
                 valid_id(&id),
                 "Invalid agent ID: use 1–64 lowercase ASCII letters, digits, or hyphens, starting with a letter or digit"
@@ -82,6 +90,39 @@ impl Gateway {
                     .as_ref()
                     .is_some_and(|workspace| workspace.includes(&id)),
             )?;
+            if let Some(link) = &home_link {
+                link.validate()?;
+                let workspace = private_workspace
+                    .as_ref()
+                    .filter(|workspace| workspace.includes(&id) && workspace.owner() == link.owner)
+                    .context("homeLink requires its exact Private Workspace owner")?;
+                ensure!(
+                    !PLATFORMS
+                        .iter()
+                        .any(|platform| config[*platform]["enabled"] == true)
+                        && config["agentMessaging"]["tools"]["enabled"] != true,
+                    "homeLink requires a Workspace-only agent"
+                );
+                let acp = &config["acp"];
+                let codex = &acp["backends"]["codex"];
+                let home = codex.get("agentHome").unwrap_or(&acp["agentHome"]);
+                ensure!(
+                    acp["defaultBackend"] == "codex"
+                        && codex["command"] == "builtin:codex"
+                        && codex["args"].as_array().is_some_and(Vec::is_empty)
+                        && codex.get("transport").is_none_or(|value| value == "acp")
+                        && codex.get("env").is_none()
+                        && codex
+                            .get("mcpServers")
+                            .is_none_or(|value| value.as_array().is_some_and(Vec::is_empty))
+                        && home.as_str().is_some_and(|path| !path.is_empty()),
+                    "homeLink requires built-in Codex, a configured ACP agent home, and Home-managed settings"
+                );
+                link.validate_scope(
+                    Path::new(home.as_str().unwrap()),
+                    [&state_dir, workspace.directory()],
+                )?;
+            }
             if config["telegram"]["enabled"] == true {
                 let token = config::string(&config["telegram"], "token");
                 let Some((bot, suffix)) = token.split_once(':') else {
@@ -167,8 +208,14 @@ impl Gateway {
                     "Duplicate Web port"
                 );
             }
-            result.push(Agent { id, config, state });
+            result.push(Agent {
+                id,
+                config,
+                state,
+                home_link,
+            });
         }
+        check_home_accounts(&result, environment, &state_dir)?;
         if let Some(workspace) = &private_workspace
             && let Some(port) = workspace.validate(&state_dir, &result)?
         {
@@ -187,6 +234,59 @@ impl Gateway {
             workspace: private_workspace,
         })
     }
+}
+
+fn check_home_accounts(
+    agents: &[Agent],
+    environment: &BTreeMap<String, String>,
+    state: &Path,
+) -> Result<()> {
+    let mut linked = Vec::<PathBuf>::new();
+    for link in agents.iter().filter_map(|agent| agent.home_link.as_ref()) {
+        let account = canonical_or_literal(&link.codex_home);
+        ensure!(
+            !overlap(&account, state) && linked.iter().all(|other| !overlap(&account, other)),
+            "Each homeLink requires a dedicated Codex account and native state directory"
+        );
+        linked.push(account);
+    }
+    if linked.is_empty() {
+        return Ok(());
+    }
+    let direct_default = environment
+        .get("CODEX_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            environment
+                .get("HOME")
+                .map(|home| Path::new(home).join(".codex"))
+        });
+    let direct_accounts = direct_default.into_iter().chain(
+        agents
+            .iter()
+            .filter(|agent| agent.home_link.is_none())
+            .filter_map(|agent| {
+                agent.config["acp"]["backends"]["codex"]["env"]["CODEX_HOME"].as_str()
+            })
+            .map(PathBuf::from),
+    );
+    for path in direct_accounts {
+        let path = canonical_or_literal(&path);
+        ensure!(
+            linked.iter().all(|account| !overlap(account, &path)),
+            "homeLink.codexHome must be separate from direct Codex state"
+        );
+    }
+    Ok(())
+}
+
+fn canonical_or_literal(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_owned())
+}
+
+fn overlap(first: &Path, second: &Path) -> bool {
+    first.starts_with(second) || second.starts_with(first)
 }
 
 fn binds_ipv4_loopback(host: &str) -> bool {
