@@ -91,6 +91,14 @@ fn validate_is_strict_and_read_only() {
             r#"{"telegram":{"enabled":true,"token":"synthetic_private"}}"#,
             "connector_access",
         ),
+        (
+            r#"{"discord":{"enabled":true,"allowedUsers":["123"],"allowedChannels":["synthetic_private"]}}"#,
+            "discord.allowedChannels must be an array of Discord channel ID strings",
+        ),
+        (
+            r#"{"slack":{"enabled":true,"allowedUsers":["U1"],"allowDirectMessages":"false"}}"#,
+            "slack.allowDirectMessages must be a boolean",
+        ),
         (r#"{"web":false}"#, "invalid_shape"),
         (r#"{"sessionStorePath":""}"#, "session_store"),
         (r#"{"acp":{"agentHome":"synthetic_private"}}"#, "agent_home"),

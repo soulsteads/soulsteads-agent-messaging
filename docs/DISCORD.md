@@ -1,5 +1,7 @@
 # Connect Discord to an agent
 
+**[Agent Messaging](../README.md)**  /  [All guides](guide.md)
+
 Follow [shared setup](SETUP.md#before-you-start) to install Soulsteads Messaging and configure an agent backend.
 
 ## Create and invite the bot in Discord
@@ -31,10 +33,20 @@ Set `DISCORD_BOT_TOKEN` in the environment that starts the bridge and merge this
 {
   "discord": {
     "enabled": true,
-    "allowedUsers": ["REPLACE_WITH_YOUR_USER_ID"]
+    "allowedUsers": ["REPLACE_WITH_YOUR_USER_ID"],
+    "allowedChannels": ["REPLACE_WITH_YOUR_CHANNEL_ID"]
   }
 }
 ```
+
+Use **Copy Channel ID** with Discord Developer Mode enabled. When
+`allowedChannels` is present, only the listed server channel IDs are accepted.
+Threads have their own IDs: explicitly list each thread you want to use.
+Listing a parent channel does not admit its threads. DMs are not accepted
+when this policy is configured. An empty list blocks all Discord ingress;
+omit the field to keep the previous channel and DM behavior. Use quoted
+numeric IDs, not names or JSON numbers. The channel rule is an additional
+restriction and does not bypass `allowedUsers` or grant Discord permissions.
 
 ## Verify a first reply
 
@@ -45,11 +57,35 @@ in the JSON configuration does not replace this environment variable.
 
 Start the bridge. From the allowed Discord account, send `!oc Reply with OK.`
 in your test channel (replace `!oc` if you set a different `trigger`). You can
-also send the same trigger-prefixed message in a DM to the bot. A plain DM is
-ignored. Look for an agent reply; seeing the bot online is not enough.
+also send the same trigger-prefixed message in a DM to the bot if
+`allowedChannels` is omitted. A plain DM is ignored. Look for an agent reply; seeing the bot online is not enough.
 
 - **Bridge won't start:** Check that the bridge process has `DISCORD_BOT_TOKEN`.
 - **Online but silent in a channel:** Check Message Content Intent, channel permissions,
   including **Read Message History** for replies, the trigger, and the sender's
   numeric ID in `discord.allowedUsers`.
-- **Can't DM the bot:** Try the invited test channel and check your Discord DM settings.
+- **Can't DM the bot:** An explicit `allowedChannels` policy disables DMs.
+  If it is omitted, check your Discord DM settings.
+
+## Diagnose a bot that stays offline
+
+A running bridge process and a successful REST identity check do not mean
+the Discord Gateway session is ready. Look for `Discord Gateway: READY`
+(or `RESUMED`) in the bridge log. Before that, the log distinguishes discovery
+HTTP status, WebSocket upgrade, and whether HELLO led to IDENTIFY or RESUME.
+Failed attempts report the stage and, when available, the HTTP upgrade status,
+WebSocket close code, or a missed heartbeat ACK. These diagnostics do not
+include the bot token, URLs, server response bodies, close reason text, or chat
+content.
+
+For a local end-to-end smoke test, start a fresh loopback [Fauxcord](https://github.com/tomacheese/fauxcord/tree/435ffcc474398225a4cdf9ab80dc76760c8c4bff)
+instance with `BASE_URL` pointing to that same loopback server, then run:
+
+```sh
+SOULSTEADS_FAUXCORD_URL=http://127.0.0.1:41978 cargo test --locked \
+  --test socket_lifecycle native_discord_replies_to_fauxcord_human_message \
+  -- --ignored --nocapture
+```
+
+The test creates its own fixture users and checks for a bot reply via the real
+connector. Use a disposable simulator database; no live account is needed.

@@ -270,6 +270,14 @@ fn all_source_configuration_oracles_match_without_panics() {
             }
         }
         let mut expected = case["expected"].clone();
+        // The legacy source showed bash output by default. Rust now requires
+        // explicit selection, but preserves supplied and migrated selectors.
+        if expected["toolMessages"]["showOutputFor"] == json!(["bash"])
+            && case["input"].pointer("/toolMessages/showOutputFor").is_none()
+            && !case["input"]["streamTools"].is_array()
+        {
+            expected["toolMessages"]["showOutputFor"] = json!([]);
+        }
         // The built-in Rust backend is an intentional migration extension.
         // Preserve explicit legacy overrides and compare all other fields.
         if let Some(backends) = expected

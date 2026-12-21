@@ -1,5 +1,7 @@
 # Connect Slack to an agent
 
+**[Agent Messaging](../README.md)**  /  [All guides](guide.md)
+
 Follow [shared setup](SETUP.md#before-you-start) to install Soulsteads Messaging and configure an agent backend.
 
 Slack uses [Socket Mode](https://docs.slack.dev/apis/events-api/using-socket-mode/). No public endpoint is needed. Use a separate Slack app for each bridge account.
@@ -57,6 +59,7 @@ In `soulsteads-messaging.json`, enable Slack and allowlist the people who may ru
     "enabled": true,
     "allowedUsers": ["REPLACE_WITH_YOUR_MEMBER_ID"],
     "allowedChannels": ["REPLACE_WITH_YOUR_CHANNEL_ID"],
+    "allowDirectMessages": false,
     "threadIsolation": true,
     "respondToThreadReplies": true
   }
@@ -81,8 +84,13 @@ In `soulsteads-messaging.json`, enable Slack and allowlist the people who may ru
   and `channels:history` scope for public channels; add `message.groups` and
   `groups:history` for private channels. Review these broader history permissions before
   granting them. Reinstall the app after changing scopes.
-- `allowedChannels` restricts non-DM traffic when nonempty; it does not grant Slack
-  access or bypass `allowedUsers`. Unmentioned follow-ups need a known session in that
+- A nonempty `allowedChannels` restricts channel traffic to the listed IDs; an
+  omitted or empty list keeps channel traffic unrestricted by this setting.
+  `allowDirectMessages: false` separately blocks one-to-one DMs, even from an
+  allowed user. Omit it or set it to `true` to keep the previous DM behavior.
+  For channel-only access, set both a nonempty channel list and
+  `allowDirectMessages: false`. Neither setting grants Slack access or bypasses
+  `allowedUsers`. Unmentioned follow-ups need a known session in that
   thread and both `threadIsolation` and `respondToThreadReplies`. Set
   `respondToAllMessages` to `true` only if you want all messages from allowed users in
   admitted channels to trigger the bot. `SLACK_TRIGGER` overrides the shared trigger.

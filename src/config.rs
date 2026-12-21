@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
+    fmt,
     fs::{self, OpenOptions},
     io::{self, Read},
     path::Path,
@@ -9,6 +10,55 @@ use std::{
 
 pub fn defaults() -> Value {
     serde_json::from_str(include_str!("defaults.json")).expect("embedded default configuration")
+}
+
+const CONFIG_FILENAME: &str = "soulsteads-messaging.json";
+pub(crate) const AGENT_NETWORK_GUIDANCE: &str = "Enabled agentMessaging.tools requires the agent-network build feature. Use a feature-enabled build or set agentMessaging.tools.enabled to false.";
+
+/// Diagnostics that may be printed directly: all messages are fixed strings
+/// and never include user-controlled paths, config values, or backend output.
+#[derive(Debug)]
+pub enum Diagnostic {
+    ReadConfig,
+    InvalidConfig,
+    MissingAgentNetwork,
+}
+
+impl fmt::Display for Diagnostic {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::ReadConfig => "Cannot read the configuration file.",
+            Self::InvalidConfig => "The configuration file must contain a valid JSON object.",
+            Self::MissingAgentNetwork => AGENT_NETWORK_GUIDANCE,
+        })
+    }
+}
+
+impl std::error::Error for Diagnostic {}
+
+/// Config checks must report an invalid file instead of exercising the
+/// legacy startup fallback. A genuinely absent auto-discovered file still
+/// means the operator wants the defaults.
+pub fn load_for_check(
+    cwd: &Path,
+    path: Option<&Path>,
+    env: &BTreeMap<String, String>,
+) -> Result<Value> {
+    let discovered = cwd.join(CONFIG_FILENAME);
+    let input = match fs::read_to_string(path.unwrap_or(&discovered)) {
+        Ok(input) => input,
+        Err(error) if path.is_none() && error.kind() == io::ErrorKind::NotFound => {
+            return Ok(defaults());
+        }
+        Err(_) => return Err(Diagnostic::ReadConfig.into()),
+    };
+    let supplied = crate::settings::parse_object(&input).map_err(|_| Diagnostic::InvalidConfig)?;
+    if supplied.get("agents").is_some() {
+        // Leave interpolation and defaults to each individual agent config.
+        Ok(supplied)
+    } else {
+        normalize(supplied, env)
+    }
 }
 
 #[derive(Default)]
@@ -31,7 +81,7 @@ impl Loader {
         let explicit = path.is_some();
         let path = path
             .map(std::path::Path::to_owned)
-            .unwrap_or_else(|| cwd.join("soulsteads-messaging.json"));
+            .unwrap_or_else(|| cwd.join(CONFIG_FILENAME));
         let loaded = match std::fs::read_to_string(path) {
             Ok(input) if explicit => {
                 // The compatibility normalizer tolerates malformed JSON; an
@@ -246,6 +296,7 @@ pub(crate) fn apply_runtime_overrides_with(
 pub fn validate_connector_access(config: &Value, env: &BTreeMap<String, String>) -> Result<()> {
     mattermost_receipt_dir(config)?;
     crate::connectors::telegram::skill_reviews::settings(config)?;
+    validate_connector_conversations(config).map_err(anyhow::Error::msg)?;
     for platform in [
         "matrix",
         "mattermost",
@@ -278,6 +329,40 @@ pub fn discord_bot_token(env: &BTreeMap<String, String>) -> Result<&str> {
         .ok_or_else(|| anyhow::anyhow!("Discord connector requires DISCORD_BOT_TOKEN"))
 }
 
+// Channel IDs are canonical nonzero Discord snowflakes, not names or JSON numbers.
+pub(crate) fn discord_channel_id(id: &str) -> bool {
+    id.as_bytes()
+        .first()
+        .is_some_and(|b| matches!(b, b'1'..=b'9'))
+        && id.bytes().all(|b| b.is_ascii_digit())
+        && id.parse::<u64>().is_ok()
+}
+
+pub(crate) fn discord_channel_ids(value: &Value) -> Option<&[Value]> {
+    value.as_array().map(Vec::as_slice).filter(|ids| {
+        ids.iter()
+            .all(|id| id.as_str().is_some_and(discord_channel_id))
+    })
+}
+
+pub(crate) fn validate_connector_conversations(
+    config: &Value,
+) -> std::result::Result<(), &'static str> {
+    if config["slack"]["enabled"] == true
+        && let Some(value) = config["slack"].get("allowDirectMessages")
+        && !value.is_boolean()
+    {
+        return Err("slack.allowDirectMessages must be a boolean");
+    }
+    if config["discord"]["enabled"] == true
+        && let Some(value) = config["discord"].get("allowedChannels")
+        && discord_channel_ids(value).is_none()
+    {
+        return Err("discord.allowedChannels must be an array of Discord channel ID strings");
+    }
+    Ok(())
+}
+
 pub(crate) fn mattermost_receipt_dir(config: &Value) -> Result<Option<&std::path::Path>> {
     let Some(dir) = config["mattermost"].get("turnReceiptDir") else {
         return Ok(None);
@@ -291,6 +376,15 @@ pub(crate) fn mattermost_receipt_dir(config: &Value) -> Result<Option<&std::path
         bail!("mattermost.turnReceiptDir requires threadIsolation=true");
     }
     Ok(Some(path))
+}
+
+pub(crate) fn validate_agent_network_support(
+    config: &Value,
+) -> std::result::Result<(), Diagnostic> {
+    if !cfg!(feature = "agent-network") && config["agentMessaging"]["tools"]["enabled"] == true {
+        return Err(Diagnostic::MissingAgentNetwork);
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_agent_tools(config: &Value) -> Result<()> {

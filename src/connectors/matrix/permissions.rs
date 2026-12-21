@@ -193,6 +193,13 @@ impl Broker {
             let _ = request.reply.send(cancelled());
             return;
         }
+        // Element intercepts unknown slash commands; use ordinary message
+        // text for Matrix while retaining Telegram's existing slash notices.
+        let prefix = if scope.context.starts_with("matrix\0") {
+            '!'
+        } else {
+            '/'
+        };
         let id = uuid::Uuid::new_v4().to_string();
         let (decision, outcome) = oneshot::channel();
         {
@@ -214,7 +221,7 @@ impl Broker {
         }
         let _guard = Guard(self, id.clone());
         let body = format!(
-            "Approval required — one operation only\n{display}\n\n/approve {id}\n/deny {id}\nExpires in 45 minutes. Reply in the same room/thread from the requesting account."
+            "Approval required — one operation only\n{display}\n\n{prefix}approve {id}\n{prefix}deny {id}\nExpires in 45 minutes. Reply in the same room/thread from the requesting account."
         );
         let result = async {
             sink.emit_approval_notice(body).await.ok()?;
