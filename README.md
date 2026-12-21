@@ -12,54 +12,44 @@
   <img src="https://img.shields.io/badge/status-early%20release-yellow" alt="Status: early release" />
 </p>
 
-A self-hosted Rust bridge for chatting with **Claude Code, Codex, OpenCode, Pi,
-or GitHub Copilot CLI**. It connects the agent you already run to chat; it isn’t
-an agent runtime or a workflow scheduler.
+**Talk to your coding agent from a chat app or a private browser workspace.**
+
+Use the agent you already run on your own machine. Messaging gives it a front
+door in Telegram, Slack, Discord, and other chat apps, or in a private browser
+workspace that needs no chat bot. Your agent still does the work; Messaging
+carries the conversation and shows the progress your agent reports.
+
+## What you can do
+
+- **Get an answer away from your desk.** From Telegram, ask Codex, “What
+  changed in the latest release, and is there anything I need to do?” It can
+  inspect the project you pointed it at and reply where you asked.
+- **Turn project work into something you can share.** In the private web
+  workspace, use `/file` to draft a file request, then ask Claude Code to turn
+  the latest changes into release notes. Follow its progress and download the
+  text file from the reply.
+- **Keep personal and team chat separate.** Use the private browser workspace
+  for your own project and connect an allowed team channel separately. People
+  can ask about the project from the chat app they already use.
+
+You can return to the same direct conversation in the browser without starting
+over. That history belongs to the browser workspace, not to your terminal or
+other chat apps.
 
 ## Get started
 
-| I want to… | Start here |
-|---|---|
-| Install only the Messaging CLI | [Homebrew (macOS and Linux)](#homebrew-macos-and-linux) |
-| Get a first reply with a guided installer | [Telegram with Claude Code or Codex](docs/TELEGRAM.md) on Linux or macOS |
-| Connect a different chat app or agent | [Setup and platform guides](docs/SETUP.md#find-your-platform) |
-| Set up private browser chat without a chat bot | [Private Workspace installer (Linux)](#private-workspace-installer-linux) |
-| Deploy with Docker or Podman | [Container deployment](docs/containers.md) |
+[Start with the guided Telegram setup](docs/TELEGRAM.md) · [Try private browser chat without a bot](docs/PRIVATE-WORKSPACE.md#quickstart-private-browser-no-chat-bot) · [Choose a different setup](docs/SETUP.md#find-your-platform)
 
-Install and sign in to your agent first. Each connector needs its own setup and
-credentials. For a first test, use a private chat or test channel and keep tokens
-in an environment file, not in chat or Git.
+<a name="homebrew-macos-and-linux"></a><a name="private-workspace-installer-linux"></a>
+[Install with Homebrew](docs/install-and-deploy.md#homebrew-macos-and-linux) · [Private Workspace installer](docs/install-and-deploy.md#private-workspace-installer-linux)
 
-### Homebrew (macOS and Linux)
-
-With [Homebrew](https://brew.sh/) installed, run this on Apple Silicon or Intel
-macOS, or on x86-64 Linux with system glibc 2.39 or newer:
-
-```sh
-brew tap soulsteads/messaging https://github.com/soulsteads/soulsteads-agent-messaging.git && brew install soulsteads/messaging/soulsteads-agent-messaging
-```
-
-Run `soulsteads-messaging --help` to check the installation. Homebrew installs
-the CLI and its license notices; it does not configure connectors, set
-credentials, or start the gateway. See the [setup guide](docs/SETUP.md) for those steps.
-
-### Private Workspace installer (Linux)
-
-On x86-64 Linux with glibc 2.39 or newer and a systemd user session, run this
-in Bash as your normal user. The command fetches
-[`install.sh` from `main`](https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh).
-To run the exact copy you review, download it first, review it, then run
-`bash install.sh` instead.
+On x86-64 Linux (glibc 2.39+) with a systemd user session, install and sign in
+to your agent first. [Download and inspect the installer](https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh)
+before running it with Bash, or use this quickstart:
 
 ```bash
 (set -o pipefail; curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh | bash)
 ```
-
-The script uses a compatible Messaging binary on `PATH`, or downloads and
-checks the latest stable Linux release. Then it sets up private browser chat
-on `127.0.0.1:8787` using your installed agent, without configuring a chat bot.
-See the [Private Workspace guide](docs/PRIVATE-WORKSPACE.md#quickstart-private-browser-no-chat-bot)
-for sign-in and setup without systemd.
 
 ## What works with it?
 
@@ -111,39 +101,10 @@ When your host enables approvals, the agent can pause and show the exact command
 
 ## More documentation
 
-- **Operate:** [Manual user service](docs/MANUAL-SERVICE.md) · [Multi-agent gateway](docs/SETUP.md#run-multiple-agents-in-one-gateway) · [Configuration defaults](src/defaults.json) · [Environment variables](.env.example)
-- **Understand:** [Architecture](docs/ARCHITECTURE.md) · [Optional local agent tools](docs/AGENT-TOOLS.md) · [API qualification](docs/API-QUALIFICATION.md) · [Hindsight memory](docs/HINDSIGHT.md)
-- **Contribute:** [Build and test](CONTRIBUTING.md#development-checks) · [Connector test layout](CONTRIBUTING.md#connector-code-and-tests) · [Debian packaging](CONTRIBUTING.md#debian-package)
+[Setup and deployment](docs/install-and-deploy.md) · [All guides](docs/guide.md)
 
-**Upgrading?** Before restarting an enabled remote connector, configure
-`allowedUsers` or explicitly opt in to `allowAllUsers`. See
-[manual configuration](docs/SETUP.md#how-manual-configuration-works).
-
-## Release downloads
-
-See the [release guide](docs/RELEASES.md) for Linux and macOS downloads,
-checksums, and packaging details.
-
-## The easy way: ask your agent
-
-Paste this into an agent that can run local commands. Only Telegram has a guided
-installer; other connectors use the manual guide.
-
-```text
-Set up Soulsteads Agent Messaging so I can talk to you from my chat app.
-
-1. Clone the main branch of the public Soulsteads Agent Messaging repository
-   I shared, unless you are already inside that checkout.
-2. Read README.md and docs/SETUP.md, and use the setup-soulsteads-messaging
-   skill if you have it.
-3. Ask me which chat app to use (Telegram has a guided setup) and which agent
-   to connect.
-4. Build it, configure it, and install it as a service. Ask me before you start
-   the service or change anything outside the checkout.
-5. Never ask me to paste a token into chat. Tell me where to save it in a
-   private file, then read it from there.
-6. Finish by telling me what to send from my chat app to check it works.
-```
+<a name="release-downloads"></a><a name="the-easy-way-ask-your-agent"></a>
+[Release downloads](docs/RELEASES.md) · [Ask your agent to help set it up](docs/install-and-deploy.md#the-easy-way-ask-your-agent)
 
 ## License
 
