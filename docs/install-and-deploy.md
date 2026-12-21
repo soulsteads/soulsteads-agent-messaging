@@ -47,6 +47,14 @@ on `127.0.0.1:8787` using your installed agent, without configuring a chat bot.
 See the [Private Workspace guide](../docs/PRIVATE-WORKSPACE.md#quickstart-private-browser-no-chat-bot)
 for sign-in and setup without systemd.
 
+### Upgrade a service that uses a launch wrapper
+
+Before replacing a systemd service binary, check the unit's effective `ExecStart`, including any drop-ins. If it points to a launch wrapper, keep that wrapper and switch only the executable it invokes. Do not recreate `ExecStart` from the running Messaging process's command line: after the wrapper calls `exec`, the process command line no longer shows how the wrapper loaded credentials or set up the runtime.
+
+Run `soulsteads-messaging --check-startup --config /path/to/gateway.json` with the candidate binary, using the **same environment setup, service account, and working directory** that the unit will use. A check launched from an interactive shell or run with the old daemon's environment does not validate a changed `ExecStart`. For Discord, the production launch path must supply `DISCORD_BOT_TOKEN` through its existing secret source. Do not put the token in an argument or print it during validation.
+
+Keep the previous wrapper and binary available for rollback. After restarting, verify the service stays active on the candidate binary and that the connector actually connects. The offline startup check does not connect to Discord or verify that the token is accepted there.
+
 ## More documentation
 
 - **Operate:** [Manual user service](../docs/MANUAL-SERVICE.md) · [Multi-agent gateway](../docs/SETUP.md#run-multiple-agents-in-one-gateway) · [Configuration defaults](../src/defaults.json) · [Environment variables](../.env.example)
