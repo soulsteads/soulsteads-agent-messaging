@@ -131,7 +131,16 @@ impl Bridge {
             && trimmed.split_whitespace().next().is_some_and(|word| {
                 matches!(word.to_ascii_lowercase().as_str(), "/answer" | "/dismiss")
             });
-        let query = if question_control || telegram_approval_control(&event) {
+        // Element reserves slash commands. An exact ordinary-text decision
+        // can reach the scoped broker even without addressing the bot.
+        let approval_alias = !file_input
+            && event.platform == "matrix"
+            && boolean(config, "interactivePermissions")
+            && trimmed.split_whitespace().next().is_some_and(|word| {
+                word.eq_ignore_ascii_case("!approve") || word.eq_ignore_ascii_case("!deny")
+            })
+            && approval_uuid(trimmed).is_some();
+        let query = if question_control || approval_alias || telegram_approval_control(&event) {
             Some(trimmed.to_owned())
         } else if !trigger.is_empty() && trimmed.starts_with(trigger) {
             Some(trimmed[trigger.len()..].trim().to_owned())
@@ -287,7 +296,22 @@ impl Bridge {
         if let Some(text) = refusal {
             return sink.emit(json!({"type":"notice","text":text})).await;
         }
-        if event.platform == "matrix" && !self.take_rate(&event, sink).await? {
+        let slash_approval = matches!(command.as_str(), "/approve" | "/deny");
+        let matrix_approval = event.platform == "matrix" && (approval_alias || slash_approval);
+        // Only a decision accepted for the exact scope bypasses prompt cooldown.
+        let matrix_approval_recorded = matrix_approval
+            && approval_uuid(&event.text).is_some_and(|id| {
+                self.permissions.decide(
+                    &self.permission_scope(&event, sink, Path::new("")),
+                    id,
+                    matches!(command.as_str(), "!approve" | "/approve"),
+                    &event.id,
+                )
+            });
+        if event.platform == "matrix"
+            && !matrix_approval_recorded
+            && !self.take_rate(&event, sink).await?
+        {
             return Ok(());
         }
         if event.platform == "matrix" && !event.id.is_empty() {
@@ -356,17 +380,18 @@ impl Bridge {
         {
             return Ok(());
         }
-        if matches!(event.platform.as_str(), "matrix" | "telegram")
-            && matches!(command.as_str(), "/approve" | "/deny")
-        {
-            let words: Vec<_> = event.text.split_whitespace().collect();
-            let decided = words.len() == 2
-                && self.permissions.decide(
-                    &self.permission_scope(&event, sink, Path::new("")),
-                    words[1],
-                    command == "/approve",
-                    &event.id,
-                );
+        let telegram_approval = event.platform == "telegram" && slash_approval;
+        if matrix_approval || telegram_approval {
+            let decided = matrix_approval_recorded
+                || (telegram_approval
+                    && approval_argument(&event.text).is_some_and(|id| {
+                        self.permissions.decide(
+                            &self.permission_scope(&event, sink, Path::new("")),
+                            id,
+                            command == "/approve",
+                            &event.id,
+                        )
+                    }));
             sink.emit(json!({"type":"notice", "text":if decided { "Approval decision recorded." } else { "No matching pending approval for this request." }})).await?;
             return Ok(());
         }
@@ -409,4 +434,15 @@ impl Bridge {
         sink.emit(json!({"type":"done"})).await?;
         result
     }
+}
+
+fn approval_argument(text: &str) -> Option<&str> {
+    let mut words = text.split_whitespace();
+    words.next()?;
+    let id = words.next()?;
+    words.next().is_none().then_some(id)
+}
+
+fn approval_uuid(text: &str) -> Option<&str> {
+    approval_argument(text).filter(|id| id.len() == 36 && uuid::Uuid::parse_str(id).is_ok())
 }

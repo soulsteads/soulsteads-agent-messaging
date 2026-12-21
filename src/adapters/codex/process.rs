@@ -34,7 +34,8 @@ impl Drop for Process {
 }
 impl Process {
     pub async fn spawn<N, NF, R, RF>(
-        command: &str,
+        mut command: Command,
+        reviewed: bool,
         notification: N,
         request: R,
     ) -> Result<Arc<Self>>
@@ -46,8 +47,7 @@ impl Process {
     {
         // Inherit the adapter's process group so the bridge can reap the entire
         // adapter/CLI tree even if the adapter is forcibly terminated.
-        let mut child = Command::new(command)
-            .args(["app-server", "--listen", "stdio://"])
+        let mut child = command
             .kill_on_drop(true)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -164,7 +164,7 @@ impl Process {
                 if let Some(process) = weak.upgrade() {
                     process.closed.send_replace(true);
                     process.approval_writes.lock().unwrap().clear();
-                    if result.is_err() {
+                    if result.is_err() && !reviewed {
                         let _ = process.child.lock().await.start_kill();
                     }
                 }

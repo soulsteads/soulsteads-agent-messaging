@@ -1093,7 +1093,7 @@ async fn native_matrix_broker_approves_once_only_from_originating_user() {
                 .await
                 .iter()
                 .filter_map(|item| item["text"].as_str())
-                .find(|text| text.contains("/approve "))
+                .find(|text| text.contains("!approve "))
                 .map(str::to_owned)
             {
                 break notice;
@@ -1109,7 +1109,7 @@ async fn native_matrix_broker_approves_once_only_from_originating_user() {
     .unwrap();
     assert!(notice.contains("printf fixture"));
     let id = notice
-        .split("/approve ")
+        .split("!approve ")
         .nth(1)
         .unwrap()
         .split_whitespace()
@@ -1121,7 +1121,7 @@ async fn native_matrix_broker_approves_once_only_from_originating_user() {
     bridge.handle(foreign, &sink).await.unwrap();
     assert!(!pending.is_finished());
     bridge
-        .handle(event(&format!("/approve {id}")), &sink)
+        .handle(event(&format!("!approve {id}")), &sink)
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(5), pending)

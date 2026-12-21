@@ -1,40 +1,31 @@
 # Setup
 
-Everything you need to connect a chat app to a coding agent lives here. Pick your
-platform:
+**[Agent Messaging](../README.md)**  /  [All guides](guide.md)
 
-| Platform | Setup | Needs |
-|---|---|---|
-| [Telegram](#telegram) | **Guided helper** (Linux and macOS) | Claude Code or Codex |
-| [Matrix](#matrix) | Manual | Default-feature build |
-| [Mattermost](#mattermost) | Manual | |
-| [Slack](#slack) | Manual | Bot and app tokens |
-| [Discord](#discord) | Manual | Bot token, Message Content intent |
-| [WhatsApp](#whatsapp) | Manual | Default-feature build, QR pairing |
-| [Web interface](#web-interface) | Manual | |
+Install and sign in to the agent you want to use, then choose a connector below.
+Telegram has a guided installer; the other connectors use manual configuration.
+For your first reply, use a private chat or test channel, allow only intended
+users, and keep tokens out of version control.
 
-Only Telegram has a setup helper. The other platforms are configured by hand, as
-described below. Install your chosen agent and sign in first; nothing here does
-that for you.
-
-**Prefer to let your agent do it?** Paste the
-[setup prompt from the README](../README.md#the-easy-way-ask-your-agent) into
-Claude Code, Codex, OpenCode or Pi, and it follows this guide for you.
+**Prefer help from your agent?** Start with the
+[setup prompt in the README](../README.md#the-easy-way-ask-your-agent).
 
 ## Find your platform
 
-- [Discord](DISCORD.md): create a bot, invite it to a server, and test a channel reply.
-- [Telegram](TELEGRAM.md): create a bot and start with a direct message.
-- [Slack](SLACK.md): install a Socket Mode app and test a DM or mention.
-- [Mattermost](MATTERMOST.md): create a bot account and add it to a channel.
-- [Matrix](MATRIX.md): choose an artifact and configure the bot account and room.
-- [WhatsApp](WHATSAPP.md): pair the gateway as a linked device.
-- [Web interface](WEB.md): open a browser chat without creating a bot app.
+| Platform | Setup guide | What you need |
+|---|---|---|
+| Telegram | [Guided or manual setup](TELEGRAM.md) | Dedicated bot; guided setup needs Claude Code or Codex on Linux or macOS |
+| Matrix | [Account and service setup](MATRIX.md) | Default-feature build |
+| Mattermost | [Bot and service setup](MATTERMOST.md) | Bot account in an allowed channel |
+| Slack | [Socket Mode setup](SLACK.md) | Bot and app tokens |
+| Discord | [Bot setup](DISCORD.md) | Bot token and Message Content intent |
+| WhatsApp | [Linked-device setup](WHATSAPP.md) | Default-feature build and QR pairing |
+| Web chat and widget | [Web interface setup](WEB.md) | No chat-platform bot account |
+| Private browser workspace | [Single-owner setup](PRIVATE-WORKSPACE.md) | Private browser access |
 
-If this is your first installation, continue with the prerequisites below
-before starting your connector. Use a test account or private test channel
-for the first reply, and allow only the users who should be able to run the
-agent. Store bot tokens outside version control.
+For manual setup, [build the binary](#before-you-start), then
+[configure a backend and connector](#how-manual-configuration-works). If you
+prefer Docker or Podman, use the [container guide](containers.md).
 
 ## Before you start
 
@@ -407,13 +398,18 @@ See [Matrix display options](MATRIX.md#matrix-display-options).
 
 Create a bot account, add it to a channel, and verify a reply. See the [Mattermost setup guide](MATTERMOST.md).
 
-### Shell activity across chat apps
+<a id="shell-activity-across-chat-apps"></a>
 
-In the default `toolMessages.mode: "events"` mode, Pi, OpenCode, Codex, and
-Claude Code use the same grouped activity on Matrix, Mattermost, Telegram,
-Discord, and Slack. Each app formats its own post. The bridge edits each
+### Tool activity across chat apps
+
+In the default `toolMessages.mode: "events"` mode, the bridge uses shared
+activity labels for standard ACP tool calls, including terminal execution,
+reading, writing, editing, and searching. Each app formats its own post.
+Where grouped activity is supported, the bridge edits each
 activity page rather than posting a new notice for every status. Final replies
 stay separate and follow the configured thread routing.
+Each standard operation reports its own running and terminal status. If a
+backend does not send a terminal status, the notice says **outcome unavailable**.
 Repeated MCP calls from the same server, and repeated dynamic calls from
 the same namespace, share one notice per tool name with a count and status.
 It stays running while any call is active, then shows failed if any call

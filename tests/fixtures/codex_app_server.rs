@@ -27,6 +27,86 @@ fn finish(thread: &str, turn: &str, message: &str, status: &str) {
         json!({"threadId":thread,"turn":{"id":turn,"status":status,"items":[],"error":null}}),
     );
 }
+
+pub fn run_reviewed() {
+    let mode = std::env::args().nth(2).unwrap();
+    let cwd = std::env::current_dir().unwrap();
+    let thread = "9f779852-1e6c-44ad-befa-124a06170091";
+    let mut audit = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(cwd.join("native.jsonl"))
+        .unwrap();
+    let mut name = (mode == "existing-title").then_some("Local title".to_owned());
+    let metadata = json!({"id":thread,"cwd":cwd,"name":name});
+    let policy = if mode == "wrong-policy" {
+        "other-policy"
+    } else {
+        "soulsteads-linked-high"
+    };
+    let effective = json!({"thread":metadata,"cwd":cwd,"model":"fixture-model","modelProvider":"openai",
+        "approvalPolicy":"never","activePermissionProfile":{"id":policy},"sandbox":{"networkAccess":false}});
+    for line in io::stdin().lock().lines() {
+        let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        writeln!(audit, "{request}").unwrap();
+        let params = &request["params"];
+        let id = &request["id"];
+        let result = match request["method"].as_str() {
+            Some("initialize") => json!({"userAgent":"reviewed-fixture"}),
+            Some("initialized") => continue,
+            Some("account/read") => {
+                assert_eq!(params, &json!({"refreshToken":false}));
+                json!({"account":{"type":"chatgpt"}})
+            }
+            Some("thread/start") => {
+                assert_eq!(params, &json!({}));
+                effective.clone()
+            }
+            Some("thread/name/set") => {
+                assert_eq!(
+                    params,
+                    &json!({"threadId":thread,"name":"Private Workspace chat"})
+                );
+                assert!(name.is_none(), "Never replace an existing title");
+                if mode == "reject-title" {
+                    send(
+                        json!({"id":id,"error":{"code":-32602,"message":"Fixture could not name thread"}}),
+                    );
+                    continue;
+                }
+                if mode != "unconfirmed-title" {
+                    name = params["name"].as_str().map(str::to_owned);
+                }
+                json!({})
+            }
+            Some("thread/read") => {
+                assert_eq!(params["includeTurns"], false);
+                if params["threadId"] != thread {
+                    send(
+                        json!({"id":id,"error":{"code":-32602,"message":"Missing fixture thread"}}),
+                    );
+                    continue;
+                }
+                json!({"thread":{"id":thread,"cwd":cwd,"name":name}})
+            }
+            Some("thread/resume") => {
+                assert_eq!(params, &json!({"threadId":thread}));
+                effective.clone()
+            }
+            Some("turn/start") => {
+                assert_eq!(params.as_object().unwrap().len(), 2);
+                assert_eq!(params["threadId"], thread);
+                assert!(params["input"].is_array());
+                send(json!({"id":id,"result":{"turn":{"id":"reviewed-turn"}}}));
+                finish(thread, "reviewed-turn", "reviewed reply", "completed");
+                continue;
+            }
+            other => panic!("Unsupported reviewed fixture operation: {other:?}"),
+        };
+        send(json!({"id":id,"result":result}));
+    }
+}
+
 pub fn run() {
     assert_eq!(
         std::env::args().skip(1).collect::<Vec<_>>(),
