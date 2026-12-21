@@ -28,6 +28,9 @@ jobs:
           - platform: linux-x86_64
             runner: ubuntu-24.04
             arch: x86_64
+          - platform: linux-aarch64
+            runner: ubuntu-24.04-arm
+            arch: aarch64
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -37,12 +40,24 @@ jobs:
       - name: Install and test the pinned release
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_ANALYTICS: '1'
           EXPECTED_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           test "$(uname -m)" = "$EXPECTED_ARCH"
-          if [[ "$(uname -s)" == Linux ]]; then
-            eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          if ! command -v brew >/dev/null; then
+            brew_bin=/home/linuxbrew/.linuxbrew/bin/brew
+            if [[ ! -x "$brew_bin" ]]; then
+              [[ "$RUNNER_OS" == Linux && "$RUNNER_ARCH" == ARM64 ]]
+              installer="$RUNNER_TEMP/homebrew-install.sh"
+              curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --max-time 60 \
+                https://raw.githubusercontent.com/Homebrew/install/6e00322e1cb8d4a9f048a35857771ab8a3f4eb00/install.sh -o "$installer"
+              printf '%s  %s\n' 1a3e980f037257256f665a6dd3a67091d6f760e62459ea73c1bbd2e454c6530b "$installer" | sha256sum --strict --check
+              sudo apt-get update
+              sudo apt-get install --yes build-essential procps curl file git
+              NONINTERACTIVE=1 bash "$installer"
+            fi
+            eval "$("$brew_bin" shellenv)"
           fi
           # Exercise the documented custom-URL tap with the checked-out commit.
           tap_repo="$RUNNER_TEMP/messaging-tap.git"

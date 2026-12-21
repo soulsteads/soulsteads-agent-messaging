@@ -298,6 +298,59 @@ being emulated by another harness. Separate conversation bindings do not provide
 filesystem isolation when they share one configured workspace. This integration
 is not an OS sandbox or general ACP/editor/platform certification.
 
+## Pi custom provider keys
+
+If Pi works directly but Messaging reports `No API key found for the selected
+model`, the gateway may be missing the scoped variable. There are two separate
+references:
+
+1. In the Pi profile's `models.json`, set the custom provider's `apiKey` to
+   `"$PROVIDER_API_KEY"` (or `"${PROVIDER_API_KEY}"`). This tells Pi to read the
+   key from its own environment.
+2. Set `PROVIDER_API_KEY` in the gateway's service environment or project dotenv
+   file, and add the explicit forwarding rule to its settings:
+
+   ```json
+   {
+     "acp": {
+       "backends": {
+         "pi": {
+           "env": {"PROVIDER_API_KEY": "{env:PROVIDER_API_KEY}"}
+         }
+       }
+     }
+   }
+   ```
+
+In a multi-agent gateway, add the same rule to the Pi agent's **inline**
+configuration, at `agents[].config.acp.backends.pi.env`. For example, merge
+this fragment into that agent's existing settings (keep its other fields):
+
+```json
+{
+  "agents": [
+    {
+      "id": "writing",
+      "config": {
+        "acp": {
+          "backends": {
+            "pi": {
+              "env": {"PROVIDER_API_KEY": "{env:PROVIDER_API_KEY}"}
+            }
+          }
+        }
+      }
+    }
+  ]
+}
+```
+
+In a container, pass the variable through the service configuration; exporting
+it on the host doesn't make it available inside a running container. Restart the
+gateway and test a short prompt. Keep the real key out of JSON files and chat.
+This mapping is only for the environment-backed custom provider, not for normal
+Pi logins.
+
 ## GitHub Copilot CLI (native ACP)
 
 Copilot uses its own [ACP server](https://docs.github.com/en/copilot/reference/acp-server),

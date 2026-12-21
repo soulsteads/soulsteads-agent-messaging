@@ -67,7 +67,14 @@ async fn selecting_pi_recovers_a_missing_session_after_restart() {
     let mut model_request = input.clone();
     model_request.text = "/model".into();
     assert!(bridge.handle(model_request, &sink).await.is_err());
-    assert_eq!(store.get("telegram", &context, "pi").unwrap().unwrap().session_id, missing);
+    assert_eq!(
+        store
+            .get("telegram", &context, "pi")
+            .unwrap()
+            .unwrap()
+            .session_id,
+        missing
+    );
     bridge.handle(input, &sink).await.unwrap();
     assert!(
         sink.0
@@ -206,4 +213,110 @@ async fn nondefault_picker_uses_selected_backend_and_switch_invalidates_cached_s
         );
         restarted.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn restored_absolute_paths_resume_the_old_thread_and_backend() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let old = root.join("original-project");
+    let relocated = root.join("relocated-copy");
+    let workspace = root.join("default-workspace");
+    std::fs::create_dir(&old).unwrap();
+    std::fs::create_dir(&workspace).unwrap();
+    let history = old.join("history.txt");
+    std::fs::write(&history, "original native history").unwrap();
+    let store_path = root.join("store.json");
+    let store = Store::new(&store_path);
+    let executable = env!("CARGO_BIN_EXE_acp-fixture");
+    let first_audit = root.join("opencode-audit.jsonl");
+    let second_audit = root.join("codex-audit.jsonl");
+    // A tiny stdio adapter fixture stands in for the native profile. Its
+    // session/load reads history from the original project path.
+    let cfg = config::load(
+        &json!({
+            "rateLimitSeconds":0,"sessionStorePath":store_path,
+            "matrix":{"respondToAllMessages":true},"sessionPicker":{"enabled":true},
+            "acp":{"command":executable,"args":[],"backendId":"old-opencode",
+                "env":{"ACP_FIXTURE_RPC_AUDIT":first_audit,
+                    "ACP_FIXTURE_HISTORY_FILE":history,"ACP_FIXTURE_PROJECT_DIR":old},
+                "backends":{"codex":{"command":executable,"args":[],"backendId":"old-codex",
+                    "env":{"ACP_FIXTURE_RPC_AUDIT":second_audit,
+                        "ACP_FIXTURE_HISTORY_FILE":history,"ACP_FIXTURE_PROJECT_DIR":old}}}}
+        })
+        .to_string(),
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    let make_bridge = || Bridge::new(cfg.clone(), BTreeMap::new(), workspace.clone()).unwrap();
+    let context = make_bridge().context(&event("existing turn"));
+    for backend in ["codex", "opencode"] {
+        store
+            .set(
+                soulsteads_messaging::store::Entry {
+                    connector: "matrix".into(),
+                    thread_id: context.clone(),
+                    session_id: "fixture".into(),
+                    cwd: old.to_str().unwrap().into(),
+                    backend_id: format!("old-{backend}"),
+                    updated_at: "2026-01-01T00:00:00Z".into(),
+                    backend: backend.into(),
+                },
+                true,
+            )
+            .unwrap();
+    }
+    let original = std::fs::read(&store_path).unwrap();
+    std::fs::rename(&old, &relocated).unwrap();
+    assert_eq!(store.audit_working_directories().unwrap().issues.len(), 2);
+    assert_eq!(std::fs::read(&store_path).unwrap(), original);
+    assert!(!old.exists());
+    assert!(!first_audit.exists() && !second_audit.exists());
+
+    // Model a mount that puts relocated content back at the exact original
+    // path (not a symlink and not a change to the saved cwd or identity).
+    std::fs::rename(&relocated, &old).unwrap();
+    assert!(store.audit_working_directories().unwrap().issues.is_empty());
+    assert_eq!(std::fs::read(&store_path).unwrap(), original);
+    let bridge = make_bridge();
+    let sink = Recorder::default();
+    for input in ["existing turn", "/backend codex", "/p", "/p 1", "/m 1"] {
+        bridge.handle(event(input), &sink).await.unwrap();
+    }
+    for (backend, audit) in [("opencode", first_audit), ("codex", second_audit)] {
+        let entry = store.get("matrix", &context, backend).unwrap().unwrap();
+        assert_eq!(entry.session_id, "fixture");
+        assert_eq!(entry.cwd, old.to_str().unwrap());
+        assert_eq!(entry.backend_id, format!("old-{backend}"));
+        let calls = rpc(&audit);
+        assert!(
+            calls.iter().any(|call| call["method"] == "session/load"
+                && call["params"]["sessionId"] == "fixture"
+                && call["params"]["cwd"] == json!(old)),
+            "{calls:?}"
+        );
+        assert!(!calls.iter().any(|call| call["method"] == "session/new"));
+        if backend == "opencode" {
+            assert!(calls.iter().any(|call| call["method"] == "session/prompt"
+                && call["params"]["sessionId"] == "fixture"));
+        }
+    }
+    assert_eq!(
+        store.selected("matrix", &context, "opencode").unwrap(),
+        "codex"
+    );
+    let events = sink.0.lock().await;
+    assert!(
+        events
+            .iter()
+            .any(|event| event["text"] == "Backend selected: codex")
+    );
+    assert!(
+        events.iter().any(|event| event["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("User: original native history"))),
+        "{events:?}"
+    );
+    drop(events);
+    bridge.shutdown().await.unwrap();
 }
