@@ -352,6 +352,7 @@ async fn start() -> Result<()> {
     serve_agents(
         &[ServiceAgent {
             bridge,
+            socket_credentials: GatewaySocketCredentials::default(),
             #[cfg(feature = "platform-sdks")]
             matrix_storage: environment
                 .get("MATRIX_STORAGE_PATH")
@@ -457,8 +458,33 @@ fn verify_backend_executable(bridge: &Bridge, agent: Option<&str>) -> Result<()>
     Ok(())
 }
 
+#[derive(Default)]
+struct GatewaySocketCredentials {
+    slack_bot: Option<String>,
+    slack_app: Option<String>,
+    discord_bot: Option<String>,
+}
+
+impl GatewaySocketCredentials {
+    fn resolve(config: &mut serde_json::Value) -> Self {
+        fn take(config: &mut serde_json::Value, platform: &str, field: &str) -> Option<String> {
+            config[platform]
+                .as_object_mut()?
+                .remove(field)?
+                .as_str()
+                .map(str::to_owned)
+        }
+        Self {
+            slack_bot: take(config, "slack", "botToken"),
+            slack_app: take(config, "slack", "appToken"),
+            discord_bot: take(config, "discord", "botToken"),
+        }
+    }
+}
+
 struct ServiceAgent {
     bridge: Arc<Bridge>,
+    socket_credentials: GatewaySocketCredentials,
     #[cfg(feature = "platform-sdks")]
     matrix_storage: PathBuf,
 }
@@ -541,7 +567,8 @@ async fn start_gateway(
     let env = agent_environment(environment);
     let mut agents = Vec::new();
     let mut workspace_agents = BTreeMap::new();
-    for agent in gateway.agents {
+    for mut agent in gateway.agents {
+        let socket_credentials = GatewaySocketCredentials::resolve(&mut agent.config);
         #[allow(unused_mut)]
         let mut bridge = Bridge::new_for_gateway(
             agent.config,
@@ -567,6 +594,7 @@ async fn start_gateway(
         }
         agents.push(ServiceAgent {
             bridge,
+            socket_credentials,
             #[cfg(feature = "platform-sdks")]
             matrix_storage: agent.state.join("matrix"),
         });
@@ -590,10 +618,28 @@ async fn start_gateway(
 
 type ServiceTask = futures_util::future::BoxFuture<'static, Result<()>>;
 
+/// Only fixtures can override the production Slack and Discord origins.
+#[derive(Default)]
+struct ProviderOrigins {
+    #[cfg(test)]
+    fixture: Option<String>,
+}
+
+impl ProviderOrigins {
+    fn socket_origin(&self, default: &str) -> String {
+        #[cfg(test)]
+        if let Some(origin) = &self.fixture {
+            return origin.clone();
+        }
+        default.into()
+    }
+}
+
 async fn prepare_agent_tasks(
     agent: &ServiceAgent,
     multi_agent: bool,
     has_workspace: bool,
+    origins: &ProviderOrigins,
     receiver: tokio::sync::watch::Receiver<bool>,
     identities: &mut std::collections::BTreeSet<(String, String, String)>,
 ) -> Result<Vec<ServiceTask>> {
@@ -618,6 +664,22 @@ async fn prepare_agent_tasks(
                     .to_owned(),
                 string(&configuration[platform], "token").to_owned(),
             ),
+            "slack" if multi_agent => (
+                origins.socket_origin("https://slack.com"),
+                agent
+                    .socket_credentials
+                    .slack_bot
+                    .clone()
+                    .unwrap_or_default(),
+            ),
+            "discord" if multi_agent => (
+                origins.socket_origin("https://discord.com"),
+                agent
+                    .socket_credentials
+                    .discord_bot
+                    .clone()
+                    .unwrap_or_default(),
+            ),
             "slack" => {
                 let missing = ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"]
                     .into_iter()
@@ -633,12 +695,12 @@ async fn prepare_agent_tasks(
                     continue;
                 }
                 (
-                    "https://slack.com".into(),
+                    origins.socket_origin("https://slack.com"),
                     environment["SLACK_BOT_TOKEN"].clone(),
                 )
             }
             _ => (
-                "https://discord.com".into(),
+                origins.socket_origin("https://discord.com"),
                 config::discord_bot_token(environment)?.to_owned(),
             ),
         };
@@ -649,14 +711,33 @@ async fn prepare_agent_tasks(
         let bridge = bridge.clone();
         let receiver = receiver.clone();
         if multi_agent {
-            let connector = connector.identify().await?;
-            let scope = url::Url::parse(&base)?.origin().ascii_serialization();
+            let connector = if platform == "slack" {
+                connector.identify_gateway_slack().await?
+            } else {
+                connector.identify().await?
+            };
+            let scope = if platform == "slack" {
+                connector.slack_team.clone()
+            } else {
+                url::Url::parse(&base)?.origin().ascii_serialization()
+            };
             if connector.bot.is_empty()
                 || !identities.insert((platform.into(), scope, connector.bot.clone()))
             {
                 bail!("Gateway connector account is missing or assigned more than once");
             }
-            tasks.push(Box::pin(connector.run_identified(bridge, receiver)));
+            if platform == "slack" {
+                let app = agent
+                    .socket_credentials
+                    .slack_app
+                    .clone()
+                    .context("Missing Slack app token")?;
+                tasks.push(Box::pin(
+                    connector.run_slack_with_app_token(bridge, receiver, app),
+                ));
+            } else {
+                tasks.push(Box::pin(connector.run_identified(bridge, receiver)));
+            }
         } else {
             tasks.push(Box::pin(connector.run(bridge, receiver)));
         }
@@ -753,8 +834,25 @@ async fn serve_agents(
     multi_agent: bool,
     workspace: Option<WorkspaceBinding>,
 ) -> Result<()> {
+    serve_agents_until(
+        agents,
+        multi_agent,
+        workspace,
+        ProviderOrigins::default(),
+        shutdown_signal(),
+    )
+    .await
+}
+
+async fn serve_agents_until(
+    agents: &[ServiceAgent],
+    multi_agent: bool,
+    workspace: Option<WorkspaceBinding>,
+    origins: ProviderOrigins,
+    stop: impl std::future::Future<Output = std::io::Result<()>>,
+) -> Result<()> {
     let (shutdown, receiver) = tokio::sync::watch::channel(false);
-    let mut stop = std::pin::pin!(shutdown_signal());
+    let mut stop = std::pin::pin!(stop);
     let prepare = async {
         let mut pending = Vec::new();
         let mut identities = std::collections::BTreeSet::new();
@@ -769,6 +867,7 @@ async fn serve_agents(
                     agent,
                     multi_agent,
                     has_workspace,
+                    &origins,
                     receiver.clone(),
                     &mut identities,
                 )
@@ -1100,3 +1199,7 @@ mod retention_startup_tests {
         }
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "service_socket_tests.rs"]
+mod service_socket_tests;

@@ -67,6 +67,7 @@ impl Gateway {
         let mut telegram_bots = BTreeSet::new();
         let mut matrix_tokens = BTreeSet::new();
         let mut mattermost_tokens = BTreeSet::new();
+        let mut socket_tokens = BTreeSet::new();
         let mut web_ports = BTreeMap::new();
         let mut result = Vec::with_capacity(agents.len());
         for AgentConfig {
@@ -164,6 +165,27 @@ impl Gateway {
                     mattermost_tokens.insert(token.to_owned()),
                     "Duplicate Mattermost token"
                 );
+            }
+            for (platform, fields) in [
+                ("slack", &["botToken", "appToken"][..]),
+                ("discord", &["botToken"][..]),
+            ] {
+                if config[platform]["enabled"] != true {
+                    continue;
+                }
+                for &field in fields {
+                    let token = config::string(&config[platform], field);
+                    ensure!(
+                        !token.is_empty()
+                            && token.len() <= 4096
+                            && !token.chars().any(|c| c.is_whitespace() || c.is_control()),
+                        "{platform}.{field} is required for an enabled gateway binding"
+                    );
+                    ensure!(
+                        socket_tokens.insert((platform, field, token.to_owned())),
+                        "Duplicate {platform}.{field} in gateway bindings"
+                    );
+                }
             }
             if let Some(port) = config::enabled_web_port(&config)? {
                 let host = config::string(&config["web"], "host");
@@ -347,10 +369,8 @@ fn prepare_agent(
     let mut config = config::normalize(input, environment)
         .map_err(|_| anyhow::anyhow!("Invalid agent settings"))?;
     ensure!(
-        !["slack", "discord", "whatsapp"]
-            .iter()
-            .any(|p| config[*p]["enabled"] == true),
-        "Gateway manifests support Telegram, Matrix, Mattermost and Web bindings"
+        config["whatsapp"]["enabled"] != true,
+        "WhatsApp is not supported in a gateway manifest"
     );
     ensure!(
         private_workspace || PLATFORMS.iter().any(|p| config[*p]["enabled"] == true),
