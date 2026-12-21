@@ -799,7 +799,7 @@ async fn workspace_preflight_matches_loopback_startup_readiness() {
     fs::write(&f.config, manifest.to_string()).unwrap();
     drop(lease);
     drop(legacy_lease);
-    for mode in ["--check-config", "--serve"] {
+    for mode in ["--check-config", "--check-startup", "--serve"] {
         let output = tokio::time::timeout(
             Duration::from_secs(5),
             tokio::process::Command::from(f.command(mode))
@@ -813,6 +813,10 @@ async fn workspace_preflight_matches_loopback_startup_readiness() {
         assert_eq!(output.status.code(), Some(1), "{mode}: {diagnostic}");
         assert!(
             diagnostic.contains("privateWorkspace.origin") && diagnostic.contains("web.port"),
+            "{mode}: {diagnostic}"
+        );
+        assert!(
+            !diagnostic.contains(&workspace_origin),
             "{mode}: {diagnostic}"
         );
         assert!(output.stdout.is_empty());

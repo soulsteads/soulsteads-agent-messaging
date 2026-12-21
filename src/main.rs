@@ -409,11 +409,15 @@ async fn start_gateway(
     check_only: bool,
     startup_only: bool,
 ) -> Result<()> {
-    use soulsteads_messaging::gateway::{Gateway, agent_environment};
+    use soulsteads_messaging::gateway::{
+        Gateway, WorkspaceLoopbackWebPortConflict, agent_environment,
+    };
     let gateway = Gateway::load(configuration, environment)
         .inspect_err(|error| {
             if check_only {
                 eprintln!("Gateway configuration: {error}");
+            } else if let Some(hint) = error.downcast_ref::<WorkspaceLoopbackWebPortConflict>() {
+                eprintln!("Gateway configuration: {hint}");
             } else if error.to_string()
                 == "Workspace socket path is too long; use a shorter privateWorkspace.directory"
             {
