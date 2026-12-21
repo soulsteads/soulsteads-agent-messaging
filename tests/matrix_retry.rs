@@ -226,9 +226,18 @@ async fn matrix_source_controller_menu_options_aliases_and_command_pages() {
             menu.starts_with("Matrix commands:\n- /backend"),
             "{command}: {output:?}"
         );
+        let commands: Vec<_> = menu
+            .lines()
+            .filter_map(|line| line.strip_prefix("- "))
+            .filter_map(|line| line.split_whitespace().next())
+            .collect();
         assert_eq!(
-            menu.lines().filter(|line| line.starts_with("- /")).count(),
-            13
+            commands,
+            [
+                "/backend", "/help", "/status", "/model", "/models", "/effort", "/mode",
+                "/cancel", "/steer", "/compact", "/commands", "/clear", "/reset", "/restart",
+            ],
+            "{command}: {menu}"
         );
         assert!(!menu.contains("skill-"));
     }
