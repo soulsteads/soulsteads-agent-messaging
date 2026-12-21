@@ -358,6 +358,8 @@ async fn start() -> Result<()> {
                 .get("MATRIX_STORAGE_PATH")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join(".local/share/opencode-matrix-bot")),
+            #[cfg(feature = "platform-sdks")]
+            gateway_state: None,
         }],
         false,
         None,
@@ -487,6 +489,8 @@ struct ServiceAgent {
     socket_credentials: GatewaySocketCredentials,
     #[cfg(feature = "platform-sdks")]
     matrix_storage: PathBuf,
+    #[cfg(feature = "platform-sdks")]
+    gateway_state: Option<PathBuf>,
 }
 
 #[cfg(unix)]
@@ -597,6 +601,8 @@ async fn start_gateway(
             socket_credentials,
             #[cfg(feature = "platform-sdks")]
             matrix_storage: agent.state.join("matrix"),
+            #[cfg(feature = "platform-sdks")]
+            gateway_state: Some(agent.state),
         });
     }
     if check_only {
@@ -655,7 +661,7 @@ async fn prepare_agent_tasks(
         }
         let (base, token) = match platform {
             "telegram" => (
-                "https://api.telegram.org".into(),
+                origins.socket_origin("https://api.telegram.org"),
                 string(&configuration[platform], "token").to_owned(),
             ),
             "mattermost" => (
@@ -782,9 +788,15 @@ async fn prepare_agent_tasks(
                 soulsteads_messaging::connectors::matrix::run(client, bridge, receiver).await
             }));
         } else {
-            let bot =
-                soulsteads_messaging::connectors::whatsapp::build(&configuration[platform], bridge)
-                    .await?;
+            let settings = &configuration[platform];
+            if let Some(state) = &agent.gateway_state {
+                let auth = soulsteads_messaging::gateway::whatsapp_state(state, true)?;
+                anyhow::ensure!(
+                    Path::new(string(settings, "authFolder")) == auth,
+                    "WhatsApp gateway state does not match its agent binding"
+                );
+            }
+            let bot = prepare_whatsapp(settings, bridge, origins).await?;
             tasks.push(Box::pin(async move {
                 soulsteads_messaging::connectors::whatsapp::run(bot, receiver).await
             }));
@@ -827,6 +839,31 @@ async fn prepare_agent_tasks(
         }));
     }
     Ok(tasks)
+}
+
+#[cfg(feature = "platform-sdks")]
+async fn prepare_whatsapp(
+    settings: &serde_json::Value,
+    bridge: Arc<Bridge>,
+    _origins: &ProviderOrigins,
+) -> Result<whatsapp_rust::bot::Bot> {
+    use soulsteads_messaging::connectors::whatsapp;
+    #[cfg(test)]
+    if let Some(base) = &_origins.fixture {
+        let base = base
+            .strip_prefix("http://")
+            .context("Missing fixture HTTP scheme")?;
+        let transport = whatsapp_rust::transport::TokioWebSocketTransportFactory::new()
+            .with_url(format!("ws://{base}/whatsapp"));
+        return whatsapp::build_with_transport_and_version(
+            settings,
+            bridge,
+            transport,
+            (2, 3000, 0),
+        )
+        .await;
+    }
+    whatsapp::build(settings, bridge).await
 }
 
 async fn serve_agents(

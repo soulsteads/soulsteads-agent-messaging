@@ -359,7 +359,7 @@ To turn the panel and its API off, set `"configurationEditor": false` inside
 makes startup fail if the editor cannot initialize instead of continuing without it.
 
 Open **Configuration** in the Workspace header and select an agent. Open a
-connector card to edit Telegram, Matrix, Mattermost, Slack, Discord, or
+connector card to edit Telegram, Matrix, Mattermost, Slack, Discord, WhatsApp, or
 Workspace chat attachment settings. Use **Agent backend** to choose a
 host-provisioned default for new sessions. Existing chats keep their backend.
 You do not need a separate Web widget listener.
@@ -370,7 +370,7 @@ review your edits if the manifest changed on the host.
 
 Credentials, executable paths, unrestricted access policies, and listener
 addresses stay on the host. See [gateway bindings](SETUP.md#run-multiple-agents-in-one-gateway)
-for Slack and Discord token references. WhatsApp remains standalone-only.
+for Slack/Discord token references and host-side WhatsApp pairing.
 
 ## Data and recovery
 
