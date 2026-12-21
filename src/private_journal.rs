@@ -29,10 +29,22 @@ mod platform {
     }
     impl Disk {
         pub(crate) fn open(path: &Path, filename: impl Into<String>, limit: usize) -> Result<Self> {
-            let directory = Self::open_directory(path)?;
-            directory
+            let disk = Self::open_bound(path, filename, limit)?;
+            disk.directory
                 .try_lock()
                 .context("Journal directory is already in use")?;
+            disk.rebind()?;
+            Ok(disk)
+        }
+
+        /// Read one admitted owner-only snapshot without acquiring the writer
+        /// lock. Never returns a writable journal handle to the caller.
+        pub(crate) fn read_snapshot(path: &Path, filename: &str, limit: usize) -> Result<Option<Vec<u8>>> {
+            Self::open_bound(path, filename, limit)?.read()
+        }
+
+        fn open_bound(path: &Path, filename: impl Into<String>, limit: usize) -> Result<Self> {
+            let directory = Self::open_directory(path)?;
             let disk = Self {
                 path: path.into(),
                 directory,

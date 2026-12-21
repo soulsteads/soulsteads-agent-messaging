@@ -66,12 +66,19 @@ def smoke():
         # Like Chromium for a potentially trustworthy loopback origin, accept
         # the Secure cookie on this test's own exact HTTP origin only.
         class LoopbackPolicy(http.cookiejar.DefaultCookiePolicy):
-            def return_ok_secure(self, cookie, request):
-                return request.host == f"127.0.0.1:{port}" or super().return_ok_secure(cookie, request)
+            def __init__(self, allowed_port):
+                super().__init__()
+                self.allowed_host = f"127.0.0.1:{allowed_port}"
 
-        opener = urllib.request.build_opener(
-            urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar(LoopbackPolicy()))
-        )
+            def return_ok_secure(self, cookie, request):
+                return request.host == self.allowed_host or super().return_ok_secure(cookie, request)
+
+        def workspace_opener(allowed_port):
+            return urllib.request.build_opener(
+                urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar(LoopbackPolicy(allowed_port)))
+            )
+
+        opener = workspace_opener(port)
         with (scratch / "server.log").open("wb") as log:
             process = subprocess.Popen([*args, "--foreground", *opts], env=env, stdout=log, stderr=log)
         try:
@@ -155,10 +162,30 @@ def smoke():
             (managed / "login-key").unlink()
             child = (scratch / "child").read_text()
             service_plan = unit.read_bytes()
-            boot_again = subprocess.run(service, env=env, check=True, capture_output=True, timeout=40)
+            manifest_path = managed / "workspace.json"
+            service_manifest = manifest_path.read_bytes()
+            boot_again = subprocess.run(service, env=env, capture_output=True, timeout=40)
+            assert service_key.encode() not in boot_again.stdout + boot_again.stderr
+            assert boot_again.returncode == 0, "Managed Workspace replay did not succeed"
             assert b"Workspace:" in boot_again.stdout
             assert not (managed / "login-key").exists()
             assert child == (scratch / "child").read_text() and service_plan == unit.read_bytes()
+            assert service_manifest == manifest_path.read_bytes()
+            service_base = f"http://127.0.0.1:{service_port}"
+            service_browser = workspace_opener(service_port)
+            login_again = urllib.request.Request(
+                service_base + "/login",
+                data=urllib.parse.urlencode({"access_key": service_key}).encode(),
+                headers={"Origin": service_base},
+            )
+            with service_browser.open(login_again, timeout=5) as response:
+                assert response.status == 200
+            with service_browser.open(service_base + "/api/workspace", timeout=5) as response:
+                assert response.status == 200
+            with service_browser.open(service_base + "/api/configuration", timeout=5) as response:
+                configuration = json.load(response)
+                assert [agent["id"] for agent in configuration["agents"]] == ["local"]
+                assert configuration["pendingRestart"] is False
             unit.write_bytes(service_plan + b"# external unit change\\n")
             refused = subprocess.run(service, env=env, capture_output=True, timeout=40)
             assert refused.returncode != 0 and b"Existing Messaging user unit differs" in refused.stderr
