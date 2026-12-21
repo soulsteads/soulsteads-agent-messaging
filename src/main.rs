@@ -59,6 +59,19 @@ enum Command {
 #[cfg(unix)]
 #[derive(Subcommand)]
 enum WorkspaceCommand {
+    /// Create a standalone local Workspace and start a user service.
+    Setup {
+        #[arg(long)]
+        directory: Option<PathBuf>,
+        #[arg(long, value_enum)]
+        backend: Option<soulsteads_messaging::workspace::setup::Backend>,
+        #[arg(long, default_value_t = 8787)]
+        port: u16,
+        #[arg(long, conflicts_with = "foreground")]
+        prepare: bool,
+        #[arg(long, conflicts_with = "prepare")]
+        foreground: bool,
+    },
     /// Generate a private browser access key while the gateway is stopped.
     IssueKey {
         /// Existing absolute privateWorkspace.directory (owned by you, mode 0700).
@@ -187,14 +200,28 @@ fn main() {
     run_bridge();
 }
 
+/// The console has already printed the specific diagnostic.
+#[derive(Debug)]
+struct OneShotRejected;
+
+impl std::fmt::Display for OneShotRejected {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("one-shot request failed")
+    }
+}
+
+impl std::error::Error for OneShotRejected {}
+
 #[tokio::main]
 async fn run_bridge() {
     if let Err(error) = start().await {
-        // Only explicit CLI usage errors are safe to present here, not backend errors.
+        // Present only explicit CLI usage errors and allowlisted local diagnostics.
         if let Some(usage) = error.downcast_ref::<clap::Error>() {
             usage.exit();
         }
-        if !error.is::<SavedSessionAuditFailed>() {
+        if let Some(diagnostic) = error.downcast_ref::<config::Diagnostic>() {
+            eprintln!("{diagnostic}");
+        } else if !error.is::<OneShotRejected>() && !error.is::<SavedSessionAuditFailed>() {
             eprintln!("Chat bridge failed; verify local configuration and connector availability.");
         }
         std::process::exit(1);
@@ -216,7 +243,7 @@ async fn start() -> Result<()> {
         {
             bail!("administrative commands cannot be combined with gateway execution options");
         }
-        return run_command(command, arguments.config);
+        return run_command(command, arguments.config).await;
     }
     if let Some(adapter) = arguments.acp_adapter {
         return adapter.serve().await;
@@ -224,8 +251,11 @@ async fn start() -> Result<()> {
     let cwd = std::env::current_dir()?;
     let environment =
         config::project_environment(&cwd, std::env::vars().collect::<BTreeMap<_, _>>())?;
-    let mut configuration =
-        config::Loader::default().load(&cwd, arguments.config.as_deref(), &environment)?;
+    let mut configuration = if arguments.check_config || arguments.check_session_paths {
+        config::load_for_check(&cwd, arguments.config.as_deref(), &environment)?
+    } else {
+        config::Loader::default().load(&cwd, arguments.config.as_deref(), &environment)?
+    };
     if arguments.check_session_paths {
         return check_saved_session_paths(configuration, &environment).map_err(|error| {
             if !error.is::<SavedSessionAuditFailed>() {
@@ -266,6 +296,7 @@ async fn start() -> Result<()> {
         sessions,
     )?);
     if arguments.check_config {
+        verify_backend_executable(&bridge, None)?;
         println!("Configuration loaded successfully; no connectors started.");
         return Ok(());
     }
@@ -275,10 +306,15 @@ async fn start() -> Result<()> {
         if !arguments.prompt.is_empty() {
             let event = Event::web("cli", &arguments.prompt.join(" "));
             let result = bridge.handle(event.clone(), &console).await;
+            let rejected = console.rejected();
             console.finish(&bridge.working_directory(&event)).await;
             let shutdown = bridge.shutdown().await;
             result?;
-            return shutdown;
+            shutdown?;
+            if rejected {
+                return Err(OneShotRejected.into());
+            }
+            return Ok(());
         } else {
             let mut lines = BufReader::new(tokio::io::stdin()).lines();
             println!("OpenCode chat bridge; /quit exits.");
@@ -330,14 +366,21 @@ fn check_saved_session_paths(
 ) -> Result<()> {
     use soulsteads_messaging::{gateway::Gateway, store::Store};
     let stores = if configuration.get("agents").is_some() {
-        Gateway::load(configuration, environment)
-            .map_err(|error| {
-                eprintln!("Gateway configuration: {error}");
-                SavedSessionAuditFailed
-            })?
+        let gateway = Gateway::load(configuration, environment)
+            .map_err(|_| SavedSessionAuditFailed)
+            .inspect_err(|_| {
+                eprintln!("Saved session path audit: invalid gateway configuration")
+            })?;
+        gateway
             .agents
             .into_iter()
-            .map(|agent| (agent.id, agent.state.join("sessions.json")))
+            .map(|agent| {
+                let private = gateway
+                    .workspace
+                    .as_ref()
+                    .is_some_and(|workspace| workspace.includes(&agent.id));
+                (agent.id, agent.state.join("sessions.json"), private)
+            })
             .collect::<Vec<_>>()
     } else {
         config::apply_runtime_overrides(&mut configuration, environment)?;
@@ -346,12 +389,18 @@ fn check_saved_session_paths(
             eprintln!("Saved session path audit: invalid session-store configuration");
             return Err(SavedSessionAuditFailed.into());
         }
-        vec![("bridge".to_owned(), PathBuf::from(path))]
+        vec![("bridge".to_owned(), PathBuf::from(path), false)]
     };
 
     let mut failed = false;
-    for (label, path) in stores {
-        match Store::new(path).audit_working_directories() {
+    for (label, path, private) in stores {
+        let store = Store::new(path);
+        let audit = if private {
+            store.audit_private_working_directories()
+        } else {
+            store.audit_working_directories()
+        };
+        match audit {
             Ok(audit) => {
                 let count = audit.issues.len();
                 println!(
@@ -382,6 +431,18 @@ fn check_saved_session_paths(
     Ok(())
 }
 
+fn verify_backend_executable(bridge: &Bridge, agent: Option<&str>) -> Result<()> {
+    if bridge.absolute_backend_is_unavailable(bridge.default_backend()) {
+        // Only validated gateway IDs and fixed guidance leave this boundary.
+        let agent = agent.map_or_else(String::new, |id| format!(" for agent {id}"));
+        eprintln!(
+            "Configured backend executable{agent} is unavailable; check the absolute command path in the agent's ACP configuration."
+        );
+        bail!("Configured backend executable is unavailable");
+    }
+    Ok(())
+}
+
 struct ServiceAgent {
     bridge: Arc<Bridge>,
     #[cfg(feature = "platform-sdks")]
@@ -403,14 +464,28 @@ async fn start_gateway(
         eprintln!("Gateway configuration: {error}");
         error
     })?;
+    #[cfg(unix)]
+    if check_only && let Some(workspace) = &gateway.workspace {
+        workspace.check_login_readiness().map_err(|error| {
+            eprintln!("Private workspace: {error}");
+            error
+        })?;
+    }
     let env = agent_environment(environment);
     let mut agents = Vec::new();
     let mut workspace_agents = BTreeMap::new();
     for agent in gateway.agents {
         #[allow(unused_mut)]
-        let mut bridge =
-            Bridge::new_for_gateway(agent.config, env.clone(), agent.state.join("sessions"))
-                .with_context(|| format!("Invalid bridge configuration for agent {}", agent.id))?;
+        let mut bridge = Bridge::new_for_gateway(
+            agent.config,
+            env.clone(),
+            agent.state.join("sessions"),
+            agent.home_link,
+        )
+        .with_context(|| format!("Invalid bridge configuration for agent {}", agent.id))?;
+        if check_only {
+            verify_backend_executable(&bridge, Some(&agent.id))?;
+        }
         let private = gateway
             .workspace
             .as_ref()
@@ -706,8 +781,43 @@ async fn serve_agents(
         .and(cleanup.into_iter().collect::<Result<()>>())
 }
 
-fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
+async fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
     match command {
+        #[cfg(unix)]
+        Command::Workspace {
+            command:
+                WorkspaceCommand::Setup {
+                    directory,
+                    backend,
+                    port,
+                    prepare,
+                    foreground,
+                },
+        } => {
+            use soulsteads_messaging::workspace::setup::{self, Mode, Request};
+            if config.is_some() {
+                eprintln!("workspace setup takes --directory, not --config");
+                bail!("Unexpected config option");
+            }
+            let mode = if prepare {
+                Mode::Prepare
+            } else if foreground {
+                Mode::Foreground
+            } else {
+                Mode::Service
+            };
+            setup::run(Request {
+                directory,
+                backend,
+                port,
+                mode,
+            })
+            .await
+            .map_err(|error| {
+                eprintln!("Workspace setup: {error}");
+                error
+            })
+        }
         #[cfg(unix)]
         Command::Workspace {
             command: WorkspaceCommand::IssueKey { directory, rotate },

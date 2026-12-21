@@ -126,3 +126,65 @@ fn audit_legacy_and_manifest_stores_without_starting_or_mutating_anything() {
     }
     assert_eq!(fs::read_dir(&agent).unwrap().count(), 1);
 }
+
+#[test]
+fn private_workspace_audit_requires_the_normal_store_permissions() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let state = root.join("state");
+    let agent = state.join("worker");
+    let workspace = root.join("workspace");
+    for path in [&root, &state, &agent, &workspace] {
+        if path != &root {
+            fs::create_dir(path).unwrap();
+        }
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let config = root.join("gateway.json");
+    fs::write(
+        &config,
+        json!({
+            "stateDir": state,
+            "privateWorkspace": {
+                "directory": workspace, "owner": "fixture-owner",
+                "origin": "https://workspace.example.org", "agents": ["worker"]
+            },
+            "agents": [{"id": "worker", "config": {}}],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let store = agent.join("sessions.json");
+    let contents =
+        json!({"version": 2, "sessions": [record(&root)], "selectedBackends": []}).to_string();
+    fs::write(&store, &contents).unwrap();
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_soulsteads-messaging"))
+            .current_dir(&root)
+            .env_clear()
+            .args(["--check-session-paths", "--config"])
+            .arg(&config)
+            .output()
+            .unwrap()
+    };
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o644)).unwrap();
+    let refused = run();
+    assert_eq!(refused.status.code(), Some(1));
+    let stderr = String::from_utf8(refused.stderr).unwrap();
+    assert!(
+        stderr.contains("saved session store could not be read or validated"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("private-native-session"), "{stderr}");
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o600)).unwrap();
+    let passed = run();
+    assert!(
+        passed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&passed.stderr)
+    );
+    assert!(String::from_utf8_lossy(&passed.stdout).contains("1 saved session(s) checked; 0"));
+    assert_eq!(fs::read_to_string(store).unwrap(), contents);
+    assert_eq!(fs::read_dir(agent).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(workspace).unwrap().count(), 0);
+}

@@ -1,5 +1,7 @@
 # Run Agent Messaging in a container
 
+**[Agent Messaging](../README.md)**  /  [All guides](guide.md)
+
 Build a Linux image from this repository with Docker or Podman. Run these
 commands from the root of a Git checkout that contains `Dockerfile`. You need
 a running container engine and network access for the public build dependencies.
@@ -51,8 +53,45 @@ provision a dedicated private mount writable by the mapped UID with those
 directories and `/data/workspace` and `/data/sessions` pre-created. Do not
 use `/` as HOME, make the directory world-writable, or mount a host home.
 Keep authentication external to the build: log in under the runtime HOME
-or mount only the specific private harness state required. The offline smoke
-checks startup, not account login or model responses.
+or mount only the specific private harness state required. The offline smoke checks native startup and a Pi
+tool round trip against a disposable local fixture, not real provider login or
+model quality.
+
+### Migrating an environment-backed Pi custom provider to v1
+
+In Pi's runtime `models.json` (under `$PI_CODING_AGENT_DIR` if set,
+otherwise `$HOME/.pi/agent`), replace `"apiKey": "PROVIDER_API_KEY"`
+with `"apiKey": "$PROVIDER_API_KEY"` or
+`"apiKey": "${PROVIDER_API_KEY}"` **only if the old entry was meant to
+read an environment variable**. Pi v1 sends the bare name literally.
+Keep intentional literal or local dummy keys unchanged. Existing OAuth and
+stored logins do not need this migration.
+
+Supply the variable at runtime from a private environment file, not in the
+image or source checkout. Messaging forwards provider variables to an ACP
+backend only when configured for that backend. For Pi, add this to its
+entry in the bridge configuration:
+
+```json
+{
+  "acp": {
+    "defaultBackend": "pi",
+    "backends": {
+      "pi": {
+        "command": "pi-acp-rust",
+        "args": [],
+        "env": { "PROVIDER_API_KEY": "{env:PROVIDER_API_KEY}" }
+      }
+    }
+  }
+}
+```
+
+The two references are intentionally different: Messaging resolves
+`{env:PROVIDER_API_KEY}` when building the Pi process environment, while
+Pi resolves `$PROVIDER_API_KEY` from that environment at request time.
+A stored Pi credential or an explicit runtime flag can take precedence;
+see [Pi v1.10.0 model configuration](https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/docs/models.md#configure-a-compatible-endpoint).
 
 ## Configure and check the bridge
 
@@ -115,6 +154,69 @@ interface section of [Setup](SETUP.md#web-interface) to bind explicitly to
 `run`. This shares the host's network namespace; do not use it for connectors
 that only need outbound access. Never publish unauthenticated web chat.
 
+## Move an existing native bridge into a container
+
+**Keep the bot identity; replace its runner.** Use a staging volume while the
+native bridge is running. Do not start a second bridge using the same bot
+credentials, even as a smoke test. Export secrets from the approved source for
+the existing service into the new runtime, not from logs, shell history or an
+image layer. Use your secret manager, or use the private, mode-0600
+`GATEWAY_ENV` file shown above. Do not `source` an engine env file as a shell
+script. The names below are the standard migration bindings:
+
+| Connector | Existing identity and required input | Configuration to preserve |
+| --- | --- | --- |
+| Telegram | `TELEGRAM_BOT_TOKEN` from the same bot | `telegram.token: "{env:TELEGRAM_BOT_TOKEN}"`, sender/channel restrictions and topic settings |
+| Slack Socket Mode | Both `SLACK_BOT_TOKEN` for the installed app in the same workspace and `SLACK_APP_TOKEN` for that same app | Socket Mode, enabled events, scopes and sender/channel restrictions; an app token cannot substitute for the bot token |
+| Discord | `DISCORD_BOT_TOKEN` from the same application | Existing bot installation, intents, allowed users and channel scopes |
+| Matrix | `MATRIX_ACCESS_TOKEN` for the same account and device | `matrix.accessToken: "{env:MATRIX_ACCESS_TOKEN}"`, homeserver, room allowlist, and the corresponding private Matrix device/crypto store |
+| Mattermost | `MATTERMOST_TOKEN` from the same bot account | `mattermost.token: "{env:MATTERMOST_TOKEN}"`, server URL, sender/channel allowlist and any configured delivery-receipt directory |
+
+Use the private environment file to map any differently named secret to the
+standard name, and update the corresponding JSON references. Run the
+presence-only check for **every enabled provider**, then validate the staged
+config using the actual candidate image with networking disabled:
+
+```sh
+# Example: these two connectors are enabled in this bridge.
+"$engine" run --rm -i --network none --env-file "$GATEWAY_ENV" \
+  --entrypoint /bin/sh "$image" -s -- telegram slack \
+  < scripts/check-container-cutover.sh
+"$engine" run --rm --network none --env-file "$GATEWAY_ENV" \
+  -v soulsteads-agent-messaging-data:/data "$image" \
+  --config /data/bridge.json --check-config
+```
+
+The presence check reports only missing variable names. Neither check proves
+token validity, connectivity, permissions or native agent login. Keep backend
+login separate and map its dedicated state into the container; do not mount an
+entire host home. Use the same absolute backend working directory in the
+container if the harness or bridge state records that path. Test path/ownership
+and a benign local turn on a disposable copy before cutover.
+
+1. **Prepare rollback.** Record the active service, image/digest, config, service
+   user, working directory and state directories without dumping secret values.
+   Preserve the native installation and a verified backup of the old state.
+2. **Stop the native consumer.** Disable any automatic restart or login job for
+   it during the cutover, then confirm that the service and its connector
+   process have stopped. Copy the closed bridge session store, connector state
+   (including any Matrix device store) and required native harness history to
+   the mapped private directories. Copy compatible state as a whole; for
+   SQLite, use a clean shutdown and a consistent backup, not a live copy of
+   just one database file. Keep credential and session archives private.
+3. **Start only the container.** Check that the old service is still stopped
+   and that only the intended container is running. In a dedicated test
+   conversation, send one unique benign prompt as an allowed sender and verify
+   exactly one reply from the existing identity and continuity where required.
+   Check both service and container logs for a second consumer or duplicate
+   replies; avoid pasting private content or tokens into issue reports.
+4. **Roll back if needed.** Stop the container first and confirm it is no longer
+   consuming. Preserve its post-cutover state separately so you can reconcile
+   turns written after cutover. Restore the original native config, credentials
+   and compatible backup, then restart only the native service. Repeat the
+   one-prompt/one-reply check. Do not let the two processes share writable state
+   or run in parallel.
+
 ## Retain state
 
 The volume contains the working directory, sessions, connector state (including
@@ -151,7 +253,9 @@ read-only audit does not start connectors or authenticate to providers. It
 reports missing, inaccessible and relocated paths separately; diagnostics
 identify the zero-based position in the saved `sessions` array without
 printing paths, thread IDs or native session IDs. Run `--check-config`
-separately. For a manifest, the audit checks each agent's `sessions.json`.
+separately. For a manifest, the audit checks each agent's `sessions.json`. Stop the copied
+gateway first: Private Workspace entries reuse the owner-only reader and take
+the agent-state lock while the audit runs.
 
 A passing audit checks filesystem access, not backend identity, authentication
 or the presence of native history. On a copy of the installation, verify that

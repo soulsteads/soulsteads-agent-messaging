@@ -50,6 +50,167 @@ async fn wait_for(directory: &Path, method: &str) {
     .unwrap();
 }
 
+#[cfg(target_os = "linux")]
+async fn connect_reviewed(directory: &Path, mode: &str) -> Client {
+    let mut opts = options(directory);
+    opts.env.clear();
+    opts.env.insert(
+        "SOULSTEADS_REVIEWED_HOME_LAUNCH".into(),
+        json!({
+            "executable": env!("CARGO_BIN_EXE_acp-fixture"),
+            "args": ["--reviewed-codex-fixture", mode],
+            "workspace": opts.cwd,
+            "model": "fixture-model",
+            "policy": "soulsteads-linked-high",
+        })
+        .to_string(),
+    );
+    Client::connect(opts).await.unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn reviewed_codex_inherits_policy_and_refuses_missing_or_mismatched_resume() {
+    let directory = tempfile::tempdir().unwrap();
+    let initial = connect_reviewed(directory.path(), "approved").await;
+    let id = initial.new_session().await.unwrap();
+    assert!(!id.is_empty());
+    assert!(initial.config_options().await.is_empty());
+    assert!(
+        initial
+            .request(
+                "session/set_mode",
+                json!({"sessionId":id,"modeId":"workspace-write"})
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        initial
+            .request(
+                "session/set_config_option",
+                json!({"sessionId":id,"configId":"model","value":"other"})
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        initial
+            .request("session/list", json!({"cwd":directory.path()}))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        initial.prompt("/compact", vec![]).await.unwrap().text,
+        "reviewed reply"
+    );
+    initial.shutdown().await.unwrap();
+
+    let missing = connect_reviewed(directory.path(), "approved").await;
+    assert!(
+        missing
+            .load_session(&uuid::Uuid::new_v4().to_string(), true)
+            .await
+            .is_err()
+    );
+    assert!(missing.new_session().await.is_err());
+    missing.shutdown().await.unwrap();
+
+    let restarted = connect_reviewed(directory.path(), "existing-title").await;
+    restarted.load_session(&id, true).await.unwrap();
+    assert_eq!(restarted.session_id().await.as_deref(), Some(id.as_str()));
+    assert_eq!(
+        restarted.prompt("resume", vec![]).await.unwrap().text,
+        "reviewed reply"
+    );
+    restarted.shutdown().await.unwrap();
+
+    let mismatched = connect_reviewed(directory.path(), "wrong-policy").await;
+    assert!(mismatched.load_session(&id, true).await.is_err());
+    assert!(
+        mismatched
+            .prompt("must not dispatch", vec![])
+            .await
+            .is_err()
+    );
+    mismatched.shutdown().await.unwrap();
+
+    let frames = audit(directory.path());
+    let methods = frames
+        .iter()
+        .filter_map(|frame| frame["method"].as_str())
+        .collect::<Vec<_>>();
+    assert!(methods.windows(4).any(|steps| steps
+        == [
+            "thread/start",
+            "thread/name/set",
+            "thread/read",
+            "turn/start"
+        ]));
+    assert_eq!(
+        methods
+            .iter()
+            .filter(|method| **method == "thread/name/set")
+            .count(),
+        1
+    );
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|frame| frame["method"] == "thread/start")
+            .count(),
+        1
+    );
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|frame| frame["method"] == "thread/resume")
+            .count(),
+        2
+    );
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|frame| frame["method"] == "turn/start")
+            .count(),
+        2
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn reviewed_codex_aborts_without_publishing_an_unconfirmed_new_thread() {
+    for (mode, name_requests) in [
+        ("reject-title", 1),
+        ("unconfirmed-title", 1),
+        ("existing-title", 0),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let client = connect_reviewed(directory.path(), mode).await;
+        assert!(client.new_session().await.is_err());
+        assert!(client.session_id().await.is_none());
+        assert!(client.new_session().await.is_err());
+        assert!(client.prompt("must not be sent", vec![]).await.is_err());
+        client.shutdown().await.unwrap();
+        let frames = audit(directory.path());
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|frame| frame["method"] == "thread/start")
+                .count(),
+            1
+        );
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|frame| frame["method"] == "thread/name/set")
+                .count(),
+            name_requests
+        );
+        assert!(!frames.iter().any(|frame| frame["method"] == "turn/start"));
+    }
+}
+
 #[tokio::test]
 async fn codex_unknown_native_tools_preserve_activity_for_empty_response_retry() {
     let directory = tempfile::tempdir().unwrap();

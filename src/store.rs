@@ -188,6 +188,24 @@ impl Store {
         document.version = 2;
         Ok(document)
     }
+    /// Inspect a stopped Private Workspace store using its normal owner-only
+    /// admission and reader. No files are created or rewritten.
+    pub fn audit_private_working_directories(self) -> Result<WorkingDirectoryAudit> {
+        #[cfg(unix)]
+        {
+            let mut store = self;
+            let state = store
+                .0
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("Invalid workspace session store"))?
+                .to_owned();
+            store.bind_workspace_directory(&state)?;
+            Ok(Self::audit_document(store.read()?))
+        }
+        #[cfg(not(unix))]
+        bail!("Private Workspace audit requires Unix")
+    }
+
     /// Inspect saved paths without mutating the store or contacting an adapter.
     pub fn audit_working_directories(&self) -> Result<WorkingDirectoryAudit> {
         match fs::symlink_metadata(&self.0) {
@@ -196,8 +214,11 @@ impl Store {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        let data = self.read()?;
-        Ok(WorkingDirectoryAudit {
+        Ok(Self::audit_document(self.read()?))
+    }
+
+    fn audit_document(data: Document) -> WorkingDirectoryAudit {
+        WorkingDirectoryAudit {
             checked: data.sessions.len(),
             issues: data
                 .sessions
@@ -207,13 +228,47 @@ impl Store {
                     working_directory_issue(Path::new(&entry.cwd)).map(|issue| (index, issue))
                 })
                 .collect(),
-        })
+        }
     }
 
     pub fn get(&self, connector: &str, thread: &str, backend: &str) -> Result<Option<Entry>> {
         Ok(self.read()?.sessions.into_iter().find(|entry| {
             entry.connector == connector && entry.thread_id == thread && entry.backend == backend
         }))
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn workspace_recovery_entry(
+        &self,
+        thread: &str,
+        fallback: &str,
+    ) -> Result<Option<Entry>> {
+        let disk = self.1.as_ref().ok_or_else(|| anyhow::anyhow!("Workspace session store is not bound"))?;
+        let disk = disk.lock().map_err(|_| anyhow::anyhow!("Workspace session store lock failed"))?;
+        if disk.has_pending_publication() {
+            return Ok(None);
+        }
+        let Some(data) = disk.read()? else { return Ok(None); };
+        let document = Self::decode(&data)?;
+        let mut selections = document.selected_backends.iter().filter(|row| {
+            row.connector == "workspace" && row.thread_id == thread
+        });
+        let selected = selections.next().map_or(fallback, |row| row.backend.as_str());
+        if selected != "soulsteads" || selections.next().is_some() {
+            return Ok(None);
+        }
+        let mut entries = document.sessions.iter().filter(|row| {
+            row.connector == "workspace" && row.thread_id == thread
+        });
+        let Some(entry) = entries.next() else { return Ok(None); };
+        if entry.backend != selected || entries.next().is_some()
+            || document.sessions.iter().any(|row| {
+                !std::ptr::eq(row, entry) && row.session_id == entry.session_id
+            })
+        {
+            return Ok(None);
+        }
+        Ok(Some(entry.clone()))
     }
     pub fn selected(&self, connector: &str, thread: &str, fallback: &str) -> Result<String> {
         let data = self.read()?;
@@ -230,6 +285,19 @@ impl Store {
             return Ok(default_backend());
         }
         Ok(fallback.into())
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn legacy_home_entries(&self, thread: &str) -> Result<(Vec<String>, Vec<Entry>)> {
+        let data = self.read()?;
+        let selections = data.selected_backends.into_iter().filter(|entry| {
+            entry.connector == "workspace" && entry.thread_id == thread
+        }).map(|entry| entry.backend).collect();
+        let entries = data.sessions.into_iter().filter(|entry| {
+            entry.connector == "workspace" && entry.thread_id == thread
+                && entry.backend == crate::home_link::LINKED
+        }).collect();
+        Ok((selections, entries))
     }
     pub fn set(&self, entry: Entry, select: bool) -> Result<()> {
         self.update(|data| {

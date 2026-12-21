@@ -5,44 +5,53 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
 
 
-ARCHIVE = "soulsteads-agent-messaging-linux-x86_64.tar.gz"
+TAG = "v0.6.0"
+ARCHIVE = f"soulsteads-agent-messaging-{TAG}-linux-x86_64.tar.gz"
 MANIFEST = "SHA256SUMS"
+PACKAGE = "soulsteads-agent-messaging_0.6.0-1_amd64.deb"
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/release.yml"
-
-
-def publisher_script():
-    # The publisher is an inline YAML literal block. Run that block, not a copy.
-    step = WORKFLOW.read_text(encoding="utf-8").split(
-        "      - name: Verify and upload assets without replacing existing files\n", 1
-    )[1]
-    block = re.search(r"^        run: \|\n((?: {10}[^\n]*\n|\n)+)", step, re.MULTILINE)
-    if block is None:
-        raise AssertionError("Couldn't find the publisher's inline run block")
-    return textwrap.dedent(block[1])
+PUBLISHER = WORKFLOW.parents[2] / "scripts/publish-release-assets.sh"
 
 
 @unittest.skipUnless(WORKFLOW.is_file(), "requires the source checkout's release workflow")
 class ReleaseTriggerTests(unittest.TestCase):
-    def test_pull_request_paths_cover_release_inputs(self):
-        workflow = WORKFLOW.read_text(encoding="utf-8")
+    def pull_request_paths(self, workflow):
         paths = re.search(r"^  pull_request:\n    paths:\n((?:      - [^\n]+\n)+)",
                           workflow, re.MULTILINE)
         self.assertIsNotNone(paths, "missing release packaging pull request path filters")
-        patterns = [line.removeprefix("      - ").strip("'\"") for line in paths[1].splitlines()]
-        self.assertCountEqual(patterns, (
-            ".github/workflows/release.yml", ".cargo/**", "Cargo.lock", "Cargo.toml", "build.rs",
-            "src/**", "assets/**", "LICENSE", "NOTICE", "scripts/release-notices/**",
-            "tests/test_release_assets.py", "scripts/build-deb.sh", "scripts/build-linux-bundle.sh",
-            "scripts/package-deb.py", "tests/test_debian_package.py",
-        ))
+        return [line.removeprefix("      - ").strip("'\"") for line in paths[1].splitlines()]
+
+    def test_pull_request_paths_cover_release_inputs(self):
+        paths = self.pull_request_paths(WORKFLOW.read_text(encoding="utf-8"))
+        for path in (
+            ".github/workflows/release.yml", ".github/workflows/release-macos.yml",
+            ".cargo/**", "Cargo.lock", "Cargo.toml", "src/**", "assets/**",
+            "LICENSE", "NOTICE", "scripts/release-notices/**",
+            "tests/test_release_matrix.py", "scripts/release-matrix.py",
+            "scripts/build-release-bundle.sh", "scripts/package-deb.py", "tests/test_debian_package.py",
+        ):
+            self.assertIn(path, paths)
+
+    def test_packaging_has_no_published_release_write_or_second_macos_workflow(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        self.assertFalse(WORKFLOW.with_name("release-macos.yml").exists())
+        self.assertNotIn("contents: write", workflow)
+        self.assertNotIn("publish-release-assets.sh", workflow)
+        self.assertNotIn("attach:", workflow)
+        self.assertEqual(workflow.count("if: github.event_name != 'release'"), 2)
+        self.assertIn("release-matrix.py verify-published", workflow)
+        self.assertIn("expected_sha:", workflow)
+        for runner in ("ubuntu-24.04", "ubuntu-24.04-arm", "macos-15", "macos-15-intel"):
+            self.assertRegex(workflow, rf"runner: {runner},")
+        self.assertIn("version_tag", (WORKFLOW.parents[2] / "scripts/release-matrix.py").read_text())
 
 
-@unittest.skipUnless(WORKFLOW.is_file(), "requires the source checkout's release workflow")
 class ReleaseAssetTests(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -51,7 +60,9 @@ class ReleaseAssetTests(unittest.TestCase):
         self.archive = self.dist / ARCHIVE
         self.manifest = self.dist / MANIFEST
         self.archive.write_bytes(b"synthetic archive contents")
-        self.entry = self.checksum_entry(self.archive)
+        self.package = self.dist / PACKAGE
+        self.package.write_bytes(b"synthetic Debian package contents")
+        self.entry = self.checksum_entry(self.archive) + self.checksum_entry(self.package)
         self.manifest.write_bytes(self.entry)
 
         self.uploads = root / "uploads"
@@ -62,8 +73,9 @@ class ReleaseAssetTests(unittest.TestCase):
             "PATH": f"{stubs}{os.pathsep}{os.defpath}",
             "HOME": str(root),
             "LC_ALL": "C",
+            "GH_TOKEN": "fixture-token",
             "RELEASE_ID": "1",
-            "RELEASE_TAG": "fixture",
+            "RELEASE_TAG": TAG,
             "GITHUB_REPOSITORY": "example/messaging",
             "GITHUB_SHA": "a" * 40,
             "UPLOAD_LOG": str(self.uploads),
@@ -71,7 +83,7 @@ class ReleaseAssetTests(unittest.TestCase):
         self.stub(stubs / "gh", """
             case "$*" in
               'api repos/example/messaging/releases/1')
-                printf '%s\\n' '{"tag_name":"fixture","draft":false}' ;;
+                printf '%s\\n' '{"tag_name":"v0.6.0","draft":false}' ;;
               'api --paginate --slurp repos/example/messaging/releases/1/assets?per_page=100')
                 printf '%s\\n' '[[]]' ;;
               *) exit 2 ;;
@@ -79,10 +91,11 @@ class ReleaseAssetTests(unittest.TestCase):
         """)
         self.stub(stubs / "git", """
             [[ "$1" == ls-remote ]]
-            printf '%s\\trefs/tags/%s\\n' "$GITHUB_SHA" "$RELEASE_TAG"
+            printf '%s\\trefs/tags/%s\\n' "${TAG_SHA:-$GITHUB_SHA}" "$RELEASE_TAG"
         """)
         self.stub(stubs / "curl", """
             name=${!#}
+            [[ "$name" != *"&label="* ]]
             name=${name##*?name=}
             name=${name%%&*}
             printf '%s\\n' "$name" >> "$UPLOAD_LOG"
@@ -100,9 +113,9 @@ class ReleaseAssetTests(unittest.TestCase):
         path.write_text("#!/bin/bash\nset -euo pipefail\n" + textwrap.dedent(script))
         path.chmod(0o700)
 
-    def publish(self):
+    def publish(self, platform="linux-x86_64"):
         result = subprocess.run(
-            ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", publisher_script()],
+            ["bash", "--noprofile", "--norc", str(PUBLISHER), platform],
             cwd=self.dist,
             env=self.env,
             capture_output=True,
@@ -119,7 +132,39 @@ class ReleaseAssetTests(unittest.TestCase):
     def test_uploads_only_the_archive_and_checksum_manifest(self):
         result, uploads = self.publish()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertCountEqual(uploads, [ARCHIVE, MANIFEST])
+        self.assertCountEqual(uploads, [ARCHIVE, PACKAGE, MANIFEST])
+
+    def test_macos_upload_uses_its_own_manifest_and_archive(self):
+        for platform in ("macos-arm64", "macos-x86_64"):
+            with self.subTest(platform=platform):
+                for path in self.dist.iterdir():
+                    path.unlink()
+                archive = self.dist / f"soulsteads-agent-messaging-{TAG}-{platform}.tar.gz"
+                manifest = self.dist / f"SHA256SUMS-{platform}"
+                archive.write_bytes(b"synthetic Mach-O release archive")
+                manifest.write_bytes(self.checksum_entry(archive))
+                self.uploads.write_text("")
+                result, uploads = self.publish(platform)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(uploads, [archive.name, manifest.name])
+
+    def test_missing_debian_package_prevents_every_upload(self):
+        self.package.unlink()
+        self.assert_no_uploads()
+
+    def test_two_debian_packages_prevent_every_upload(self):
+        (self.dist / "soulsteads-agent-messaging_0.6.0-2_amd64.deb").write_bytes(b"duplicate")
+        self.assert_no_uploads()
+
+    def test_backfill_uses_tagged_source_not_workflow_revision(self):
+        self.env.update(SOURCE_SHA="b" * 40, TAG_SHA="b" * 40)
+        result, uploads = self.publish()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(uploads, [ARCHIVE, PACKAGE, MANIFEST])
+
+    def test_moved_tag_prevents_backfill(self):
+        self.env["SOURCE_SHA"] = "b" * 40
+        self.assert_no_uploads()
 
     def test_unlisted_file_prevents_every_upload(self):
         (self.dist / "unexpected.txt").write_bytes(b"not a release asset")
@@ -127,6 +172,11 @@ class ReleaseAssetTests(unittest.TestCase):
 
     def test_hidden_file_prevents_every_upload(self):
         (self.dist / ".unexpected").touch()
+        self.assert_no_uploads()
+
+    def test_legacy_unversioned_archive_is_rejected(self):
+        legacy = self.archive.rename(self.dist / "soulsteads-agent-messaging-linux-x86_64.tar.gz")
+        self.manifest.write_bytes(self.checksum_entry(legacy) + self.checksum_entry(self.package))
         self.assert_no_uploads()
 
     def test_missing_archive_prevents_every_upload(self):

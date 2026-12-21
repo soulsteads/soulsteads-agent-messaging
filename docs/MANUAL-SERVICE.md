@@ -1,5 +1,7 @@
 # Run Matrix or Mattermost as a user service
 
+**[Agent Messaging](../README.md)**  /  [All guides](guide.md)
+
 This guide installs a **new, manually configured** bridge. It does not use the
 Telegram-only `setup_gateway.py` helper. Follow the [Matrix](MATRIX.md) or
 [Mattermost](MATTERMOST.md) guide alongside this page.

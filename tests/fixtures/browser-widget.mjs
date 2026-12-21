@@ -17,7 +17,47 @@ await new Promise(resolve => reservation.close(resolve))
 const origin = `http://127.0.0.1:${port}`
 const script = path.join(directory, 'script.json')
 const audit = path.join(directory, 'audit.jsonl')
-const text = '## Browser answer\nhttps://maps.google.com/?q=1,2\n\n| Name | Value |\n| --- | --- |\n| safe | **bold** |\n\n<script>window.injected=true</script>'
+const text = '## Browser answer\nhttps://maps.google.com/?q=1,2\n\n| Name | Value |\n| --- | --- |\n| safe | **bold** |\n\nMESSAGING_WORKSPACE_OK and _intentional_; \\__word_.\n\n<script>window.injected=true</script>'
+function heldReply(text, label, finalText) {
+  return {updates:[{update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text}}}],
+    startedFile:path.join(directory,`started-${label}`),releaseFile:path.join(directory,`release-${label}`),
+    ...(finalText ? {text:finalText} : {}), stopReason:'end_turn'}
+}
+function releaseReply(label) {
+  return writeFile(path.join(directory,`release-${label}`),'done')
+}
+function chatState(page) {
+  return page.evaluate(() => JSON.parse(localStorage.getItem('oc-widget')))
+}
+function chatStatus(page) {
+  return page.locator('#ss-chat-connection-status')
+}
+async function waitForChatOnline(page, expected = /^Online$/) {
+  const status = chatStatus(page)
+  await status.filter({hasText:expected.source === '^Online$' ? expected : /^Online/}).waitFor()
+  assert.match(await status.textContent(), expected)
+}
+async function waitForChatOffline(page) {
+  await chatStatus(page).filter({hasText:/^Reconnecting in/}).waitFor()
+}
+async function assertPromptCount(text, count) {
+  const requests = (await readFile(audit,'utf8')).trim().split('\n').map(JSON.parse)
+  assert.equal(requests.filter(row => row.method === 'session/prompt' && row.params.prompt[0]?.text === text).length,
+    count, `actual ACP dispatches for "${text}"`)
+}
+async function trackRecoverySockets(page) {
+  await page.addInitScript(() => {
+    const Native = window.WebSocket
+    window.recoverySockets = []
+    window.WebSocket = class extends Native {
+      constructor(...args) {
+        super(...args)
+        window.recoverySockets.push(this)
+      }
+    }
+  })
+}
+
 await writeFile(script, JSON.stringify([
   { updates: [
     ...[
@@ -34,6 +74,14 @@ await writeFile(script, JSON.stringify([
   {text:'recovered after cancellation and error',stopReason:'end_turn'},
   {text:'same relay conversation after browser clear',stopReason:'end_turn'},
   {text:'reply to the deliberately sent draft',stopReason:'end_turn'},
+  {text:'reply to the floating widget draft',stopReason:'end_turn'},
+  heldReply('Partial before healthy reconnect', 'healthy', 'rest of healthy reply'),
+  {text:'same relay accepted the next draft',stopReason:'end_turn'},
+  {text:'retained image accepted',stopReason:'end_turn'},
+  {text:'terminal reply before the browser left',stopReason:'end_turn'},
+  heldReply('Reply on the fresh relay', 'new-relay'),
+  heldReply('Partial before gateway crash', 'crash'),
+  {text:'reply after gateway crash recovery',stopReason:'end_turn'},
 ]))
 const configuration = {
   rateLimitSeconds:0, sessionStorePath:path.join(directory,'store.json'),
@@ -60,7 +108,7 @@ async function start() {
   throw new Error(`isolated server did not start: ${stderr}`)
 }
 async function stop() {
-  if (!child || child.exitCode!==null) return
+  if (!child || child.exitCode!==null || child.signalCode!==null) return
   const exit=once(child,'exit')
   child.kill('SIGINT')
   const timer=setTimeout(()=>child.kill('SIGKILL'),5000)
@@ -95,7 +143,11 @@ async function assertHeaderFocus(button) {
 }
 try {
   await start()
-  browser=await chromium.launch({headless:true,args:['--no-sandbox'],executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE||undefined})
+  browser=await chromium.launch({headless:true,chromiumSandbox:true,executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE||undefined})
+  const sandbox=await browser.newPage()
+  await sandbox.goto('chrome://sandbox')
+  assert.match(await sandbox.locator('body').innerText(),/You are adequately sandboxed/)
+  await sandbox.close()
   const context=await browser.newContext()
   const page=await context.newPage()
   await page.addInitScript(()=>{
@@ -119,7 +171,13 @@ try {
   const clearBrowserTranscript=page.getByRole('button',{name:'Clear browser transcript',exact:true})
   const resetRelay=page.getByRole('button',{name:'Reset relay conversation',exact:true})
   const browserControls=page.getByRole('group',{name:'Browser chat controls'})
-  assert.equal(await page.getByRole('heading',{name:'Messaging',level:1}).count(),1)
+  const name='Soulsteads · Agent Messaging'
+  assert.equal(await page.getByRole('heading',{name,level:1,exact:true}).count(),1)
+  assert.equal(await page.getByRole('main',{name,exact:true}).count(),1)
+  const favicon=await page.request.get(`${origin}/favicon.svg`)
+  assert.equal(favicon.status(),200)
+  assert.match(favicon.headers()['content-type'],/^image\/svg\+xml/)
+  assert.equal(await favicon.text(),await readFile(new URL('../../assets/favicon.svg',import.meta.url),'utf8'))
   assert.equal(await browserControls.isVisible(),true)
   assert.equal(await browserControls.getByRole('status').textContent(),'Online')
   assert.match(await page.locator('#ss-chat-scope-note').textContent(),/not a signed-in account/i)
@@ -277,6 +335,9 @@ try {
   await page.waitForFunction(()=>window.fixtureWireEvents.some(event=>event.type==='done'))
   assert.equal(await page.locator('.oc-msg--bot').count(),1,'one completed prompt must render one bot bubble')
   assert.equal(await page.locator('.oc-msg--bot a').getAttribute('href'),'https://maps.google.com/?q=1,2')
+  assert.equal(await page.locator('.oc-msg--bot p').filter({hasText: 'and intentional;'}).textContent(),
+    'MESSAGING_WORKSPACE_OK and intentional; _word.')
+  assert.deepEqual(await page.locator('.oc-msg--bot p em').allTextContents(), ['intentional', 'word'])
   assert.equal(await page.locator('.oc-msg--bot td strong').textContent(),'bold')
   assert.equal(await page.evaluate(()=>window.injected),undefined)
   for (const text of ['📚 Loading skill', '📖 Reading', '🔎 Searching files']) {
@@ -504,9 +565,198 @@ try {
   assert.deepEqual(draftPrompts, ['keep this offline draft'])
   await firstChat.close()
   outcomes.push('offline or stalled relay registration preserves drafts and allows retry without sending')
+  const offlineWidget = await browser.newPage({viewport:{width:390,height:844}})
+  await offlineWidget.clock.install()
+  let widgetOnline = false
+  const widgetPrompts = []
+  await offlineWidget.routeWebSocket('**/ws?*', client => {
+    if (!widgetOnline) {
+      client.close({code:1013, reason:'fixture relay offline'})
+      return
+    }
+    const relay = client.connectToServer()
+    client.onMessage(message => {
+      const event = JSON.parse(String(message))
+      if (event.type === 'message') widgetPrompts.push(event.text)
+      relay.send(message)
+    })
+  })
+  await offlineWidget.goto(`${origin}/test`)
+  await offlineWidget.getByRole('button',{name:'Open chat'}).click()
+  await offlineWidget.waitForFunction(() => document.getElementById('oc-status').textContent.startsWith('Reconnecting in'))
+  const widgetDraft = offlineWidget.getByRole('textbox', {name:'Message'})
+  const widgetSend = offlineWidget.getByRole('button', {name:'Send message'})
+  const widgetText = 'keep the floating draft editable'
+  await widgetDraft.fill(widgetText)
+  await widgetDraft.press('Enter')
+  assert.equal(await widgetSend.isDisabled(), true)
+  assert.equal(await widgetDraft.inputValue(), widgetText)
+  assert.equal(await offlineWidget.locator('.oc-msg--user').count(), 0)
+  widgetOnline = true
+  await offlineWidget.clock.fastForward(1000)
+  await offlineWidget.waitForFunction(() => document.getElementById('oc-status').textContent === 'Online')
+  assert.equal(await widgetDraft.inputValue(), widgetText)
+  assert.deepEqual(widgetPrompts, [])
+  await widgetDraft.press('Enter')
+  await offlineWidget.getByText('reply to the floating widget draft', {exact:true}).waitFor()
+  assert.deepEqual(widgetPrompts, [widgetText])
+  await offlineWidget.close()
+  outcomes.push('floating widget keeps offline draft without a phantom send or automatic replay')
+  const recovered = await browser.newPage({viewport:{width:390,height:844}})
+  await trackRecoverySockets(recovered)
+  await recovered.clock.install()
+  await recovered.routeWebSocket('**/ws?*', socket => socket.connectToServer())
+  await recovered.goto(`${origin}/chat`)
+  await waitForChatOnline(recovered)
+  const healthyClient = await chatState(recovered)
+  const healthyDraft = recovered.getByRole('textbox',{name:'Message'})
+  await healthyDraft.fill('healthy original')
+  await healthyDraft.press('Enter')
+  await recovered.getByText('Partial before healthy reconnect',{exact:true}).waitFor()
+  await recovered.evaluate(() => window.recoverySockets.at(-1).close())
+  await waitForChatOffline(recovered)
+  await healthyDraft.fill('draft during healthy reconnect')
+  await recovered.clock.fastForward(1000)
+  await waitForChatOnline(recovered, /previous reply unconfirmed/)
+  assert.equal((await chatState(recovered)).clientId, healthyClient.clientId)
+  assert.equal(await recovered.getByRole('button',{name:'Send message'}).isDisabled(), true)
+  await releaseReply('healthy')
+  await waitForChatOnline(recovered, /^Online$/)
+  assert.equal(await healthyDraft.inputValue(), 'draft during healthy reconnect')
+  assert.equal((await chatState(recovered)).clientId, healthyClient.clientId)
+  await healthyDraft.press('Enter')
+  await recovered.getByText('same relay accepted the next draft',{exact:true}).waitFor()
+  await assertPromptCount('healthy original', 1)
+  await assertPromptCount('draft during healthy reconnect', 1)
+  await recovered.close()
+  outcomes.push('genuine terminal reply after reconnect resumes the same conversation without replay')
+
+  const lost = await browser.newPage({viewport:{width:390,height:844}})
+  await trackRecoverySockets(lost)
+  await lost.clock.install()
+  let dropTerminal = false
+  let droppedFrames = 0
+  await lost.routeWebSocket('**/ws?*', client => {
+    const relay = client.connectToServer()
+    relay.onMessage(message => {
+      if (dropTerminal && JSON.parse(String(message)).type === 'done') {
+        dropTerminal = false
+        droppedFrames++
+        client.close({code:1012,reason:'fixture drops one completed reply'})
+        return
+      }
+      client.send(message)
+    })
+  })
+  await lost.goto(`${origin}/chat`)
+  await waitForChatOnline(lost)
+  const lostDraft = lost.getByRole('textbox',{name:'Message'})
+  const lostSend = lost.getByRole('button',{name:'Send message'})
+  const imageFile = {name:'retained-pixel.png',mimeType:'image/png',buffer:Buffer.from(png,'base64')}
+  await lost.locator('input[type=file]').setInputFiles(imageFile)
+  await lost.waitForSelector('.oc-img-preview img')
+  await lostDraft.fill('image before fresh relay')
+  await lostDraft.press('Enter')
+  await lost.getByText('retained image accepted',{exact:true}).waitFor()
+  await lostSend.waitFor()
+  await lost.waitForFunction(() => !document.querySelector('.oc-send').disabled)
+  const beforeLost = await chatState(lost)
+  const imageMessage = beforeLost.messages.find(({thumbnailKeys}) => thumbnailKeys?.length)
+  assert.ok(imageMessage, 'the actual uploaded image must have a stored thumbnail key')
+  const [priorThumbnailKey] = imageMessage.thumbnailKeys
+  assert.ok(priorThumbnailKey.startsWith(`oc-thumbnail:${beforeLost.clientId}:`))
+  await lost.evaluate(() => {
+    const stored = JSON.parse(localStorage.getItem('oc-widget'))
+    localStorage.setItem('oc-widget', JSON.stringify({clientId:stored.clientId,messages:stored.messages}))
+  })
+  await lost.reload()
+  await waitForChatOnline(lost)
+  assert.equal(await lost.locator('.oc-msg--user img').count(), 1, 'legacy saved thumbnail is readable')
+  dropTerminal = true
+  await lostDraft.fill('original with dropped terminal')
+  await lostDraft.press('Enter')
+  await waitForChatOffline(lost)
+  assert.equal(droppedFrames, 1, 'only the real relay done frame was withheld')
+  await lostDraft.fill('draft after the dropped terminal')
+  await lost.clock.fastForward(1000)
+  await waitForChatOnline(lost, /previous reply unconfirmed/)
+  assert.equal((await chatState(lost)).clientId, beforeLost.clientId)
+  await lost.clock.fastForward(330001)
+  assert.match(await chatStatus(lost).textContent(), /previous reply unconfirmed/)
+  assert.equal(await lostSend.isDisabled(), true, 'local timer is not confirmation')
+  await lostDraft.press('Enter')
+  await assertPromptCount('original with dropped terminal', 1)
+  await assertPromptCount('draft after the dropped terminal', 0)
+  assert.equal(await lostDraft.inputValue(), 'draft after the dropped terminal')
+  const fresh = lost.getByRole('button',{name:'Start fresh relay conversation'})
+  const oldSocketIndex = await lost.evaluate(() => window.recoverySockets.length - 1)
+  lost.once('dialog', dialog => dialog.dismiss())
+  await fresh.click()
+  assert.equal(await lostDraft.inputValue(), 'draft after the dropped terminal')
+  assert.equal((await chatState(lost)).clientId, beforeLost.clientId, 'dismissal must keep the relay ID')
+  lost.once('dialog', dialog => dialog.accept())
+  await fresh.click()
+  await waitForChatOnline(lost, /^Online$/)
+  const freshClient = (await chatState(lost)).clientId
+  assert.notEqual(freshClient, beforeLost.clientId)
+  assert.equal(await lostDraft.inputValue(), 'draft after the dropped terminal')
+  assert.equal(await lostDraft.evaluate(element => element === document.activeElement), true)
+  await lostDraft.press('Enter')
+  await lost.getByText('Reply on the fresh relay',{exact:true}).waitFor()
+  await lost.evaluate(index => {
+    for (const frame of [{type:'chunk',text:'Retired socket text'},{type:'done'}]) {
+      window.recoverySockets[index].dispatchEvent(new MessageEvent('message',{data:JSON.stringify(frame)}))
+    }
+  }, oldSocketIndex)
+  assert.equal(await lost.getByText('Retired socket text',{exact:false}).count(), 0)
+  assert.equal(await lostSend.isDisabled(), true, 'a terminal frame on the retired socket cannot finish the new request')
+  await releaseReply('new-relay')
+  await lost.waitForFunction(() => !document.querySelector('.oc-send').disabled)
+  await assertPromptCount('original with dropped terminal', 1)
+  await assertPromptCount('draft after the dropped terminal', 1)
+  await lost.reload()
+  await waitForChatOnline(lost)
+  assert.equal((await chatState(lost)).clientId, freshClient)
+  assert.equal(await lost.locator('.oc-msg--user img').count(), 1)
+  assert.equal(await lost.evaluate(key => !!sessionStorage.getItem(key), priorThumbnailKey), true)
+  assert.equal(await lost.getByText('terminal reply before the browser left',{exact:true}).count(), 1)
+  assert.ok(!JSON.stringify(await chatState(lost)).includes(png))
+  await lost.close()
+  outcomes.push('missed real terminal and timer keep recovery actionable, preserve draft and legacy thumbnail, ignore retired socket')
+
+  const crashChat = await browser.newPage({viewport:{width:390,height:844}})
+  await crashChat.clock.install()
+  await crashChat.goto(`${origin}/chat`)
+  await waitForChatOnline(crashChat)
+  const crashDraft = crashChat.getByRole('textbox',{name:'Message'})
+  await crashDraft.fill('original request before crash')
+  await crashDraft.press('Enter')
+  await crashChat.getByText('Partial before gateway crash',{exact:true}).waitFor()
+  const dead = once(child,'exit')
+  child.kill('SIGKILL')
+  await dead
+  await waitForChatOffline(crashChat)
+  await crashDraft.fill('preserved follow-up after crash')
+  await start()
+  await crashChat.clock.fastForward(1000)
+  await waitForChatOnline(crashChat, /previous reply unconfirmed/)
+  assert.equal(await crashChat.getByRole('button',{name:'Send message'}).isDisabled(),true)
+  assert.equal(await crashDraft.inputValue(),'preserved follow-up after crash')
+  crashChat.once('dialog',dialog=>dialog.accept())
+  await crashChat.getByRole('button',{name:'Start fresh relay conversation'}).click()
+  await waitForChatOnline(crashChat,/^Online$/)
+  assert.equal(await crashDraft.inputValue(),'preserved follow-up after crash')
+  assert.equal(await crashChat.getByText('Partial before gateway crash',{exact:true}).count(),1)
+  await crashDraft.press('Enter')
+  await crashChat.getByText('reply after gateway crash recovery',{exact:true}).waitFor()
+  await assertPromptCount('original request before crash', 1)
+  await assertPromptCount('preserved follow-up after crash', 1)
+  await crashChat.close()
+  outcomes.push('actual gateway crash preserves draft and allows one deliberate fresh-relay send')
   await context.close()
   console.log(JSON.stringify({directory,binary,outcomes,passed:outcomes.length}))
 } finally {
+  for (const label of ['healthy','new-relay','crash']) await releaseReply(label)
   if(browser) await browser.close()
   await stop()
 }
