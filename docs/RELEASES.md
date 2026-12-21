@@ -51,9 +51,25 @@ Keep the archive's `LICENSE`, `NOTICE`, `MPL-SOURCE.md` and
 
 The standalone Bash quickstart still supports automatic download on Linux
 x86-64. On other targets, put the verified binary on `PATH` before following
-the [private Workspace guide](PRIVATE-WORKSPACE.md). The checked-in Homebrew
-formula remains pinned to published 0.6.1 assets until new release digests
-are available.
+the [private Workspace guide](PRIVATE-WORKSPACE.md).
+
+### Homebrew
+
+The [Messaging tap](../Formula/soulsteads-agent-messaging.rb) verifies and
+installs the published v0.7.0 archive on Linux x86-64 and ARM64, and on
+macOS Intel and Apple silicon. Linux still requires system glibc 2.39 or
+newer.
+
+```sh
+brew tap soulsteads/messaging https://github.com/soulsteads/soulsteads-agent-messaging.git
+brew install soulsteads/messaging/soulsteads-agent-messaging
+soulsteads-messaging --version
+```
+
+For an existing Homebrew installation, run `brew update` and
+`brew upgrade soulsteads/messaging/soulsteads-agent-messaging` after
+following the backup instructions below. The tap installs the executable
+and packaged notices.
 
 ## Upgrade an existing installation
 

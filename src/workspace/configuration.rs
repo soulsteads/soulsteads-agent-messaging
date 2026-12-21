@@ -325,10 +325,17 @@ fn valid_backend(config: &Value, id: &str, environment: &BTreeMap<String, String
 }
 
 fn executable_available(executable: &Path, path: Option<&std::ffi::OsStr>) -> bool {
-    use std::os::unix::fs::PermissionsExt;
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
     let runnable = |candidate: &Path| {
-        std::fs::metadata(candidate)
-            .is_ok_and(|info| info.is_file() && info.permissions().mode() & 0o111 != 0)
+        if !candidate.is_file() {
+            return false;
+        }
+        CString::new(candidate.as_os_str().as_bytes()).is_ok_and(|name| {
+            // SAFETY: name is NUL-terminated and lives through the access check.
+            unsafe {
+                libc::faccessat(libc::AT_FDCWD, name.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0
+            }
+        })
     };
     if executable.is_absolute() {
         runnable(executable)
@@ -348,6 +355,36 @@ fn executable_available(executable: &Path, path: Option<&std::ffi::OsStr>) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backend_discovery_checks_effective_execute_access() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("test-agent");
+        std::fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
+        let path = Some(directory.path().as_os_str());
+        let set_mode = |mode| {
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(0o700);
+        assert!(executable_available(&executable, None));
+        assert!(executable_available(Path::new("test-agent"), path));
+        assert!(!executable_available(directory.path(), None));
+        set_mode(0o600);
+        assert!(!executable_available(&executable, None));
+        assert!(!executable_available(Path::new("test-agent"), path));
+        // Root can execute regular files with any execute bit set.
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            set_mode(0o601);
+            let error = std::process::Command::new(&executable)
+                .status()
+                .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+            assert!(!executable_available(&executable, None));
+            assert!(!executable_available(Path::new("test-agent"), path));
+        }
+    }
 
     #[test]
     fn backend_choices_use_the_gateway_and_backend_search_paths() {
