@@ -107,12 +107,14 @@ fn choice_to_set<'a>(
     category: &str,
     known_ids: &[&str],
 ) -> Result<Option<&'a str>> {
-    let (option, id) = advertised
+    let mut options = advertised
         .iter()
-        .filter_map(|entry| Some((entry, entry["id"].as_str().filter(|id| !id.is_empty())?)))
-        .find(|(entry, id)| match entry.get("category") {
-            None | Some(Value::Null) => known_ids.contains(id),
-            Some(reported) => reported.as_str() == Some(category),
+        .filter_map(|entry| Some((entry, entry["id"].as_str().filter(|id| !id.is_empty())?)));
+    let (option, id) = options
+        .clone()
+        .find(|(entry, _)| entry["category"].as_str() == Some(category))
+        .or_else(|| {
+            options.find(|(entry, id)| entry["category"].is_null() && known_ids.contains(id))
         })
         .context("The backend does not advertise the configured session setting")?;
     ensure!(
@@ -159,5 +161,27 @@ mod tests {
             choice_to_set(&options, "new", "model", &["model"]).unwrap(),
             Some("model")
         );
+    }
+
+    #[test]
+    fn explicit_category_precedes_conventional_id_in_both_orders() {
+        let conventional =
+            json!({"id":"model", "currentValue":"old", "options":[{"value":"legacy-only"}]});
+        let explicit = json!({"id":"engine-choice", "category":"model",
+            "currentValue":"active", "options":[{"value":"active"},{"value":"preferred"}]});
+        for options in [
+            [conventional.clone(), explicit.clone()],
+            [explicit, conventional],
+        ] {
+            assert_eq!(
+                choice_to_set(&options, "preferred", "model", &["model"]).unwrap(),
+                Some("engine-choice")
+            );
+            assert_eq!(
+                choice_to_set(&options, "active", "model", &["model"]).unwrap(),
+                None
+            );
+            assert!(choice_to_set(&options, "legacy-only", "model", &["model"]).is_err());
+        }
     }
 }
