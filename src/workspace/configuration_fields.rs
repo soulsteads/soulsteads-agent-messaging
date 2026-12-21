@@ -92,6 +92,17 @@ fn valid(kind: &str, value: &Value) -> bool {
     }
 }
 
+fn host_managed_list(connector: &Value, key: &str, kind: &str) -> bool {
+    kind == "list"
+        && at(connector, key)
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| item.as_str().is_some_and(|value| value.contains("{env:")))
+            })
+}
+
 pub(super) fn connector_cards(raw: &Value) -> Value {
     let defaults = crate::config::defaults();
     let mut result = Vec::new();
@@ -100,6 +111,9 @@ pub(super) fn connector_cards(raw: &Value) -> Value {
         let settings: Vec<_> = fields
             .iter()
             .map(|&(key, label, kind)| {
+                if host_managed_list(&raw[id], key, kind) {
+                    return json!({"key":key,"label":label,"kind":kind,"hostManaged":true});
+                }
                 let value = at(&raw[id], key)
                     .or_else(|| at(&defaults[id], key))
                     .filter(|v| valid(kind, v))
@@ -144,6 +158,10 @@ pub(super) fn update_connector(
         else {
             bail!("Unknown or host-managed setting");
         };
+        ensure!(
+            !host_managed_list(&raw[connector], key, kind),
+            "Unknown or host-managed setting"
+        );
         ensure!(valid(kind, value), "Invalid value for {label}");
     }
     let root = raw
@@ -219,6 +237,31 @@ mod tests {
         );
         assert_eq!(raw["telegram"], before["telegram"]);
         assert_eq!(raw["acp"], before["acp"]);
+    }
+
+    #[test]
+    fn mixed_environment_allowlist_is_host_managed_and_preserved() {
+        let mut raw = json!({"telegram":{"allowedUsers":["owner","{env:HOST_USER}"]}});
+        let initial = raw["telegram"]["allowedUsers"].clone();
+        let cards = connector_cards(&raw);
+        let fields = cards[0]["fields"].as_array().unwrap();
+        let field = fields
+            .iter()
+            .find(|entry| entry["key"] == "allowedUsers")
+            .unwrap();
+        assert_eq!(field["hostManaged"], true);
+        assert!(field.get("value").is_none());
+        assert!(!cards.to_string().contains("HOST_USER"));
+        assert!(
+            update_connector(
+                &mut raw,
+                "telegram",
+                changes(json!({"allowedUsers":["another"]})),
+            )
+            .is_err()
+        );
+        update_connector(&mut raw, "telegram", changes(json!({"enabled":true}))).unwrap();
+        assert_eq!(raw["telegram"]["allowedUsers"], initial);
     }
 
     #[test]

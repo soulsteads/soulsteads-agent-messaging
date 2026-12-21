@@ -6,6 +6,7 @@ mod session;
 
 pub(crate) const STDIO_FRAME_MAX_BYTES: usize = 2 * 1024 * 1024;
 
+use crate::goal_status;
 use output::collect_output;
 use process::terminate_owned_group;
 
@@ -281,6 +282,8 @@ struct Inner {
     active: AtomicBool,
     followups: AtomicUsize,
     serial_followups: std::sync::Mutex<SerialFollowups>,
+    goal_status: AtomicBool,
+    goal_prompt: std::sync::Mutex<Option<goal_status::Active>>,
     state: Mutex<State>,
     events: broadcast::Sender<Value>,
     options: Options,
@@ -378,6 +381,13 @@ impl Client {
         Self::connect_with_servers(options, vec![]).await
     }
     pub async fn connect_with_servers(options: Options, mcp_servers: Vec<Value>) -> Result<Self> {
+        Self::connect_scoped(options, mcp_servers, false).await
+    }
+    pub(crate) async fn connect_scoped(
+        options: Options,
+        mcp_servers: Vec<Value>,
+        goal_status: bool,
+    ) -> Result<Self> {
         if mcp_servers.len() > 32 {
             bail!("Too many MCP servers");
         }
@@ -465,6 +475,8 @@ impl Client {
             active: AtomicBool::new(false),
             followups: AtomicUsize::new(0),
             serial_followups: Default::default(),
+            goal_status: AtomicBool::new(false),
+            goal_prompt: Default::default(),
             state: Mutex::new(State::default()),
             events,
             options,
@@ -665,11 +677,34 @@ impl Client {
             while matches!(stderr.read(&mut buffer).await, Ok(count) if count > 0) {}
         });
         let client = Self { inner };
-        let initialized = client.request("initialize", json!({"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}})).await?;
+        let mut params = json!({
+            "protocolVersion": 1,
+            "clientCapabilities": {
+                "fs": {"readTextFile": false, "writeTextFile": false},
+                "terminal": false
+            }
+        });
+        if goal_status {
+            params["clientCapabilities"]["_meta"][goal_status::KEY] = goal_status::capability();
+        }
+        let initialized = client.request("initialize", params).await;
+        let initialized = match initialized {
+            Ok(initialized) => initialized,
+            Err(error) => {
+                let _ = client.shutdown().await;
+                return Err(error);
+            }
+        };
         if initialized["protocolVersion"] != 1 {
             client.shutdown().await?;
             bail!("ACP agent did not negotiate protocol version 1");
         }
+        client.inner.goal_status.store(
+            goal_status
+                && initialized["agentCapabilities"]["_meta"][goal_status::KEY]
+                    == goal_status::capability(),
+            Ordering::SeqCst,
+        );
         client.inner.state.lock().await.capabilities = initialized["agentCapabilities"].clone();
         Ok(client)
     }
@@ -714,6 +749,19 @@ impl Client {
         let eligible = method == "session/prompt"
             && self.inner.active.load(Ordering::SeqCst)
             && self.inner.state.lock().await.session.as_deref() == params["sessionId"].as_str();
+        let goal = control
+            .and_then(|control| control.goal.as_ref())
+            .filter(|goal| {
+                eligible && self.inner.goal_status.load(Ordering::SeqCst)
+                    && params["sessionId"].as_str() == Some(goal.session.as_str())
+            });
+        struct GoalRequest<'a>(&'a Inner);
+        impl Drop for GoalRequest<'_> {
+            fn drop(&mut self) {
+                self.0.goal_prompt.lock().unwrap().take();
+            }
+        }
+        let _goal_request = goal.map(|_| GoalRequest(&self.inner));
         let clock = eligible.then(|| self.inner.permissions.lock().unwrap().clock.subscribe());
         let _permit = self
             .inner
@@ -735,24 +783,42 @@ impl Client {
             }
             let request = protocol_request(method, params)?;
             crate::backend::PromptControl::dispatch(control, || {
+                if let Some(goal) = goal {
+                    *self.inner.goal_prompt.lock().unwrap() = Some(goal_status::Active {
+                        session: goal.session.clone(),
+                        status: goal.status.clone(),
+                    });
+                }
                 connection.send_request(request).block_task()
             })?
         };
         let operation = async {
             tokio::select! {
-                result = response => result.map_err(|error| {
-                    if let Some(reason) = self.inner.closed_reason.lock().unwrap().clone() {
-                        anyhow::Error::msg(reason)
-                    } else if is_prompt_rate_limited(method, error.data.as_ref()) {
-                        anyhow::Error::new(PromptRateLimited)
-                    } else if matches!(method, "session/load" | "session/resume")
-                        && error.code == crate::adapters::PI_SESSION_MISSING.into()
-                    {
-                        anyhow::Error::new(crate::adapters::PiSessionMissing)
-                    } else {
-                        anyhow::Error::from(error)
+                biased;
+                result = response => {
+                    if let Some(goal) = goal {
+                        let terminal = match &result {
+                            Ok(value) => value["_meta"].get(goal_status::KEY),
+                            Err(error) => error.data.as_ref().and_then(|data| data.get(goal_status::KEY)),
+                        };
+                        if let Some(value) = terminal {
+                            goal.accept(value, true);
+                        }
                     }
-                }),
+                    result.map_err(|error| {
+                        if let Some(reason) = self.inner.closed_reason.lock().unwrap().clone() {
+                            anyhow::Error::msg(reason)
+                        } else if is_prompt_rate_limited(method, error.data.as_ref()) {
+                            anyhow::Error::new(PromptRateLimited)
+                        } else if matches!(method, "session/load" | "session/resume")
+                            && error.code == crate::adapters::PI_SESSION_MISSING.into()
+                        {
+                            anyhow::Error::new(crate::adapters::PiSessionMissing)
+                        } else {
+                            anyhow::Error::from(error)
+                        }
+                    })
+                },
                 _ = stopped.changed() => Err(anyhow::anyhow!(self.inner.closed_reason.lock().unwrap().clone().unwrap_or_else(|| "ACP process closed".into()))),
             }
         };
@@ -1033,6 +1099,12 @@ impl Inner {
         self.cancel_writes.lock().unwrap().clear();
     }
     async fn handle_update(self: &Arc<Self>, message: Value) {
+        if message["method"] == goal_status::METHOD {
+            if let Some(goal) = self.goal_prompt.lock().unwrap().as_ref() {
+                goal.accept(&message["params"], false);
+            }
+            return;
+        }
         if let Some(method) = message["method"].as_str()
             && method == "session/update"
         {
@@ -1295,3 +1367,6 @@ fn permission_notice(params: &Value) -> Value {
 
 #[cfg(test)]
 mod permission_tests;
+
+#[cfg(all(test, unix))]
+mod goal_tests;

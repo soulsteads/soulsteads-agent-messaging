@@ -378,6 +378,35 @@ fn escape(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
+pub(super) async fn set_thread_status(
+    platform: &Platform,
+    event: &Event,
+    status: &str,
+) -> Result<()> {
+    if event.thread.is_empty() {
+        return Ok(());
+    }
+    let client = platform.client()?;
+    let request = platform.authorize(
+        client
+            .post(platform.url("assistant.threads.setStatus")?)
+            .json(&json!({"channel_id":event.room,"thread_ts":event.thread,"status":status})),
+    );
+    let response = tokio::time::timeout(std::time::Duration::from_millis(500), request.send())
+        .await
+        .context("Slack thread status timed out")?
+        .map_err(|_| anyhow::anyhow!("Slack thread status transport failed"))?;
+    let status_code = response.status();
+    let value = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        super::http::read_json(response),
+    )
+    .await
+    .context("Slack thread status response timed out")??;
+    check_api_response("assistant.threads.setStatus", status_code, &value)?;
+    Ok(())
+}
+
 pub(super) async fn send(platform: &Platform, event: &Event, text: &str) -> Result<String> {
     let mut last = String::new();
     // Preserve complete markup entities even when the source contains thousands
@@ -423,10 +452,14 @@ fn tool_page_title(presentation: &Value) -> String {
     }
 }
 
-fn grouped_tool_rows(presentation: &Value) -> Option<impl Iterator<Item = (String, Option<&str>, bool)>> {
+fn grouped_tool_rows(
+    presentation: &Value,
+) -> Option<impl Iterator<Item = (String, Option<&str>, bool)>> {
     use crate::tools::chat_activity::{DisplayRow, display_rows};
     Some(display_rows(presentation)?.map(|row| match row {
-        DisplayRow::Terminal { status, command } => (format!("💻 terminal · {status}"), command, false),
+        DisplayRow::Terminal { status, command } => {
+            (format!("💻 terminal · {status}"), command, false)
+        }
         DisplayRow::Notice { text, emphasized } => (text.to_owned(), None, emphasized),
     }))
 }
@@ -497,20 +530,24 @@ fn tool_activity_blocks(presentation: &Value) -> Option<Value> {
     };
     match field(presentation, "kind")? {
         "chat_tool_activity" => {
-            let blocks = grouped_tool_rows(presentation)?.map(|(label, command, emphasized)| {
-                let label = bound(&label, 160);
-                let heading = if emphasized {
-                    json!({"type":"text","text":label,"style":{"bold":true}})
-                } else {
-                    text(&label)
-                };
-                let mut row = vec![heading];
-                if let Some(command) = command {
-                    row.push(text("\n"));
-                    row.push(json!({"type":"text","text":bound(command, 145),"style":{"code":true}}));
-                }
-                rich_row(row)
-            }).collect::<Vec<_>>();
+            let blocks = grouped_tool_rows(presentation)?
+                .map(|(label, command, emphasized)| {
+                    let label = bound(&label, 160);
+                    let heading = if emphasized {
+                        json!({"type":"text","text":label,"style":{"bold":true}})
+                    } else {
+                        text(&label)
+                    };
+                    let mut row = vec![heading];
+                    if let Some(command) = command {
+                        row.push(text("\n"));
+                        row.push(
+                            json!({"type":"text","text":bound(command, 145),"style":{"code":true}}),
+                        );
+                    }
+                    rich_row(row)
+                })
+                .collect::<Vec<_>>();
             (!blocks.is_empty()).then(|| json!(blocks))
         }
         "tool_page" => {
@@ -561,10 +598,21 @@ fn tool_activity_payload(
         .or_else(|| field(presentation, "tool"))
         .unwrap_or("Tool activity");
     let fallback = if let Some(rows) = grouped_tool_rows(presentation) {
-        let summary = rows.map(|(label, command, _)| {
-            if let Some(command) = command { format!("{label}\n{command}") } else { label }
-        }).collect::<Vec<_>>().join("\n");
-        if summary.is_empty() { fallback.to_owned() } else { summary }
+        let summary = rows
+            .map(|(label, command, _)| {
+                if let Some(command) = command {
+                    format!("{label}\n{command}")
+                } else {
+                    label
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if summary.is_empty() {
+            fallback.to_owned()
+        } else {
+            summary
+        }
     } else if presentation["kind"] == "tool_page" {
         tool_page_fallback(presentation)
     } else {
@@ -745,10 +793,14 @@ mod activity_presentation_tests {
         assert_eq!(elems(2)[0]["text"], "💻 terminal · outcome unavailable");
         assert_eq!(elems(3)[0]["text"], "<@fixture> & README.md");
         assert_eq!(elems(3)[0]["type"], "text");
-        assert!(post["text"].as_str().unwrap().contains("&lt;@fixture&gt; &amp;"));
+        assert!(
+            post["text"]
+                .as_str()
+                .unwrap()
+                .contains("&lt;@fixture&gt; &amp;")
+        );
         assert!(!post.to_string().contains("fixture-secret"));
     }
-
 
     #[test]
     fn renders_tool_activity_from_structured_presentation_as_literal_rich_text() {

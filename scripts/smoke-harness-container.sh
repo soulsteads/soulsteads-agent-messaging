@@ -1,8 +1,9 @@
 #!/bin/sh
-# Native startup, isolated from credentials and from external network.
+# Native startup and Pi provider round trip, isolated from external network.
 set -eu
 engine=${1:-docker}
 image=${2:-localhost/soulsteads-agent-messaging:harnesses}
+script_dir=$(CDPATH= cd -P -- "$(dirname -- "$0")" && pwd)
 
 # Keep the container root filesystem read-only. Provision only a fresh,
 # disposable data volume without engine-specific tmpfs UID/GID options.
@@ -103,6 +104,10 @@ async function check(command) {
   for (const adapter of ['opencode-acp-rust', 'pi-acp-rust', 'codex-acp-rust']) await check(adapter);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 JS
+  "$engine" run --rm -i --network none --read-only --user "$uid:$uid" \
+    --mount "type=volume,source=$volume,target=/data" --tmpfs /tmp \
+    --entrypoint node "$image" --input-type=commonjs - \
+    < "$script_dir/smoke-pi-provider.cjs"
 }
 
 volume_10001=$("$engine" volume create)

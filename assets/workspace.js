@@ -4,18 +4,30 @@ const $ = id => document.getElementById(id);
 const state = {
   rows: [], selected: null, settings: null, agents: [], agentOptions: {},
   busy: false, locked: false, polling: false, follow: false,
-  selection: 0, writeUnconfirmed: false,
+  accessNotice: '',
+  selection: 0, writeUnconfirmed: false, draftAtCapacity: false,
+  directChanged: false,
   activityKey: '', activityTurn: '', approvalKey: '', submittedApprovals: new Map(), liveUnavailable: false, streamText: '',
   history: historyWindow(null, null), latestTurns: [], pastActivity: new Map(),
-  commandsDismissed: false, cancellationNotice: null, pollValidator: null,
+  commandsDismissed: false, statusNotice: null, pollValidator: null,
+  draftFiles: [],
+  homePreview: null,
+  homePreviewRequest: null,
+  homePending: new Map(),
 };
 const chatTags = new WeakMap();
+const chatViews = new Map();
+const chatFragment = /^#chat-([\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12})$/i;
+const navigation = {current: null, pending: null, returning: false};
+const attention = {rows: [], unavailable: false, timer: null, request: null, rendered: ''};
 const sessions = '/api/conversations';
 const settingsPath = '/api/settings';
 const endpoint = id => `${sessions}/${encodeURIComponent(id)}`;
 const chatEndpoint = agent => `/api/agents/${encodeURIComponent(agent)}/chat`;
-const status = (text, {quiet = false, cancellationNotice = null} = {}) => {
-  state.cancellationNotice = cancellationNotice;
+const homeEndpoint = agent => `/api/agents/${encodeURIComponent(agent)}/home`;
+const status = (text, {quiet = false, turnNotice = null} = {}) => {
+  if (state.accessNotice) return;
+  state.statusNotice = {turnNotice};
   const notice = $('status');
   notice.classList.toggle('sr-only', !text || quiet);
   notice.textContent = text;
@@ -29,32 +41,57 @@ const turnLabels = {
   interrupted: 'Turn interrupted. Check the transcript before sending again.',
 };
 
-async function api(url, method = 'GET', body, pollTag) {
+// A reply is blank when it contains only Unicode whitespace and BOMs.
+function hasReply(turn) { return /[^\p{White_Space}\uFEFF]/u.test(turn?.reply ?? ''); }
+
+function turnStatus(turn) {
+  if (!turn) return '';
+  if (turn.reply_truncated && !hasReply(turn)) {
+    return `${turnLabels[turn.state]} Saved reply truncated. No reply text was retained.`;
+  }
+  if ((turn.state === 'stopped' || turn.state === 'completed') && !hasReply(turn)) {
+    return 'Agent returned no reply. Check the transcript before sending again.';
+  }
+  return turnLabels[turn.state];
+}
+
+async function api(url, method = 'GET', body, pollTag, signal = AbortSignal.timeout(20000)) {
   const response = await fetch(url, {
     method, redirect: 'error', cache: 'no-store', credentials: 'same-origin',
-    signal: AbortSignal.timeout(20000),
+    signal,
     ...(body === undefined ? {} : {headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)}),
     ...(pollTag ? {headers: {'If-None-Match': pollTag}} : {}),
   });
   if (response.status === 401 || response.status === 403) {
-    const discardedDraft = hasPromptDraft();
-    clearWorkspace();
-    const message = document.querySelector('.sign-out')
-      ? 'Workspace access denied. Reload this page to sign in again.'
-      : 'Workspace access denied. Sign in through the private proxy and reload.';
-    throw new Error(discardedDraft ? message + ' Your unsent draft was cleared when access ended.' : message);
+    if (!state.locked) {
+      const message = document.querySelector('.sign-out')
+        ? 'Workspace access denied. Reload this page to sign in again.'
+        : 'Workspace access denied. Sign in through the private proxy and reload.';
+      const notice = hasAnyDraft() ? message + ' Your unsent draft was cleared when access ended.' : message;
+      clearWorkspace();
+      status(notice);
+      state.accessNotice = notice;
+    }
+    throw new Error(state.accessNotice || 'Workspace access denied.');
   }
   if (pollTag && response.status === 304) return {row: null, tag: pollTag};
   if (!response.ok) {
-    const message = response.status === 409
+    const homeFailure = url.endsWith('/home') && [409, 424].includes(response.status);
+    // Use only the owning service's fixed capacity response. Other 409s
+    // still need reconciliation. Transport errors remain unconfirmed.
+    const atCapacity = response.status === 409 && method === 'POST' && url.endsWith('/turns')
+      && await response.text().catch(() => '') === 'Workspace conversation limit reached';
+    const message = homeFailure ? await response.text()
+      : response.status === 409
       ? 'The workspace changed or a limit was reached. Reload before trying again.'
       : response.status === 413 ? 'This request exceeds the workspace size limit.'
       : response.status === 422 ? 'Check the message or attachment limits and try again.'
       : response.status === 424 && method === 'POST' && url.endsWith('/turns')
-        ? 'Message not sent. The configured backend executable is unavailable. Check the agent configuration and try again.'
+        ? await response.text()
       : `Workspace request failed (${response.status}).`;
-    throw Object.assign(new Error(message), {httpStatus: response.status});
+    throw Object.assign(new Error(message), {httpStatus: response.status, atCapacity});
   }
+  if (response.status === 204) return null;
   const row = await response.json();
   const tag = response.headers.get('ETag');
   if (pollTag !== undefined) return {row, tag};
@@ -63,47 +100,65 @@ async function api(url, method = 'GET', body, pollTag) {
   return row;
 }
 
-function clearWorkspace() {
+function clearWorkspace({clearRoute = true} = {}) {
   state.locked = true;
   state.rows = [];
   state.agents = [];
   state.agentOptions = {};
   state.settings = null;
+  state.homePending.clear();
+  chatViews.clear();
+  stopAttention();
+  navigation.pending = null;
+  navigation.current = null;
+  if (clearRoute) history.replaceState(null, '', location.pathname);
   $('workspace').hidden = true;
   for (const id of ['settings', 'prompt']) $(id).reset();
   $('conversation-search').value = '';
   $('default-agent').replaceChildren();
   document.dispatchEvent(new Event('workspace-access-cleared'));
-  show(null, {remember: false});
+  show(null);
 }
 
-function drawList() {
-  const query = $('conversation-search').value.trim().toLowerCase();
-  const agents = state.agents.filter(agent => agent.toLowerCase().includes(query));
+function searchTerms() {
+  return $('conversation-search').value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+}
+
+function matchesSearch(terms, value) {
+  const label = value.toLowerCase();
+  return terms.every(term => label.includes(term));
+}
+
+function drawList({searching = false} = {}) {
+  const terms = searchTerms();
+  const matches = value => matchesSearch(terms, value);
+  const agents = state.agents.filter(matches);
+  const rows = state.rows.filter(row => matches(`${row.title} ${row.agent}`));
+  $('conversation-sidebar').classList.toggle('is-searching', Boolean(terms.length));
+  const scroll = [$('agents'), $('conversations')].map(list => list.scrollTop);
   $('agents').replaceChildren(...agents.map(agent => {
     const item = node('li');
     const button = node('button', 'row-title', agent);
     button.type = 'button';
-    button.setAttribute('aria-current', String(!state.selected?.readOnly && state.selected?.agent === agent));
+    button.dataset.agent = agent;
+    button.setAttribute('aria-current', String(!state.directChanged && !state.selected?.readOnly && state.selected?.agent === agent));
     button.addEventListener('click', () => {
-      if (!state.selected?.readOnly && state.selected?.agent === agent) {
-        if (sidebarMode() === 'mobile') {
-          sidebarOpen.mobile = false;
-          drawSidebar();
-          $('detail-heading').focus();
-        }
+      if (!state.directChanged && !state.selected?.readOnly && state.selected?.agent === agent) {
+        closeMobileSidebar();
         return;
       }
-      if (!mayLeave()) return;
-      void perform(async () => { show(await api(chatEndpoint(agent)), {focus: 'detail-heading'}); status(''); });
+      void chooseChat({agent}, button);
     });
     item.append(button);
     return item;
   }));
-  const result = query ? (agents.length ? `${agents.length} of ${state.agents.length} agents` : 'No agents match your search.') : '';
+  const result = !terms.length ? '' : agents.length || rows.length
+    ? `${agents.length} direct, ${rows.length} earlier` : 'No chats or agents match your search.';
   if ($('conversation-results').textContent !== result) $('conversation-results').textContent = result;
-  $('history').hidden = !state.rows.length;
-  $('conversations').replaceChildren(...state.rows.map(row => {
+  const earlier = $('history');
+  earlier.hidden = !rows.length;
+  if (searching) earlier.open = Boolean(terms.length && rows.length);
+  $('conversations').replaceChildren(...rows.map(row => {
     const item = document.createElement('li');
     const button = document.createElement('button');
     button.dataset.conversation = row.id;
@@ -113,22 +168,258 @@ function drawList() {
     title.textContent = row.title;
     const agent = document.createElement('span');
     agent.className = 'row-agent';
-    agent.textContent = `${row.agent}${row.archived ? ' (archived)' : ''}`;
+    agent.textContent = `${row.agent}${row.archived ? ' (archived)' : ' · Read-only'}`;
     button.setAttribute('aria-label', `${title.textContent} · ${agent.textContent}`);
     button.append(title, agent);
     button.setAttribute('aria-current', String(row.id === state.selected?.id));
     button.addEventListener('click', () => {
-      if (row.id === state.selected?.id || !mayLeave()) return;
-      void perform(async () => {
-        show({...await api(endpoint(row.id)), readOnly: true}, {focus: 'detail-heading', remember: false});
-        status('');
-      });
+      if (row.id !== state.selected?.id) void chooseChat({id: row.id}, button);
+      else closeMobileSidebar();
     });
     item.append(button);
     return item;
   }));
+  if (!searching) {
+    $('agents').scrollTop = scroll[0];
+    $('conversations').scrollTop = scroll[1];
+  }
+  drawAttention(terms);
   syncControls();
 }
+
+function drawAttention(terms = searchTerms()) {
+  const rows = attention.rows.filter(row => matchesSearch(terms, row.agent));
+  const list = $('attention-chats');
+  const focused = list.contains(document.activeElement) ? document.activeElement.dataset.conversation : null;
+  const badge = $('attention-badge');
+  const count = attention.rows.reduce((total, row) => total + row.count, 0);
+  badge.hidden = !count;
+  badge.textContent = count ? String(count) : '';
+  $('attention-unavailable').hidden = !attention.unavailable;
+  const announcement = attention.unavailable ? 'Approval status unavailable.'
+    : count ? `${count} ${count === 1 ? 'approval needs' : 'approvals need'} attention.` : '';
+  if ($('attention-announcement').textContent !== announcement) $('attention-announcement').textContent = announcement;
+  $('attention').hidden = !rows.length;
+  const rendered = JSON.stringify([rows, state.selected?.id]);
+  if (rendered === attention.rendered) return;
+  attention.rendered = rendered;
+  list.replaceChildren(...rows.map(({agent, conversation, count}) => {
+    const item = node('li');
+    const button = node('button');
+    const label = `${count} ${count === 1 ? 'approval' : 'approvals'} needed`;
+    button.type = 'button';
+    button.disabled = state.busy;
+    button.dataset.conversation = conversation;
+    button.dataset.agent = agent;
+    button.setAttribute('aria-current', String(state.selected?.id === conversation));
+    button.setAttribute('aria-label', `${agent} · ${label}`);
+    button.append(node('span', 'row-title', agent), node('span', 'row-agent', label));
+    button.addEventListener('click', () => { void chooseChat({id: conversation, attention: true}, button); });
+    item.append(button);
+    return item;
+  }));
+  if (focused && !state.busy) {
+    const replacement = [...list.querySelectorAll('button')].find(button => button.dataset.conversation === focused);
+    (replacement ?? $('conversation-search')).focus({preventScroll: true});
+  }
+}
+
+function stopAttention() {
+  clearTimeout(attention.timer);
+  attention.request?.abort();
+  attention.request = null;
+  attention.rows = [];
+  attention.unavailable = false;
+}
+
+async function readAttention() {
+  if (state.locked || document.hidden || $('workspace').hidden) return;
+  clearTimeout(attention.timer);
+  attention.request?.abort();
+  const request = new AbortController();
+  attention.request = request;
+  const current = () => attention.request === request && !state.locked && !document.hidden;
+  try {
+    const signal = AbortSignal.any([request.signal, AbortSignal.timeout(2500)]);
+    const rows = await api('/api/attention', 'GET', undefined, undefined, signal);
+    if (!current()) return;
+    if (!Array.isArray(rows) || rows.some(row => !state.agents.includes(row.agent)
+      || !chatFragment.test(`#chat-${row.conversation}`) || !Number.isSafeInteger(row.count) || row.count < 1)) {
+      throw new Error('Invalid approval status.');
+    }
+    attention.rows = rows;
+    attention.unavailable = false;
+  } catch {
+    if (!current()) return;
+    attention.rows = [];
+    attention.unavailable = true;
+  } finally {
+    if (current()) {
+      attention.request = null;
+      drawAttention();
+      attention.timer = setTimeout(readAttention, 4250);
+    }
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    stopAttention();
+    drawAttention();
+  } else {
+    void readAttention();
+  }
+});
+
+function closeMobileSidebar() {
+  if (sidebarMode() !== 'mobile') return;
+  sidebarOpen.mobile = false;
+  drawSidebar();
+  $('detail-heading').focus();
+}
+
+function routeInBrowser() {
+  const fragment = location.hash;
+  const id = fragment.match(chatFragment)?.[1]?.toLowerCase();
+  const entry = history.state?.workspaceEntry;
+  return {
+    entry: Number.isSafeInteger(entry) && entry >= 0 ? entry : null,
+    id,
+    invalid: Boolean(fragment && !id),
+    agent: !fragment ? history.state?.agent : undefined,
+  };
+}
+
+function storeRoute(row, {push = false, entry = navigation.current?.entry ?? 0} = {}) {
+  const hash = row?.id ? `#chat-${row.id}` : '';
+  const data = {workspaceEntry: entry + Number(push), agent: row?.id ? null : row?.agent ?? null};
+  const url = `${location.pathname}${location.search}${hash}`;
+  if (push) history.pushState(data, '', url);
+  else history.replaceState(data, '', url);
+  navigation.current = {entry: data.workspaceEntry, data, url};
+}
+
+async function readChat({agent, id, invalid}) {
+  if (invalid) throw new Error('This chat link is invalid. Choose a chat from the sidebar.');
+  if (!id) {
+    if (!state.agents.includes(agent)) throw new Error('This agent is no longer available. Choose another chat.');
+    return api(chatEndpoint(agent));
+  }
+  try {
+    const row = await api(endpoint(id));
+    if (row.id !== id || !state.agents.includes(row.agent)) throw new Error('Workspace returned an unexpected chat.');
+    if (!row.archived && !state.rows.some(earlier => earlier.id === id)) {
+      const direct = await api(chatEndpoint(row.agent));
+      if (direct.id === id) return direct;
+    }
+    return {...row, readOnly: true};
+  } catch (error) {
+    if (error.httpStatus !== 404) throw error;
+    throw new Error('This chat is no longer available. Choose another chat from the sidebar.');
+  }
+}
+
+function chatViewKey(row) {
+  if (!row) return null;
+  if (row.readOnly) return `earlier:${row.id}`;
+  return row.id ?? `empty:${row.agent}`;
+}
+
+function saveChatView() {
+  const row = state.selected;
+  if (!row) return;
+  const key = chatViewKey(row);
+  const input = $('message');
+  const draft = hasPromptDraft() ? {
+    text: input.value, files: state.draftFiles, start: input.selectionStart, end: input.selectionEnd,
+    revision: row.revision, recovery: state.writeUnconfirmed ? $('draft-conflict-message').textContent : '',
+    atCapacity: state.draftAtCapacity,
+  } : null;
+  const history = {...state.history, turns: [...state.history.turns], loading: false};
+  // Cache open, completed activity reads. An in-flight result belongs to the
+  // selection it started on and must be requested again from the drawer.
+  const activity = new Map([...state.pastActivity].filter(([, record]) => record.drawer.open
+    && !record.body.querySelector('.tool-history-status:only-child')));
+  const disclosures = ['execution-details', 'goal-details', 'activity-drawer'].filter(id => $(id).open);
+  chatViews.delete(key);
+  chatViews.set(key, {draft, history, latest: state.latestTurns, reading: readingPosition, activity, disclosures,
+    approvalTurn: activeTurn()?.id, approvals: new Map(state.submittedApprovals), focus: lastThreadFocus});
+  for (const [oldKey, view] of chatViews) {
+    if (chatViews.size <= 8) break;
+    if (!view.draft && !view.approvals.size) chatViews.delete(oldKey);
+  }
+}
+
+function openChat(row, restoreFocus) {
+  saveChatView();
+  let key = chatViewKey(row);
+  let view = chatViews.get(key);
+  if (!view && row.id && !row.readOnly) {
+    key = chatViewKey({agent: row.agent});
+    view = chatViews.get(key);
+  }
+  chatViews.delete(key);
+  show(row, {view, focus: restoreFocus ? view?.focus ?? 'heading' : 'heading'});
+}
+
+async function chooseChat(target, control) {
+  let opened = false;
+  await perform(async () => {
+    const row = await readChat(target);
+    if (navigation.pending || state.locked) return;
+    if (chatViewKey(row) === chatViewKey(state.selected)) {
+      updateTurn(row);
+      closeMobileSidebar();
+      $('detail-heading').focus();
+    } else {
+      openChat(row, false);
+      storeRoute(row, {push: true});
+    }
+    status(target.attention && (row.readOnly || row.progress?.cancellation || !row.progress?.approvals?.length)
+      ? 'No approvals are pending in this chat.' : '');
+    opened = true;
+  });
+  if (!opened && !state.locked && !navigation.pending && !navigation.returning) {
+    const fallback = $('conversation-search');
+    (control.isConnected ? control : fallback).focus({preventScroll: true});
+  }
+}
+
+function followBrowserHistory() {
+  if (!navigation.pending || state.busy || state.locked) return;
+  const target = navigation.pending;
+  navigation.pending = null;
+  void perform(async () => {
+    try {
+      const row = await readChat(target);
+      if (navigation.pending || state.locked) return;
+      if (chatViewKey(row) !== chatViewKey(state.selected)) openChat(row, true);
+      storeRoute(row, {entry: target.entry ?? navigation.current?.entry ?? 0});
+      status('');
+    } catch (error) {
+      if (navigation.pending || state.locked) return;
+      const current = navigation.current;
+      if (current && target.entry !== null && target.entry !== current.entry) {
+        navigation.returning = true;
+        history.go(current.entry - target.entry);
+      } else if (current) {
+        history.replaceState(current.data, '', current.url);
+      }
+      throw error;
+    }
+  });
+}
+
+window.addEventListener('popstate', () => {
+  const route = routeInBrowser();
+  if (navigation.returning && route.entry === navigation.current?.entry) {
+    navigation.returning = false;
+    return;
+  }
+  navigation.returning = false;
+  navigation.pending = route;
+  followBrowserHistory();
+});
 
 function activeTurn() {
   if (!state.selected?.readOnly) return state.selected?.turns?.find(turn => turn.state === 'running');
@@ -141,6 +432,31 @@ const transcriptScroller = transcript.parentElement;
 const viewportSize = () => `${window.innerWidth}:${window.innerHeight}`;
 let measuredViewport = viewportSize();
 let readingPosition;
+let lastThreadFocus;
+const viewFocus = new Map([
+  ['message', $('message')], ['heading', $('detail-heading')], ['transcript', transcriptScroller],
+]);
+document.addEventListener('focusin', event => {
+  for (const [key, target] of viewFocus) {
+    if (event.target === target) lastThreadFocus = key;
+  }
+});
+
+function restoreReadingPosition(position) {
+  if (!position || position.scope !== state.selected?.id) return;
+  if (position.latest) transcriptScroller.scrollTop = transcriptScroller.scrollHeight;
+  else if (position.anchor) {
+    const {id, offset} = position.anchor;
+    const item = [...transcript.children].find(row => row.dataset.turnId === id);
+    if (item) {
+      const rect = item.getBoundingClientRect();
+      const top = transcriptScroller.getBoundingClientRect().top;
+      transcriptScroller.scrollTop += rect.top - top - Math.max(offset, 2 - rect.height);
+    }
+  }
+  rememberReadingPosition();
+}
+
 function rememberReadingPosition() {
   if (viewportSize() !== measuredViewport) return;
   const top = transcriptScroller.getBoundingClientRect().top;
@@ -161,19 +477,7 @@ transcriptScroller.addEventListener('scroll', rememberReadingPosition, {passive:
 window.addEventListener('resize', () => requestAnimationFrame(() => {
   if (viewportSize() === measuredViewport) return;
   measuredViewport = viewportSize();
-  if (readingPosition?.scope === state.selected?.id && readingPosition) {
-    if (readingPosition.latest) transcriptScroller.scrollTop = transcriptScroller.scrollHeight;
-    else if (readingPosition.anchor) {
-      const {id, offset} = readingPosition.anchor;
-      const item = [...transcript.children].find(row => row.dataset.turnId === id);
-      if (item) {
-        const rect = item.getBoundingClientRect();
-        const top = transcriptScroller.getBoundingClientRect().top;
-        const boundedOffset = Math.max(offset, 2 - rect.height);
-        transcriptScroller.scrollTop += rect.top - top - boundedOffset;
-      }
-    }
-  }
+  restoreReadingPosition(readingPosition);
   rememberReadingPosition();
 }));
 
@@ -215,10 +519,12 @@ function drawTranscript(toLatest = false) {
     };
     const media = turn.attachments ? `\n${turn.attachments} image attachment(s)` : '';
     line('you', 'You', turn.text + media);
-    if (turn.reply) line('agent', 'Agent', turn.reply + (turn.reply_truncated ? '\n[Saved reply truncated]' : ''),
+    if (hasReply(turn)) line('agent', 'Agent', turn.reply + (turn.reply_truncated ? '\n[Saved reply truncated]' : ''),
       turn.state === 'completed' && !turn.reply_truncated);
-    if (turn.state !== 'running' && turn.state !== 'completed') line('status', 'Status', turnLabels[turn.state]);
-    if (inHistory.has(turn.id)) item.append(pastActivityRow(state.selected.id, turn.id));
+    if (turn.state !== 'running' && (turn.state !== 'completed' || !hasReply(turn))) {
+      line('status', 'Status', turnStatus(turn));
+    }
+    if (inHistory.has(turn.id)) item.append(pastActivityRow(state.selected.id, turn));
     return item;
   });
   $('welcome').hidden = !state.selected || state.selected.readOnly || Boolean(items.length);
@@ -358,6 +664,43 @@ function renderReply(host, text, files = false, turnId = '') {
   } : undefined);
 }
 
+const teamStates = {
+  pending: 'Team status pending', reserved: 'Team reserved', joining: 'Waiting for team result',
+  reviewed: 'Reviewer returned',
+  partial: 'Incomplete team result', uncertain: 'Team effects uncertain', incomplete: 'Team status incomplete',
+  unreported: 'Team status unreported',
+};
+const teamRoleStates = {
+  reserved: 'Reserved', completed: 'Finished', unreported: 'Unreported', failed: 'Failed',
+  cancelled: 'Cancelled', timed_out: 'Timed out', limit_exceeded: 'Limit reached',
+  uncertain: 'Uncertain', blocked: 'Blocked',
+};
+
+function teamStatus(team) {
+  if (team.toolStatus === 'unfinished') return 'Unfinished';
+  return toolLabels[team.toolStatus] ?? teamStates[team.status] ?? teamStates.incomplete;
+}
+
+function teamRows(teams) {
+  return teams.map((team, index) => {
+    const item = node('li', 'team-activity');
+    const heading = node('strong', '', teams.length > 1 ? `Delegated team ${index + 1}` : 'Delegated team');
+    const status = node('span', 'team-state', teamStatus(team));
+    const roles = node('ul', 'team-roles');
+    ['Worker 1', 'Worker 2', 'Reviewer'].forEach((role, slot) => {
+      const roleStatus = teamRoleStates[team.roles?.[slot]] ?? teamRoleStates.unreported;
+      roles.append(node('li', '', `${role} · ${roleStatus}`));
+    });
+    item.append(heading, status);
+    if (team.toolStatus) item.append(node('p', 'team-state', teamStates.unreported));
+    else item.append(roles);
+    if (team.status === 'reviewed') {
+      item.append(node('p', 'team-state', 'Independent check unreported'));
+    }
+    return item;
+  });
+}
+
 function toolRows(view, live, turnId, open = new Set()) {
   const activity = view?.activity ?? [];
   const output = view?.toolOutput ?? [];
@@ -391,13 +734,13 @@ function toolRows(view, live, turnId, open = new Set()) {
   return {rows, items};
 }
 
-function pastActivityRow(conversation, turnId) {
+function pastActivityRow(conversation, {id: turnId, state: outcome}) {
   const existing = state.pastActivity.get(turnId);
   if (existing) return existing.drawer;
   const drawer = node('details', 'turn-tool-history');
   const body = node('div', 'tool-history-body');
   const record = {drawer, body, read: 0};
-  drawer.append(node('summary', '', 'Tool activity'), body);
+  drawer.append(node('summary', '', outcome === 'interrupted' ? 'Review tool activity' : 'Tool activity'), body);
   state.pastActivity.set(turnId, record);
   drawer.addEventListener('toggle', async () => {
     if (state.selected?.id !== conversation || state.pastActivity.get(turnId) !== record) return;
@@ -413,7 +756,7 @@ function pastActivityRow(conversation, turnId) {
       const view = await api(`${endpoint(conversation)}/turns/${encodeURIComponent(turnId)}/activity`);
       if (!stillOpen()) return;
       const list = node('ul', 'tool-history-items');
-      list.append(...toolRows(view, false, turnId).items);
+      list.append(...teamRows(view.teams ?? []), ...toolRows(view, false, turnId).items);
       const notes = [];
       if (view.completedTools !== null && view.completedTools !== undefined) notes.push(`${view.completedTools} finished`);
       if (view.activityIncomplete) notes.push('Some activity could not be shown.');
@@ -429,12 +772,13 @@ function pastActivityRow(conversation, turnId) {
   return drawer;
 }
 
-function drawActivity(view, live, turnId) {
+function drawActivity(view, live, turnId, unavailable) {
   const activity = view?.activity ?? [];
   const output = view?.toolOutput ?? [];
   const completed = view?.completedTools;
+  const teams = view?.teams ?? [];
   const turnKey = JSON.stringify([state.selected?.agent, turnId]);
-  const key = JSON.stringify([turnKey, live, activity, output, completed, view?.activityIncomplete]);
+  const key = JSON.stringify([turnKey, live, activity, output, completed, teams, unavailable, view?.activityIncomplete]);
   if (key === state.activityKey) return;
   state.activityKey = key;
   const section = $('activity');
@@ -453,17 +797,23 @@ function drawActivity(view, live, turnId) {
     ? new Set([...list.querySelectorAll('details[open]')].map(el => el.dataset.key))
     : new Set();
   const {rows, items} = toolRows(view, live, turnId, open);
-  list.replaceChildren(...items);
+  list.replaceChildren(...teamRows(teams), ...items);
   const notes = [];
   if (completed !== null && completed !== undefined) notes.push(`${completed} finished`);
   if (view?.activityIncomplete) notes.push('Some activity could not be shown.');
-  const failed = rows.filter(tool => tool.status === 'failed').length;
-  $('activity-count').textContent = rows.length ? `${rows.length} ${rows.length === 1 ? 'action' : 'actions'}` : '';
-  $('activity-warning').textContent = failed ? `${failed} failed` : view?.activityIncomplete ? 'Incomplete' : '';
-  $('activity-warning').hidden = !failed && !view?.activityIncomplete;
+  if (unavailable) notes.push('No recent tool activity is available.');
+  const failed = rows.filter(tool => tool.status === 'failed').length
+    + teams.filter(team => team.toolStatus === 'failed').length;
+  const teamWarning = teams.some(team => ['partial', 'uncertain', 'incomplete'].includes(team.status));
+  const count = rows.length + teams.length;
+  const activityCount = count ? `${count} ${count === 1 ? 'action' : 'actions'}` : '';
+  const teamSummary = unavailable ? 'Unavailable' : teams.length === 1 ? teamStatus(teams[0]) : '';
+  $('activity-count').textContent = [activityCount, teamSummary].filter(Boolean).join(' · ');
+  $('activity-warning').textContent = failed ? `${failed} failed` : teamWarning || view?.activityIncomplete ? 'Incomplete' : '';
+  $('activity-warning').hidden = !failed && !teamWarning && !view?.activityIncomplete;
   $('activity-summary').textContent = notes.join(' · ');
   $('activity-summary').hidden = !notes.length;
-  const hidden = !rows.length && !notes.length;
+  const hidden = !count && !notes.length;
   if (hidden && section.contains(document.activeElement)) $('detail-heading').focus({preventScroll: true});
   section.hidden = hidden;
   if (!hidden && sameTurn && focusKey && drawer.open) {
@@ -477,6 +827,11 @@ function drawActivity(view, live, turnId) {
 // Opening the disclosure is a user action. Polling updates its contents but
 // must not move the scroll position of someone reading the conversation.
 const activityDrawer = $('activity-drawer');
+$('review-turn-activity').addEventListener('click', () => {
+  if ($('activity').hidden) return;
+  activityDrawer.open = true;
+  activityDrawer.querySelector('summary').focus();
+});
 activityDrawer.addEventListener('toggle', () => {
   if (!activityDrawer.open || $('activity').hidden) return;
   const first = $('activity-items').firstElementChild;
@@ -525,25 +880,317 @@ function drawApprovals(turn, approvals) {
   if (focused && !state.busy) $('detail-heading').focus({preventScroll: true});
 }
 
+const goalActions = {
+  work: 'Continue working',
+  review_submission: 'Review the exact submission in Workboard',
+  close_issue: 'Close the issue in Workboard',
+  correct_submission: 'Revise the work and send a new submission',
+  inspect_permissions: 'Check the Harness tool grants and Workboard permissions',
+  review_changed_artifact: 'Compare the current files with the approved submission',
+  reconcile_effects: 'Check Workboard and Harness records before retrying',
+  inspect_workboard: 'Check the issue and its latest review in Workboard',
+  inspect_verifier: 'Check the Harness verifier before continuing',
+};
+const goalReasons = {
+  goal_awaiting_review: 'Harness reported waiting for a Workboard decision.',
+  goal_permission_required: 'A required permission was denied.',
+  goal_review_authority_lost: 'Harness could not establish independent review authority.',
+  goal_writer_catalog_unavailable: 'The configured Workboard tool was unavailable.',
+  goal_evidence_stale: 'Harness could not admit the latest Workboard observation.',
+  goal_evidence_unavailable: 'Harness could not observe the configured Workboard issue.',
+  goal_wrong_identity: 'The Workboard issue did not match the configured goal.',
+  goal_canceled: 'The Workboard issue was cancelled.',
+  goal_cancelled: 'The Harness run was cancelled.',
+  goal_unknown_effect: 'The effect of the last action is uncertain.',
+  goal_initial_dispatch_unconfirmed: 'The first work dispatch could not be confirmed.',
+  goal_correction_dispatch_unconfirmed: 'The correction dispatch could not be confirmed.',
+  goal_correction_proposal_unexecuted: 'The proposed correction was not executed.',
+  goal_correction_reopen_confirmed: 'Workboard confirmed that the issue reopened.',
+  goal_artifact_changed: 'The current files differ from the approved artifact.',
+  goal_artifact_evidence_unavailable: 'Harness could not read the required artifact evidence.',
+  goal_terminal_evidence_changed: 'The Workboard evidence changed after the goal stopped.',
+  goal_verified: 'Harness verified the goal outcome.',
+  goal_inconclusive_reply: 'The Harness run returned an inconclusive reply.',
+  goal_blocked: 'The goal is blocked.',
+  goal_no_actionable_work: 'Harness found no available action for this goal.',
+  goal_no_progress: 'The run stopped without advancing the goal.',
+  goal_limits: 'The run reached a time, request or tool limit.',
+  goal_uncertain: 'Harness could not confirm the run outcome.',
+  goal_run_failed: 'The Harness run failed.',
+};
+const goalClock = new Intl.DateTimeFormat(undefined, {
+  year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
+  second: '2-digit', timeZoneName: 'short',
+});
+function goalTime(ms) {
+  const date = new Date(ms);
+  return Number.isNaN(date.getTime()) ? 'Unavailable' : goalClock.format(date);
+}
+
+let drawnGoal = '';
+let recoveryCheck = null;
+const recoveryLabels = {
+  recorded_verification: 'Harness recorded verification',
+  blocked: 'Harness recorded a blocked goal',
+  needs_reconciliation: 'Harness evidence needs reconciliation. Check Workboard and the original Harness session.',
+  historical: 'Harness has only historical progress for this turn',
+  cancelled: 'Harness recorded cancellation',
+};
+
+function drawRecovery(row, last) {
+  const allowed = !state.locked && row?.id && row.goalRecoveryEnabled
+    && !row.goalStatusAbsent && !row.readOnly && last?.state === 'interrupted';
+  $('goal-recovery').hidden = !allowed;
+  if (recoveryCheck && (!allowed || recoveryCheck.conversation !== row.id || recoveryCheck.turn !== last.id)) {
+    recoveryCheck.controller.abort();
+    recoveryCheck = null;
+  }
+  const button = $('check-goal-recovery');
+  const pending = Boolean(recoveryCheck?.pending);
+  button.setAttribute('aria-disabled', String(pending));
+  const outcome = recoveryCheck?.outcome;
+  const label = outcome && recoveryLabels[outcome.state];
+  $('goal-recovery-result').textContent = pending ? 'Checking the recorded Harness outcome…'
+    : label ?? recoveryCheck?.message ?? '';
+  const recordTime = outcome?.lastEvidenceRecordAtMs;
+  $('goal-recovery-evidence').textContent = label
+    ? `Goal revision ${outcome.goalRevision} · Last Harness evidence record ${recordTime ? goalTime(recordTime) : 'unavailable'}. The record can preserve an earlier observation when Workboard contact fails. Files and Workboard authority were not rechecked.`
+    : '';
+}
+
+$('check-goal-recovery').addEventListener('click', async () => {
+  const row = state.selected;
+  const turn = row?.turns?.at(-1);
+  if ($('goal-recovery').hidden || recoveryCheck?.pending) return;
+  const request = {
+    conversation: row.id, turn: turn.id, controller: new AbortController(), pending: true,
+  };
+  recoveryCheck = request;
+  drawRecovery(row, turn);
+  try {
+    request.outcome = await api(`/api/conversations/${row.id}/turns/${turn.id}/recovery`,
+      'GET', undefined, undefined, AbortSignal.any([request.controller.signal, AbortSignal.timeout(8000)]));
+    request.message = 'Recovery evidence is unavailable for this turn. Inspect the original Harness session or Workboard.';
+  } catch (error) {
+    request.message = error.httpStatus === 429 ? 'Another recovery status check is running. Check again shortly.'
+      : 'Recovery evidence could not be read. Reload this chat and check again.';
+  } finally {
+    request.pending = false;
+    if (recoveryCheck === request) drawRecovery(state.selected, state.selected?.turns?.at(-1));
+  }
+});
+
+const goalDetails = $('goal-details');
+const goalSummary = goalDetails.querySelector('summary');
+const goalFactsPopup = $('goal-facts-popup');
+const goalFactsPanel = $('goal-facts-panel');
+const goalClose = $('goal-close-details');
+function positionGoalDetails() {
+  if (!goalDetails.open) return;
+  const card = $('goal-status').getBoundingClientRect();
+  const promptTop = $('prompt').getBoundingClientRect().top;
+  const viewport = window.visualViewport;
+  const viewportHeight = viewport?.height ?? innerHeight;
+  const viewportTop = viewport?.offsetTop ?? 0;
+  const viewportLeft = viewport?.offsetLeft ?? 0;
+  const top = viewportTop + 8;
+  const bottom = Math.min(viewportTop + viewportHeight, promptTop || innerHeight) - 8;
+  const left = viewportLeft + 8;
+  const right = viewportLeft + (viewport?.width ?? innerWidth) - 8;
+  const below = Math.max(top, card.bottom + 6);
+  const above = Math.min(bottom, card.top - 6);
+  const roomBelow = bottom - below;
+  const roomAbove = above - top;
+  const useViewport = Math.max(roomBelow, roomAbove) < 112;
+  const placeAbove = !useViewport && roomBelow < 176 && roomAbove > roomBelow;
+  const panelLeft = Math.max(left, card.left);
+  const panelRight = Math.min(right, card.right);
+  const height = useViewport ? bottom - top : placeAbove ? roomAbove : roomBelow;
+  Object.assign(goalFactsPopup.style, {
+    top: placeAbove ? 'auto' : `${useViewport ? top : below}px`,
+    bottom: placeAbove ? `${innerHeight - above}px` : 'auto',
+    left: `${panelRight - panelLeft >= 100 ? panelLeft : left}px`,
+    width: `${panelRight - panelLeft >= 100 ? panelRight - panelLeft : right - left}px`,
+    maxHeight: `min(23rem, ${Math.max(0, height)}px)`,
+  });
+  $('goal-dismiss').hidden = !useViewport && !placeAbove && height >= 300 && viewportHeight >= 600;
+}
+goalDetails.addEventListener('toggle', () => {
+  goalSummary.textContent = goalDetails.open ? 'Hide goal details' : 'Goal details';
+  if (goalDetails.open) positionGoalDetails();
+});
+function closeGoalDetails() {
+  goalDetails.open = false;
+  goalSummary.focus({preventScroll:true});
+  const box = goalSummary.getBoundingClientRect();
+  const viewport = window.visualViewport;
+  const top = viewport?.offsetTop ?? 0;
+  if (box.top < top || box.bottom > top + (viewport?.height ?? innerHeight)) {
+    goalSummary.scrollIntoView({block:'nearest', inline:'nearest'});
+  }
+}
+goalClose.addEventListener('click', closeGoalDetails);
+goalDetails.addEventListener('keydown', event => {
+  if (event.key !== 'Escape' || !goalDetails.open) return;
+  event.preventDefault();
+  closeGoalDetails();
+});
+goalFactsPanel.addEventListener('keydown', event => {
+  if (!['Home', 'End'].includes(event.key)) return;
+  event.preventDefault();
+  goalFactsPanel.scrollTop = event.key === 'Home' ? 0 : goalFactsPanel.scrollHeight;
+});
+goalDetails.addEventListener('focusout', event => {
+  if (event.relatedTarget && !goalDetails.contains(event.relatedTarget)) goalDetails.open = false;
+});
+document.addEventListener('pointerdown', event => {
+  if (goalDetails.open && !goalDetails.contains(event.target)) goalDetails.open = false;
+});
+window.addEventListener('resize', positionGoalDetails);
+window.addEventListener('scroll', positionGoalDetails, {passive: true});
+window.visualViewport?.addEventListener('resize', positionGoalDetails);
+window.visualViewport?.addEventListener('scroll', positionGoalDetails, {passive: true});
+
+function drawGoal(row, last, live) {
+  const card = $('goal-status');
+  const link = $('goal-workboard');
+  const enabled = Boolean(row?.goalStatusEnabled && last && !row.goalStatusAbsent && !row.readOnly);
+  const goal = enabled ? row.goalStatus : null;
+  const rootLink = enabled && !live && !goal ? row.goalWorkboardOrigin : null;
+  const key = JSON.stringify([enabled, last?.id, Boolean(live), goal, rootLink]);
+  if (drawnGoal === key) return;
+  drawnGoal = key;
+  if (card.dataset.turn !== last?.id || !goal) goalDetails.open = false;
+  card.dataset.turn = last?.id ?? '';
+  card.hidden = !enabled;
+  goalDetails.hidden = !goal;
+  link.hidden = !goal?.workboardUrl && !rootLink;
+  if (goal?.workboardUrl) {
+    link.href = goal.workboardUrl;
+    const target = goal.submissionId ? 'submission' : 'issue';
+    $('goal-link-label').textContent = `Open ${target}`;
+    link.setAttribute('aria-label', `Open ${target} for ${goal.issueKey} in Workboard (new tab)`);
+  } else if (rootLink) {
+    link.href = rootLink;
+    $('goal-link-label').textContent = 'Open Workboard';
+    link.setAttribute('aria-label', 'Open Workboard (new tab)');
+  } else {
+    link.removeAttribute('href');
+    link.removeAttribute('aria-label');
+  }
+  const words = (id, text) => {
+    const el = $(id);
+    if (el.textContent !== text) el.textContent = text;
+  };
+  $('goal-issue-key').hidden = !goal;
+  words('goal-issue-key', goal ? `· ${goal.issueKey}` : '');
+  $('goal-facts').replaceChildren();
+  if (!goal) {
+    card.dataset.tone = '';
+    words('goal-disposition', live ? 'Waiting for Harness' : 'No current status');
+    words('goal-next', live
+      ? 'Harness will report status when it can identify this goal.'
+      : 'Check the existing job in Workboard before sending again.');
+    words('goal-evidence', '');
+    return;
+  }
+  const correction = goal.nextAction === 'correct_submission' && goal.disposition !== 'blocked';
+  const idle = goal.reason === 'goal_no_actionable_work';
+  const workboardComplete = goal.disposition === 'verified' && goal.artifact === 'not_configured';
+  const disposition = {
+    runnable: 'Work in progress', waiting: 'Goal waiting',
+    blocked: 'Goal blocked', cancelled: 'Goal cancelled',
+    verified: workboardComplete ? 'Workboard goal complete' : 'Goal verified',
+  }[goal.disposition];
+  const label = goal.reason === 'goal_permission_required' ? 'Goal blocked · Permission denied'
+    : correction ? 'Changes requested'
+    : goal.nextAction === 'close_issue' && goal.disposition === 'waiting' ? 'Waiting for issue closure'
+    : goal.nextAction === 'review_submission' && goal.disposition === 'waiting' ? 'Waiting for independent review'
+    : idle && goal.disposition === 'waiting' ? 'Waiting for actionable work'
+    : disposition;
+  const interrupted = !live && !goal.terminal;
+  const historical = goal.observation === 'historical' || interrupted;
+  card.dataset.tone = historical || correction || goal.disposition === 'blocked' || goal.artifact === 'changed' ? 'attention'
+    : goal.disposition === 'verified' ? 'verified' : '';
+  const actor = {
+    worker: goal.worker, independent_reviewer: 'Independent reviewer', operator: 'Operator',
+  }[goal.nextActor];
+  words('goal-disposition', interrupted ? 'Goal status interrupted' : historical ? 'Last known goal status' : label);
+  const action = goal.artifact === 'changed'
+    ? 'The earlier approval applies to the previous files. Submit the changed files and request fresh independent review.'
+    : idle ? 'Check Workboard for available work' : goalActions[goal.nextAction];
+  const next = actor && action ? `${actor} · ${action}` : '';
+  words('goal-next', historical ? 'Check Workboard before acting on this update.'
+    : goal.nextAction === 'review_submission' ? '' : next);
+  const review = {
+    approved: 'Workboard approved',
+  }[goal.review];
+  const artifacts = {
+    not_configured: 'No artifact configured', pending: goal.terminal ? 'Files unverified' : 'File verification pending',
+    verified: 'Files verified by Harness', changed: 'Artifact changed', unavailable: 'Artifact evidence unavailable',
+  };
+  words('goal-evidence', [
+    historical && 'Historical evidence',
+    goal.submissionRevision && `Submission rev. ${goal.submissionRevision}`,
+    review,
+    artifacts[goal.artifact],
+  ].filter(Boolean).join(' · '));
+  const seen = goal.observedAtMs
+    ? `${goalTime(goal.observedAtMs)}${goal.observation === 'historical' ? ' · Historical evidence' : ''}`
+    : 'Unavailable';
+  const facts = [
+    ['Goal ID', goal.goalId],
+    ['Goal revision', goal.goalRevision],
+    ['Worker', goal.worker],
+    ['Last Workboard observation', seen],
+    ['Issue revision', goal.issueRevision],
+    ['Submission ID', goal.submissionId],
+    ['Submission revision', goal.submissionRevision],
+    ['Review actor', goal.reviewer ?? (goal.review && 'Independent reviewer')],
+    ['Verified files', goal.verifiedFileCount],
+    ['Run', goal.terminal ? 'Ended' : live ? 'Active' : 'Ended before a terminal status arrived'],
+    ['Last known status', historical ? label : undefined],
+    [historical ? 'Last reported action' : 'Next action', next || undefined],
+    [historical ? 'Decision at last update' : 'Decision',
+      workboardComplete ? 'Harness confirmed Workboard completion.' : goalReasons[goal.reason]],
+    ['Deadline', goalTime(goal.budget.deadlineMs)],
+    ['Requests reserved', `${goal.budget.requestsReserved} of ${goal.budget.maxRequests}`],
+    ['Tools reserved', `${goal.budget.toolsReserved} of ${goal.budget.maxTools}`],
+  ];
+  for (const [label, value] of facts) {
+    if (value == null) continue;
+    $('goal-facts').append(node('dt', '', label), node('dd', '', value));
+  }
+  positionGoalDetails();
+}
+
 function drawProgress() {
   const live = activeTurn();
   const progress = state.selected?.progress;
   const cancellation = progress?.cancellation;
   const activity = live && state.settings?.showLiveProgress ? progress?.activity ?? [] : [];
-  const approvals = live && !cancellation ? progress?.approvals ?? [] : [];
+  const approvals = live && !cancellation && !state.liveUnavailable ? progress?.approvals ?? [] : [];
   const text = live && state.settings?.showLiveProgress ? progress?.text ?? '' : '';
   const last = state.selected?.turns?.at(-1);
+  drawGoal(state.selected, last, live);
+  drawRecovery(state.selected, last);
+  const goal = state.selected?.goalStatus;
+  const waitingForReview = live && goal?.disposition === 'waiting'
+    && ['review_submission', 'close_issue'].includes(goal.nextAction);
   const activityView = state.settings?.showLiveProgress ? (live ? progress : state.selected?.recentActivity) : null;
-  let label = last ? turnLabels[last.state] : '';
+  const activeTeam = live && activityView?.teams?.find(team => ['pending', 'reserved', 'joining'].includes(team.status));
+  let label = turnStatus(last);
   if (live && cancellation === 'unconfirmed') label = 'Cancellation could not be confirmed. Waiting for the agent.';
   else if (live && cancellation) label = 'Cancellation requested. Waiting for the agent.';
   else if (approvals.length) label = 'Waiting for your decision.';
   else if (activity.some(tool => tool.status === 'running' && tool.kind === 'execute')) label = 'Agent is running a command…';
+  else if (activeTeam) label = teamStates[activeTeam.status];
   else if (activity.some(tool => tool.status === 'running')) label = 'Agent is using tools…';
+  else if (waitingForReview) label = '';
   else if (live && state.settings?.showLiveProgress && progress?.status === 'typing') label = 'Agent is typing…';
-  $('turn-state').classList.toggle('sr-only', !label || (!live && last?.state === 'completed'));
+  $('turn-state').classList.toggle('sr-only', !label || (!live && last?.state === 'completed' && hasReply(last)));
   if ($('turn-state').textContent !== label) $('turn-state').textContent = label;
-  $('turn-activity').hidden = !live || Boolean(cancellation || approvals.length);
+  $('turn-activity').hidden = !live || Boolean(cancellation || approvals.length || waitingForReview);
   const scroller = $('transcript').parentElement;
   const atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 24;
   if (text !== state.streamText) {
@@ -551,7 +1198,13 @@ function drawProgress() {
     renderReply($('progress'), text);
   }
   $('streaming-reply').hidden = !text;
-  drawActivity(activityView, Boolean(live), last?.id);
+  const activityUnavailable = Boolean(last && !live && state.settings?.showLiveProgress
+    && state.selected?.executionContext?.teamActivityEnabled && !activityView);
+  drawActivity(activityView, Boolean(live), last?.id, activityUnavailable);
+  const review = $('review-turn-activity');
+  const hideReview = live || last?.state !== 'interrupted' || $('activity').hidden;
+  if (hideReview && document.activeElement === review) $('detail-heading').focus({preventScroll: true});
+  review.hidden = hideReview;
   drawApprovals(live, approvals);
   if (atBottom) scroller.scrollTop = scroller.scrollHeight;
   if (!live) state.submittedApprovals.clear();
@@ -559,28 +1212,370 @@ function drawProgress() {
   syncControls();
 }
 
-function show(row, {focus, preservePrompt = false, remember = true} = {}) {
+function drawExecutionDetails(reset = false) {
+  const details = $('execution-details');
+  const row = state.selected;
+  const context = row?.executionContext;
+  $('launch-choices').hidden = !row || Boolean(row.readOnly);
+  if ($('launch-preview').open) drawLaunchChoice();
+  const binding = {
+    none: 'No saved session',
+    saved: 'Saved session matches this workspace',
+    unverified: 'Saved session could not be confirmed',
+  };
+  details.hidden = !row || Boolean(row.readOnly);
+  if (reset || details.hidden) details.open = false;
+  const fields = {
+    backend: context?.backend,
+    transport: context?.transport,
+    binding: context?.nativeHistoryUnavailable ? 'Saved Codex thread could not be reopened' : binding[context?.binding],
+    workspace: context?.workspaceKind === 'conversation' ? 'Conversation workspace' : context?.workspace,
+    repository: context?.repository,
+    branch: context?.detached ? 'Unavailable (detached HEAD)' : context?.branch,
+  };
+  for (const [name, value] of Object.entries(fields)) {
+    const field = $(`execution-${name}`);
+    const text = value ?? 'Unavailable';
+    if (field.textContent !== text) field.textContent = text;
+  }
+  const home = context?.homeLink;
+  const hint = row
+    ? row.readOnly ? `${row.agent} · Read-only history` : home ? 'Home profile chat' : 'Direct chat'
+    : 'Choose an agent to start.';
+  if ($('detail-hint').textContent !== hint) $('detail-hint').textContent = hint;
+  $('execution-native-label').hidden = $('execution-native').hidden = !context?.nativeExecution;
+  $('execution-model-label').hidden = $('execution-model').hidden = !context?.reviewedNativeModel;
+  for (const [id, value] of [['execution-native', context?.nativeExecution], ['execution-model', context?.reviewedNativeModel]]) {
+    const field = $(id);
+    if (field.textContent !== (value ?? '')) field.textContent = value ?? '';
+  }
+  const pending = state.homePending.get(row?.agent);
+  $('home-link').hidden = !home || Boolean(row?.readOnly);
+  $('home-unlink').hidden = Boolean(pending) || context?.homeLinkActive !== true;
+  $('home-review').hidden = Boolean(pending) || home === 'unavailable';
+  $('home-refresh').hidden = !pending;
+  const help = $('home-history-help');
+  help.hidden = Boolean(pending) || !(context?.nativeHistoryUnavailable || home === 'unavailable');
+  if (!help.hidden) {
+    const recoverThread = context?.nativeHistoryUnavailable === true;
+    help.href = recoverThread ? '/help#recover-home-thread' : '/help#link-home-profile';
+    const label = recoverThread ? 'Recover saved thread (opens in a new tab)' : 'Linked profile setup (opens in a new tab)';
+    if (help.textContent !== label) help.textContent = label;
+  }
+  const status = {
+    unlinked: 'Review the approved Home profile to start or reconnect.',
+    linked: linkedHomeStatus(row, context),
+    'review-needed': 'The saved link needs attention. Review the profile for recovery options.',
+    'reconnect-required': 'Review and reconnect this upgraded Home link before sending.',
+    unavailable: 'The Home selection is unavailable. Restore its local configuration, then refresh this chat.',
+  }[home] ?? '';
+  const message = pending ? homeChangeMessage(pending) : status;
+  if ($('home-state').textContent !== message) $('home-state').textContent = message;
+}
+
+const nativeLaunchCommands = {
+  pi: ['pi', 'soulsteads run-native pi'],
+  opencode: ['opencode', 'soulsteads run-native opencode'],
+  codex: ['codex', 'soulsteads run-native codex'],
+};
+
+function drawLaunchChoice() {
+  const mode = $('launch-mode').value;
+  for (const choice of ['direct', 'native', 'home']) {
+    $(`launch-${choice}`).hidden = mode !== choice;
+  }
+  const row = state.selected;
+  const context = row?.executionContext;
+  const home = context?.homeLink;
+  const direct = Boolean(context && !home && !row?.readOnly);
+  const reviewedHome = home && home !== 'unavailable' && !state.homePending.has(row?.agent);
+  $('launch-direct-use').hidden = !direct;
+  $('launch-direct-agent').hidden = !home;
+  $('launch-direct-session').textContent = direct ? {
+    none: 'Your first message starts this direct chat’s backend session.',
+    saved: 'Your next message uses this direct chat’s saved backend session.',
+    unverified: 'The saved backend session could not be confirmed. Refresh the chat to check its binding before sending.',
+  }[context.binding] ?? 'Session status unavailable.' : home
+    ? 'This agent is configured for Home. Choose a separate direct agent from the Agents list.'
+    : 'The configured backend could not be confirmed. Refresh the chat and check its execution details.';
+  $('launch-direct-facts').replaceChildren(...(direct ? [
+    ['Backend', context.backend], ['Transport', context.transport],
+    ['Workspace', context.workspaceKind === 'conversation' ? 'Conversation workspace' : context.workspace],
+    ['Account and model', 'Managed by this backend. Workspace does not verify its account or model before sending.'],
+  ].flatMap(([label, value]) => [node('dt', '', label), node('dd', '', value ?? 'Unavailable')]) : []));
+  const [client, homeCommand] = nativeLaunchCommands[$('launch-native-client').value];
+  $('launch-native-command').textContent = client;
+  $('launch-native-home-command').textContent = homeCommand;
+  $('launch-home-review').hidden = !reviewedHome;
+  $('launch-home-help').hidden = Boolean(reviewedHome);
+  $('launch-home-session').textContent = reviewedHome
+    ? 'Review the approved profile, workspace, account and permissions. The review shows whether a new Codex thread or an exact reconnect is available.'
+    : 'An authorized Home profile is needed for a managed chat on this agent. The setup guide explains how to review a profile and keep its history separate.';
+}
+
+$('launch-choices').addEventListener('click', () => {
+  if (!draftAgent() || state.busy || state.locked || navigation.returning) return;
+  const preview = $('launch-preview');
+  if ($('home-preview').open || preview.open) return;
+  $('launch-mode').value = state.selected.executionContext?.homeLink ? 'home' : 'direct';
+  const backend = state.selected.executionContext?.backend;
+  $('launch-native-client').value = Object.hasOwn(nativeLaunchCommands, backend) ? backend : 'pi';
+  drawLaunchChoice();
+  $('launch-choices').focus({preventScroll: true});
+  preview.showModal();
+});
+$('launch-mode').addEventListener('change', drawLaunchChoice);
+$('launch-native-client').addEventListener('change', drawLaunchChoice);
+$('launch-close').addEventListener('click', () => $('launch-preview').close());
+$('launch-direct-use').addEventListener('click', () => {
+  const context = state.selected?.executionContext;
+  if (state.busy || state.locked || !context || context.homeLink || context.binding === 'unverified') return;
+  $('launch-preview').close();
+  $('message').focus();
+});
+$('launch-direct-agent').addEventListener('click', () => {
+  $('launch-preview').close();
+  focusChatSearch();
+});
+$('launch-home-review').addEventListener('click', () => {
+  const review = $('home-review');
+  if (review.hidden || review.disabled) return;
+  $('launch-preview').close();
+  review.click();
+});
+
+function linkedHomeStatus(row, context) {
+  const last = row?.turns?.at(-1);
+  if (last?.state === 'interrupted') {
+    if (row.homeLinkGuidance) return row.homeLinkGuidance;
+    const first = row.turns.length === 1 && !row.before ? 'First turn interrupted.' : 'Turn interrupted.';
+    return context?.binding === 'saved'
+      ? `${first} Check the transcript before sending a new message. Workspace will try the saved Codex thread.`
+      : `${first} Workspace has no saved Codex thread. Check the transcript before sending a new message.`;
+  }
+  return context?.binding === 'saved'
+    ? 'Home profile linked. Workspace will use this chat’s saved Codex thread.'
+    : 'Home profile linked. Send a message to start its Codex thread.';
+}
+
+function homeReady() {
+  const mode = state.selected?.executionContext?.homeLink;
+  return !state.homePending.has(draftAgent()) && (!mode || mode === 'linked');
+}
+
+function homeFindings(preview, workspace) {
+  const mcpBlocked = preview.blockers.some(finding => finding.label === 'MCP tools');
+  const rows = [
+    ['Profile', preview.label], ['Selection revision', preview.sourceRevision],
+    ['Workspace', workspace ?? 'Unavailable'],
+    ['Model', preview.model], ['Codex account', preview.accountLabel],
+    ['Workspace access', preview.workspaceAccess === 'write' ? 'Read and write' : 'Read only'],
+    ['MCP tools', mcpBlocked ? 'Blocked' : preview.mcp ? 'Explicitly approved' : 'Not enabled in this preview'],
+    ['Curated memory', preview.memory ? 'Selected' : 'Not selected'],
+  ];
+  const settings = [
+    ['Permission policy', `${preview.restriction} · ${preview.policy}`],
+    ['Additional write directory', preview.additionalWriteRoot ? 'Approved' : 'None'],
+    ['Read denials', `${preview.readDenials} protected paths`],
+    ['Shell network', 'Disabled'], ['Tool escalation', 'Disabled'],
+    ['Profile instructions', preview.instructions.length ? `Selected for launch · ${preview.instructions.join(', ')}` : 'None'],
+    ['Project instructions', preview.projectInstructions ? 'Discovered by Codex at run time' : 'None'],
+    ['Skills', [`${preview.skillCount} native`, ...preview.skills].join(' · ')],
+  ];
+  for (const [id, fields] of [['home-findings', rows], ['home-settings-findings', settings]]) {
+    $(id).replaceChildren(...fields.flatMap(([label, value]) => [node('dt', '', label), node('dd', '', value)]));
+  }
+  $('home-settings').hidden = false;
+  $('home-blockers').replaceChildren(...preview.blockers.map(finding => {
+    const row = node('li');
+    row.append(node('strong', '', finding.label), node('div', '', finding.remedy));
+    return row;
+  }));
+  $('home-blockers').hidden = !preview.blockers.length;
+}
+
+function showHomeHelp(recoverThread = false) {
+  const help = $('home-setup-help');
+  help.href = recoverThread ? '/help#recover-home-thread' : '/help#link-home-profile';
+  help.textContent = recoverThread
+    ? 'Recover saved thread (opens in a new tab)'
+    : 'Linked profile setup and recovery (opens in a new tab)';
+  help.hidden = false;
+}
+
+function homeChangeMessage(change) {
+  return change.acknowledged
+    ? 'Link change saved. Refresh this chat to check its latest state before continuing.'
+    : 'Link change could not be confirmed. Refresh this chat to check before continuing.';
+}
+
+function showUnconfirmedHomeChange(change) {
+  state.homePending.set(change.agent, change);
+  state.homePreview = null;
+  $('home-attach').hidden = true;
+  $('home-preview-refresh').hidden = false;
+  const message = homeChangeMessage(change);
+  $('home-preview-status').textContent = message;
+  status('');
+  drawExecutionDetails();
+  return $('home-preview').open ? $('home-preview-refresh') : $('home-refresh');
+}
+
+async function readHomeChange(change, refresh = false) {
+  let row;
+  try {
+    row = await api(chatEndpoint(change.agent));
+  } catch (error) {
+    if (state.locked) throw error;
+    return showUnconfirmedHomeChange(change);
+  }
+  if (!sameDirectChat(state.selected, row)) return;
+  const sameChat = change.id === null ? Boolean(row.id) : row.id === change.id;
+  const observed = sameChat && (change.acknowledged || row.revision === change.revision + 1)
+    && row.executionContext?.homeLinkActive === change.link;
+  if (!observed && !refresh && !change.acknowledged) return showUnconfirmedHomeChange(change);
+  state.homePending.delete(change.agent);
+  closeHomePreview();
+  show(row, {preservePrompt: true});
+  if (!navigation.pending) storeRoute(row);
+  status(observed ? (change.link ? 'Home profile linked.' : 'Home profile unlinked. The saved conversation is available if you reconnect.')
+    : change.acknowledged ? 'Link change saved. The chat has since changed. Check the current link before continuing.'
+    : 'Chat refreshed. The earlier link change could not be confirmed. Check the saved link before making another change.');
+  return $('home-review').hidden ? $('detail-heading') : $('home-review');
+}
+
+function changeHome(approval) {
+  if (activeTurn() || state.writeUnconfirmed || state.homePending.has(draftAgent())) return;
+  let focus;
+  void perform(async () => {
+    const {agent, id, revision, token} = approval ?? {...state.selected, token: null};
+    const change = {agent, id, revision, link: Boolean(token), acknowledged: false};
+    try {
+      await api(homeEndpoint(agent), 'PUT', {conversation: id, revision, token});
+      change.acknowledged = true;
+    } catch (error) {
+      if (state.locked) throw error;
+      if (error.httpStatus && error.httpStatus < 500) {
+        state.homePreview = null;
+        $('home-attach').hidden = true;
+        if (!$('home-preview').open) throw error;
+        $('home-preview-status').textContent = `${error.message} Close the review and refresh the chat before reviewing again.`;
+        focus = $('home-close');
+        return;
+      }
+    }
+    focus = await readHomeChange(change);
+  }).then(() => focus?.focus());
+}
+
+function refreshHomeChange() {
+  const change = state.homePending.get(draftAgent());
+  if (!change) return;
+  let focus;
+  void perform(async () => { focus = await readHomeChange(change, true); }).then(() => focus?.focus());
+}
+
+function closeHomePreview() {
+  state.homePreviewRequest?.abort();
+  state.homePreviewRequest = null;
+  state.homePreview = null;
+  $('home-preview').close();
+}
+
+$('home-review').addEventListener('click', async event => {
+  const opener = event.currentTarget;
+  const dialog = $('home-preview');
+  if (dialog.open || state.busy || state.locked || navigation.returning) return;
+  const row = state.selected;
+  state.homePreview = null;
+  $('home-findings').replaceChildren();
+  $('home-settings').hidden = true;
+  $('home-settings').open = false;
+  $('home-blockers').hidden = true;
+  $('home-setup-help').hidden = true;
+  $('home-preview-refresh').hidden = true;
+  $('home-preview-status').textContent = 'Checking the approved Home profile…';
+  $('home-attach').hidden = true;
+  const request = new AbortController();
+  state.homePreviewRequest = request;
+  // Pointer activation does not give buttons focus in every browser.
+  opener.focus({preventScroll: true});
+  dialog.showModal();
+  dialog.scrollTop = 0;
+  try {
+    const signal = AbortSignal.any([request.signal, AbortSignal.timeout(20000)]);
+    const preview = await api(homeEndpoint(row.agent), 'GET', undefined, undefined, signal);
+    if (state.homePreviewRequest !== request) return;
+    homeFindings(preview, row.executionContext?.workspace);
+    const saved = preview.action === 'reconnect';
+    state.homePreview = preview.token && preview.action ? {agent: row.agent, id: row.id, revision: row.revision, token: preview.token} : null;
+    $('home-preview-status').textContent = preview.message ?? (saved
+      ? 'Reconnect saves the link. Your next message uses the exact saved Codex thread.'
+      : 'Link saves this profile. Your first message starts a new Codex thread.');
+    if (row.executionContext?.nativeHistoryUnavailable && !preview.remedy) {
+      $('home-preview-status').textContent = 'Codex could not reopen the saved thread. Restore its matching native history before sending.';
+      showHomeHelp(true);
+    } else if (preview.remedy || preview.blockers.length) {
+      showHomeHelp(preview.remedy === 'restore-history');
+    } else if (!preview.action && row.executionContext?.homeLink === 'linked') {
+      if (row.executionContext.binding === 'saved') {
+        $('home-preview-status').textContent = 'The approved profile matches this chat. Your next message uses its saved Codex thread.';
+      } else if (row.executionContext.binding === 'none') {
+        $('home-preview-status').textContent = 'The approved profile matches this chat. Your first message starts a new Codex thread.';
+      }
+    }
+    $('home-attach').textContent = saved ? 'Reconnect saved conversation' : 'Link profile';
+    $('home-attach').hidden = !state.homePreview;
+    syncControls();
+  } catch (error) {
+    if (state.locked) status(error.message);
+    if (state.homePreviewRequest !== request) return;
+    $('home-preview-status').textContent = error.message;
+    if (error.httpStatus === 424) showHomeHelp();
+  }
+});
+$('home-close').addEventListener('click', closeHomePreview);
+$('home-preview').addEventListener('cancel', event => {
+  event.preventDefault();
+  closeHomePreview();
+});
+$('home-attach').addEventListener('click', () => { if (state.homePreview) changeHome(state.homePreview); });
+$('home-unlink').addEventListener('click', () => changeHome(null));
+$('home-refresh').addEventListener('click', refreshHomeChange);
+$('home-preview-refresh').addEventListener('click', refreshHomeChange);
+
+function show(row, {focus, preservePrompt = false, view} = {}) {
   if (row && state.locked) return;
-  const changedConversation = state.selected?.agent !== row?.agent || state.selected?.id !== row?.id;
+  const changedConversation = chatViewKey(state.selected) !== chatViewKey(row)
+    || state.selected?.readOnly !== row?.readOnly;
   state.selection++;
   const tag = row && chatTags.get(row);
   state.pollValidator = tag ? {selection: state.selection, tag} : null;
   const nextTurns = [...(row?.turns ?? [])];
   if (changedConversation) {
-    state.history = historyWindow(row?.id ?? null, row?.before ?? null);
-    state.pastActivity.clear();
+    $('launch-preview').close();
+    closeHomePreview();
+    state.history = view?.history ?? historyWindow(row?.id ?? null, row?.before ?? null);
+    state.pastActivity = view?.activity ?? new Map();
+    if (view) {
+      state.latestTurns = view.latest;
+      advanceHistory(row.id, nextTurns, row.before);
+    }
   }
   else advanceHistory(row?.id ?? null, nextTurns, row?.before ?? null);
   state.selected = row;
   state.latestTurns = nextTurns;
   state.follow = Boolean(activeTurn());
   state.writeUnconfirmed = false;
+  state.draftAtCapacity = false;
+  state.directChanged = false;
   $('draft-conflict').hidden = true;
   state.liveUnavailable = false;
-  if (changedConversation) state.submittedApprovals.clear();
-  if (remember) history.replaceState({agent: row?.agent ?? null}, '');
+  if (changedConversation) {
+    state.submittedApprovals = view && view.approvalTurn === activeTurn()?.id ? view.approvals : new Map();
+    reconcileApprovalDecisions(row);
+  }
   $('detail-heading').textContent = row ? (row.readOnly ? row.title : row.agent) : 'Direct chats';
-  $('detail-hint').textContent = row ? (row.readOnly ? `${row.agent} · Read-only history` : 'Direct chat') : 'Choose an agent to start.';
   if (!row || changedConversation) {
     sidebarOpen.mobile = false;
     drawSidebar();
@@ -592,14 +1587,37 @@ function show(row, {focus, preservePrompt = false, remember = true} = {}) {
   if (changedConversation) options.open = false;
   $('conversation').hidden = !row;
   $('prompt').hidden = !row || row.readOnly;
-  if (!preservePrompt) clearDraft();
+  if (!preservePrompt) {
+    clearDraft();
+    if (!row?.readOnly && view?.draft) {
+      const {text, files, start, end, revision, recovery, atCapacity} = view.draft;
+      $('message').value = text;
+      $('message').setSelectionRange(start, end);
+      state.draftFiles = files;
+      drawCommands();
+      if (recovery || revision !== row.revision) {
+        state.selected = {...row, revision};
+        guardDraft(recovery || 'Chat changed while you were away. Refresh before sending.', {atCapacity});
+      }
+    }
+  }
   drawAttachments();
   $('recipient').textContent = row ? `Message to ${row.agent}.` : '';
   drawAttachmentLimits();
+  drawExecutionDetails(changedConversation);
   drawList();
   drawTranscript(changedConversation);
   drawProgress();
-  if (focus) $(focus).focus();
+  if (view) {
+    for (const id of view.disclosures) {
+      if (!$(id).hidden && !$(id).closest('section[hidden]')) $(id).open = true;
+    }
+    restoreReadingPosition(view.reading);
+  }
+  if (focus) {
+    const target = viewFocus.get(focus) ?? $(focus);
+    (target && !target.closest('[hidden]') ? target : $('detail-heading')).focus({preventScroll: true});
+  }
 }
 
 function draftAgent() { return state.selected?.readOnly ? undefined : state.selected?.agent; }
@@ -630,33 +1648,31 @@ function drawAttachmentLimits() {
 function clearDraft() {
   $('message').value = '';
   $('images').value = '';
+  state.draftFiles = [];
   syncDraftWarning();
   drawCommands();
 }
 
-function hasPromptDraft() { return Boolean($('message').value || $('images').files.length); }
+function hasPromptDraft() { return Boolean($('message').value || state.draftFiles.length); }
+function hasAnyDraft() { return hasPromptDraft() || [...chatViews.values()].some(view => view.draft); }
 function warnBeforeDraftLoss(event) {
-  if (state.locked || !hasPromptDraft()) return;
+  if (state.locked || !hasAnyDraft()) return;
   event.preventDefault();
   event.returnValue = true; // Older browsers require returnValue for the native confirmation.
 }
 
 function syncDraftWarning() {
-  if (!state.locked && hasPromptDraft()) window.addEventListener('beforeunload', warnBeforeDraftLoss);
+  if (!state.locked && hasAnyDraft()) window.addEventListener('beforeunload', warnBeforeDraftLoss);
   else window.removeEventListener('beforeunload', warnBeforeDraftLoss);
 }
 
 // Signing out deliberately ends the session. Do not leave a private draft in a
 // cached page, or add a separate browser reload confirmation to that action.
-document.querySelector('.sign-out')?.addEventListener('submit', clearDraft);
-
-function mayLeave() {
-  return !hasPromptDraft() || window.confirm('Discard the unsent message or attachments?');
-}
+document.querySelector('.sign-out')?.addEventListener('submit', () => clearWorkspace());
 
 function syncSend(active = Boolean(activeTurn())) {
   const local = $('message').value.trim() === '/' || Boolean(workspaceCommand($('message').value));
-  $('send').disabled = state.busy || !draftAgent() || (!local && (active || state.writeUnconfirmed));
+  $('send').disabled = state.busy || !draftAgent() || (!local && (active || state.writeUnconfirmed || !homeReady()));
 }
 
 function syncControls() {
@@ -668,7 +1684,14 @@ function syncControls() {
     else el.disabled = state.busy;
   });
   const active = Boolean(activeTurn());
+  const homePending = state.homePending.has(draftAgent());
   syncSend(active);
+  $('home-review').disabled = state.busy || homePending;
+  $('home-unlink').disabled = state.busy || active || state.writeUnconfirmed || homePending;
+  $('home-attach').disabled = state.busy || active || state.writeUnconfirmed || homePending || !state.homePreview;
+  $('home-close').disabled = false;
+  $('launch-close').disabled = false;
+  $('launch-direct-use').disabled = state.busy || state.selected?.executionContext?.binding === 'unverified';
 
   for (const button of $('approval-items').querySelectorAll('button')) {
     button.disabled = state.busy || state.submittedApprovals.has(button.dataset.approval);
@@ -676,7 +1699,7 @@ function syncControls() {
 }
 
 async function perform(action) {
-  if (state.busy || state.locked) return;
+  if (state.busy || state.locked || navigation.returning) return;
   // A read started before this action cannot acknowledge or undo its result.
   state.selection++;
   state.busy = true;
@@ -686,12 +1709,16 @@ async function perform(action) {
     status(error?.name === 'TimeoutError' || error instanceof TypeError
       ? 'Connection interrupted. Refresh to check the saved state before trying again.'
       : error.message);
-  } finally { state.busy = false; syncControls(); }
+  } finally {
+    state.busy = false;
+    syncControls();
+    followBrowserHistory();
+  }
 }
 
 
 function reconcileApprovalDecisions(row) {
-  if (state.locked || row.id !== state.selected?.id) return;
+  if (state.locked || !row || row.id !== state.selected?.id) return;
   const turnId = activeTurn()?.id;
   const turn = row.turns?.find(turn => turn.id === turnId);
   if (!turn) return;
@@ -714,10 +1741,12 @@ function reconcileApprovalDecisions(row) {
   if (unavailable) return 'Decision could not be confirmed. The approval is no longer pending.';
 }
 
-function guardDraft(message) {
+function guardDraft(message, {atCapacity = false} = {}) {
   const composer = $('message').getBoundingClientRect();
   const reveal = composer.top < window.innerHeight && composer.bottom > 0;
   state.writeUnconfirmed = true;
+  state.draftAtCapacity = atCapacity;
+  $('draft-refresh').textContent = atCapacity ? 'Check chat' : 'Refresh chat before sending';
   $('draft-conflict-message').textContent = message;
   $('draft-conflict').hidden = false;
   return reveal;
@@ -730,9 +1759,13 @@ function revealDraftRecovery() {
 function updateTurn(row) {
   const previous = state.selected;
   if (!previous || previous.readOnly || row.agent !== previous.agent || state.locked) return;
+  if (!sameDirectChat(previous, row)) {
+    state.follow = false;
+    return;
+  }
   let revealDraftConflict = false;
   // Another device can advance the chat, but never silently rebase a draft.
-  if (row.revision !== previous.revision && hasPromptDraft() && !state.writeUnconfirmed) {
+  if (row.revision !== previous.revision && hasPromptDraft() && !state.writeUnconfirmed && !state.homePending.has(row.agent)) {
     const message = 'Chat changed on another device. Refresh before sending.';
     revealDraftConflict = guardDraft(message);
     status(message, {quiet: true});
@@ -745,14 +1778,16 @@ function updateTurn(row) {
   if (changed) advanceHistory(row.id, nextTurns, row.before ?? null);
   state.latestTurns = nextTurns;
   state.selected = {...row, revision: state.writeUnconfirmed ? previous.revision : row.revision};
-  const cancellationNotice = state.cancellationNotice;
-  if (cancellationNotice?.conversation === row.id
-    && nextTurns.some(turn => turn.id === cancellationNotice.turn && turn.state !== 'running')) {
+  if (!previous.id && row.id && !navigation.pending) storeRoute(row);
+  const turnNotice = state.statusNotice?.turnNotice;
+  if (turnNotice?.conversation === row.id
+    && nextTurns.some(turn => turn.id === turnNotice.turn && turn.state !== 'running')) {
     // The turn's actual outcome is reported by drawProgress(). Clear only
-    // this cancellation notice; later status messages have their own owner.
+    // the current turn's notice and leave newer, unrelated messages alone.
     status('');
   }
   if (JSON.stringify(previous.imageLimits) !== JSON.stringify(row.imageLimits)) drawAttachmentLimits();
+  drawExecutionDetails();
   if (changed || activityChanged) drawTranscript();
   state.follow = Boolean(activeTurn());
   drawProgress();
@@ -772,7 +1807,7 @@ function loadSettings(settings) {
 }
 
 async function encodeFiles() {
-  const files = [...$('images').files];
+  const files = state.draftFiles;
   if (!files.length) return [];
   const limits = attachmentLimits();
   if (!limits || files.length > limits.maxFiles || files.some(file => !limits.mimeTypes.includes(file.type) || file.size > limits.maxBytes)) {
@@ -798,13 +1833,16 @@ function attachmentError(text = '') {
 
 function drawAttachments() {
   attachmentError();
-  const names = Array.from($('images').files, file => file.name);
+  const names = state.draftFiles.map(file => file.name);
   $('image-names').textContent = names.join(', ');
   $('image-selection').hidden = !names.length;
   syncDraftWarning();
 }
 
-$('images').addEventListener('change', drawAttachments);
+$('images').addEventListener('change', () => {
+  state.draftFiles = [...$('images').files];
+  drawAttachments();
+});
 
 function useStarter(starter, replace = false) {
   const input = $('message');
@@ -824,11 +1862,12 @@ $('welcome').addEventListener('click', event => {
 });
 $('clear-images').addEventListener('click', () => {
   $('images').value = '';
+  state.draftFiles = [];
   drawAttachments();
   $('images').focus();
 });
 const workspaceCommands = [
-  {name: '/search', detail: 'Find an agent'},
+  {name: '/search', detail: 'Find chats or agents'},
   {name: '/file', detail: 'Draft a request for a downloadable file'},
   {name: '/status', detail: 'Show the current turn status'},
   {name: '/stop', alias: '/cancel', detail: 'Stop the active turn in this chat'},
@@ -866,9 +1905,7 @@ function runWorkspaceCommand(command) {
   input.value = command.name === '/help' ? '/' : '';
   updateCommandInput();
   if (command.name === '/search') {
-    sidebarOpen[sidebarMode()] = true;
-    drawSidebar();
-    $('conversation-search').focus();
+    focusChatSearch();
     return;
   }
   input.focus();
@@ -886,7 +1923,18 @@ for (const command of workspaceCommands) {
   $('command-options').append(button);
 }
 
-$('message').addEventListener('input', event => { if (event.isComposing) syncDraftWarning(); else updateCommandInput(); });
+$('message').addEventListener('input', event => {
+  if (event.isComposing) syncDraftWarning();
+  else updateCommandInput();
+  const input = event.currentTarget;
+  if (!narrowScreen.matches || document.activeElement !== input) return;
+  const row = input.parentElement;
+  const bounds = row.getBoundingClientRect();
+  const viewport = window.visualViewport;
+  const bottom = viewport ? viewport.offsetTop + viewport.height : innerHeight;
+  // Wrapping text can grow a focused row after the browser has scrolled it into view.
+  if (bounds.top < bottom && bounds.bottom > bottom) window.scrollBy(0, Math.ceil(bounds.bottom - bottom));
+});
 $('message').addEventListener('compositionend', updateCommandInput);
 $('message').addEventListener('focus', drawCommands);
 $('prompt').addEventListener('focusout', event => {
@@ -928,7 +1976,43 @@ $('prompt').addEventListener('keydown', event => {
   if (!event.repeat && !$('send').disabled) $('prompt').requestSubmit($('send'));
 });
 
-$('conversation-search').addEventListener('input', drawList);
+const chatSearch = $('conversation-search');
+chatSearch.addEventListener('input', () => drawList({searching: true}));
+chatSearch.addEventListener('keydown', event => {
+  if (event.isComposing || !['ArrowDown', 'Enter'].includes(event.key)) return;
+  const results = $('conversation-sidebar').querySelectorAll('.chat-list button:not(:disabled)');
+  const visible = [];
+  const seen = new Set();
+  for (const button of results) {
+    const key = button.dataset.agent ?? button.dataset.conversation;
+    if (button.getClientRects().length && !seen.has(key)) {
+      seen.add(key);
+      visible.push(button);
+    }
+  }
+  if (!visible.length || (event.key === 'Enter' && visible.length !== 1)) return;
+  event.preventDefault();
+  if (event.key === 'ArrowDown') visible[0].focus();
+  else if (!event.repeat) visible[0].click();
+});
+
+const macKeyboard = /Mac|iPhone|iPad/.test(navigator.platform);
+$('search-shortcut').textContent = macKeyboard ? '⌘ K' : 'Ctrl K';
+window.addEventListener('keydown', event => {
+  if (state.locked || state.busy || $('workspace').hidden || $('home-preview').open
+    || event.isComposing || event.altKey || event.shiftKey || event.key.toLowerCase() !== 'k'
+    || !(macKeyboard ? event.metaKey : event.ctrlKey)) return;
+  event.preventDefault();
+  focusChatSearch();
+});
+
+function focusChatSearch() {
+  sidebarOpen[sidebarMode()] = true;
+  drawSidebar();
+  chatSearch.focus();
+  chatSearch.select();
+}
+
 function drawSidebar() {
   const open = sidebarOpen[sidebarMode()];
   const button = $('toggle-conversations');
@@ -974,12 +2058,19 @@ $('reload').addEventListener('click', () => {
 function refreshChat() {
   const agent = draftAgent();
   if (!agent) return;
+  if (state.homePending.has(agent)) return refreshHomeChange();
   void perform(async () => {
     const row = await api(chatEndpoint(agent));
+    if (!sameDirectChat(state.selected, row)) return;
+    if (state.draftAtCapacity && !row.id) {
+      $('draft-conflict-message').textContent = 'No chat is available here. The conversation limit blocked this send.';
+      return;
+    }
     const decisionStatus = reconcileApprovalDecisions(row);
     const uncertain = state.writeUnconfirmed;
     const focus = document.activeElement === $('draft-refresh') ? 'message' : undefined;
     show(row, {preservePrompt: true, focus});
+    if (!navigation.pending) storeRoute(row);
     status(decisionStatus ?? (uncertain ? 'Chat refreshed. Check the transcript before resending.' : 'Chat refreshed.'),
       {quiet: !uncertain && !decisionStatus});
   });
@@ -998,13 +2089,39 @@ $('prompt').addEventListener('submit', event => {
     }
     return;
   }
-  if (!draftAgent() || activeTurn() || state.writeUnconfirmed) return;
-  if (!text.trim() && !$('images').files.length) { status('Enter a message or attach an image.'); return; }
+  if (!draftAgent() || activeTurn() || state.writeUnconfirmed || !homeReady()) return;
+  if (!text.trim() && !state.draftFiles.length) { status('Enter a message or attach an image.'); return; }
   if (new TextEncoder().encode(text.trim()).length > 24 * 1024 || /\p{Cc}/u.test(text.replace(/[\r\n\t]/g, ''))) {
     status('Messages must be at most 24 KiB and contain no unsupported control characters.');
     return;
   }
+  const view = chatViewKey(state.selected);
+  const initialFocus = document.activeElement;
+  const submittedFromComposer = $('prompt').contains(initialFocus)
+    || (initialFocus === document.body && event.submitter === $('send'));
+  const interaction = new AbortController();
+  let moved = false;
+  let recover = false;
+  const markMoved = () => { moved = true; };
+  const watch = {capture: true, signal: interaction.signal};
   void perform(async () => {
+    if (submittedFromComposer) {
+      // A scroll event can arrive after the submit that the browser had already
+      // scrolled into view. Only movement from the pending position counts.
+      const scroll = () => [window.scrollX, window.scrollY,
+        window.visualViewport?.offsetTop, window.visualViewport?.offsetLeft,
+        $('transcript').parentElement.scrollTop];
+      const initialScroll = scroll();
+      const checkScroll = () => { if (scroll().some((value, i) => value !== initialScroll[i])) markMoved(); };
+      document.addEventListener('focusin', event => {
+        if (event.target !== initialFocus) markMoved();
+      }, watch);
+      document.addEventListener('scroll', checkScroll, watch);
+      window.visualViewport?.addEventListener('scroll', checkScroll, watch);
+      document.addEventListener('wheel', markMoved, watch);
+      document.addEventListener('touchmove', markMoved, watch);
+      window.addEventListener('popstate', markMoved, watch);
+    }
     let images;
     try { images = await encodeFiles(); }
     catch (error) { attachmentError(error.message); return; }
@@ -1014,9 +2131,12 @@ $('prompt').addEventListener('submit', event => {
     catch (error) {
       // A transport failure can follow admission; do not allow an automatic resend.
       if (!state.locked && (!error.httpStatus || error.httpStatus === 409 || error.httpStatus >= 500)) {
-        if (guardDraft('Could not confirm the send. Refresh and check the transcript before trying again.')) {
-          revealDraftRecovery();
-        }
+        const message = error.atCapacity ? 'Conversation limit reached. Use an existing chat.'
+          : error.httpStatus === 409 ? 'Send rejected. Refresh and check this chat before retrying.'
+          : 'Could not confirm the send. Check the transcript after refresh.';
+        recover = submittedFromComposer && !moved;
+        guardDraft(message, {atCapacity: error.atCapacity});
+        return;
       }
       throw error;
     }
@@ -1028,20 +2148,31 @@ $('prompt').addEventListener('submit', event => {
     advanceHistory(turn.conversation, latest, before);
     state.latestTurns = latest;
     state.selected = {...row, id: turn.conversation, revision: row.revision + 1,
-      turns: latest, before, progress: null};
+      turns: latest, before, progress: null, goalStatus: null, goalStatusAbsent: false};
+    if (!row.id && !navigation.pending) storeRoute(state.selected);
     state.follow = true;
     drawTranscript(true);
     drawProgress();
     status('Message sent.', {quiet: true});
+  }).then(() => {
+    interaction.abort();
+    const focus = document.activeElement;
+    if (!recover || moved || state.busy || state.locked || navigation.pending || navigation.returning
+      || chatViewKey(state.selected) !== view || $('draft-conflict').hidden
+      || (focus !== document.body && focus !== initialFocus)) return;
+    $('draft-refresh').focus({preventScroll: true});
+    $('draft-conflict').scrollIntoView({block: 'start', inline: 'nearest'});
   });
 });
 
 function decide(turn, approval, decision) {
   const row = state.selected;
-  if (state.busy || state.locked || activeTurn()?.id !== turn || state.submittedApprovals.has(approval)) return;
+  if (state.busy || state.locked || state.liveUnavailable || activeTurn()?.id !== turn
+    || state.submittedApprovals.has(approval)) return;
   void perform(async () => {
     const attempt = {turn, unconfirmed: false};
     state.submittedApprovals.set(approval, attempt);
+    const previousNotice = state.statusNotice;
     const path = `${endpoint(row.id)}/turns/${encodeURIComponent(turn)}/approvals/${encodeURIComponent(approval)}`;
     try { await api(path, 'POST', {decision}); }
     catch (error) {
@@ -1054,7 +2185,13 @@ function decide(turn, approval, decision) {
       }
       throw error;
     }
-    status('Decision submitted. Waiting for the agent.');
+    // The receipt confirms submission only. The turn can already have ended
+    // on the server while the response was in flight.
+    if (!state.locked && !navigation.pending && state.statusNotice === previousNotice
+      && state.selected?.id === row.id && activeTurn()?.id === turn) {
+      status('Decision submitted.', {turnNotice: {conversation: row.id, turn}});
+    }
+    void readAttention();
   });
 }
 
@@ -1062,16 +2199,17 @@ function stopTurn() {
   const row = state.selected;
   const turn = activeTurn();
   if (!row || !turn) { status('No active turn to stop in this chat.'); return; }
-  const cancellationNotice = {conversation: row.id, turn: turn.id};
+  const turnNotice = {conversation: row.id, turn: turn.id};
   if (row.progress?.cancellation) {
-    status('Cancellation is already requested.', {cancellationNotice});
+    status('Cancellation is already requested.', {turnNotice});
     return;
   }
   void perform(async () => {
     const result = await api(`${endpoint(row.id)}/turns/${encodeURIComponent(turn.id)}/cancel`, 'POST');
     state.selected = {...row, progress: {...row.progress, cancellation: result.cancellation}};
     drawProgress();
-    status('Cancellation requested. The turn is not yet confirmed stopped.', {cancellationNotice});
+    status('Cancellation requested. The turn is not yet confirmed stopped.', {turnNotice});
+    void readAttention();
   });
 }
 $('cancel-turn').addEventListener('click', stopTurn);
@@ -1104,22 +2242,26 @@ setInterval(async () => {
     const priorTag = state.pollValidator?.selection === selection ? state.pollValidator.tag : null;
     const {row, tag} = await api(chatEndpoint(agent), 'GET', undefined, priorTag);
     if (!state.busy && state.selection === selection) {
-      if (state.liveUnavailable && $('status').textContent === 'Live updates unavailable. The turn may still be running.') status('Live updates restored.');
+      const recovered = state.liveUnavailable;
+      if (recovered && $('status').textContent === 'Live updates unavailable. The turn may still be running.') status('Live updates restored.');
       state.liveUnavailable = false;
       if (row) updateTurn(row);
+      else if (recovered) drawProgress();
       state.pollValidator = {selection, tag};
     }
   } catch (error) {
     if (state.locked) status(error.message);
     else if (state.selection === selection && !state.busy && state.follow) {
+      const newlyUnavailable = !state.liveUnavailable;
       state.liveUnavailable = true;
+      if (newlyUnavailable) drawProgress();
       status('Live updates unavailable. The turn may still be running.');
     }
   } finally { state.polling = false; }
 }, 850);
 
 // Clear private content before a browser restores a snapshot from history.
-window.addEventListener('pagehide', event => { if (event.persisted) clearWorkspace(); });
+window.addEventListener('pagehide', event => { if (event.persisted) clearWorkspace({clearRoute: false}); });
 window.addEventListener('pageshow', event => { if (event.persisted) location.reload(); });
 
 void perform(async () => {
@@ -1133,10 +2275,32 @@ void perform(async () => {
   }
   loadSettings(await api(settingsPath));
   state.rows = await api(sessions);
-  const previous = history.state?.agent;
-  const agent = state.agents.includes(previous) ? previous : $('default-agent').value || state.agents[0];
-  const row = agent ? await api(chatEndpoint(agent)) : null;
-  status('Connected to your private workspace.', {quiet: true});
+  const route = routeInBrowser();
+  const agent = route.agent ?? ($('default-agent').value || state.agents[0]);
   $('workspace').hidden = false;
-  show(row);
+  try {
+    const row = route.id || route.invalid || agent ? await readChat({...route, agent}) : null;
+    show(row);
+    storeRoute(row, {entry: route.entry ?? 0});
+    status('Connected to your private workspace.', {quiet: true});
+    void readAttention();
+  } catch (error) {
+    if (!state.locked) {
+      show(null);
+      void readAttention();
+    }
+    throw error;
+  }
 });
+
+function sameDirectChat(previous, row) {
+  if (!previous?.id || previous.id === row.id) return true;
+  const message = 'The current direct chat changed. Choose a chat from the sidebar before continuing.';
+  guardDraft(message);
+  status(message);
+  if (!state.directChanged) {
+    state.directChanged = true;
+    drawList();
+  }
+  return false;
+}

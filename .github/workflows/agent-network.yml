@@ -23,5 +23,13 @@ jobs:
     - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       with:
         persist-credentials: false
+    - name: Cache locked Rust agent-network dependencies
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        workspaces: . -> target
+        key: messaging-agent-network-test-${{ hashFiles('Cargo.lock') }}
+        cache-bin: 'false'
+        cache-workspace-crates: 'false'
+        save-if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
     - name: Run the full feature-enabled suite
       run: cargo test --locked --features agent-network --verbose
