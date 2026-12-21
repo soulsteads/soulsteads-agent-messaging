@@ -1,5 +1,7 @@
 # Connect Mattermost to an agent
 
+**[Agent Messaging](../README.md)**  /  [All guides](guide.md)
+
 This is a manual Linux user-service walkthrough for a **new, dedicated Mattermost
 bot**. Use it with the [shared installation and service guide](MANUAL-SERVICE.md).
 The connector uses the Mattermost API and WebSocket connection; it does not need
@@ -100,8 +102,9 @@ delivery, harness login, or actual sender and channel admission.
 
 Attach PNG, JPEG, or WebP images, or UTF-8 TXT and Markdown files, directly to a
 Mattermost post. Address the bot as usual. Images are passed to the agent as
-images; supported text files accompany the caption. The limit is four files,
-1 MiB total, and 64 KiB per text file. If an attachment cannot be read or is not
+images; supported text files accompany the caption. Attachment captions are
+treated as message text, not bridge commands. The limit is four files, 1 MiB
+total, and 64 KiB per text file. If an attachment cannot be read or is not
 supported, the bot explains why instead of sending an incomplete request.
 
 ## Optional durable turn receipts

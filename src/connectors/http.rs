@@ -492,6 +492,7 @@ impl Platform {
         client: &reqwest::Client,
         endpoint: &str,
         name: &str,
+        mime: Option<&str>,
         bytes: Vec<u8>,
         form: F,
     ) -> Result<Value>
@@ -499,7 +500,11 @@ impl Platform {
         F: Fn(reqwest::multipart::Part) -> reqwest::multipart::Form,
     {
         for attempt in 0..6 {
-            let part = reqwest::multipart::Part::bytes(bytes.clone()).file_name(name.to_owned());
+            let mut part =
+                reqwest::multipart::Part::bytes(bytes.clone()).file_name(name.to_owned());
+            if let Some(mime) = mime {
+                part = part.mime_str(mime).context("Invalid upload media type")?;
+            }
             let response = self
                 .authorize(client.post(self.url(endpoint)?).multipart(form(part)))
                 .send()
@@ -525,6 +530,16 @@ impl Platform {
         bail!("Upload retry exhausted")
     }
     pub async fn upload(&self, event: &Event, name: &str, bytes: Vec<u8>) -> Result<()> {
+        self.upload_media(event, name, None, bytes).await
+    }
+
+    async fn upload_media(
+        &self,
+        event: &Event,
+        name: &str,
+        mime: Option<&str>,
+        bytes: Vec<u8>,
+    ) -> Result<()> {
         if bytes.len() > 20 * 1024 * 1024 || name.len() > 256 || name.contains(['/', '\\']) {
             bail!("Invalid upload");
         }
@@ -540,32 +555,45 @@ impl Platform {
             "discord" => format!("channels/{}/messages", segment(&event.room)),
             _ => bail!("Unknown upload connector"),
         };
+        // Mattermost uses the upload filename extension to classify previews.
+        // The agent's alt text is a caption, not necessarily a filename.
+        let image_mime = mime
+            .filter(|_| self.kind == "mattermost")
+            .and_then(mattermost_image_type);
+        let filename = image_mime.map(|(_, extension)| mattermost_image_filename(name, extension));
         let response = self
-            .upload_multipart(&client, &endpoint, name, bytes, |part| {
-                match self.kind.as_str() {
-                    "mattermost" => reqwest::multipart::Form::new()
-                        .text("channel_id", event.room.clone())
-                        .part("files", part),
-                    "discord" => {
-                        let mut payload = json!({
-                            "allowed_mentions": {"parse": []},
-                            "attachments": [{"id": 0, "filename": name}],
-                        });
-                        if !event.id.is_empty() {
-                            // If the prompt was deleted before the file was ready,
-                            // Discord can still post the attachment without a reply.
-                            payload["message_reference"] = json!({
-                                "message_id": event.id,
-                                "fail_if_not_exists": false,
+            .upload_multipart(
+                &client,
+                &endpoint,
+                filename.as_deref().unwrap_or(name),
+                image_mime.map(|(mime, _)| mime),
+                bytes,
+                |part| {
+                    match self.kind.as_str() {
+                        "mattermost" => reqwest::multipart::Form::new()
+                            .text("channel_id", event.room.clone())
+                            .part("files", part),
+                        "discord" => {
+                            let mut payload = json!({
+                                "allowed_mentions": {"parse": []},
+                                "attachments": [{"id": 0, "filename": name}],
                             });
+                            if !event.id.is_empty() {
+                                // If the prompt was deleted before the file was ready,
+                                // Discord can still post the attachment without a reply.
+                                payload["message_reference"] = json!({
+                                    "message_id": event.id,
+                                    "fail_if_not_exists": false,
+                                });
+                            }
+                            reqwest::multipart::Form::new()
+                                .text("payload_json", payload.to_string())
+                                .part("files[0]", part)
                         }
-                        reqwest::multipart::Form::new()
-                            .text("payload_json", payload.to_string())
-                            .part("files[0]", part)
+                        _ => unreachable!("Telegram uploads dispatch before shared HTTP multipart"),
                     }
-                    _ => unreachable!("Telegram uploads dispatch before shared HTTP multipart"),
-                }
-            })
+                },
+            )
             .await?;
         if self.kind == "mattermost" {
             self.api("POST","posts",json!({"channel_id":event.room,"root_id":event.thread,"message":name,"file_ids":response["file_infos"].as_array().into_iter().flatten().map(|file|file["id"].clone()).collect::<Vec<_>>()})).await?;
@@ -996,6 +1024,30 @@ enum Activity {
     Telegram(crate::connectors::telegram::outbound::ToolActivity),
 }
 
+fn mattermost_image_type(mime: &str) -> Option<(&'static str, &'static str)> {
+    match mime {
+        "image/png" => Some(("image/png", "png")),
+        "image/jpeg" => Some(("image/jpeg", "jpg")),
+        "image/webp" => Some(("image/webp", "webp")),
+        "image/gif" => Some(("image/gif", "gif")),
+        _ => None,
+    }
+}
+
+fn mattermost_image_filename(caption: &str, extension: &str) -> String {
+    let name = caption.trim();
+    if name.rsplit_once('.').is_some_and(|(_, ext)| {
+        ext.eq_ignore_ascii_case(extension)
+            || (extension == "jpg" && ext.eq_ignore_ascii_case("jpeg"))
+    }) {
+        return name.to_owned();
+    }
+    if name.is_empty() || name.len() + extension.len() + 1 > 256 {
+        return format!("image.{extension}");
+    }
+    format!("{name}.{extension}")
+}
+
 pub struct PlatformSink {
     pub platform: Platform,
     pub event: Event,
@@ -1289,8 +1341,10 @@ impl Sink for PlatformSink {
         sink.mattermost_typing = self.mattermost_typing.clone();
         Some(Arc::new(sink))
     }
-    async fn upload(&self, name: &str, _mime: &str, bytes: Vec<u8>) -> Result<()> {
-        self.platform.upload(&self.reply_event(), name, bytes).await
+    async fn upload(&self, name: &str, mime: &str, bytes: Vec<u8>) -> Result<()> {
+        self.platform
+            .upload_media(&self.reply_event(), name, Some(mime), bytes)
+            .await
     }
     async fn emit(&self, value: Value) -> Result<()> {
         match value["type"].as_str().unwrap_or("") {

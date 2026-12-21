@@ -1,5 +1,7 @@
 # Connect WhatsApp to an agent
 
+**[Agent Messaging](../README.md)**  /  [All guides](guide.md)
+
 Follow [shared setup](SETUP.md#before-you-start) to install Soulsteads Messaging and configure an agent backend.
 
 ## Configure and pair

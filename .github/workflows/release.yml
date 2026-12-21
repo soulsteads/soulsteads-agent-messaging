@@ -2,18 +2,26 @@ name: GitHub Release assets
 
 on:
   workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: Exact main commit SHA to qualify for release staging
+        required: true
+        type: string
   release:
     types: [published]
   pull_request:
     paths:
       - .github/workflows/release.yml
+      - .github/workflows/release-macos.yml
       - scripts/build-linux-bundle.sh
       - scripts/build-release-bundle.sh
-      - scripts/publish-release-assets.sh
       - scripts/release-version.py
+      - scripts/release-matrix.py
       - scripts/build-deb.sh
       - scripts/package-deb.py
       - tests/test_debian_package.py
+      - tests/test_release_assets.py
+      - tests/test_release_matrix.py
       - .cargo/**
       - Cargo.lock
       - Cargo.toml
@@ -24,116 +32,157 @@ on:
       - LICENSE
       - NOTICE
       - scripts/release-notices/**
-      - tests/test_release_assets.py
 
 permissions:
   contents: read
 
+env:
+  EXPECTED_MAIN_SHA: ${{ inputs.expected_sha }}
+
 jobs:
   build:
-    name: Build and verify release assets
-    runs-on: ubuntu-24.04
-    timeout-minutes: 55
+    if: github.event_name != 'release'
+    name: Build and verify release assets (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu, platform: linux-x86_64, cache: messaging-release-linux-v1, machine: x86_64, deb: amd64}
+          - {runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, platform: linux-aarch64, cache: messaging-release-linux-v1, machine: aarch64, deb: arm64}
+          - {runner: macos-15, target: aarch64-apple-darwin, platform: macos-arm64, cache: messaging-release-macos-v1, machine: arm64}
+          - {runner: macos-15-intel, target: x86_64-apple-darwin, platform: macos-x86_64, cache: messaging-release-macos-v1, machine: x86_64}
+    env:
+      TARGET: ${{ matrix.target }}
+      PLATFORM: ${{ matrix.platform }}
+      MACHINE: ${{ matrix.machine }}
+      DEB_ARCH: ${{ matrix.deb }}
+      CARGO_TARGET_DIR: ${{ github.workspace }}/.ci-release-target
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Test release asset validation offline
-        run: python3 -B -m unittest discover -s tests -p 'test_release_assets.py' -v
-      - name: Resolve the packaged version
-        env:
-          EVENT_TAG: ${{ github.event.release.tag_name }}
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: Verify exact checkout and release controls
+        shell: bash
         run: |
-          version_tag=$(python3 scripts/release-version.py Cargo.toml "$EVENT_TAG")
-          echo "LINUX_ARCHIVE=soulsteads-agent-messaging-$version_tag-linux-x86_64.tar.gz" >> "$GITHUB_ENV"
-      - name: Prepare Rust build environment
+          set -euo pipefail
+          python3 -B scripts/release-matrix.py check
+          test "$(uname -m)" = "$MACHINE"
+      - name: Prepare Linux build requirements
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential pkg-config cmake libssl-dev
-          rustup toolchain install 1.100.0 --profile minimal --target x86_64-unknown-linux-gnu
+          test "$(dpkg --print-architecture)" = "$DEB_ARCH"
+          python3 -B -m unittest discover -s tests -p 'test_release*.py' -v
+          python3 -B tests/test_debian_package.py
+      - name: Install pinned native Rust toolchain
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --target "$TARGET"
           rustup default 1.100.0
-      - name: Cache compiled Linux release dependencies
+      - name: Cache compiled native release dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          prefix-key: messaging-release-linux-v1
-          key: x86_64-unknown-linux-gnu
+          prefix-key: ${{ matrix.cache }}
+          key: ${{ matrix.target }}
           workspaces: . -> .ci-release-target
           env-vars: CARGO CC CFLAGS CXX CMAKE RUST ImageOS
           cache-bin: 'false'
-          save-if: ${{ (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
-      - name: Build and package the licensed default Linux binary
+          cache-workspace-crates: 'false'
+          save-if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
+      - name: Build, package and smoke installed CLI
         shell: bash
-        env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/.ci-release-target
         run: |
-          scripts/build-linux-bundle.sh "$RUNNER_TEMP"
-          mkdir -p dist
-          tar -czf "dist/$LINUX_ARCHIVE" -C "$RUNNER_TEMP" "soulsteads-agent-messaging-linux-x86_64"
-      - name: Build and verify Debian package
-        run: |
-          python3 -B tests/test_debian_package.py
-          python3 -B scripts/package-deb.py "$RUNNER_TEMP/soulsteads-agent-messaging-linux-x86_64" "$RUNNER_TEMP/debian"
-          shopt -s nullglob
-          packages=("$RUNNER_TEMP"/debian/*.deb)
-          [[ ${#packages[@]} -eq 1 ]]
-          test "$(dpkg-deb -f "${packages[0]}" Architecture)" = amd64
-          dpkg-deb -x "${packages[0]}" "$RUNNER_TEMP/debian-check"
-          installed="$RUNNER_TEMP/debian-check/usr/bin/soulsteads-messaging"
-          cmp -- "$installed" "$RUNNER_TEMP/soulsteads-agent-messaging-linux-x86_64/soulsteads-messaging"
-          "$installed" --help > /dev/null
-          cp "${packages[0]}" dist/
-      - name: Generate and verify asset checksums
-        working-directory: dist
-        run: |
-          shopt -s nullglob
-          packages=(soulsteads-agent-messaging_*_amd64.deb)
-          [[ ${#packages[@]} -eq 1 ]]
-          sha256sum -- "$LINUX_ARCHIVE" "${packages[0]}" > SHA256SUMS
-          sha256sum --strict --check SHA256SUMS
-      - name: Save Debian package for testing
-        if: github.event_name != 'release'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+          set -euo pipefail
+          tag=$(python3 -B scripts/release-version.py Cargo.toml)
+          scratch=$(mktemp -d "$RUNNER_TEMP/messaging-release.XXXXXXXX")
+          scripts/build-release-bundle.sh "$scratch" "$TARGET"
+          name="soulsteads-agent-messaging-$PLATFORM"
+          mkdir dist "$scratch/extracted"
+          tar -czf "dist/soulsteads-agent-messaging-$tag-$PLATFORM.tar.gz" -C "$scratch" "$name"
+          tar -xzf "dist/soulsteads-agent-messaging-$tag-$PLATFORM.tar.gz" -C "$scratch/extracted"
+          installed="$scratch/extracted/$name/soulsteads-messaging"
+          test "$("$installed" --version)" = "soulsteads-agent-messaging ${tag#v}"
+          "$installed" --help >/dev/null
+          test -s "$scratch/extracted/$name/dependency-notices/INDEX.tsv"
+          test -s "$scratch/extracted/$name/MPL-SOURCE.md"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            deb=$(python3 -B scripts/package-deb.py "$scratch/$name" dist)
+            test "$(dpkg-deb -f "$deb" Architecture)" = "$DEB_ARCH"
+            sudo apt-get install -y --no-install-recommends "$deb"
+            cmp /usr/bin/soulsteads-messaging "$installed"
+            test "$(/usr/bin/soulsteads-messaging --version)" = "soulsteads-agent-messaging ${tag#v}"
+          fi
+          python3 -B scripts/release-matrix.py record "$PLATFORM" dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: soulsteads-agent-messaging-deb-amd64
-          path: ${{ runner.temp }}/debian/*.deb
-          if-no-files-found: error
-          retention-days: 7
-      - name: Pass assets to the publishing job
-        if: github.event_name == 'release'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: release-assets
+          name: messaging-native-${{ github.run_attempt }}-${{ matrix.platform }}
           path: dist/
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
 
-  publish:
-    name: Attach assets to the published release
-    if: github.event_name == 'release' && github.event.action == 'published'
+  collect:
+    if: github.event_name != 'release'
+    name: Assemble exact native release matrix
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: write
-    concurrency:
-      group: release-assets-${{ github.event.release.id }}
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: release-assets
-          path: dist
-      - name: Verify and upload assets without replacing existing files
-        working-directory: dist
+          pattern: messaging-native-${{ github.run_attempt }}-*
+          path: matrix
+      - name: Verify receipts, notices, package bytes and manifest
         shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B scripts/release-matrix.py collect matrix release-assets
+          (cd release-assets && sha256sum -c --strict SHA256SUMS)
+          {
+            printf '### Messaging native release assets\n\n```text\n'
+            cat release-assets/SHA256SUMS
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: messaging-verified-${{ github.event_name == 'pull_request' && 'pr' || 'main' }}-${{ github.sha }}-attempt-${{ github.run_attempt }}
+          path: release-assets/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  verify-published:
+    if: github.event_name == 'release' && github.event.action == 'published'
+    name: Verify prepopulated release
+    permissions:
+      actions: read
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: Verify exact uploaded assets and public digests
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_ID: ${{ github.event.release.id }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: |
-          "$GITHUB_WORKSPACE/scripts/publish-release-assets.sh" linux-x86_64
+        run: python3 -B scripts/release-matrix.py verify-published

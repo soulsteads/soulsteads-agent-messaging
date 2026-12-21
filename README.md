@@ -1,20 +1,16 @@
-<p align="center">
-  <img src="assets/banner.svg" alt="Soulsteads Agent Messaging" width="720" />
-</p>
+# Soulsteads Agent Messaging
 
-<p align="center">
-  <strong>Talk to your coding agent from the chat app you already use.</strong>
-</p>
+![Agent Messaging — Take your agent into chat.](assets/masthead.svg)
 
-<p align="center">
+**[Get started](#get-started) · [Private Workspace](docs/PRIVATE-WORKSPACE.md) · [All guides](docs/guide.md)**
+
+<p>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License: Apache 2.0" /></a>
   <a href="https://github.com/soulsteads/soulsteads-agent-messaging/actions/workflows/rust.yml"><img src="https://github.com/soulsteads/soulsteads-agent-messaging/actions/workflows/rust.yml/badge.svg?branch=main" alt="GitHub Actions checks" /></a>
   <a href="https://github.com/soulsteads/soulsteads-agent-messaging/releases/latest"><img src="https://img.shields.io/github/v/release/soulsteads/soulsteads-agent-messaging" alt="Latest GitHub release" /></a>
   <img src="https://img.shields.io/badge/rust-2024-informational?logo=rust" alt="Rust 2024" />
   <img src="https://img.shields.io/badge/status-early%20release-yellow" alt="Status: early release" />
 </p>
-
-# Soulsteads Agent Messaging
 
 A self-hosted Rust bridge for chatting with **Claude Code, Codex, OpenCode, Pi,
 or GitHub Copilot CLI**. It connects the agent you already run to chat; it isn’t
@@ -78,7 +74,7 @@ combination has been tested live. See [the setup guide](docs/SETUP.md) for
 [Copilot configuration](docs/SETUP.md#github-copilot-cli-native-acp) and
 [agent working directories](docs/SETUP.md#how-manual-configuration-works).
 
-<p align="center">
+<p>
   <img src="assets/diagram.svg" alt="A chat app and a coding agent exchange messages through soulsteads-messaging, which runs on your machine" />
 </p>
 
@@ -92,6 +88,12 @@ shortcuts, use **Stop** to request cancellation, or respond to supported one-tim
 approvals when your host enables them. The screenshot shows the workspace with demo data.
 
 ![Soulsteads Messaging showing the operations chat, a generated release-notes file, and a collapsed summary of two tool actions](assets/private-workspace-demo.png)
+
+### Approve a tool action from chat
+
+When your host enables approvals, the agent can pause and show the exact command it wants to run. You can deny the request or approve it once without leaving the conversation.
+
+![Desktop Messaging conversation with the operations agent waiting for a decision on cargo test --locked, with Deny and Approve once buttons](assets/private-workspace-approval.png)
 
 ## Know before you connect
 

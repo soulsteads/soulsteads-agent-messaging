@@ -42,6 +42,7 @@ impl Bridge {
             platform: event.platform.clone(),
             terminal_thread: self.config["matrix"]["terminalThread"].clone(),
             matrix_full_paths: self.config["matrix"]["showFullPaths"] == true,
+            workspace_teams: false,
             chat_tool_groups: matches!(
                 event.platform.as_str(),
                 "matrix" | "mattermost" | "telegram" | "discord" | "slack"
@@ -65,6 +66,7 @@ impl Bridge {
         _client: &'a Client,
         event: &'a Event,
         tool_approvals: bool,
+        workspace_teams: bool,
     ) -> Result<ResolvedPrompt<'a>> {
         let permissions = tool_approvals;
         Ok(ResolvedPrompt::human(
@@ -81,6 +83,7 @@ impl Bridge {
                 platform: "workspace".into(),
                 terminal_thread: Value::Null,
                 matrix_full_paths: false,
+                workspace_teams,
                 chat_tool_groups: None,
             },
         ))
@@ -101,6 +104,7 @@ impl Bridge {
                 || submission.presentation.live_updates
                 || !submission.presentation.tool_messages.is_null()
                 || !submission.presentation.terminal_thread.is_null()
+                || submission.presentation.workspace_teams
                 || submission.presentation.matrix_full_paths
                 || submission.presentation.chat_tool_groups.is_some())
         {
@@ -134,6 +138,7 @@ impl Bridge {
             &submission.presentation.platform,
             submission.presentation.terminal_thread.clone(),
         )
+        .with_workspace_teams(submission.presentation.workspace_teams)
         .with_matrix_full_paths(submission.presentation.matrix_full_paths)
         .with_chat_tool_groups(submission.presentation.chat_tool_groups);
         let result = {
@@ -225,7 +230,10 @@ impl Bridge {
                     }
                 }
                 Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
-                    presentation_lost = true
+                    if !presentation_lost && submission.presentation.live_updates {
+                        let _ = sink.emit(json!({"type":"error","message":"Activity stream overflow; final response remains intact."})).await;
+                    }
+                    presentation_lost = true;
                 }
                 Err(_) => break,
             }

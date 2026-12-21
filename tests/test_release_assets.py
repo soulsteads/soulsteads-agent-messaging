@@ -17,7 +17,6 @@ MANIFEST = "SHA256SUMS"
 PACKAGE = "soulsteads-agent-messaging_0.6.0-1_amd64.deb"
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/release.yml"
 PUBLISHER = WORKFLOW.parents[2] / "scripts/publish-release-assets.sh"
-MACOS_WORKFLOW = WORKFLOW.with_name("release-macos.yml")
 
 
 @unittest.skipUnless(WORKFLOW.is_file(), "requires the source checkout's release workflow")
@@ -29,125 +28,30 @@ class ReleaseTriggerTests(unittest.TestCase):
         return [line.removeprefix("      - ").strip("'\"") for line in paths[1].splitlines()]
 
     def test_pull_request_paths_cover_release_inputs(self):
-        self.assertCountEqual(self.pull_request_paths(WORKFLOW.read_text(encoding="utf-8")), (
-            ".github/workflows/release.yml", ".cargo/**", "Cargo.lock", "Cargo.toml", "build.rs",
-            "src/**", "assets/**", "docs/PRIVATE-WORKSPACE.md", "LICENSE", "NOTICE",
-            "scripts/release-notices/**",
-            "tests/test_release_assets.py", "scripts/build-deb.sh", "scripts/build-linux-bundle.sh",
-            "scripts/package-deb.py", "tests/test_debian_package.py",
-            "scripts/build-release-bundle.sh", "scripts/publish-release-assets.sh",
-            "scripts/release-version.py",
-        ))
+        paths = self.pull_request_paths(WORKFLOW.read_text(encoding="utf-8"))
+        for path in (
+            ".github/workflows/release.yml", ".github/workflows/release-macos.yml",
+            ".cargo/**", "Cargo.lock", "Cargo.toml", "src/**", "assets/**",
+            "LICENSE", "NOTICE", "scripts/release-notices/**",
+            "tests/test_release_matrix.py", "scripts/release-matrix.py",
+            "scripts/build-release-bundle.sh", "scripts/package-deb.py", "tests/test_debian_package.py",
+        ):
+            self.assertIn(path, paths)
 
-    def test_macos_prs_cover_all_shared_release_inputs_and_only_build(self):
-        linux = WORKFLOW.read_text(encoding="utf-8")
-        macos = MACOS_WORKFLOW.read_text(encoding="utf-8")
-        linux_only = {
-            ".github/workflows/release.yml", "scripts/build-linux-bundle.sh",
-            "scripts/build-deb.sh", "scripts/package-deb.py", "tests/test_debian_package.py",
-        }
-        expected = (set(self.pull_request_paths(linux)) - linux_only) | {
-            ".github/workflows/release-macos.yml",
-        }
-        self.assertCountEqual(self.pull_request_paths(macos), expected)
-        build = macos.split("\n  build:\n", 1)[1].split("\n  publish:\n", 1)[0]
-        self.assertIn("    needs: source\n", build)
-        self.assertNotIn("\n    if:", build)
-        self.assertNotIn("matrix:", build)
-        self.assertIn("runs-on: ${{ needs.source.outputs.runner }}", build)
-        self.assertIn("ARCH: ${{ needs.source.outputs.arch }}", build)
-        publish = macos.split("\n  publish:\n", 1)[1]
-        self.assertNotIn("matrix:", publish)
-        self.assertIn("ARCH: ${{ needs.source.outputs.arch }}", publish)
-        guard = publish.split("    if: >-\n", 1)[1].split("\n    needs:", 1)[0]
-        self.assertEqual(" ".join(guard.split()), (
-            "(github.event_name == 'release' && github.event.action == 'published') || "
-            "(github.event_name == 'workflow_dispatch' && inputs.attach && "
-            "github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch)"
-        ))
-
-    def test_build_names_are_derived_from_the_source_cargo_manifest(self):
-        helper = WORKFLOW.parents[2] / "scripts/release-version.py"
-        with tempfile.TemporaryDirectory() as tmp:
-            cargo = Path(tmp) / "Cargo.toml"
-            cargo.write_text('[package]\nversion = "1.2.3-rc.1+build.7"\n', encoding="utf-8")
-            cmd = [sys.executable, str(helper), str(cargo)]
-            expected = "v1.2.3-rc.1+build.7"
-            self.assertEqual(subprocess.check_output(cmd + [expected], text=True).strip(), expected)
-            failed = subprocess.run(cmd + ["v1.2.2"], text=True, capture_output=True)
-            self.assertNotEqual(failed.returncode, 0)
-            self.assertIn("does not match", failed.stderr)
-
-    def test_macos_architecture_selection(self):
-        workflow = MACOS_WORKFLOW.read_text(encoding="utf-8")
-        self.assertIn("release:\n    types: [published]", workflow)
-        self.assertRegex(workflow, r"(?m)^      architecture:\n"
-                         r"        description: [^\n]+\n        type: choice\n"
-                         r"        default: arm64\n        options:\n"
-                         r"          - arm64\n          - x86_64$")
-        source_job = workflow.split("\n  source:\n", 1)[1].split("\n  build:\n", 1)[0]
-        self.assertIn("MANUAL_ARCH: ${{ inputs.architecture }}", source_job)
-        block = re.search(r"^        run: \|\n((?: {10}[^\n]*\n)+)", source_job, re.MULTILINE)
-        self.assertIsNotNone(block, "missing source resolution shell step")
-        tagged_sha = "b" * 40
-        workflow_sha = "a" * 40
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            git = root / "git"
-            git.write_text(
-                f"#!/bin/sh\nprintf '%s\\t%s\\n' {'c' * 40} 'refs/tags/{TAG}' "
-                f"{tagged_sha} 'refs/tags/{TAG}^{{}}'\n", encoding="utf-8",
-            )
-            git.chmod(0o755)
-            output = root / "output"
-            for event, requested, arch in (
-                ("release", "x86_64", "arm64"),
-                ("pull_request", "x86_64", "arm64"),
-                ("workflow_dispatch", "", "arm64"),
-                ("workflow_dispatch", "arm64", "arm64"),
-                ("workflow_dispatch", "x86_64", "x86_64"),
-                ("workflow_dispatch", "unsupported", None),
-            ):
-                with self.subTest(event=event, requested=requested):
-                    output.write_text("", encoding="utf-8")
-                    result = subprocess.run(
-                        ["bash", "-e", "-o", "pipefail"],
-                        input=textwrap.dedent(block[1]), text=True, capture_output=True,
-                        env={
-                            "PATH": f"{tmp}{os.pathsep}{os.defpath}",
-                            "GITHUB_EVENT_NAME": event,
-                            "GITHUB_SHA": workflow_sha,
-                            "GITHUB_SERVER_URL": "https://github.com",
-                            "GITHUB_REPOSITORY": "example/messaging",
-                            "GITHUB_OUTPUT": str(output),
-                            "EVENT_TAG": TAG,
-                            "EVENT_RELEASE_ID": "9",
-                            "MANUAL_TAG": TAG,
-                            "MANUAL_ARCH": requested,
-                            "ATTACH": "false",
-                        },
-                    )
-                    if arch is None:
-                        self.assertNotEqual(result.returncode, 0)
-                        self.assertIn("Unsupported macOS architecture", result.stderr)
-                        self.assertEqual(output.read_text(encoding="utf-8"), "")
-                        continue
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    values = dict(line.split("=", 1) for line in
-                                  output.read_text(encoding="utf-8").splitlines())
-                    runner, target = {
-                        "arm64": ("macos-15", "aarch64-apple-darwin"),
-                        "x86_64": ("macos-15-intel", "x86_64-apple-darwin"),
-                    }[arch]
-                    self.assertEqual(values["arch"], arch)
-                    self.assertEqual(values["runner"], runner)
-                    self.assertEqual(values["target"], target)
-                    self.assertEqual(values["tag"], TAG)
-                    self.assertEqual(values["sha"], tagged_sha if event == "workflow_dispatch"
-                                     else workflow_sha)
+    def test_packaging_has_no_published_release_write_or_second_macos_workflow(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        self.assertFalse(WORKFLOW.with_name("release-macos.yml").exists())
+        self.assertNotIn("contents: write", workflow)
+        self.assertNotIn("publish-release-assets.sh", workflow)
+        self.assertNotIn("attach:", workflow)
+        self.assertEqual(workflow.count("if: github.event_name != 'release'"), 2)
+        self.assertIn("release-matrix.py verify-published", workflow)
+        self.assertIn("expected_sha:", workflow)
+        for runner in ("ubuntu-24.04", "ubuntu-24.04-arm", "macos-15", "macos-15-intel"):
+            self.assertRegex(workflow, rf"runner: {runner},")
+        self.assertIn("version_tag", (WORKFLOW.parents[2] / "scripts/release-matrix.py").read_text())
 
 
-@unittest.skipUnless(WORKFLOW.is_file(), "requires the source checkout's release workflow")
 class ReleaseAssetTests(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

@@ -90,6 +90,9 @@ fn echo_prompt() {
     }
 }
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--reviewed-codex-fixture") {
+        return codex_app_server::run_reviewed();
+    }
     if std::env::args().any(|arg| arg == "--echo-prompt") {
         echo_prompt();
         return;
@@ -210,16 +213,6 @@ fn main() {
                 json!({})
             }
             "initialize" => {
-                if let Ok(counter) = std::env::var("ACP_FIXTURE_MATRIX_COUNTER")
-                    && std::fs::read_to_string(counter).is_ok_and(|value| value == "1")
-                    && let Ok(started) = std::env::var("ACP_FIXTURE_RETRY_STARTED_FILE")
-                {
-                    std::fs::write(started, "started").unwrap();
-                    let release = std::env::var("ACP_FIXTURE_RETRY_RELEASE_FILE").unwrap();
-                    while !std::path::Path::new(&release).exists() {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
-                    }
-                }
                 if let Ok(started) = std::env::var("ACP_FIXTURE_INIT_STARTED_FILE") {
                     std::fs::write(started, "started").unwrap();
                     let release = std::env::var("ACP_FIXTURE_INIT_RELEASE_FILE").unwrap();

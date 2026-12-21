@@ -224,6 +224,56 @@ async fn open_stale(bridge: &Bridge, platform: &str, context: &str) -> Arc<Conve
 }
 
 #[tokio::test]
+async fn mattermost_attachment_caption_and_text_reach_the_same_agent_session() {
+    let (directory, bridge) = fixture();
+    let mut event = Event::web("team", "Let's keep the release notes here.");
+    event.platform = "mattermost".into();
+    event.thread = "release-thread".into();
+    event.id = "team:first".into();
+    let context = bridge.context(&event);
+    let sink = Recorder::default();
+    bridge.handle(event.clone(), &sink).await.unwrap();
+    let before = bridge
+        .store
+        .get("mattermost", &context, "opencode")
+        .unwrap()
+        .expect("initial thread must have an agent session");
+    event.id = "team:attachment".into();
+    event.text = "Please summarize these notes.".into();
+    bridge
+        .handle_mattermost_files(
+            event,
+            &sink,
+            Box::pin(async {
+                Ok(ChatFileInput {
+                    text: "\n\nDocumentation passed review.".into(),
+                    images: Vec::new(),
+                })
+            }),
+        )
+        .await
+        .unwrap();
+    let after = bridge
+        .store
+        .get("mattermost", &context, "opencode")
+        .unwrap()
+        .expect("attachment must leave the same thread connected");
+    assert_eq!(before.session_id, after.session_id);
+    let audit = std::fs::read_to_string(directory.path().join("audit.jsonl")).unwrap();
+    let prompts: Vec<_> = audit
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|entry| entry["method"] == "session/prompt")
+        .collect();
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert_eq!(
+        prompts[1]["text"],
+        "Please summarize these notes.\n\nDocumentation passed review."
+    );
+    bridge.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 #[cfg(unix)]
 async fn dropped_workspace_worker_reaps_old_transport_before_resuming() {
     use std::os::unix::fs::PermissionsExt;
@@ -253,6 +303,9 @@ async fn dropped_workspace_worker_reaps_old_transport_before_resuming() {
                     uuid::Uuid::new_v4(),
                     "Hold for cancellation",
                     vec![],
+                    None,
+                    None,
+                    false,
                     (&sink, receiver, Arc::new(|_, _| {}), None),
                 )
                 .await
@@ -283,6 +336,9 @@ async fn dropped_workspace_worker_reaps_old_transport_before_resuming() {
             uuid::Uuid::new_v4(),
             "Resume after retirement",
             vec![],
+            None,
+            None,
+            false,
             (&sink, receiver, Arc::new(|_, _| {}), None),
         ),
     )
