@@ -79,6 +79,8 @@ impl Gateway {
         let mut telegram_bots = BTreeSet::new();
         let mut matrix_tokens = BTreeSet::new();
         let mut mattermost_tokens = BTreeSet::new();
+        let mut socket_tokens = BTreeSet::new();
+        let mut whatsapp_enabled = false;
         let mut web_ports = BTreeMap::new();
         let mut result = Vec::with_capacity(agents.len());
         for AgentConfig {
@@ -176,6 +178,31 @@ impl Gateway {
                     mattermost_tokens.insert(token.to_owned()),
                     "Duplicate Mattermost token"
                 );
+            }
+            for (platform, fields) in [
+                ("slack", &["botToken", "appToken"][..]),
+                ("discord", &["botToken"][..]),
+            ] {
+                if config[platform]["enabled"] != true {
+                    continue;
+                }
+                for &field in fields {
+                    let token = config::string(&config[platform], field);
+                    ensure!(
+                        !token.is_empty()
+                            && token.len() <= 4096
+                            && !token.chars().any(|c| c.is_whitespace() || c.is_control()),
+                        "{platform}.{field} is required for an enabled gateway binding"
+                    );
+                    ensure!(
+                        socket_tokens.insert((platform, field, token.to_owned())),
+                        "Duplicate {platform}.{field} in gateway bindings"
+                    );
+                }
+            }
+            if config["whatsapp"]["enabled"] == true {
+                ensure!(!whatsapp_enabled, "A gateway supports one WhatsApp binding");
+                whatsapp_enabled = true;
             }
             if let Some(port) = config::enabled_web_port(&config)? {
                 let host = config::string(&config["web"], "host");
@@ -356,14 +383,9 @@ fn prepare_agent(
     if input["web"].is_object() && input["web"].get("host").is_none() {
         input["web"]["host"] = "127.0.0.1".into();
     }
+    let custom_whatsapp_path = input.pointer("/whatsapp/authFolder").is_some();
     let mut config = config::normalize(input, environment)
         .map_err(|_| anyhow::anyhow!("Invalid agent settings"))?;
-    ensure!(
-        !["slack", "discord", "whatsapp"]
-            .iter()
-            .any(|p| config[*p]["enabled"] == true),
-        "Gateway manifests support Telegram, Matrix, Mattermost and Web bindings"
-    );
     ensure!(
         private_workspace || PLATFORMS.iter().any(|p| config[*p]["enabled"] == true),
         "No connectors enabled for agent"
@@ -376,6 +398,13 @@ fn prepare_agent(
     validate_state_entry(&state.join("sessions"), true)?;
     if config["matrix"]["enabled"] == true {
         validate_state_entry(&state.join("matrix"), true)?;
+    }
+    if config["whatsapp"]["enabled"] == true {
+        ensure!(
+            !custom_whatsapp_path,
+            "Gateway WhatsApp uses its agent state directory; do not set whatsapp.authFolder"
+        );
+        config["whatsapp"]["authFolder"] = serde_json::to_value(whatsapp_state(state, false)?)?;
     }
     config["sessionStorePath"] = serde_json::to_value(state.join("sessions.json"))?;
     Ok(config)
@@ -414,6 +443,44 @@ fn validate_state_entry(path: &Path, directory: bool) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Validate the derived gateway-only WhatsApp store. Check mode creates nothing.
+pub fn whatsapp_state(state: &Path, create: bool) -> Result<PathBuf> {
+    Disk::validate_directory(state)?;
+    let directory = state.join("whatsapp");
+    if create {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&directory) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error).context("Cannot create private WhatsApp state"),
+        }
+    }
+    validate_state_entry(&directory, true)?;
+    match fs::symlink_metadata(&directory) {
+        Ok(_) => {
+            Disk::validate_directory(&directory)
+                .context("WhatsApp state must be an owned directory with mode 0700")?;
+            for file in [
+                "whatsapp.db",
+                "whatsapp.db-shm",
+                "whatsapp.db-wal",
+                "whatsapp.db-journal",
+                "pairing-qr.svg",
+            ] {
+                validate_state_entry(&directory.join(file), false)?;
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !create => {}
+        Err(error) => return Err(error).context("Cannot inspect private WhatsApp state"),
+    }
+    Ok(directory)
 }
 
 /// Connector credentials are resolved from explicit settings, not applied as

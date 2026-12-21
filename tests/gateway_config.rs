@@ -200,6 +200,82 @@ fn check_config_validates_agent_bindings_without_opening_state_or_connecting() {
 }
 
 #[test]
+fn gateway_socket_connectors_share_the_workspace_with_independent_credentials() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let state = root.join("state");
+    private_directory(&state);
+    private_directory(&state.join("research"));
+    private_directory(&state.join("build"));
+    private_directory(&root.join("workspace"));
+    let env = BTreeMap::from([
+        ("RESEARCH_SLACK_BOT".into(), "xoxb-fixture-research".into()),
+        ("RESEARCH_SLACK_APP".into(), "xapp-fixture-research".into()),
+        (
+            "RESEARCH_DISCORD_BOT".into(),
+            "fixture-research-discord".into(),
+        ),
+        ("SLACK_BOT_TOKEN".into(), "fixture-unscoped".into()),
+        ("DISCORD_BOT_TOKEN".into(), "fixture-unscoped".into()),
+    ]);
+    let manifest = json!({
+        "stateDir":state,
+        "agents":[{"id":"research","config":{}}],
+        "privateWorkspace":{
+            "directory":root.join("workspace"),"owner":"fixture-owner",
+            "origin":"http://127.0.0.1:38201","browserLogin":true,"agents":["research"],
+        },
+    });
+    let slack = json!({"enabled":true,"allowedUsers":["U123"],"botToken":"{env:RESEARCH_SLACK_BOT}","appToken":"{env:RESEARCH_SLACK_APP}"});
+    let discord =
+        json!({"enabled":true,"allowedUsers":["123"],"botToken":"{env:RESEARCH_DISCORD_BOT}"});
+    let cases = [
+        json!({"slack":slack}),
+        json!({"discord":discord}),
+        json!({"slack":slack,"discord":discord}),
+    ];
+    for config in cases {
+        let mut input = manifest.clone();
+        input["agents"][0]["config"] = config.clone();
+        let checked = Gateway::load(input, &env).unwrap();
+        assert!(
+            checked
+                .workspace
+                .as_ref()
+                .is_some_and(|ws| ws.includes("research"))
+        );
+        let checked = &checked.agents[0].config;
+        assert_ne!(
+            checked["web"]["enabled"], true,
+            "No legacy Web listener needed"
+        );
+        if config["slack"]["enabled"] == true {
+            assert_eq!(checked["slack"]["botToken"], "xoxb-fixture-research");
+        }
+        if config["discord"]["enabled"] == true {
+            assert_eq!(checked["discord"]["botToken"], "fixture-research-discord");
+        }
+    }
+    let mut invalid = manifest.clone();
+    invalid["agents"][0]["config"]["slack"] = json!({"enabled":true,"allowedUsers":["U123"]});
+    let error = Gateway::load(invalid, &env).err().unwrap().to_string();
+    assert!(error.contains("slack.botToken"));
+    assert!(!error.contains("fixture-unscoped"));
+
+    for connector in ["slack", "discord"] {
+        let mut duplicate = manifest.clone();
+        let both = json!({"slack":slack,"discord":discord});
+        duplicate["agents"] = json!([
+            {"id":"research","config":{(connector):both[connector]}},
+            {"id":"build","config":{(connector):both[connector]}},
+        ]);
+        let error = Gateway::load(duplicate, &env).err().unwrap().to_string();
+        assert!(error.contains(&format!("Duplicate {connector}.botToken")));
+        assert!(!error.contains("fixture-research"));
+    }
+}
+
+#[test]
 fn check_config_requires_exact_origins_for_enabled_gateway_web() {
     let root = tempfile::tempdir().unwrap();
     let state = root.path().canonicalize().unwrap().join("state");

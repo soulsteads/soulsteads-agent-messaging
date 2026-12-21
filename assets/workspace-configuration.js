@@ -1,0 +1,442 @@
+{
+  const panel = document.querySelector('#workspace-configuration');
+  const container = document.querySelector('#configuration-fields');
+  const entry = document.querySelector('#open-configuration');
+  const heading = document.querySelector('#configuration-title');
+  const chats = document.querySelector('#workspace');
+  const notice = document.querySelector('#configuration-status');
+  const refresh = document.querySelector('#configuration-refresh');
+  const endpoint = '/api/configuration';
+  const connectorLabels = new Map([
+    ['telegram', 'Telegram'], ['matrix', 'Matrix'], ['mattermost', 'Mattermost'], ['web', 'Web chat'],
+    ['slack', 'Slack'], ['discord', 'Discord'], ['whatsapp', 'WhatsApp'],
+  ]);
+  const request = (method = 'GET', body) => api(endpoint, method, body);
+  let model, busy = false, stale = false, attempted = false;
+  let forms = [], updateCards = [], selectedAgent, selectedConnector, selectedProfile;
+  const node = (tag, text) => {
+    const element = document.createElement(tag);
+    if (text !== undefined) element.textContent = text;
+    return element;
+  };
+  const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const statusText = (message) => { notice.textContent = message; };
+  function sync() {
+    container.setAttribute('aria-busy', String(busy));
+    refresh.disabled = busy || state.locked;
+    for (const control of container.querySelectorAll('[data-configuration-navigation]')) control.disabled = busy || state.locked;
+    for (const update of updateCards) update();
+    for (const form of forms) {
+      form.fieldset.disabled = busy || state.locked;
+      form.save.disabled = busy || stale || !Object.keys(form.changes()).length;
+    }
+  }
+  function control(field) {
+    const input = node(field.kind === 'list' ? 'textarea' : 'input');
+    if (field.kind !== 'list') input.type = { boolean: 'checkbox', number: 'number' }[field.kind] || 'text';
+    if (field.kind === 'number') { input.step = '1'; input.required = field.value != null; }
+    if (field.kind === 'list') input.rows = 3;
+    input.autocomplete = 'off';
+    const read = () => {
+      if (field.kind === 'boolean') return input.checked;
+      if (field.kind === 'number') return input.value === '' ? null : input.valueAsNumber;
+      if (field.kind === 'list') return input.value.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+      return input.value;
+    };
+    const write = (value) => {
+      if (field.kind === 'boolean') input.checked = !!value;
+      else input.value = field.kind === 'list' ? (value ?? []).join('\n') : (value ?? '');
+    };
+    write(field.value);
+    return {key: field.key, input, read, write};
+  }
+  function addForm(parent, key, fields, makeBody) {
+    const element = node('form'), fieldset = node('fieldset');
+    const save = node('button', 'Save changes');
+    save.type = 'submit';
+    save.className = 'primary configuration-save';
+    const baseline = new Map(fields.map(f => [f.key, f.read()]));
+    const changes = () => Object.fromEntries(fields.filter(f => !equal(f.read(), baseline.get(f.key))).map(f => [f.key, f.read()]));
+    const result = node('p'); result.setAttribute('role', 'status');
+    const form = {key, fields, baseline, changes, fieldset, save, result};
+    for (const f of fields) {
+      const label = node('label');
+      if (f.input.type === 'checkbox') label.className = 'configuration-check';
+      label.append(node('span', f.label), f.input);
+      if (f.input.tagName === 'TEXTAREA') {
+        const help = node('small', 'One entry per line.');
+        help.id = `configuration-help-${forms.length}-${fieldset.childElementCount}`;
+        f.input.setAttribute('aria-describedby', help.id);
+        const field = node('div');
+        field.className = 'configuration-field';
+        field.append(label, help);
+        fieldset.append(field);
+      } else {
+        fieldset.append(label);
+      }
+    }
+    const actions = node('div');
+    actions.className = 'configuration-actions';
+    actions.append(save, result);
+    fieldset.append(actions);
+    element.append(fieldset);
+    parent.append(element);
+    forms.push(form);
+    element.addEventListener('input', () => { result.textContent = ''; sync(); });
+    element.addEventListener('change', sync);
+    element.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const edits = changes();
+      if (state.locked || busy || stale || !Object.keys(edits).length || !element.reportValidity()) return;
+      busy = true;
+      result.textContent = 'Saving…';
+      sync();
+      try {
+        const next = await request('PATCH', {revision: model.revision, ...makeBody(edits)});
+        if (state.locked) return;
+        model = next;
+        for (const f of fields) baseline.set(f.key, f.read());
+        retained.delete(key);
+        result.textContent = 'Saved. Restart the service to apply.';
+        statusText('Saved changes are waiting for a service restart.');
+      } catch (error) {
+        if (state.locked) return;
+        if (error.httpStatus === 409) {
+          stale = true;
+          statusText('Reload configuration before saving. Your edits are retained.');
+          result.textContent = 'The host configuration changed. Reload configuration and review your retained edits before saving.';
+        } else {
+          result.textContent = 'Could not save. Your edits are still here. Check the values or ask the host administrator.';
+        }
+      } finally {
+        busy = false;
+        sync();
+      }
+    });
+  }
+  const summaries = {
+    telegram: ['TG', 'Bot replies, topics, and native commands.'],
+    matrix: ['MX', 'Rooms, threads, and message formatting.'],
+    mattermost: ['MM', 'Team channels, mentions, and threads.'],
+    web: ['WB', 'Attachments in this Workspace.'],
+    slack: ['SL', 'Workspace channels and direct messages.'],
+    discord: ['DC', 'Server channels and threads.'],
+    whatsapp: ['WA', 'Messages from a paired account.'],
+  };
+  const collectDrafts = () => new Map(forms.map(form => [form.key, form.changes()])
+    .filter(([, edits]) => Object.keys(edits).length));
+  function connectorStatus(connector) {
+    if (connector.unavailable || !connector.fields?.length) return ['Unavailable', 'muted'];
+    if (connector.id === 'web') return ['Built in', 'ready'];
+    if (connector.fields.find(field => field.key === 'enabled')?.value) return ['Enabled in config', 'ready'];
+    return connector.id === 'whatsapp' || connector.credentialConfigured ? ['Off', 'muted'] : ['Needs setup', 'attention'];
+  }
+  function connectorMark(id) {
+    const mark = node('span', summaries[id]?.[0] || '•');
+    mark.className = 'connector-mark';
+    mark.dataset.connector = id;
+    mark.setAttribute('aria-hidden', 'true');
+    return mark;
+  }
+  function addConnectorCards(agent, parent) {
+    const cards = node('div');
+    cards.className = 'connector-grid';
+    for (const connector of agent.connectors) {
+      const card = node('article');
+      card.className = 'panel connector-card';
+      const top = node('div');
+      top.className = 'connector-card-top';
+      const chip = node('span');
+      chip.className = 'connector-chip';
+      top.append(connectorMark(connector.id), chip);
+      const label = connectorLabels.get(connector.id) || connector.id;
+      card.append(top, node('h4', label), node('p', summaries[connector.id]?.[1] || 'Chat connector.'));
+      if (!connector.unavailable && connector.fields?.length) {
+        const edit = node('button', 'Configure');
+        edit.type = 'button';
+        edit.dataset.configurationNavigation = '';
+        edit.setAttribute('aria-label', 'Configure ' + label);
+        edit.addEventListener('click', () => {
+          selectedConnector = connector.id;
+          render(captureDrafts());
+          container.querySelector('#connector-title')?.focus();
+          window.scrollTo(0, 0);
+        });
+        card.append(edit);
+      }
+      updateCards.push(() => {
+        const current = model.agents.find(a => a.id === agent.id)?.connectors.find(c => c.id === connector.id) || connector;
+        const [text, tone] = connectorStatus(current);
+        chip.textContent = text;
+        chip.dataset.tone = tone;
+      });
+      cards.append(card);
+    }
+    parent.append(cards);
+  }
+  function addBackend(agent, parent) {
+    const section = node('section');
+    section.className = 'panel configuration-card configuration-backend';
+    section.append(node('h3', 'Agent backend'), node('p', 'The default for new sessions. Existing chats keep their selected backend.'));
+    const input = node('select');
+    for (const backend of agent.backends) {
+      const option = node('option', backend.label + (backend.available ? '' : ' (host setup required)'));
+      option.value = backend.id;
+      option.disabled = !backend.available;
+      input.append(option);
+    }
+    input.value = agent.defaultBackend;
+    addForm(section, JSON.stringify([agent.id, 'backend']), [{
+      key: 'backend', label: 'Default backend', input, read: () => input.value,
+      write: value => { if ([...input.options].some(o => o.value === value && !o.disabled)) input.value = value; },
+    }], ({backend}) => ({kind: 'backend', agent: agent.id, backend}));
+    parent.append(section);
+  }
+  function addBackendProfile(agent, parent) {
+    const ready = agent.backends.filter(backend => backend.available);
+    const current = ready.find(backend => backend.id === selectedProfile)
+      || ready.find(backend => backend.id === agent.defaultBackend) || ready[0];
+    if (!current) return;
+    selectedProfile = current.id;
+    const section = node('section');
+    section.className = 'panel configuration-card configuration-backend';
+    section.append(node('h3','Backend session defaults'),
+      node('p','Optional model and effort IDs for new sessions. Find the available IDs with /model or /effort in a chat first. Existing sessions keep their settings.'));
+    const picker = node('div');
+    picker.className = 'configuration-agent';
+    const label = node('label','Backend profile');
+    label.htmlFor = 'configuration-backend-profile';
+    const selector = node('select');
+    selector.id = label.htmlFor;
+    selector.dataset.configurationNavigation = '';
+    for (const backend of ready) {
+      const option = node('option',backend.label);
+      option.value = backend.id;
+      selector.append(option);
+    }
+    selector.value = current.id;
+    selector.addEventListener('change', () => {
+      const drafts = captureDrafts();
+      selectedProfile = selector.value;
+      render(drafts);
+      container.querySelector('#configuration-backend-profile')?.focus();
+    });
+    picker.append(label,selector);
+    section.append(picker);
+    const fields = [['model','Model ID'],['reasoningEffort','Reasoning effort ID']].map(([key,label]) => {
+      const field = control({kind:'text', key, value:current.sessionDefaults?.[key] ?? ''});
+      field.input.maxLength = 128;
+      field.input.placeholder = 'Use backend default';
+      return {...field,label};
+    });
+    addForm(section, JSON.stringify([agent.id, 'backend-profile', current.id]), fields,
+      values => ({kind:'backendProfile',agent:agent.id,backend:current.id,values}));
+    parent.append(section);
+  }
+
+  function addAgentNetwork(parent) {
+    const section = node('section');
+    section.className = 'panel configuration-card configuration-backend';
+    section.append(node('h3','Agent Network'));
+    const network = model.agentNetwork;
+    if (!network?.supported) {
+      section.append(node('p','Use an agent-network build to configure peer collaboration.'));
+      parent.append(section);
+      return;
+    }
+    section.append(node('p','Invite existing Codex or OpenCode ACP Workspace chats. A recipient accepts requests only from agents you select below. No permissions are granted by default.'));
+    const saved = network.settings || {enabled:false,peers:[]};
+    const candidates = (network.candidates || []).filter(candidate =>
+      model.agents.some(agent => agent.id === candidate.agent)
+      && ['codex', 'opencode'].includes(candidate.backend));
+    if (candidates.length < 2) section.append(node('p','Start chats with at least two eligible agents, then reload configuration.'));
+    const fields = [{...control({kind:'boolean',key:'enabled',value:saved.enabled}),label:'Enable Agent Network after restart'}];
+    const peers = [];
+    for (const candidate of candidates) {
+      const previous = saved.peers.find(peer=>peer.agent === candidate.agent && peer.conversation === candidate.conversation);
+      const enrollment = control({kind:'boolean',key:candidate.agent + ':enrolled',value:Boolean(previous)});
+      const input = node('select');
+      input.multiple = true;
+      for (const sender of candidates) {
+        if (sender.agent === candidate.agent) continue;
+        const option = node('option',sender.agent);
+        option.value = sender.agent;
+        option.selected = previous?.allowedSenders.includes(sender.agent) ?? false;
+        input.append(option);
+      }
+      const allow = {
+        key:candidate.agent + ':senders', input,
+        read:()=>[...input.selectedOptions].map(option=>option.value),
+        write:values=>{for (const option of input.options) option.selected=values.includes(option.value);},
+        label:'Allow requests to ' + candidate.agent + ' from',
+      };
+      fields.push({...enrollment,label:'Include ' + candidate.agent + ' (' + candidate.backend + ')'},allow);
+      peers.push({candidate,enrollment,allow});
+    }
+    addForm(section, 'agent-network', fields, () => ({
+      kind:'agentNetwork',
+      network:{
+        enabled:fields[0].read(),
+        peers:peers.filter(({enrollment})=>enrollment.read()).map(({candidate,allow})=>({
+          agent:candidate.agent,conversation:candidate.conversation,backend:candidate.backend,
+          allowedSenders:allow.read(),
+        })),
+      },
+    }));
+    parent.append(section);
+  }
+
+  // Keep a separate draft map for forms that are temporarily off-screen.
+  let retained = new Map();
+  function captureDrafts() {
+    for (const form of forms) retained.delete(form.key);
+    for (const [key, edits] of collectDrafts()) retained.set(key, edits);
+    return new Map(retained);
+  }
+  function render(drafts = new Map()) {
+    for (const [key, edits] of drafts) retained.set(key, edits);
+    forms = [];
+    updateCards = [];
+    container.replaceChildren();
+    const agent = model.agents.find(a => a.id === selectedAgent) || model.agents[0];
+    if (!agent) return;
+    selectedAgent = agent.id;
+    const current = agent.connectors.find(c => c.id === selectedConnector && c.fields?.length && !c.unavailable);
+    if (current) {
+      const card = node('section');
+      card.className = 'panel configuration-card connector-detail';
+      const back = node('button', '← All connectors');
+      back.className = 'configuration-back';
+      back.type = 'button';
+      back.dataset.configurationNavigation = '';
+      back.addEventListener('click', () => {
+        const previous = connectorLabels.get(selectedConnector) || selectedConnector;
+        const drafts = captureDrafts();
+        selectedConnector = undefined;
+        render(drafts);
+        [...container.querySelectorAll('button')].find(button => button.getAttribute('aria-label') === 'Configure ' + previous)?.focus();
+      });
+      const title = node('h3', connectorLabels.get(current.id) || current.id);
+      title.id = 'connector-title';
+      title.tabIndex = -1;
+      const titleRow = node('div');
+      titleRow.className = 'connector-title-row';
+      titleRow.append(connectorMark(current.id), title);
+      card.append(back, titleRow, node('p', 'Agent: ' + agent.id));
+      if (current.id === 'whatsapp') {
+        const info = node('p', 'After enabling and restarting, open the pairing QR on the host. The QR is not displayed in this Workspace.');
+        info.className = 'connector-instructions';
+        card.append(info);
+      }
+      if (typeof current.credentialConfigured === 'boolean') {
+        const info = node('p', current.credentialConfigured
+          ? 'Credentials are configured on the host. Connection not tested here.'
+          : 'Add credentials on the host before enabling this connector.');
+        info.className = 'connector-instructions';
+        card.append(info);
+      }
+      for (const field of current.fields.filter(field => field.hostManaged)) {
+        const info = node('p', field.label + ' is managed on the host.');
+        info.className = 'connector-instructions';
+        card.append(info);
+      }
+      addForm(card, JSON.stringify([agent.id, 'connector', current.id]),
+        current.fields.filter(field => !field.hostManaged).map(field => ({...control(field), label: field.label})),
+        values => ({kind: 'connector', agent: agent.id, connector: current.id, values}));
+      container.append(card);
+    } else {
+      selectedConnector = undefined;
+      const toolbar = node('div');
+      toolbar.className = 'configuration-toolbar';
+      const group = node('div');
+      const title = node('h3', 'Connectors');
+      title.tabIndex = -1;
+      group.append(title, node('p', 'Set up only the chat apps this agent needs.'));
+      const picker = node('div');
+      picker.className = 'configuration-agent';
+      const label = node('label', 'Agent');
+      label.htmlFor = 'configuration-agent-select';
+      const selector = node('select');
+      selector.id = label.htmlFor;
+      selector.dataset.configurationNavigation = '';
+      for (const item of model.agents) {
+        const option = node('option', item.id);
+        option.value = item.id;
+        selector.append(option);
+      }
+      selector.value = agent.id;
+      selector.addEventListener('change', () => {
+        const drafts = captureDrafts();
+        selectedAgent = selector.value;
+        render(drafts);
+        container.querySelector('.configuration-agent select')?.focus();
+      });
+      picker.append(label, selector);
+      toolbar.append(group, picker);
+      container.append(toolbar);
+      addConnectorCards(agent, container);
+      addBackend(agent, container);
+      addBackendProfile(agent, container);
+      addAgentNetwork(container);
+    }
+    for (const form of forms) {
+      const edits = retained.get(form.key);
+      if (edits) for (const field of form.fields) if (Object.hasOwn(edits, field.key)) field.write(edits[field.key]);
+    }
+    sync();
+  }
+  async function load() {
+    if (busy || state.locked) return;
+    attempted = busy = true;
+    const drafts = captureDrafts();
+    statusText('Loading configuration…');
+    sync();
+    try {
+      const next = await request();
+      if (state.locked) return;
+      model = next;
+      stale = false;
+      render(drafts);
+      statusText(!model.agents.length ? 'No agents are available to configure.' : drafts.size ? 'Configuration reloaded. Review your retained edits before saving.' : model.pendingRestart ? 'Saved changes are waiting for a service restart.' : '');
+    } catch (error) {
+      if (state.locked) return;
+      statusText(error.httpStatus === 404
+        ? 'Configuration editing is not available in this workspace.'
+        : 'Could not load configuration. Try reloading or ask the host administrator.');
+    } finally {
+      busy = false;
+      refresh.hidden = false;
+      sync();
+    }
+  }
+  if (entry) {
+    entry.addEventListener('click', () => {
+      if (state.locked) return;
+      panel.hidden = false;
+      entry.setAttribute('aria-pressed', 'true');
+      chats.inert = true;
+      heading.focus();
+      window.scrollTo(0, 0);
+      if (!attempted) void load();
+    });
+    document.querySelector('#configuration-back').addEventListener('click', () => {
+      panel.hidden = true;
+      chats.inert = false;
+      entry.setAttribute('aria-pressed', 'false');
+      window.scrollTo(0, 0);
+      entry.focus();
+    });
+    refresh.addEventListener('click', () => { if (!panel.hidden) void load(); });
+    document.addEventListener('workspace-access-cleared', () => {
+      model = undefined;
+      selectedConnector = selectedAgent = selectedProfile = undefined;
+      forms = [];
+      updateCards = [];
+      retained.clear();
+      chats.inert = false;
+      entry.hidden = panel.hidden = true;
+      container.replaceChildren();
+      statusText('');
+    });
+  }
+}

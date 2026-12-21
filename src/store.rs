@@ -43,6 +43,44 @@ struct Document {
 
 const MAX_STORE_BYTES: usize = 16 * 1024 * 1024;
 
+pub struct WorkingDirectoryAudit {
+    pub checked: usize,
+    /// Zero-based positions in the persisted sessions array; no sensitive fields.
+    pub issues: Vec<(usize, &'static str)>,
+}
+
+fn working_directory_issue(path: &Path) -> Option<&'static str> {
+    if !path.is_absolute() {
+        return Some("path is not absolute");
+    }
+    match fs::metadata(path) {
+        Ok(metadata) if !metadata.is_dir() => return Some("path is not a directory"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Some("directory is missing");
+        }
+        Err(_) => return Some("directory cannot be accessed"),
+        Ok(_) => {}
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return Some("invalid directory path");
+        };
+        // SAFETY: path is a valid nul-terminated C string for the duration of the call.
+        if unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) }
+            != 0
+        {
+            return Some("directory cannot be accessed");
+        }
+    }
+    match path.canonicalize() {
+        Ok(real) if real.as_os_str() == path.as_os_str() => None,
+        Ok(_) => Some("resolved path differs from the saved path"),
+        Err(_) => Some("directory cannot be resolved"),
+    }
+}
+
 pub struct Store(
     pub PathBuf,
     #[cfg(unix)] Option<std::sync::Mutex<crate::private_journal::Disk>>,
@@ -154,6 +192,49 @@ impl Store {
         document.version = 2;
         Ok(document)
     }
+    /// Inspect a stopped Private Workspace store using its normal owner-only
+    /// admission and reader. No files are created or rewritten.
+    pub fn audit_private_working_directories(self) -> Result<WorkingDirectoryAudit> {
+        #[cfg(unix)]
+        {
+            let mut store = self;
+            let state = store
+                .0
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("Invalid workspace session store"))?
+                .to_owned();
+            store.bind_workspace_directory(&state)?;
+            Ok(Self::audit_document(store.read()?))
+        }
+        #[cfg(not(unix))]
+        bail!("Private Workspace audit requires Unix")
+    }
+
+    /// Inspect saved paths without mutating the store or contacting an adapter.
+    pub fn audit_working_directories(&self) -> Result<WorkingDirectoryAudit> {
+        match fs::symlink_metadata(&self.0) {
+            Ok(metadata) if !metadata.is_file() => bail!("session store is not a regular file"),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(Self::audit_document(self.read()?))
+    }
+
+    fn audit_document(data: Document) -> WorkingDirectoryAudit {
+        WorkingDirectoryAudit {
+            checked: data.sessions.len(),
+            issues: data
+                .sessions
+                .iter()
+                .enumerate()
+                .filter_map(|(index, entry)| {
+                    working_directory_issue(Path::new(&entry.cwd)).map(|issue| (index, issue))
+                })
+                .collect(),
+        }
+    }
+
     pub fn get(&self, connector: &str, thread: &str, backend: &str) -> Result<Option<Entry>> {
         Ok(self.read()?.sessions.into_iter().find(|entry| {
             entry.connector == connector && entry.thread_id == thread && entry.backend == backend

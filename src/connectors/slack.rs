@@ -245,13 +245,23 @@ pub(super) fn check_api_response(
 pub(super) async fn run(
     platform: Platform,
     bridge: Arc<Bridge>,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let app = bridge
         .env
         .get("SLACK_APP_TOKEN")
         .filter(|token| !token.trim().is_empty())
-        .context("Slack is enabled but SLACK_APP_TOKEN is missing")?;
+        .context("Slack is enabled but SLACK_APP_TOKEN is missing")?
+        .clone();
+    run_with_token(platform, bridge, shutdown, &app).await
+}
+
+pub(super) async fn run_with_token(
+    platform: Platform,
+    bridge: Arc<Bridge>,
+    mut shutdown: watch::Receiver<bool>,
+    app: &str,
+) -> Result<()> {
     let capacity = Arc::new(Semaphore::new(64));
     let mut tasks = JoinSet::new();
     let mut delay = 1;
@@ -329,12 +339,20 @@ async fn socket_once(
         };
         match envelope["type"].as_str() {
             Some("hello") => {
+                verify_gateway_app(platform.slack_app_id.as_deref(), &envelope)?;
                 *greeted = true;
                 idle.as_mut()
                     .reset(tokio::time::Instant::now() + Duration::from_secs(90));
             }
             Some("disconnect") => return Ok(()),
             _ => {}
+        }
+        if platform.slack_app_id.as_deref().is_some_and(|app| {
+            !*greeted
+                || (envelope["type"] == "events_api"
+                    && envelope["payload"]["api_app_id"].as_str() != Some(app))
+        }) {
+            continue;
         }
         let Some(id) = field(&envelope, "envelope_id").filter(|id| id.len() <= 256) else {
             continue;
@@ -364,6 +382,24 @@ async fn socket_once(
             );
         }
     }
+}
+
+fn verify_gateway_app(expected: Option<&str>, hello: &Value) -> Result<()> {
+    if let Some(expected) = expected
+        && hello["connection_info"]["app_id"].as_str() != Some(expected)
+    {
+        bail!(CredentialError("app identity not verified"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn gateway_app_requires_identity_in_hello() {
+    let hello = json!({"type":"hello","connection_info":{"app_id":"AFIXTURE"}});
+    verify_gateway_app(Some("AFIXTURE"), &hello).unwrap();
+    assert!(verify_gateway_app(Some("AFIXTURE"), &json!({"type":"hello"})).is_err());
+    verify_gateway_app(None, &json!({"type":"hello"})).unwrap();
 }
 
 fn destination(body: &mut Value, event: &Event) {

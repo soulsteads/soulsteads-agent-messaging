@@ -1,6 +1,6 @@
 use super::slack;
 use crate::runtime::{Bridge, Event, Sink};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -116,6 +116,7 @@ pub struct Platform {
     pub bot: String,
     pub username: String,
     pub slack_team: String,
+    pub(super) slack_app_id: Option<String>,
 }
 
 impl Platform {
@@ -202,6 +203,7 @@ impl Platform {
             bot: bot.into(),
             username: username.into(),
             slack_team: String::new(),
+            slack_app_id: None,
         }
     }
     pub(super) fn url(&self, endpoint: &str) -> Result<String> {
@@ -607,7 +609,17 @@ impl Platform {
             .await
     }
 
-    pub async fn identify(mut self) -> Result<Self> {
+    pub async fn identify(self) -> Result<Self> {
+        self.identify_with_gateway_app(false).await
+    }
+
+    /// Bind the app socket to the same Slack application as the gateway bot.
+    pub async fn identify_gateway_slack(self) -> Result<Self> {
+        ensure!(self.kind == "slack", "Slack connector required");
+        self.identify_with_gateway_app(true).await
+    }
+
+    async fn identify_with_gateway_app(mut self, verify_app: bool) -> Result<Self> {
         let identity = self
             .api(
                 if matches!(self.kind.as_str(), "slack" | "telegram") {
@@ -636,7 +648,39 @@ impl Platform {
                 bail!("Slack auth.test missing bot user or workspace ID");
             }
         }
+        if verify_app {
+            let bot = identity["bot_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .context("Slack auth.test missing bot ID")?;
+            let response = self
+                .api("GET", "bots.info", json!({"bot":bot}))
+                .await
+                .context("Slack gateway requires bots.info (users:read) to verify its app")?;
+            ensure!(
+                response["bot"]["id"].as_str() == Some(bot),
+                "Slack bot information did not match"
+            );
+            let app = response["bot"]["app_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .context("Slack bots.info missing app ID")?;
+            self.slack_app_id = Some(app.to_owned());
+        }
         Ok(self)
+    }
+
+    pub async fn run_slack_with_app_token(
+        self,
+        bridge: Arc<Bridge>,
+        shutdown: watch::Receiver<bool>,
+        app_token: String,
+    ) -> Result<()> {
+        ensure!(
+            self.kind == "slack" && self.slack_app_id.is_some(),
+            "Verified Slack gateway app required"
+        );
+        slack::run_with_token(self, bridge, shutdown, &app_token).await
     }
 
     pub async fn run_identified(

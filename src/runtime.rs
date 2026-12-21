@@ -1,6 +1,10 @@
 //! Bridge ownership and entry points; behavior lives in focused runtime modules.
 
 mod controls;
+#[cfg(feature = "agent-network")]
+mod gateway_network;
+#[cfg(feature = "agent-network")]
+pub use gateway_network::GatewayNetwork;
 mod human_turn;
 mod ingress;
 mod maintenance;
@@ -570,6 +574,8 @@ struct MatrixAdmission {
     control_pending: bool,
     requests: usize,
     direct_owner: bool,
+    #[cfg(unix)]
+    workspace_peer_recovery: bool,
 }
 
 #[cfg(feature = "agent-network")]
@@ -788,7 +794,7 @@ pub struct Bridge {
     home_link: Option<crate::gateway::HomeLink>,
     inherit_opencode_env: bool,
     workspace: PathBuf,
-    store: Store,
+    store: Arc<Store>,
     mattermost_receipts: Option<crate::mattermost_receipts::Store>,
     sessions: Mutex<HashMap<String, Arc<ConversationSlot>>>,
     dedup: Mutex<HashMap<String, Instant>>,
@@ -801,6 +807,8 @@ pub struct Bridge {
     pub(crate) owner_registry: Option<Arc<OwnerRegistry>>,
     #[cfg(feature = "agent-network")]
     agent_tools: std::sync::OnceLock<std::sync::Weak<Bridge>>,
+    #[cfg(feature = "agent-network")]
+    gateway_peer: Option<(Arc<GatewayNetwork>, crate::workspace::NetworkPeer)>,
     #[cfg(feature = "agent-network")]
     pub(crate) review_queue: Option<crate::delivery::reviews::Store>,
 }
@@ -995,7 +1003,9 @@ impl Bridge {
             self.workspace == state.join("sessions"),
             "Workspace agent state does not match the bridge session paths"
         );
-        self.store.bind_workspace_directory(state)
+        Arc::get_mut(&mut self.store)
+            .context("Workspace store already attached")?
+            .bind_workspace_directory(state)
     }
 
     #[cfg(unix)]
@@ -1031,7 +1041,7 @@ impl Bridge {
         if path.is_empty() {
             bail!("sessionStorePath is required");
         }
-        let store = Store::new(path);
+        let store = Arc::new(Store::new(path));
         let mattermost_receipts = crate::config::mattermost_receipt_dir(&config)?
             .map(crate::mattermost_receipts::Store::open)
             .transpose()
@@ -1062,6 +1072,8 @@ impl Bridge {
             #[cfg(feature = "agent-network")]
             agent_tools: std::sync::OnceLock::new(),
             #[cfg(feature = "agent-network")]
+            gateway_peer: None,
+            #[cfg(feature = "agent-network")]
             review_queue,
         })
     }
@@ -1071,7 +1083,11 @@ impl Bridge {
     }
 
     pub async fn prepare_agent_tools(self: &Arc<Self>) -> Result<()> {
-        if self.config["agentMessaging"]["tools"]["enabled"] != true {
+        #[cfg(feature = "agent-network")]
+        let gateway_enrolled = self.gateway_peer.is_some();
+        #[cfg(not(feature = "agent-network"))]
+        let gateway_enrolled = false;
+        if !gateway_enrolled && self.config["agentMessaging"]["tools"]["enabled"] != true {
             return Ok(());
         }
         #[cfg(feature = "agent-network")]
@@ -1373,7 +1389,8 @@ impl Bridge {
         let native_execution = (home_link == Some("linked")
             && matches!(binding, WorkspaceBinding::Saved))
         .then_some("Codex app-server (stdio)");
-        let reviewed_native_model = native_execution.and(self.home_link.as_ref())
+        let reviewed_native_model = native_execution
+            .and(self.home_link.as_ref())
             .map(|link| link.model().to_owned());
         Ok(WorkspaceExecution {
             backend: if home_link.is_some() {
@@ -1475,6 +1492,11 @@ impl Bridge {
 
     fn revoke_local_client(&self, platform: &str, context: &str) {
         if let Some(registry) = &self.owner_registry {
+            #[cfg(feature = "agent-network")]
+            if registry.has_distinct_stores() {
+                registry.revoke_scoped(platform, context, &self.store.0);
+                return;
+            }
             registry.revoke(platform, context);
         }
     }
@@ -1508,8 +1530,20 @@ impl Bridge {
         if !admission.matches_registry(registry) || !admission.is_current() {
             return Err(DirectRefusal::Denied);
         }
-        let (conversation, client, reservation) = self.reserve_direct(&admission).await?;
-        let bridge = self.clone();
+        let bridge = match &self.gateway_peer {
+            Some((network, _)) => network
+                .target(admission.recipient_id())
+                .ok_or(DirectRefusal::Unavailable)?,
+            None => self.clone(),
+        };
+        if !bridge
+            .owner_registry
+            .as_ref()
+            .is_some_and(|target| admission.matches_registry(target))
+        {
+            return Err(DirectRefusal::Denied);
+        }
+        let (conversation, client, reservation) = bridge.reserve_direct(&admission).await?;
         let text = request.text().to_owned();
         let (sender, receiver) = oneshot::channel();
         tokio::spawn(async move {
@@ -1670,10 +1704,38 @@ impl Bridge {
                 chat_tool_groups: None,
             },
         );
-        let (response, _, _, _, _) = self
+        let outcome = self
             .prompt_attempt(&client, &submission, &InertSink, None, None)
-            .await
-            .map_err(|_| DirectRefusal::Uncertain)?;
+            .await;
+        let (response, _, _, _, _) = match outcome {
+            Ok(response) => response,
+            Err(_) => {
+                #[cfg(unix)]
+                if admission.platform() == "workspace" {
+                    // Keep direct ownership until the old process is confirmed
+                    // retired. A failed retirement stays fenced for retry.
+                    use std::sync::atomic::Ordering;
+                    conversation
+                        .workspace_needs_retirement
+                        .store(true, Ordering::Release);
+                    let mut state = conversation.lock().await;
+                    if conversation
+                        .retire_workspace_client(&mut state)
+                        .await
+                        .is_ok()
+                    {
+                        reservation.release_after_terminal_result();
+                    } else {
+                        conversation
+                            .matrix_admission
+                            .lock()
+                            .unwrap()
+                            .workspace_peer_recovery = true;
+                    }
+                }
+                return Err(DirectRefusal::Uncertain);
+            }
+        };
         // This recheck is the terminal ownership decision: a revocation observed
         // here makes the already-completed backend outcome uncertain. A later
         // revocation is ordered after this decision and cannot retract the result.
@@ -1734,12 +1796,17 @@ impl Bridge {
         event.room = context.clone();
         event.id = turn_id.to_string();
         event.images = images;
-        if !self.take_rate(&event, sink).await? {
-            bail!("Workspace rate limit");
-        }
+        // Workspace applies cooldown before saving the turn.
         let conversation = self.conversation(&event.platform, &context).await?;
         let _workspace = conversation.workspace_gate.lock().await;
-        conversation.matrix_admission.lock().unwrap().requests += 1;
+        let recover_peer = {
+            let mut admission = conversation.matrix_admission.lock().unwrap();
+            if admission.direct_owner && !admission.workspace_peer_recovery {
+                bail!("This Workspace chat is answering a peer request; retry when it finishes");
+            }
+            admission.requests += 1;
+            admission.workspace_peer_recovery
+        };
         let _admitted = RequestAdmissionGuard(&conversation);
         let backend = self.workspace_admit_backend(
             owner,
@@ -1758,12 +1825,17 @@ impl Bridge {
         let (client, binding) = {
             let mut state = conversation.lock().await;
             conversation.retire_workspace_client(&mut state).await?;
+            if recover_peer {
+                let mut admission = conversation.matrix_admission.lock().unwrap();
+                admission.workspace_peer_recovery = false;
+                admission.direct_owner = false;
+            }
             if *cancel.borrow() {
                 return Err(crate::backend::PromptNotDispatched.into());
             }
             if let Some(home) = &home {
                 let (client, binding) = self.open_workspace_home(owner, &home.selection).await?;
-                state.backend = backend;
+                state.backend = backend.clone();
                 state.client = Some(client.clone());
                 conversation
                     .workspace_needs_retirement
@@ -1810,6 +1882,18 @@ impl Bridge {
             biased;
             Ok(_) = cancel.wait_for(|requested| *requested) => return Err(crate::backend::PromptNotDispatched.into()),
             result = self.resolve_workspace_prompt(&client, &event, approval_sink.is_some(), workspace_teams) => result?,
+        };
+        #[cfg(feature = "agent-network")]
+        let budget = crate::delivery::agent_tools::HumanRootAskBudget::new();
+        #[cfg(feature = "agent-network")]
+        let _peer_scope = if self.gateway_peer.is_some() {
+            let local = self
+                .issue_local_client(&event, &context, &backend, &client, sink)
+                .await;
+            self.activate_human_tool_scope(&conversation, local, &budget)
+                .await
+        } else {
+            None
         };
         let (mut control, mut dispatched) = PromptControl::new(cancel.clone(), collected);
         if let Some(status) = goal_status {
@@ -1889,11 +1973,17 @@ impl Bridge {
 
     #[cfg(unix)]
     pub(crate) fn workspace_recovery_entry(&self, id: uuid::Uuid) -> Result<Option<Entry>> {
-        let entry = self.store.workspace_recovery_entry(&id.to_string(), self.default_backend())?;
+        let entry = self
+            .store
+            .workspace_recovery_entry(&id.to_string(), self.default_backend())?;
         Ok(entry.filter(|entry| {
             self.home_link.is_none()
-                && self.backend_identity("soulsteads").is_ok_and(|identity| identity == entry.backend_id)
-                && self.configured_cwd_allows("soulsteads", &entry.cwd).unwrap_or(false)
+                && self
+                    .backend_identity("soulsteads")
+                    .is_ok_and(|identity| identity == entry.backend_id)
+                && self
+                    .configured_cwd_allows("soulsteads", &entry.cwd)
+                    .unwrap_or(false)
         }))
     }
 

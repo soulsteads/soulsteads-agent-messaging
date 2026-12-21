@@ -70,7 +70,9 @@ jobs:
         # Keep Chromium's Secure loopback cookies in Playwright's API requests.
         npm install --prefix "$browser_dir" --no-save --ignore-scripts --no-audit --no-fund 'playwright@1.65.1'
         export SOULSTEADS_PLAYWRIGHT_MODULE="$browser_dir/node_modules/playwright/index.mjs"
+        node tests/fixtures/browser-workspace-cooldown.mjs
         node tests/fixtures/browser-workspace.mjs
+        node tests/fixtures/browser-configuration.mjs
     - name: Private workspace optional HTTPS proxy compatibility
       run: |
         set -euo pipefail

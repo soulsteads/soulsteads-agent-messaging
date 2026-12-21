@@ -76,6 +76,13 @@ async function api(url, method = 'GET', body, pollTag, signal = AbortSignal.time
   }
   if (pollTag && response.status === 304) return {row: null, tag: pollTag};
   if (!response.ok) {
+    if (response.status === 429 && method === 'POST' && url.endsWith('/turns')) {
+      const seconds = Number(response.headers.get('Retry-After'));
+      const rejection = await response.json().catch(() => null);
+      if (rejection?.code === 'workspace_cooldown' && Number.isInteger(seconds) && seconds >= 1 && seconds <= 600) {
+        throw Object.assign(new Error('Agent cooldown'), {httpStatus: 429, cooldownSeconds: seconds});
+      }
+    }
     const homeFailure = url.endsWith('/home') && [409, 424].includes(response.status);
     // Use only the owning service's fixed capacity response. Other 409s
     // still need reconciliation. Transport errors remain unconfirmed.
@@ -116,6 +123,7 @@ function clearWorkspace({clearRoute = true} = {}) {
   for (const id of ['settings', 'prompt']) $(id).reset();
   $('conversation-search').value = '';
   $('default-agent').replaceChildren();
+  document.dispatchEvent(new Event('workspace-access-cleared'));
   show(null);
 }
 
@@ -1644,7 +1652,21 @@ function drawAttachmentLimits() {
   }
 }
 
+let sendFeedbackTimer;
+function sendFeedback(seconds = 0) {
+  clearTimeout(sendFeedbackTimer);
+  const notice = $('send-feedback');
+  notice.hidden = !seconds;
+  notice.textContent = seconds ? `Not sent. This agent is on cooldown. Try again in ${seconds} ${seconds === 1 ? 'second' : 'seconds'}.` : '';
+  if (seconds) {
+    sendFeedbackTimer = setTimeout(() => {
+      notice.textContent = 'Cooldown ended. Send your draft when ready.';
+    }, seconds * 1000);
+  }
+}
+
 function clearDraft() {
+  sendFeedback();
   $('message').value = '';
   $('images').value = '';
   state.draftFiles = [];
@@ -2121,6 +2143,7 @@ $('prompt').addEventListener('submit', event => {
       document.addEventListener('touchmove', markMoved, watch);
       window.addEventListener('popstate', markMoved, watch);
     }
+    sendFeedback();
     let images;
     try { images = await encodeFiles(); }
     catch (error) { attachmentError(error.message); return; }
@@ -2128,6 +2151,11 @@ $('prompt').addEventListener('submit', event => {
     let turn;
     try { turn = await api(`${chatEndpoint(row.agent)}/turns`, 'POST', {revision: row.revision, text, images}); }
     catch (error) {
+      if (!state.locked && error.cooldownSeconds) {
+        status('');
+        sendFeedback(error.cooldownSeconds);
+        return;
+      }
       // A transport failure can follow admission; do not allow an automatic resend.
       if (!state.locked && (!error.httpStatus || error.httpStatus === 409 || error.httpStatus >= 500)) {
         const message = error.atCapacity ? 'Conversation limit reached. Use an existing chat.'
@@ -2152,7 +2180,7 @@ $('prompt').addEventListener('submit', event => {
     state.follow = true;
     drawTranscript(true);
     drawProgress();
-    status('Message sent.', {quiet: true});
+    status('Message saved. Waiting for the agent.', {quiet: true});
   }).then(() => {
     interaction.abort();
     const focus = document.activeElement;

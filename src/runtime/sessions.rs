@@ -145,12 +145,12 @@ impl Bridge {
                     Err(error)
                         if allow_missing_pi && error.is::<crate::adapters::PiSessionMissing>() =>
                     {
-                        client.new_session().await?
+                        self.new_configured_session(&client, backend).await?
                     }
                     Err(error) => return Err(error),
                 }
             } else {
-                client.new_session().await?
+                self.new_configured_session(&client, backend).await?
             };
             if let Some(applied) = &applied {
                 applied.verify()?;
@@ -200,6 +200,13 @@ impl Bridge {
             state.output_chars = 0;
         }
         Ok(client)
+    }
+
+    async fn new_configured_session(&self, client: &Client, backend: &str) -> Result<String> {
+        let defaults = crate::backend::session_defaults::SessionDefaults::read(self.backend_config(backend)?)?;
+        let session = client.new_session().await?;
+        defaults.apply(client).await?;
+        Ok(session)
     }
 
     pub(super) fn backend_identity(&self, backend: &str) -> Result<String> {
@@ -348,6 +355,9 @@ impl Bridge {
 
     #[cfg(feature = "agent-network")]
     fn agent_tool_owner(&self, platform: &str, context: &str, backend: &str) -> bool {
+        if let Some((_, peer)) = &self.gateway_peer {
+            return platform == "workspace" && peer.conversation.to_string() == context && peer.backend == backend;
+        }
         self.config["agentMessaging"]["tools"]["enabled"] == true
             && self.config["agentMessaging"]["tools"]["harness"] == backend
             && self.config["agentMessaging"]["agents"]
@@ -671,5 +681,55 @@ impl Bridge {
             return Ok(&self.config["acp"]);
         }
         bail!("Unknown or unconfigured backend")
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/support/acp_fixture_path.rs"]
+mod profile_fixture_path;
+
+#[cfg(test)]
+mod session_profile_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn named_profile_uses_advertised_defaults_only_for_a_new_session() {
+        let root = tempfile::tempdir().unwrap();
+        let options = json!([
+            {"id":"model","category":"model","currentValue":"one",
+             "options":[{"options":[{"value":"one"},{"value":"two"}]}]},
+            {"id":"effort","category":"thought_level","currentValue":"low",
+             "options":[{"value":"low"},{"value":"high"}]},
+        ]);
+        let make_bridge = |model: &str, name: &str| -> Bridge {
+            let config = crate::config::load(
+                &json!({
+                    "sessionStorePath":root.path().join(name),
+                    "acp":{
+                        "command":profile_fixture_path::acp_fixture(),"args":[],
+                        "env":{"ACP_FIXTURE_CONFIG_OPTIONS":options.to_string()},
+                        "sessionDefaults":{"model":model,"reasoningEffort":"high"}
+                    }
+                }).to_string(),
+                &BTreeMap::new(),
+            ).unwrap();
+            Bridge::new(config,BTreeMap::new(),root.path().join("sessions")).unwrap()
+        };
+        let bridge = make_bridge("two","store.json");
+        let mut state = Conversation::default();
+        let client = bridge.open("web","fixture","opencode",&mut state).await.unwrap();
+        let options = client.config_options().await;
+        assert_eq!(options[0]["currentValue"], "two");
+        assert_eq!(options[1]["currentValue"], "high");
+        client.set_option("model","one").await.unwrap();
+        let attached = bridge.open("web","fixture","opencode",&mut state).await.unwrap();
+        assert_eq!(attached.config_options().await[0]["currentValue"],"one");
+        client.shutdown().await.unwrap();
+
+        let rejected = make_bridge("not-advertised","rejected.json");
+        let mut state = Conversation::default();
+        let error = rejected.open("web","negative","opencode",&mut state).await.err().unwrap();
+        assert!(error.to_string().contains("not advertised"));
+        assert!(rejected.store.get("web","negative","opencode").unwrap().is_none());
     }
 }
