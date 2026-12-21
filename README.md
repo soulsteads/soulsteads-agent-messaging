@@ -14,7 +14,26 @@
 
 **Talk to your coding agent from a chat app or a private browser workspace.**
 
-Ask Codex or Claude Code to check a project from Telegram, or open the private web workspace without setting up a chat bot. Messaging connects to the agent you already run; you don’t have to replace it.
+Use the agent you already run on your own machine. Messaging gives it a front
+door in Telegram, Slack, Discord, and other chat apps, or in a private browser
+workspace that needs no chat bot. Your agent still does the work; Messaging
+carries the conversation and shows the progress your agent reports.
+
+## What you can do
+
+- **Get an answer away from your desk.** From Telegram, ask Codex, “What
+  changed in the latest release, and is there anything I need to do?” It can
+  inspect the project you pointed it at and reply where you asked.
+- **Turn project work into something you can share.** In the private web
+  workspace, ask Claude Code to draft release notes. Follow its tool activity,
+  read the reply, and download the generated notes as a text file.
+- **Keep personal and team chat separate.** Use the private browser workspace
+  for your own project and connect an allowed team channel separately. People
+  can ask about the project from the chat app they already use.
+
+You can return to the same direct conversation in the browser without starting
+over. That history belongs to the browser workspace, not to your terminal or
+other chat apps.
 
 ## Get started
 
