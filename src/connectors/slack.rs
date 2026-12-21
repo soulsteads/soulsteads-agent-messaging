@@ -96,20 +96,6 @@ pub(super) fn map(platform: &Platform, envelope: &Value) -> Option<Event> {
 
 pub(super) async fn prepare(bridge: &Bridge, event: Event) -> Result<Option<Event>> {
     let config = &bridge.config["slack"];
-    if !event.direct
-        && let Some(channels) = config.get("allowedChannels")
-    {
-        // Omitted or explicitly empty permits all channels the app was invited
-        // to. Malformed explicit configuration does not widen that policy.
-        if !channels.as_array().is_some_and(|channels| {
-            channels
-                .iter()
-                .all(|id| id.as_str().is_some_and(|id| !id.is_empty()))
-                && (channels.is_empty() || channels.iter().any(|id| id == &event.room))
-        }) {
-            return Ok(None);
-        }
-    }
     if !bridge.transport_admissible(&event).await {
         return Ok(None);
     }
@@ -392,6 +378,35 @@ fn escape(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
+pub(super) async fn set_thread_status(
+    platform: &Platform,
+    event: &Event,
+    status: &str,
+) -> Result<()> {
+    if event.thread.is_empty() {
+        return Ok(());
+    }
+    let client = platform.client()?;
+    let request = platform.authorize(
+        client
+            .post(platform.url("assistant.threads.setStatus")?)
+            .json(&json!({"channel_id":event.room,"thread_ts":event.thread,"status":status})),
+    );
+    let response = tokio::time::timeout(std::time::Duration::from_millis(500), request.send())
+        .await
+        .context("Slack thread status timed out")?
+        .map_err(|_| anyhow::anyhow!("Slack thread status transport failed"))?;
+    let status_code = response.status();
+    let value = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        super::http::read_json(response),
+    )
+    .await
+    .context("Slack thread status response timed out")??;
+    check_api_response("assistant.threads.setStatus", status_code, &value)?;
+    Ok(())
+}
+
 pub(super) async fn send(platform: &Platform, event: &Event, text: &str) -> Result<String> {
     let mut last = String::new();
     // Preserve complete markup entities even when the source contains thousands
@@ -437,6 +452,53 @@ fn tool_page_title(presentation: &Value) -> String {
     }
 }
 
+fn grouped_tool_rows(
+    presentation: &Value,
+) -> Option<impl Iterator<Item = (String, Option<&str>, bool)>> {
+    use crate::tools::chat_activity::{DisplayRow, display_rows};
+    Some(display_rows(presentation)?.map(|row| match row {
+        DisplayRow::Terminal { status, command } => {
+            (format!("💻 terminal · {status}"), command, false)
+        }
+        DisplayRow::Notice { text, emphasized } => (text.to_owned(), None, emphasized),
+    }))
+}
+
+/// Summarize a visible tool row for Slack notifications and screen readers.
+fn tool_page_fallback(presentation: &Value) -> String {
+    let title = tool_page_title(presentation);
+    let current = presentation.get("active").filter(|row| row.is_object());
+    let row = if presentation["mode"] == "status" {
+        // Status blocks intentionally omit history; keep the fallback in sync.
+        current
+    } else {
+        current.or_else(|| {
+            let entries = presentation["entries"].as_array()?;
+            entries
+                .iter()
+                .rev()
+                .find(|row| matches!(field(row, "status"), Some("pending" | "running")))
+                .or_else(|| entries.last())
+        })
+    };
+    let Some(row) = row else { return title };
+    let label = field(row, "label")
+        .or_else(|| {
+            // Unclassified ACP titles sometimes contain paths or commands,
+            // so only use compact identifiers when no normalized label exists.
+            field(row, "tool").filter(|tool| {
+                tool.len() <= 80
+                    && tool.bytes().next().is_some_and(|c| c.is_ascii_alphabetic())
+                    && tool
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+            })
+        })
+        .unwrap_or("Tool");
+    let status = field(row, "status").unwrap_or("pending");
+    format!("{title}. {label} — {status}")
+}
+
 fn tool_activity_blocks(presentation: &Value) -> Option<Value> {
     let text = |value: &str| json!({"type":"text","text":value});
     let rich_row = |elements: Vec<Value>| json!({"type":"rich_text","elements":[{"type":"rich_text_section","elements":elements}]});
@@ -467,6 +529,27 @@ fn tool_activity_blocks(presentation: &Value) -> Option<Value> {
         }
     };
     match field(presentation, "kind")? {
+        "chat_tool_activity" => {
+            let blocks = grouped_tool_rows(presentation)?
+                .map(|(label, command, emphasized)| {
+                    let label = bound(&label, 160);
+                    let heading = if emphasized {
+                        json!({"type":"text","text":label,"style":{"bold":true}})
+                    } else {
+                        text(&label)
+                    };
+                    let mut row = vec![heading];
+                    if let Some(command) = command {
+                        row.push(text("\n"));
+                        row.push(
+                            json!({"type":"text","text":bound(command, 145),"style":{"code":true}}),
+                        );
+                    }
+                    rich_row(row)
+                })
+                .collect::<Vec<_>>();
+            (!blocks.is_empty()).then(|| json!(blocks))
+        }
         "tool_page" => {
             let entries = presentation["entries"].as_array()?;
             // The presenter emits at most 20 rows. A title and a separate
@@ -514,8 +597,24 @@ fn tool_activity_payload(
     let fallback = field(presentation, "label")
         .or_else(|| field(presentation, "tool"))
         .unwrap_or("Tool activity");
-    let fallback = if presentation["kind"] == "tool_page" {
-        tool_page_title(presentation)
+    let fallback = if let Some(rows) = grouped_tool_rows(presentation) {
+        let summary = rows
+            .map(|(label, command, _)| {
+                if let Some(command) = command {
+                    format!("{label}\n{command}")
+                } else {
+                    label
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if summary.is_empty() {
+            fallback.to_owned()
+        } else {
+            summary
+        }
+    } else if presentation["kind"] == "tool_page" {
+        tool_page_fallback(presentation)
     } else {
         match field(presentation, "status") {
             Some(status) => format!("{fallback} — {status}"),
@@ -672,6 +771,36 @@ async fn load_files(platform: &Platform, files: &[Value]) -> Result<String> {
 #[cfg(test)]
 mod activity_presentation_tests {
     use super::*;
+
+    #[test]
+    fn grouped_activity_keeps_literal_blocks_and_original_slack_destination() {
+        let page = json!({"kind":"chat_tool_activity","rows":[
+            {"kind":"terminal","status":"completed","command":"printf hello"},
+            {"kind":"terminal","status":"failed","command":"false"},
+            {"kind":"terminal","status":"unreported","command":null,"arguments":"fixture-secret"},
+            {"kind":"notice","text":"<@fixture> & README.md"}
+        ]});
+        let post = tool_activity_payload("channel", &page, "123.000001", None);
+        let edit = tool_activity_payload("channel", &page, "123.000001", Some("123.000002"));
+        assert_eq!(post["thread_ts"], "123.000001");
+        assert_eq!(edit["ts"], "123.000002");
+        assert!(edit.get("thread_ts").is_none());
+        assert_eq!(post["blocks"], edit["blocks"]);
+        let elems = |i: usize| &post["blocks"][i]["elements"][0]["elements"];
+        assert_eq!(elems(0)[2]["text"], "printf hello");
+        assert_eq!(elems(0)[2]["style"]["code"], true);
+        assert_eq!(elems(1)[0]["text"], "💻 terminal · failed");
+        assert_eq!(elems(2)[0]["text"], "💻 terminal · outcome unavailable");
+        assert_eq!(elems(3)[0]["text"], "<@fixture> & README.md");
+        assert_eq!(elems(3)[0]["type"], "text");
+        assert!(
+            post["text"]
+                .as_str()
+                .unwrap()
+                .contains("&lt;@fixture&gt; &amp;")
+        );
+        assert!(!post.to_string().contains("fixture-secret"));
+    }
 
     #[test]
     fn renders_tool_activity_from_structured_presentation_as_literal_rich_text() {
@@ -858,6 +987,63 @@ mod activity_presentation_tests {
         assert!(blocks.contains("current-tool — running"));
         assert!(blocks.contains("Completed 1 tool"));
         assert!(!blocks.contains("earlier-tool") && !blocks.contains("literal"));
+    }
+
+    #[test]
+    fn tool_page_fallback_follows_running_and_completed_rows_without_arguments() {
+        for (mode, running, completed) in [
+            (
+                "trace",
+                "Tool trace. Reading — running",
+                "Tool trace. Reading — completed",
+            ),
+            (
+                "status",
+                "Completed 0 tools. Reading — running",
+                "Completed 1 tool",
+            ),
+        ] {
+            let mut presenter = crate::tools::TurnPresenter::new(
+                json!({"mode": mode, "showCalls": true, "showArguments": true}),
+                "slack",
+                Value::Null,
+            );
+            let present = |presenter: &mut crate::tools::TurnPresenter, kind, status| {
+                presenter.update(&json!({
+                    "sessionUpdate": kind, "toolCallId": "read-1", "title": "read",
+                    "rawInput": {"filePath": "private-sample.md"}, "status": status,
+                }))
+            };
+            let start = present(&mut presenter, "tool_call", "in_progress");
+            let done = present(&mut presenter, "tool_call_update", "completed");
+            for (event, expected, ts) in [
+                (&start[0], running, None),
+                (&done[0], completed, Some("1700.000002")),
+            ] {
+                let presentation = &event["toolPresentation"];
+                let body = tool_activity_payload("C123", presentation, "1700.000001", ts);
+                assert_eq!(body["text"], expected);
+                assert_eq!(body["blocks"], tool_activity_blocks(presentation).unwrap());
+                assert_eq!(body["mrkdwn"], false);
+            }
+        }
+    }
+
+    #[test]
+    fn trace_fallback_prioritizes_visible_current_row_and_escapes_mentions() {
+        let mut presentation = json!({
+            "kind": "tool_page", "mode": "trace", "page": 2, "pages": 3,
+            "entries": [{"tool": "previous", "status": "completed"}],
+            "active": {"label": "Check <@U123>", "status": "running", "output": "not in fallback"},
+        });
+        let payload = tool_activity_payload("C123", &presentation, "", None);
+        assert_eq!(
+            payload["text"],
+            "Tool trace (2/3). Check &lt;@U123&gt; — running"
+        );
+        presentation["active"] = json!({"tool": "read /private/sample.md", "status": "running"});
+        let payload = tool_activity_payload("C123", &presentation, "", None);
+        assert_eq!(payload["text"], "Tool trace (2/3). Tool — running");
     }
 
     #[test]

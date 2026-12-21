@@ -186,6 +186,14 @@ fn live_gateway_startup_reports_fixed_categories_without_leaking_context() {
     fs::set_permissions(&adapter, fs::Permissions::from_mode(0o700)).unwrap();
     manifest["agents"][0]["config"]["acp"] = json!({"command":adapter});
     write_manifest(&manifest);
+    fs::set_permissions(&adapter, fs::Permissions::from_mode(0o600)).unwrap();
+    let (status, output) = run("--check-startup");
+    assert_eq!(status.code(), Some(1));
+    assert!(
+        output.contains("phase=adapter category=default-executable"),
+        "{output}"
+    );
+    fs::set_permissions(&adapter, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(run("--check-startup").0.success());
     assert!(!marker.exists());
     assert_eq!(
@@ -237,4 +245,44 @@ fn live_gateway_startup_reports_fixed_categories_without_leaking_context() {
         output.contains("phase=configuration category=load-or-resolve"),
         "{output}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn live_and_offline_report_the_same_local_connector_configuration_errors() {
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("bridge.json");
+    let run = |mode| {
+        Command::new(env!("CARGO_BIN_EXE_soulsteads-messaging"))
+            .current_dir(root.path())
+            .env_clear()
+            .args([mode, "--config"])
+            .arg(&config)
+            .output()
+            .unwrap()
+    };
+    for (connector, expected) in [
+        (
+            json!({"telegram":{"enabled":true,"allowedUsers":["1"]}}),
+            "phase=connector platform=telegram category=missing-credentials",
+        ),
+        (
+            json!({"web":{"enabled":true,"port":99999}}),
+            "phase=configuration category=web-port-invalid",
+        ),
+        (
+            json!({"slack":{"enabled":true,"allowedUsers":["fixture"]}}),
+            "phase=configuration category=no-connectors",
+        ),
+    ] {
+        let mut settings = connector;
+        settings["acp"] = json!({"command":"/bin/sh"});
+        std::fs::write(&config, settings.to_string()).unwrap();
+        for mode in ["--check-startup", "--serve"] {
+            let result = run(mode);
+            assert_eq!(result.status.code(), Some(1));
+            let stderr = String::from_utf8(result.stderr).unwrap();
+            assert!(stderr.contains(expected), "{mode}: {stderr}");
+        }
+    }
 }

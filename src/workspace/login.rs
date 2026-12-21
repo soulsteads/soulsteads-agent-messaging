@@ -8,6 +8,8 @@ use ring::{
 };
 use std::{
     collections::BTreeMap,
+    fs, io,
+    os::unix::fs::MetadataExt,
     path::Path,
     sync::Mutex,
     time::{Duration, Instant},
@@ -17,10 +19,31 @@ const COOKIE: &str = "__Host-messaging-workspace";
 const LIFETIME: Duration = Duration::from_secs(8 * 60 * 60);
 const MAX_SESSIONS: usize = 32;
 const ACCESS_KEY_PREFIX: &str = "swk_";
-const VERIFIER_FILE: &str = "workspace-access-key.sha256";
+pub(super) const VERIFIER_FILE: &str = "workspace-access-key.sha256";
 const VERIFIER_CONTEXT: &[u8] = b"soulsteads-messaging/workspace-access-key/v1";
 const ENCODED_LEN: usize = 43;
+pub(super) const VERIFIER_LIMIT: usize = ENCODED_LEN;
+const MISSING_VERIFIER: &str = "Missing workspace access key; run workspace issue-key --directory <privateWorkspace.directory> while stopped";
 type TokenDigest = [u8; 32];
+
+pub(super) fn check_verifier_metadata(directory: &Path) -> Result<()> {
+    let metadata = match fs::symlink_metadata(directory.join(VERIFIER_FILE)) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => anyhow::bail!(MISSING_VERIFIER),
+        Err(_) => anyhow::bail!("Cannot inspect workspace access-key verifier"),
+    };
+    // SAFETY: geteuid has no preconditions and does not change process state.
+    let uid = unsafe { libc::geteuid() };
+    ensure!(
+        metadata.is_file()
+            && metadata.uid() == uid
+            && metadata.mode() & 0o777 == 0o600
+            && metadata.nlink() == 1
+            && metadata.len() == ENCODED_LEN as u64,
+        "Workspace access-key verifier must be an owner-only regular file; check workspace setup"
+    );
+    Ok(())
+}
 
 fn read_verifier(disk: &Disk) -> Result<Option<TokenDigest>> {
     disk.read_private(VERIFIER_FILE, ENCODED_LEN)?
@@ -76,8 +99,7 @@ pub(super) enum AttemptError {
 impl Login {
     pub(super) fn load(disk: &Disk) -> Result<Self> {
         Ok(Self {
-            verifier: read_verifier(disk)?
-                .context("Missing workspace access key; run workspace issue-key while stopped")?,
+            verifier: read_verifier(disk)?.context(MISSING_VERIFIER)?,
             sessions: Mutex::default(),
         })
     }

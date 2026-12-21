@@ -198,6 +198,68 @@ pub fn run() {
                         reply(&path, "retried reply", true);
                         streaming = false;
                     }
+                    "chat-shell-command-preview" => {
+                        for (id, command) in [
+                            ("rustc", "rustc  --version"),
+                            ("uname", "uname -a"),
+                            (
+                                "literal",
+                                "print-tool '@channel <b> ```'\nfixture-hidden-tail",
+                            ),
+                            ("assignment", "FIXTURE_COLOR=blue rustc --version"),
+                        ] {
+                            send(json!({"type":"tool_execution_start","toolCallId":id,
+                                "toolName":"bash","args":{"command":command}}));
+                            // Synthetic native metadata only; never execute these inputs.
+                            send(
+                                json!({"type":"tool_execution_end","toolCallId":id,"toolName":"bash",
+                                "result":{"content":[{"type":"text","text":"COMMANDSTDOUTSENTINELCOMMANDSTDERRSENTINEL"}]},
+                                "isError":false}),
+                            );
+                        }
+                        reply(&path, "shell command preview fixture answer", true);
+                        streaming = false;
+                    }
+                    "chat-shell-activity" => {
+                        for (id, command) in
+                            [("success", "cargo test --locked"), ("failure", "false")]
+                        {
+                            send(json!({"type":"tool_execution_start","toolCallId":id,
+                                "toolName":"bash","args":{"command":command,"description":"fixture-private-metadata"}}));
+                            // Report an ordinary command, but do not run Cargo in
+                            // the adapter fixture; produce deterministic child output.
+                            let executable = if id == "success" {
+                                "printf COMMANDSTDOUTSENTINEL; printf COMMANDSTDERRSENTINEL >&2"
+                            } else {
+                                "false"
+                            };
+                            let result = std::process::Command::new("/bin/sh")
+                                .args(["-c", executable])
+                                .output()
+                                .unwrap();
+                            send(
+                                json!({"type":"tool_execution_end","toolCallId":id,"toolName":"bash",
+                                "result":{"content":[{"type":"text","text":String::from_utf8_lossy(&[&result.stdout[..], &result.stderr[..]].concat())}]},
+                                "isError":!result.status.success()}),
+                            );
+                        }
+                        send(
+                            json!({"type":"tool_execution_start","toolCallId":"read","toolName":"read",
+                            "args":{"path":"fixture-file.txt"}}),
+                        );
+                        send(
+                            json!({"type":"tool_execution_end","toolCallId":"read","toolName":"read",
+                            "result":{"content":[]},"isError":false}),
+                        );
+                        // A bidirectional-control input is only a
+                        // reported, unresolved event. Do not execute it.
+                        send(
+                            json!({"type":"tool_execution_start","toolCallId":"unresolved","toolName":"bash",
+                            "args":{"command":"printf \u{202e}fixture-literal-secret"}}),
+                        );
+                        reply(&path, "final shell fixture answer", true);
+                        streaming = false;
+                    }
                     "tool" | "media" | "large" | "unknown-tool" => {
                         let name = if prompt == "unknown-tool" {
                             "future_extension_tool"

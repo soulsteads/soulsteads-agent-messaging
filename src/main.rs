@@ -61,6 +61,19 @@ enum Command {
 #[cfg(unix)]
 #[derive(Subcommand)]
 enum WorkspaceCommand {
+    /// Create a standalone local Workspace and start a user service.
+    Setup {
+        #[arg(long)]
+        directory: Option<PathBuf>,
+        #[arg(long, value_enum)]
+        backend: Option<soulsteads_messaging::workspace::setup::Backend>,
+        #[arg(long, default_value_t = 8787)]
+        port: u16,
+        #[arg(long, conflicts_with = "foreground")]
+        prepare: bool,
+        #[arg(long, conflicts_with = "prepare")]
+        foreground: bool,
+    },
     /// Generate a private browser access key while the gateway is stopped.
     IssueKey {
         /// Existing absolute privateWorkspace.directory (owned by you, mode 0700).
@@ -189,16 +202,30 @@ fn main() {
     run_bridge();
 }
 
+/// The console has already printed the specific diagnostic.
+#[derive(Debug)]
+struct OneShotRejected;
+
+impl std::fmt::Display for OneShotRejected {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("one-shot request failed")
+    }
+}
+
+impl std::error::Error for OneShotRejected {}
+
 #[tokio::main]
 async fn run_bridge() {
     if let Err(error) = start().await {
-        // Only explicit CLI usage errors are safe to present here, not backend errors.
+        // Present only explicit CLI usage errors and allowlisted local diagnostics.
         if let Some(usage) = error.downcast_ref::<clap::Error>() {
             usage.exit();
         }
         if let Some(failure) = error.downcast_ref::<Failure>() {
             eprintln!("{failure}");
-        } else {
+        } else if let Some(diagnostic) = error.downcast_ref::<config::Diagnostic>() {
+            eprintln!("{diagnostic}");
+        } else if !error.is::<OneShotRejected>() {
             eprintln!("Chat bridge failed; verify local configuration and connector availability.");
         }
         std::process::exit(1);
@@ -220,7 +247,7 @@ async fn start() -> Result<()> {
         {
             bail!("administrative commands cannot be combined with gateway execution options");
         }
-        return run_command(command, arguments.config);
+        return run_command(command, arguments.config).await;
     }
     if let Some(adapter) = arguments.acp_adapter {
         return adapter.serve().await;
@@ -228,9 +255,21 @@ async fn start() -> Result<()> {
     let cwd = std::env::current_dir().startup(Phase::Configuration, "working-directory")?;
     let environment = config::project_environment(&cwd, std::env::vars().collect())
         .startup(Phase::Configuration, "environment")?;
-    let mut configuration = config::Loader::default()
-        .load(&cwd, arguments.config.as_deref(), &environment)
-        .startup(Phase::Configuration, "load-or-resolve")?;
+    let mut configuration = if arguments.check_config || arguments.check_startup {
+        config::load_for_check(&cwd, arguments.config.as_deref(), &environment).map_err(
+            |error| {
+                if arguments.check_config {
+                    error
+                } else {
+                    Failure::new(Phase::Configuration, "load-or-resolve").into()
+                }
+            },
+        )?
+    } else {
+        config::Loader::default()
+            .load(&cwd, arguments.config.as_deref(), &environment)
+            .startup(Phase::Configuration, "load-or-resolve")?
+    };
     if configuration.get("agents").is_some() {
         if !arguments.serve && !arguments.check_config && !arguments.check_startup
             || !arguments.prompt.is_empty()
@@ -270,15 +309,21 @@ async fn start() -> Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".cache/soulsteads-messaging/sessions"));
     let bridge = Arc::new(
-        Bridge::new(configuration.clone(), environment.clone(), sessions)
-            .startup(Phase::State, "bridge-initialization")?,
+        Bridge::new(configuration.clone(), environment.clone(), sessions).map_err(|error| {
+            if error.is::<config::Diagnostic>() {
+                error
+            } else {
+                Failure::new(Phase::State, "bridge-initialization").into()
+            }
+        })?,
     );
     if arguments.check_config {
+        verify_backend_executable(&bridge, None)?;
         println!("Configuration loaded successfully; no connectors started.");
         return Ok(());
     }
     if arguments.check_startup {
-        verify_local_startup(&bridge).await?;
+        verify_local_startup(&bridge, false).await?;
         print_startup_checked();
         return Ok(());
     }
@@ -291,10 +336,15 @@ async fn start() -> Result<()> {
         if !arguments.prompt.is_empty() {
             let event = Event::web("cli", &arguments.prompt.join(" "));
             let result = bridge.handle(event.clone(), &console).await;
+            let rejected = console.rejected();
             console.finish(&bridge.working_directory(&event)).await;
             let shutdown = bridge.shutdown().await;
             result?;
-            return shutdown;
+            shutdown?;
+            if rejected {
+                return Err(OneShotRejected.into());
+            }
+            return Ok(());
         } else {
             let mut lines = BufReader::new(tokio::io::stdin()).lines();
             println!("OpenCode chat bridge; /quit exits.");
@@ -328,6 +378,18 @@ async fn start() -> Result<()> {
         None,
     )
     .await
+}
+
+fn verify_backend_executable(bridge: &Bridge, agent: Option<&str>) -> Result<()> {
+    if bridge.absolute_backend_is_unavailable(bridge.default_backend()) {
+        // Only validated gateway IDs and fixed guidance leave this boundary.
+        let agent = agent.map_or_else(String::new, |id| format!(" for agent {id}"));
+        eprintln!(
+            "Configured backend executable{agent} is unavailable; check the absolute command path in the agent's ACP configuration."
+        );
+        bail!("Configured backend executable is unavailable");
+    }
+    Ok(())
 }
 
 struct ServiceAgent {
@@ -368,14 +430,41 @@ async fn start_gateway(
     } else {
         Some(lock_gateway_state(&gateway.state)?)
     };
+    #[cfg(unix)]
+    if let Some(workspace) = &gateway.workspace {
+        if check_only {
+            workspace.check_login_readiness().map_err(|error| {
+                eprintln!("Private workspace: {error}");
+                error
+            })?;
+        }
+        if startup_only {
+            workspace
+                .check_startup_login_readiness()
+                .startup(Phase::Connector("workspace"), "login-verifier")?;
+        }
+    }
     let env = agent_environment(environment);
     let mut agents = Vec::new();
     let mut workspace_agents = BTreeMap::new();
     for agent in gateway.agents {
         #[allow(unused_mut)]
-        let mut bridge =
-            Bridge::new_for_gateway(agent.config, env.clone(), agent.state.join("sessions"))
-                .startup(Phase::State, "bridge-initialization")?;
+        let mut bridge = Bridge::new_for_gateway(
+            agent.config,
+            env.clone(),
+            agent.state.join("sessions"),
+            agent.home_link,
+        )
+        .map_err(|error| {
+            if error.is::<config::Diagnostic>() {
+                error
+            } else {
+                Failure::new(Phase::State, "bridge-initialization").into()
+            }
+        })?;
+        if check_only {
+            verify_backend_executable(&bridge, Some(&agent.id))?;
+        }
         let private = gateway
             .workspace
             .as_ref()
@@ -402,7 +491,10 @@ async fn start_gateway(
     }
     if startup_only {
         for agent in &agents {
-            verify_local_startup(&agent.bridge).await?;
+            let has_workspace = workspace_agents
+                .values()
+                .any(|bridge| Arc::ptr_eq(bridge, &agent.bridge));
+            verify_local_startup(&agent.bridge, has_workspace).await?;
         }
         print_startup_checked();
         return Ok(());
@@ -435,10 +527,19 @@ fn lock_gateway_state(path: &std::path::Path) -> Result<std::fs::File> {
     }
 }
 
-async fn verify_local_startup(bridge: &Arc<Bridge>) -> Result<()> {
-    config::validate_platform_sdk_support(&bridge.config)
-        .startup(Phase::Configuration, "connector-unavailable-in-build")?;
-    config::enabled_web_port(&bridge.config).startup(Phase::Configuration, "web-port-invalid")?;
+async fn verify_local_startup(bridge: &Arc<Bridge>, has_workspace: bool) -> Result<()> {
+    let web_port = validate_service_configuration(bridge)?;
+    let mut has_connector = has_workspace || web_port.is_some();
+    for platform in HTTP_CONNECTORS {
+        has_connector |= connector_settings(bridge, platform)?.is_some();
+    }
+    #[cfg(feature = "platform-sdks")]
+    {
+        has_connector |= ["matrix", "whatsapp"]
+            .into_iter()
+            .any(|platform| boolean(&bridge.config[platform], "enabled"));
+    }
+    ensure_service_route(has_connector)?;
     bridge
         .check_startup_session_store()
         .startup(Phase::State, "session-store")?;
@@ -458,6 +559,72 @@ fn print_startup_checked() {
 
 type ServiceTask = futures_util::future::BoxFuture<'static, Result<()>>;
 
+const HTTP_CONNECTORS: [&str; 4] = ["telegram", "mattermost", "slack", "discord"];
+
+fn validate_service_configuration(bridge: &Bridge) -> Result<Option<u16>> {
+    config::validate_platform_sdk_support(&bridge.config)
+        .startup(Phase::Configuration, "connector-unavailable-in-build")?;
+    config::enabled_web_port(&bridge.config).startup(Phase::Configuration, "web-port-invalid")
+}
+
+// Resolve local prerequisites without creating an HTTP client or starting a consumer.
+fn connector_settings(bridge: &Bridge, platform: &'static str) -> Result<Option<(String, String)>> {
+    let configuration = &bridge.config;
+    let environment = &bridge.env;
+    if !boolean(&configuration[platform], "enabled") {
+        return Ok(None);
+    }
+    let (base, token) = match platform {
+        "telegram" => (
+            "https://api.telegram.org".into(),
+            string(&configuration[platform], "token").to_owned(),
+        ),
+        "mattermost" => (
+            string(&configuration[platform], "url")
+                .trim_end_matches('/')
+                .to_owned(),
+            string(&configuration[platform], "token").to_owned(),
+        ),
+        "slack" => {
+            let missing = ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"]
+                .into_iter()
+                .find(|key| {
+                    environment
+                        .get(*key)
+                        .is_none_or(|token| token.trim().is_empty())
+                });
+            if let Some(key) = missing {
+                // Skip Slack before any transport setup, without masking
+                // the no-connector error when nothing else can start.
+                eprintln!("Slack connector not started: {key} is missing");
+                return Ok(None);
+            }
+            (
+                "https://slack.com".into(),
+                environment["SLACK_BOT_TOKEN"].clone(),
+            )
+        }
+        _ => (
+            "https://discord.com".into(),
+            environment
+                .get("DISCORD_BOT_TOKEN")
+                .cloned()
+                .unwrap_or_default(),
+        ),
+    };
+    if token.is_empty() {
+        return Err(Failure::new(Phase::Connector(platform), "missing-credentials").into());
+    }
+    Ok(Some((base, token)))
+}
+
+fn ensure_service_route(has_connector: bool) -> Result<()> {
+    if !has_connector {
+        return Err(Failure::new(Phase::Configuration, "no-connectors").into());
+    }
+    Ok(())
+}
+
 async fn prepare_agent_tasks(
     agent: &ServiceAgent,
     multi_agent: bool,
@@ -467,56 +634,13 @@ async fn prepare_agent_tasks(
 ) -> Result<Vec<ServiceTask>> {
     let bridge = &agent.bridge;
     let configuration = &bridge.config;
-    let environment = &bridge.env;
-    let web_port = config::enabled_web_port(configuration)?;
-    config::validate_platform_sdk_support(configuration)?;
+    let web_port = validate_service_configuration(bridge)?;
     let mut tasks: Vec<ServiceTask> = Vec::new();
-    for platform in ["telegram", "mattermost", "slack", "discord"] {
-        if !boolean(&configuration[platform], "enabled") {
-            continue;
-        }
+    for platform in HTTP_CONNECTORS {
         let phase = Phase::Connector(platform);
-        let (base, token) = match platform {
-            "telegram" => (
-                "https://api.telegram.org".into(),
-                string(&configuration[platform], "token").to_owned(),
-            ),
-            "mattermost" => (
-                string(&configuration[platform], "url")
-                    .trim_end_matches('/')
-                    .to_owned(),
-                string(&configuration[platform], "token").to_owned(),
-            ),
-            "slack" => {
-                let missing = ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"]
-                    .into_iter()
-                    .find(|key| {
-                        environment
-                            .get(*key)
-                            .is_none_or(|token| token.trim().is_empty())
-                    });
-                if let Some(key) = missing {
-                    // Skip Slack before any transport setup, without masking
-                    // the no-connector error when nothing else can start.
-                    eprintln!("Slack connector not started: {key} is missing");
-                    continue;
-                }
-                (
-                    "https://slack.com".into(),
-                    environment["SLACK_BOT_TOKEN"].clone(),
-                )
-            }
-            _ => (
-                "https://discord.com".into(),
-                environment
-                    .get("DISCORD_BOT_TOKEN")
-                    .cloned()
-                    .unwrap_or_default(),
-            ),
+        let Some((base, token)) = connector_settings(bridge, platform)? else {
+            continue;
         };
-        if token.is_empty() {
-            return Err(Failure::new(phase, "missing-credentials").into());
-        }
         let connector = Platform::new(platform, &base, &token, "", "");
         let bridge = bridge.clone();
         let receiver = receiver.clone();
@@ -606,9 +730,7 @@ async fn prepare_agent_tasks(
             }));
         }
     }
-    if tasks.is_empty() && !has_workspace {
-        bail!("No connectors enabled");
-    }
+    ensure_service_route(!tasks.is_empty() || has_workspace)?;
     let mirror_bridge = bridge.clone();
     let mut mirror_shutdown = receiver.clone();
     tasks.push(Box::pin(async move {
@@ -680,8 +802,8 @@ async fn serve_agents(
                     .inspect_err(|error| {
                         // Retain existing operator hints without printing a backend error.
                         let hint = match error.to_string().as_str() {
-                            "Missing workspace access key; run workspace issue-key while stopped" =>
-                                "Missing workspace access key; run workspace issue-key while stopped",
+                            "Missing workspace access key; run workspace issue-key --directory <privateWorkspace.directory> while stopped" =>
+                                "Missing workspace access key; run workspace issue-key --directory <privateWorkspace.directory> while stopped",
                             "Invalid workspace access-key verifier" => "Invalid workspace access-key verifier",
                             "Unsafe or oversized journal" => "Unsafe or oversized journal",
                             _ => "unable to prepare local bindings",
@@ -758,8 +880,43 @@ async fn serve_agents(
         .and(cleanup.into_iter().collect::<Result<()>>())
 }
 
-fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
+async fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
     match command {
+        #[cfg(unix)]
+        Command::Workspace {
+            command:
+                WorkspaceCommand::Setup {
+                    directory,
+                    backend,
+                    port,
+                    prepare,
+                    foreground,
+                },
+        } => {
+            use soulsteads_messaging::workspace::setup::{self, Mode, Request};
+            if config.is_some() {
+                eprintln!("workspace setup takes --directory, not --config");
+                bail!("Unexpected config option");
+            }
+            let mode = if prepare {
+                Mode::Prepare
+            } else if foreground {
+                Mode::Foreground
+            } else {
+                Mode::Service
+            };
+            setup::run(Request {
+                directory,
+                backend,
+                port,
+                mode,
+            })
+            .await
+            .map_err(|error| {
+                eprintln!("Workspace setup: {error}");
+                error
+            })
+        }
         #[cfg(unix)]
         Command::Workspace {
             command: WorkspaceCommand::IssueKey { directory, rotate },

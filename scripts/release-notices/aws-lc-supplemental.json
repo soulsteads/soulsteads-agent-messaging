@@ -1,0 +1,47 @@
+{
+  "aws-lc-rs-1.18.1": {
+    "crate_revision": "22e629d5c46276497a24ee3e575be4315940e7cb",
+    "source": {
+      "UPSTREAM-NOTICE": {
+        "blob": "5ff2b132fb28a6d6516838a8711235eef9c4a5ee",
+        "sha256": "38959e06d4e48e85ff548e145c944ea8094d227d8ce7fb8cdba0de478de128a5",
+        "url": "https://github.com/aws/aws-lc-rs/blob/22e629d5c46276497a24ee3e575be4315940e7cb/NOTICE"
+      }
+    }
+  },
+  "aws-lc-sys-0.45.0": {
+    "crate_revision": "7943223c99d909bc399bdf1b856821bb04f1f3c5",
+    "source": {
+      "UPSTREAM-NOTICE": {
+        "blob": "5ff2b132fb28a6d6516838a8711235eef9c4a5ee",
+        "sha256": "38959e06d4e48e85ff548e145c944ea8094d227d8ce7fb8cdba0de478de128a5",
+        "url": "https://github.com/aws/aws-lc-rs/blob/7943223c99d909bc399bdf1b856821bb04f1f3c5/NOTICE"
+      },
+      "aws-lc/NOTICE": {
+        "blob": "5edb9109392ce2c1e7fcbd8b5ed7bdf76146df76",
+        "sha256": "f97c469fa666b51b3dae2e1530504a5ee73bbf47b980aa76746d26c271dd591d",
+        "url": "https://github.com/aws/aws-lc/blob/02561621ffa4cf17c0c4f70bc11a82df36b42ae9/NOTICE"
+      },
+      "aws-lc/third_party/jitterentropy/jitterentropy-library/LICENSE": {
+        "blob": "89629e7ffa7307d2c509bfc3368f28288092f858",
+        "sha256": "088d208b9d22530691f1e9406a85dd7f6f5a42e3cf23d3d6df6582408e3840f7",
+        "url": "https://github.com/aws/aws-lc/blob/02561621ffa4cf17c0c4f70bc11a82df36b42ae9/third_party/jitterentropy/jitterentropy-library/LICENSE"
+      },
+      "aws-lc/third_party/jitterentropy/jitterentropy-library/LICENSE.bsd": {
+        "blob": "8a704271906c86f28d8d6109b823520f718444cf",
+        "sha256": "13aa749a5b0a454917a944ed8fffc530b784f5ead522b1aacaf4ec8aa55a6239",
+        "url": "https://github.com/aws/aws-lc/blob/02561621ffa4cf17c0c4f70bc11a82df36b42ae9/third_party/jitterentropy/jitterentropy-library/LICENSE.bsd"
+      },
+      "aws-lc/third_party/s2n-bignum/s2n-bignum-imported/LICENSE": {
+        "blob": "7a5168f979da29652127a9442074eb54958757c6",
+        "sha256": "41c6380384dc6065456d01405ef0b43e5fe39ba1bccc4ec67801cc66142728e5",
+        "url": "https://github.com/aws/aws-lc/blob/02561621ffa4cf17c0c4f70bc11a82df36b42ae9/third_party/s2n-bignum/s2n-bignum-imported/LICENSE"
+      },
+      "aws-lc/third_party/s2n-bignum/s2n-bignum-imported/NOTICE": {
+        "blob": "616fc5889451895dbf9768e6787c8308c33bef22",
+        "sha256": "d4290ed64c2edd0fce1d84e3f9dfb2881240fe534def76b8cd29ed6af683e287",
+        "url": "https://github.com/aws/aws-lc/blob/02561621ffa4cf17c0c4f70bc11a82df36b42ae9/third_party/s2n-bignum/s2n-bignum-imported/NOTICE"
+      }
+    }
+  }
+}

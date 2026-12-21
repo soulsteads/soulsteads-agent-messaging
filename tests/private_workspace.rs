@@ -157,6 +157,218 @@ async fn call(
     request.send().await
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_new_home_approval_cannot_replace_the_existing_chat_link() {
+    const PREVIEW: &str = "/api/agents/research/home";
+    let mut fixture = Fixture::new();
+    let root = fixture.root.path().canonicalize().unwrap();
+    let project = root.join("project");
+    let home = root.join("reviewer");
+    let account = root.join("linked-codex");
+    let source = root.join("home-source");
+    for path in [&project, &account, &source] {
+        fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+    }
+    let old_review = "a".repeat(64);
+    let new_review = "b".repeat(64);
+    let install_preview = |review: &str| {
+        let report = json!({
+            "status": "native-launch-preview", "profile": "default", "skills": [],
+            "link": {
+                "launch_mode": "app-server-stdio", "account": "explicit-private-native-codex-chatgpt-sign-in",
+                "model": "fixture-model", "restriction": "high", "native_permission_profile": "soulsteads-linked-high",
+                "approvals": "native-no-escalation", "filesystem": {"workspace": project, "workspace_access": "read", "shell_network": false},
+                "source_identity": "c".repeat(64), "selection_digest": "d".repeat(64),
+                "review_id": review, "blocking_capabilities": [],
+            }
+        });
+        fs::write(
+            &home,
+            format!("#!/bin/sh\n/bin/cat <<'REVIEW'\n{report}\nREVIEW\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    fixture.manifest["agents"][0] = json!({
+        "id": "research", "config": {"acp": {"defaultBackend": "codex", "agentHome": project}},
+        "homeLink": {
+            "owner": OWNER, "label": "Reviewer", "accountLabel": "Approved account", "executable": home,
+            "name": "reviewer", "source": source, "profile": "default", "codexHome": account,
+            "model": "fixture-model", "restriction": "high", "reviewId": old_review,
+        }
+    });
+    install_preview(&old_review);
+    fs::write(&fixture.config, fixture.manifest.to_string()).unwrap();
+
+    let get = |client: Client, path| async move {
+        call(&client, Method::GET, path, Some(OWNER), None, None)
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    let put = |client: Client, data: Value| async move {
+        call(
+            &client,
+            Method::PUT,
+            PREVIEW,
+            Some(OWNER),
+            Some(ORIGIN),
+            Some(data),
+        )
+        .await
+        .unwrap()
+    };
+    let (service, client) = fixture.start().await;
+    let preview = get(client.clone(), PREVIEW).await;
+    assert_eq!(preview["action"], "link");
+    assert_eq!(
+        put(
+            client.clone(),
+            json!({"conversation":null,"revision":0,"token":preview["token"]})
+        )
+        .await
+        .status(),
+        StatusCode::NO_CONTENT
+    );
+    let original = get(client, RESEARCH_CHAT).await;
+    assert_eq!(original["executionContext"]["homeLinkActive"], true);
+    service.stop().await;
+
+    install_preview(&new_review);
+    fixture.manifest["agents"][0]["homeLink"]["reviewId"] = new_review.clone().into();
+    fs::write(&fixture.config, fixture.manifest.to_string()).unwrap();
+    let (service, client) = fixture.start().await;
+    let changed = get(client.clone(), PREVIEW).await;
+    assert_eq!(changed["approved"], true);
+    assert!(changed["action"].is_null() && changed["token"].is_null());
+    assert_eq!(changed["remedy"], "separate-agent");
+    assert!(
+        changed["message"]
+            .as_str()
+            .unwrap()
+            .contains("different Home approval")
+    );
+
+    let state = get(client, RESEARCH_CHAT).await;
+    assert_eq!(state["id"], original["id"]);
+    assert_eq!(state["revision"], original["revision"]);
+    assert_eq!(state["executionContext"]["homeLinkActive"], true);
+    assert_eq!(state["executionContext"]["homeLink"], "review-needed");
+    service.stop().await;
+}
+
+#[tokio::test]
+async fn workspace_bounds_attachments_before_reserving_an_acp_turn() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+
+    fn png_attachment(width: u32, height: u32) -> (usize, Value) {
+        let mut random = 17u32;
+        let pixels: Vec<u8> = (0..width * height * 3)
+            .map(|_| {
+                random ^= random << 13;
+                random ^= random >> 17;
+                random ^= random << 5;
+                random as u8
+            })
+            .collect();
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(&pixels, width, height, ExtendedColorType::Rgb8)
+            .unwrap();
+        (
+            png.len(),
+            json!({"mimeType":"image/png","data":STANDARD.encode(png)}),
+        )
+    }
+
+    let mut f = Fixture::new();
+    f.manifest["agents"][0]["config"]["web"]["attachments"] = json!({
+        "enabled":true, "allowedMimeTypes":["image/png"],
+        "maxFileBytes":5242880, "maxFilesPerMessage":4,
+    });
+    fs::write(&f.config, f.manifest.to_string()).unwrap();
+    let (service, client) = f.start().await;
+    let options: Value = call(
+        &client,
+        Method::GET,
+        "/api/workspace",
+        Some(OWNER),
+        None,
+        None,
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let images = &options["agentOptions"]["research"]["images"];
+    let budget = images["maxTotalBytes"].as_u64().unwrap() as usize;
+    assert_eq!(images["maxBytes"], budget);
+    assert!(budget < 1_600_000);
+    let (small_bytes, small) = png_attachment(640, 480);
+    let (large_bytes, large) = png_attachment(900, 700);
+    assert!(small_bytes < budget && small_bytes * 2 > budget && large_bytes > budget);
+    for (attachments, reason) in [
+        (vec![large], "per-image"),
+        (vec![small.clone(), small.clone()], "combined"),
+    ] {
+        let response = call(
+            &client,
+            Method::POST,
+            RESEARCH_TURNS,
+            Some(OWNER),
+            Some(ORIGIN),
+            Some(json!({"text":"Image draft", "revision":0, "images":attachments})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            response
+                .text()
+                .await
+                .unwrap()
+                .contains(&format!("{reason} attachment budget"))
+        );
+        let detail: Value = call(&client, Method::GET, RESEARCH_CHAT, Some(OWNER), None, None)
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(detail["revision"], 0);
+        assert!(detail["id"].is_null() && detail["turns"].as_array().unwrap().is_empty());
+        assert_eq!(detail["imageLimits"], images.clone());
+    }
+    let accepted = call(
+        &client,
+        Method::POST,
+        RESEARCH_TURNS,
+        Some(OWNER),
+        Some(ORIGIN),
+        Some(json!({"text":"Image draft", "revision":0, "images":[small]})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(accepted.status(), StatusCode::ACCEPTED);
+    let detail = wait_for_detail(&client, RESEARCH_CHAT, |doc| {
+        doc["turns"][0]["state"] == "completed"
+    })
+    .await;
+    assert_eq!(detail["turns"][0]["attachments"], 1);
+    assert!(
+        detail["turns"][0]["reply"]
+            .as_str()
+            .unwrap()
+            .starts_with("Image draft")
+    );
+    service.stop().await;
+}
+
 #[tokio::test]
 async fn full_legacy_journal_migrates_and_keeps_growing_with_paged_history() {
     let f = Fixture::new();
@@ -542,6 +754,125 @@ fn workspace_manifest_validates_before_binding_or_creating_state() {
     }
 }
 
+fn issue_fixture_key(f: &Fixture, directory: &Path) {
+    let status = Command::new(BINARY)
+        .current_dir(f.root.path())
+        .env_clear()
+        .args(["workspace", "issue-key", "--directory"])
+        .arg(directory)
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "test key issuance failed: {status}");
+}
+
+#[tokio::test]
+async fn workspace_preflight_matches_loopback_startup_readiness() {
+    let f = Fixture::new();
+    let mut manifest = f.manifest.clone();
+    let lease = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = lease.local_addr().unwrap().port();
+    let workspace_origin = format!("http://127.0.0.1:{port}");
+    manifest["privateWorkspace"]["origin"] = json!(workspace_origin);
+    manifest["privateWorkspace"]["browserLogin"] = json!(true);
+    // Reserve both fixture ports at once, then release them before serving.
+    let legacy_lease = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let legacy_port = legacy_lease.local_addr().unwrap().port();
+    let web = &mut manifest["agents"][1]["config"]["web"];
+    web["port"] = json!(legacy_port);
+    web["allowedOrigins"] = json!([format!("http://127.0.0.1:{legacy_port}")]);
+    fs::write(&f.config, manifest.to_string()).unwrap();
+
+    let check = f.check();
+    let diagnostic = String::from_utf8(check.stderr).unwrap();
+    assert_eq!(check.status.code(), Some(1), "{diagnostic}");
+    assert!(
+        diagnostic.contains("Missing workspace access key"),
+        "{diagnostic}"
+    );
+    assert!(diagnostic.contains("workspace issue-key"), "{diagnostic}");
+    assert!(check.stdout.is_empty());
+    assert_eq!(fs::read_dir(&f.dir).unwrap().count(), 0);
+    issue_fixture_key(&f, &f.dir);
+
+    manifest["agents"][1]["config"]["web"]["port"] = json!(port);
+    fs::write(&f.config, manifest.to_string()).unwrap();
+    drop(lease);
+    drop(legacy_lease);
+    for mode in ["--check-config", "--serve"] {
+        let output = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::process::Command::from(f.command(mode))
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let diagnostic = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{mode}: {diagnostic}");
+        assert!(
+            diagnostic.contains("privateWorkspace.origin") && diagnostic.contains("web.port"),
+            "{mode}: {diagnostic}"
+        );
+        assert!(output.stdout.is_empty());
+        assert_eq!(fs::read_dir(&f.dir).unwrap().count(), 1);
+    }
+
+    for (host, conflicts) in [
+        ("0.0.0.0", true),
+        ("[::ffff:127.0.0.1]", true),
+        ("127.0.0.2", false),
+    ] {
+        manifest["agents"][1]["config"]["web"]["host"] = json!(host);
+        fs::write(&f.config, manifest.to_string()).unwrap();
+        let check = f.check();
+        assert_eq!(
+            !check.status.success(),
+            conflicts,
+            "{host}: {}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+    }
+
+    manifest["agents"][1]["config"]["web"]["host"] = json!("127.0.0.1");
+    manifest["agents"][1]["config"]["web"]["port"] = json!(legacy_port);
+    fs::write(&f.config, manifest.to_string()).unwrap();
+    let check = f.check();
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    assert_eq!(fs::read_dir(&f.dir).unwrap().count(), 1);
+    let service = Service(f.command("--serve").stdout(Stdio::null()).spawn().unwrap());
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(1))
+        .build()
+        .unwrap();
+    for url in [
+        format!("{workspace_origin}/login"),
+        format!("http://127.0.0.1:{legacy_port}/chat"),
+    ] {
+        let mut ready = false;
+        for _ in 0..100 {
+            if client
+                .get(&url)
+                .send()
+                .await
+                .is_ok_and(|res| res.status() == StatusCode::OK)
+            {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(ready, "{url} did not return HTTP 200");
+    }
+    service.stop().await;
+}
+
 #[test]
 fn workspace_http_requires_an_exact_numeric_loopback_origin_and_native_login() {
     let f = Fixture::new();
@@ -552,6 +883,7 @@ fn workspace_http_requires_an_exact_numeric_loopback_origin_and_native_login() {
         .create(&long_directory)
         .unwrap();
     manifest["privateWorkspace"]["directory"] = json!(long_directory);
+    issue_fixture_key(&f, &long_directory);
     for (origin, login, valid) in [
         ("http://127.0.0.1:8787", true, true),
         ("http://127.0.0.1:8787", false, false),
@@ -572,7 +904,7 @@ fn workspace_http_requires_an_exact_numeric_loopback_origin_and_native_login() {
             "{origin} (login={login}): {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert_eq!(fs::read_dir(&long_directory).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&long_directory).unwrap().count(), 1);
     }
 }
 
@@ -634,6 +966,7 @@ fn workspace_browser_login_refuses_missing_or_unsafe_verifiers_before_startup() 
     let f = Fixture::new();
     let mut manifest = f.manifest.clone();
     manifest["privateWorkspace"]["browserLogin"] = json!(true);
+    manifest["agents"].as_array_mut().unwrap().truncate(1);
     fs::write(&f.config, manifest.to_string()).unwrap();
     let path = f.dir.join("workspace-access-key.sha256");
     let refused = || {
@@ -643,15 +976,50 @@ fn workspace_browser_login_refuses_missing_or_unsafe_verifiers_before_startup() 
         assert!(!f.dir.join("workspace.sock").exists());
         String::from_utf8(output.stderr).unwrap()
     };
+    let offline_refused = || {
+        let output = f.command("--check-startup").output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(!f.dir.join("workspace.json").exists());
+        assert!(!f.dir.join("workspace.sock").exists());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains("platform=workspace category=login-verifier"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("not a verifier"), "{stderr}");
+    };
     assert!(refused().contains("Missing workspace access key"));
+    offline_refused();
     fs::write(&path, b"not a verifier").unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     assert!(refused().contains("Invalid workspace access-key verifier"));
+    offline_refused();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(refused().contains("Unsafe or oversized journal"));
+    offline_refused();
     fs::remove_file(&path).unwrap();
     std::os::unix::fs::symlink(&f.config, &path).unwrap();
     assert!(refused().contains("Private workspace:"));
+    offline_refused();
+    fs::remove_file(&path).unwrap();
+    let issued = Command::new(BINARY)
+        .env_clear()
+        .args(["workspace", "issue-key", "--directory"])
+        .arg(&f.dir)
+        .output()
+        .unwrap();
+    assert!(issued.status.success());
+    let prior = fs::read(&path).unwrap();
+    let offline = f.command("--check-startup").output().unwrap();
+    assert!(
+        offline.status.success(),
+        "{}",
+        String::from_utf8_lossy(&offline.stderr)
+    );
+    assert!(!f.dir.join("workspace.json").exists());
+    assert!(!f.dir.join("workspace.sock").exists());
+    assert_eq!(fs::read(&path).unwrap(), prior);
+    assert_eq!(fs::read_dir(&f.dir).unwrap().count(), 1);
     assert_eq!(fs::read_to_string(&f.config).unwrap(), manifest.to_string());
 }
 
@@ -765,6 +1133,7 @@ async fn private_workspace_guards_its_pages_and_chat_routes() {
         .await
         .unwrap();
     assert!(page.contains(r#"rel="icon" type="image/svg+xml" href="/favicon.svg""#));
+    assert!(page.contains(r#"class="brand-mark" src="/favicon.svg""#));
     let icon = call(
         &client,
         Method::GET,
@@ -915,6 +1284,105 @@ async fn wait_for_detail(client: &Client, path: &str, check: impl Fn(&Value) -> 
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     panic!("workspace condition did not settle: {last}");
+}
+
+#[tokio::test]
+async fn workspace_does_not_complete_or_retry_a_turn_without_a_reply() {
+    let mut f = Fixture::new();
+    let script = f.root.path().join("script.json");
+    let counter = f.root.path().join("prompt-count");
+    let blank_prefix = " \t".repeat(32 * 1024);
+    let visible = "Verified response";
+    let visible_prefix = format!(
+        "{visible}{}",
+        " ".repeat(blank_prefix.len() - visible.len())
+    );
+    let actions = json!([
+        {"stopReason":"end_turn"},
+        {"stopReason":"end_turn", "text":" \t\n "},
+        {"stopReason":"end_turn", "text":"\u{feff}"},
+        {"stopReason":"end_turn", "text":"\u{feff}\u{2003}\u{a0}"},
+        {"stopReason":"end_turn", "text":"\u{feff}Verified response\u{feff}"},
+        {"error":true},
+        {"stopReason":"end_turn", "text":"Verified response"},
+        {"stopReason":"end_turn", "text":format!("{blank_prefix}Text after the saved limit")},
+        {"stopReason":"end_turn", "text":format!("{blank_prefix}\u{2003}\u{feff}")},
+        {"stopReason":"end_turn", "text":format!("{blank_prefix}\u{7} ")},
+        {"stopReason":"end_turn", "text":format!("{visible_prefix}More text")},
+    ]);
+    fs::write(&script, actions.to_string()).unwrap();
+    f.manifest["agents"][0]["config"]["acp"]["args"] = json!([]);
+    f.manifest["agents"][0]["config"]["acp"]["env"] = json!({
+        "ACP_FIXTURE_MATRIX_SCRIPT": script,
+        "ACP_FIXTURE_MATRIX_COUNTER": counter,
+    });
+    fs::write(&f.config, f.manifest.to_string()).unwrap();
+
+    let (service, client) = f.start().await;
+    let mut latest = Value::Null;
+    let expected = [
+        ("stopped", "", false),
+        ("stopped", " \t\n ", false),
+        ("stopped", "\u{feff}", false),
+        ("stopped", "\u{feff}\u{2003}\u{a0}", false),
+        ("completed", "\u{feff}Verified response\u{feff}", false),
+        ("interrupted", "", false),
+        ("completed", "Verified response", false),
+        ("completed", blank_prefix.as_str(), true),
+        ("stopped", blank_prefix.as_str(), true),
+        ("stopped", blank_prefix.as_str(), true),
+        ("completed", visible_prefix.as_str(), true),
+    ];
+    for (index, (state, reply, truncated)) in expected.into_iter().enumerate() {
+        let sent = call(
+            &client,
+            Method::POST,
+            RESEARCH_TURNS,
+            Some(OWNER),
+            Some(ORIGIN),
+            Some(json!({"revision":index, "text":format!("Fixture message {}", index + 1)})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent.status(), StatusCode::ACCEPTED);
+        let sent: Value = sent.json().await.unwrap();
+        let detail = wait_for_detail(&client, RESEARCH_CHAT, |row| {
+            row["turns"][index]["state"].is_string() && row["turns"][index]["state"] != "running"
+        })
+        .await;
+        let settled = &detail["turns"][index];
+        assert_eq!(settled["id"], sent["id"]);
+        assert_eq!(settled["state"], state);
+        assert_eq!(settled["reply"].as_str().unwrap_or_default(), reply);
+        assert_eq!(settled["reply_truncated"], truncated);
+        assert_eq!(detail["turns"].as_array().unwrap().len(), index + 1);
+        assert_eq!(
+            fs::read_to_string(&counter).unwrap(),
+            (index + 1).to_string()
+        );
+        if index > 0 {
+            assert_eq!(detail["id"], latest["id"]);
+        }
+        latest = detail;
+    }
+    service.stop().await;
+
+    let (restarted, client) = f.start().await;
+    let readback = call(&client, Method::GET, RESEARCH_CHAT, Some(OWNER), None, None)
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(readback["id"], latest["id"]);
+    assert_eq!(readback["turns"], latest["turns"]);
+    assert_eq!(
+        fs::read_to_string(counter).unwrap(),
+        expected.len().to_string()
+    );
+    restarted.stop().await;
 }
 
 #[tokio::test]
@@ -1631,6 +2099,26 @@ async fn workspace_live_activity_and_opt_in_approval_are_scoped_and_once_only() 
     fs::write(&f.config, f.manifest.to_string()).unwrap();
 
     let (service, client) = f.start().await;
+    let attention = |owner: Option<&'static str>| {
+        call(&client, Method::GET, "/api/attention", owner, None, None)
+    };
+    assert_eq!(
+        attention(None).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        attention(Some("another-owner")).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        attention(Some(OWNER))
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap(),
+        json!([])
+    );
     let turn: Value = call(
         &client,
         Method::POST,
@@ -1684,6 +2172,12 @@ async fn workspace_live_activity_and_opt_in_approval_are_scoped_and_once_only() 
     );
     let approval_id = approval["id"].as_str().unwrap();
     let approval_path = format!("{path}/turns/{turn_id}/approvals/{approval_id}");
+    let overview = attention(Some(OWNER)).await.unwrap();
+    assert_eq!(overview.headers()["cache-control"], "no-store");
+    assert_eq!(
+        overview.json::<Value>().await.unwrap(),
+        json!([{"agent":"research", "conversation":turn["conversation"], "count":1}])
+    );
 
     let foreign = format!(
         "/api/conversations/{}/turns/{turn_id}/approvals/{approval_id}",
@@ -1804,6 +2298,15 @@ async fn workspace_live_activity_and_opt_in_approval_are_scoped_and_once_only() 
     })
     .await;
     assert_eq!(denied["turns"][1]["reply"], "denied safely");
+    assert_eq!(
+        attention(Some(OWNER))
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap(),
+        json!([])
+    );
     let response: Value = serde_json::from_slice(&fs::read(&approval_receipt).unwrap()).unwrap();
     assert_eq!(
         response["result"]["outcome"],
@@ -1840,5 +2343,349 @@ async fn workspace_script_loads_the_shared_message_renderer_first() {
             include_str!("../assets/workspace.js"),
         )
     );
+    service.stop().await;
+}
+
+#[tokio::test]
+async fn missing_absolute_backend_rejects_workspace_send_before_admission() {
+    let f = Fixture::new();
+    let missing = f.root.path().join("private-fixture-backend");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let mut manifest = f.manifest.clone();
+    manifest["privateWorkspace"]["origin"] = json!(origin);
+    manifest["privateWorkspace"]["browserLogin"] = json!(true);
+    manifest["agents"][0]["config"]["acp"]["command"] = json!(missing);
+    fs::write(&f.config, manifest.to_string()).unwrap();
+    let issued = Command::new(BINARY)
+        .current_dir(f.root.path())
+        .env_clear()
+        .args(["workspace", "issue-key", "--directory"])
+        .arg(&f.dir)
+        .output()
+        .unwrap();
+    assert!(issued.status.success());
+    let key = std::str::from_utf8(&issued.stdout).unwrap().trim();
+    let check = f.check();
+    let stderr = String::from_utf8(check.stderr).unwrap();
+    assert_eq!(check.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("backend executable for agent research"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("private-fixture-backend"), "{stderr}");
+    drop(listener);
+    let client = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+
+    async fn start_loopback(
+        f: &Fixture,
+        client: &Client,
+        origin: &str,
+        key: &str,
+    ) -> (Service, String) {
+        let mut service = Service(f.command("--serve").stdout(Stdio::null()).spawn().unwrap());
+        for _ in 0..100 {
+            assert!(service.0.try_wait().unwrap().is_none(), "gateway exited");
+            if client
+                .get(format!("{origin}/login"))
+                .send()
+                .await
+                .is_ok_and(|response| response.status() == StatusCode::OK)
+            {
+                let login = client
+                    .post(format!("{origin}/login"))
+                    .header("Origin", origin)
+                    .form(&[("access_key", key)])
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(login.status(), StatusCode::SEE_OTHER);
+                let cookie = login.headers()["set-cookie"]
+                    .to_str()
+                    .unwrap()
+                    .split(';')
+                    .next()
+                    .unwrap()
+                    .to_owned();
+                return (service, cookie);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("gateway did not start");
+    }
+
+    let snapshot = |cookie: String| {
+        client
+            .get(format!("{origin}{RESEARCH_CHAT}"))
+            .header("Cookie", cookie)
+    };
+    let post = |cookie: String, text| {
+        client
+            .post(format!("{origin}{RESEARCH_TURNS}"))
+            .header("Origin", &origin)
+            .header("Cookie", cookie)
+            .json(&json!({"revision":0,"text":text}))
+    };
+
+    let (service, cookie) = start_loopback(&f, &client, &origin, key).await;
+    let response = post(cookie.clone(), "unsent control").send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::FAILED_DEPENDENCY);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("Message not sent") && body.contains("agent configuration"));
+    assert!(!body.contains("private-fixture-backend"));
+    let row: Value = snapshot(cookie).send().await.unwrap().json().await.unwrap();
+    assert_eq!(row["revision"], 0);
+    assert_eq!(row["turns"], json!([]));
+    service.stop().await;
+
+    manifest["agents"][0]["config"]["acp"]["command"] = json!(env!("CARGO_BIN_EXE_acp-fixture"));
+    fs::write(&f.config, manifest.to_string()).unwrap();
+    assert!(f.check().status.success());
+    let (service, cookie) = start_loopback(&f, &client, &origin, key).await;
+    let row: Value = snapshot(cookie.clone())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(row["revision"], 0);
+    assert_eq!(row["turns"], json!([]));
+    let response = post(cookie.clone(), "explicit retry control")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    for _ in 0..100 {
+        let row: Value = snapshot(cookie.clone())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if row["turns"][0]["state"] == "completed" {
+            assert_eq!(row["revision"], 1);
+            assert_eq!(row["turns"].as_array().unwrap().len(), 1);
+            assert!(
+                row["turns"][0]["reply"]
+                    .as_str()
+                    .unwrap()
+                    .contains("explicit retry control")
+            );
+            service.stop().await;
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("explicit retry did not complete");
+}
+
+#[tokio::test]
+async fn workspace_native_team_activity_keeps_scoped_observations_only() {
+    let mut fixture = Fixture::new();
+    let script = fixture.root.path().join("team-script.json");
+    let count = fixture.root.path().join("team-prompt-count");
+    let started = fixture.root.path().join("team-started");
+    let release = fixture.root.path().join("team-release");
+    let start = |id| {
+        json!({"update":{"sessionUpdate":"tool_call","toolCallId":id,
+        "name":"delegate_group","status":"pending","rawInput":{"tasks":["private-task-content"]}}})
+    };
+    let progress = |id, mut raw: Value| {
+        raw["joined_result_pending"] = true.into();
+        json!({"update":{"sessionUpdate":"tool_call_update","toolCallId":id,"status":"in_progress","rawOutput":raw}})
+    };
+    let group = |id, group, status| progress(id, json!({"group_id":group,"group_status":status}));
+    let role = |id, group, role, child, status| {
+        progress(
+            id,
+            json!({
+                "group_id":group,"role":role,"child_session":child,
+                "task_id":format!("private-task-{child}"),"child_status":status
+            }),
+        )
+    };
+    let terminal = |id, truncated| {
+        json!({"update":{"sessionUpdate":"tool_call_update","toolCallId":id,
+        "status":"completed","_meta":{"soulsteads":{"attempt_id":id,"tool":"delegate_group","status":"ok","truncated":truncated}},
+        "rawOutput":{"output":"private-artifact-content"}}})
+    };
+    let first = "private-attempt-one";
+    let second = "private-attempt-two";
+    let third = "private-attempt-three";
+    let fourth = "private-attempt-four";
+    let left = "private-group-one";
+    let right = "private-group-two";
+    let mut updates = vec![
+        group("private-orphan", left, "reviewed"),
+        start(first),
+        group(first, left, "reserved"),
+        role(first, left, "worker_1", "private-child-a", "reserved"),
+        role(first, left, "worker_1", "private-child-a", "reserved"),
+        start(second),
+        group(second, right, "reserved"),
+        role(second, right, "worker_1", "private-child-b", "reserved"),
+        role(second, right, "worker_2", "private-child-c", "reserved"),
+        role(second, right, "worker_2", "private-child-c", "completed"),
+        role(
+            first,
+            left,
+            "worker_1",
+            "private-child-conflict",
+            "completed",
+        ),
+        group(first, left, "partial"),
+        terminal(first, true),
+        role(first, left, "reviewer", "private-child-late", "completed"),
+        role(second, right, "worker_1", "private-child-b", "completed"),
+        role(second, right, "worker_1", "private-child-b", "reserved"),
+        role(second, right, "reviewer", "private-child-d", "reserved"),
+        role(second, right, "reviewer", "private-child-d", "completed"),
+        group(second, right, "reviewed"),
+        terminal(second, false),
+        terminal(second, false),
+        start(third),
+        group(third, left, "reserved"),
+        start(fourth),
+        group(fourth, right, "reserved"),
+        role(fourth, right, "worker_1", "private-child-b", "reserved"),
+        role(fourth, right, "worker_1", "private-child-b", "completed"),
+        role(fourth, right, "worker_2", "private-child-c", "reserved"),
+        role(fourth, right, "worker_2", "private-child-c", "completed"),
+        role(fourth, right, "reviewer", "private-child-d", "reserved"),
+        role(fourth, right, "reviewer", "private-child-d", "completed"),
+        group(fourth, right, "reviewed"),
+        terminal(fourth, false),
+    ];
+    let mut wrong_session = role(third, left, "worker_1", "private-child-wrong", "reserved");
+    wrong_session["sessionId"] = "another-session".into();
+    updates.push(wrong_session);
+    updates.push(
+        json!({"update":{"sessionUpdate":"tool_call","toolCallId":"read-demo","name":"read_file",
+        "title":"Read fixture","status":"pending","rawInput":{"path":"ordinary.txt"}}}),
+    );
+    updates.push(
+        json!({"update":{"sessionUpdate":"tool_call_update","toolCallId":"read-demo",
+        "status":"completed","rawOutput":{"output":"ordinary selected output"}}}),
+    );
+    let mut actions = vec![json!({"updates":updates,"text":"Lead report",
+        "startedFile":started,"releaseFile":release,"stopReason":"end_turn"})];
+    actions
+        .extend((0..8).map(|_| json!({"tool":true,"text":"Later turn","stopReason":"end_turn"})));
+    fs::write(&script, json!(actions).to_string()).unwrap();
+    let config = &mut fixture.manifest["agents"][0]["config"];
+    config["acp"] = json!({"defaultBackend":"soulsteads","backends":{"soulsteads":{
+        "command":env!("CARGO_BIN_EXE_acp-fixture"),"env":{"ACP_FIXTURE_MATRIX_SCRIPT":script,"ACP_FIXTURE_MATRIX_COUNTER":count}
+    }}});
+    config["toolMessages"] = json!({"showArguments":true,"showOutputFor":["*"]});
+    fs::write(&fixture.config, fixture.manifest.to_string()).unwrap();
+    let (service, client) = fixture.start().await;
+    let sent: Value = call(
+        &client,
+        Method::POST,
+        RESEARCH_TURNS,
+        Some(OWNER),
+        Some(ORIGIN),
+        Some(json!({"revision":0,"text":"Inspect the fixture team"})),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let detail = wait_for_detail(&client, RESEARCH_CHAT, |doc| {
+        doc["progress"]["teams"][2]["toolStatus"] == "running"
+    })
+    .await;
+    let live = &detail["progress"]["teams"];
+    assert_eq!(
+        live[0],
+        json!({"status":"incomplete","roles":["reserved","unreported","unreported"]})
+    );
+    assert_eq!(
+        live[1],
+        json!({"status":"reviewed","roles":["completed","completed","completed"]})
+    );
+    assert_eq!(
+        live[2],
+        json!({"status":"unreported","roles":["unreported","unreported","unreported"],"toolStatus":"running"})
+    );
+    assert!(!detail.to_string().contains("private-"));
+    let activity = format!(
+        "/api/conversations/{}/turns/{}/activity",
+        sent["conversation"].as_str().unwrap(),
+        sent["id"].as_str().unwrap()
+    );
+    assert_eq!(
+        call(&client, Method::GET, &activity, Some(OWNER), None, None)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    fs::write(release, "").unwrap();
+    let detail = wait_for_detail(&client, RESEARCH_CHAT, |doc| {
+        doc["turns"][0]["state"] == "completed"
+    })
+    .await;
+    let cached = &detail["recentActivity"];
+    assert_eq!(cached["teams"][2]["status"], "unreported");
+    assert_eq!(cached["teams"][2]["toolStatus"], "unfinished");
+    assert_eq!(cached["teams"][3]["status"], "unreported");
+    assert_eq!(cached["teams"][3]["toolStatus"], "completed");
+    assert_eq!(
+        cached["teams"][3]["roles"],
+        json!(["unreported", "unreported", "unreported"])
+    );
+    assert!(!cached.to_string().contains("private-"));
+    assert_eq!(cached["toolOutput"][0]["text"], "ordinary selected output");
+    for (owner, result) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some("different-owner"), StatusCode::FORBIDDEN),
+        (Some(OWNER), StatusCode::OK),
+    ] {
+        let response = call(&client, Method::GET, &activity, owner, None, None)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), result);
+        if result == StatusCode::OK {
+            assert_eq!(response.json::<Value>().await.unwrap(), *cached);
+        }
+    }
+
+    for revision in 1..=8 {
+        let response = call(
+            &client,
+            Method::POST,
+            RESEARCH_TURNS,
+            Some(OWNER),
+            Some(ORIGIN),
+            Some(json!({"revision":revision,"text":"Later fixture turn"})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let detail = wait_for_detail(&client, RESEARCH_CHAT, |doc| {
+            doc["turns"][revision]["state"] == "completed"
+        })
+        .await;
+        assert!(detail["recentActivity"]["teams"].is_null());
+    }
+    assert_eq!(
+        call(&client, Method::GET, &activity, Some(OWNER), None, None)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(fs::read_to_string(&count).unwrap(), "9");
     service.stop().await;
 }
