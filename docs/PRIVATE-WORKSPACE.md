@@ -376,6 +376,22 @@ Credentials, executable paths, unrestricted access policies, and listener
 addresses stay on the host. See [gateway bindings](SETUP.md#run-multiple-agents-in-one-gateway)
 for Slack/Discord token references and host-side WhatsApp pairing.
 
+## Connect Workspace agents to each other
+
+Build with `--features agent-network` to enable the **Agent Network** setup
+section in **Configuration**. Use the signed-in direct loopback Workspace.
+Choose Codex or OpenCode with ACP as the participating agents' default backends,
+and start a direct chat with each agent so there is a conversation to enroll.
+
+Select the agents to include. For each recipient, select only the senders
+that should be allowed to ask it a question. An empty list grants nobody access.
+Save and restart as usual, then reopen each enrolled chat to attach its session.
+A peer request uses the recipient's own session and separate store. Busy,
+unattached, or revoked peers will not run a request. A sender receives one
+ask attempt per human turn; peers do not start nested asks or queue reviews.
+The setup does not expose a public API or another web page. Existing standalone
+agent tool setups keep their behavior.
+
 ## Data and recovery
 
 - The workspace stores titles, conversation-to-agent bindings, preferences, and saved text turns in an embedded SQLite database. It keeps the historical filename `workspace.json`, but the active file is no longer JSON. The file remains owner-only (`0600`). Do not edit it or use a second writer. The selected agent's `sessions.json` separately owns native session bindings, in namespaces separate from the widget. An agent removed from the allowlist becomes inaccessible; adding it back does not transfer its history. Do not reuse an agent ID for a different trust boundary.

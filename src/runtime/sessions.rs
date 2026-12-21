@@ -355,6 +355,9 @@ impl Bridge {
 
     #[cfg(feature = "agent-network")]
     fn agent_tool_owner(&self, platform: &str, context: &str, backend: &str) -> bool {
+        if let Some((_, peer)) = &self.gateway_peer {
+            return platform == "workspace" && peer.conversation.to_string() == context && peer.backend == backend;
+        }
         self.config["agentMessaging"]["tools"]["enabled"] == true
             && self.config["agentMessaging"]["tools"]["harness"] == backend
             && self.config["agentMessaging"]["agents"]

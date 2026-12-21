@@ -260,6 +260,13 @@ impl Bridge {
     }
     pub async fn shutdown(&self) -> Result<()> {
         if let Some(registry) = &self.owner_registry {
+            #[cfg(feature = "agent-network")]
+            if registry.has_distinct_stores() {
+                registry.revoke_store(&self.store.0);
+            } else {
+                registry.revoke_all();
+            }
+            #[cfg(not(feature = "agent-network"))]
             registry.revoke_all();
         }
         let sessions = self

@@ -641,6 +641,7 @@ pre, .message { white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0
 .configuration-card label { display: grid; gap: .25rem; min-width: 0; }
 .configuration-field small { display: block; margin-top: .2rem; color: var(--muted); }
 .configuration-card textarea { resize: vertical; }
+.configuration-card select[multiple] { min-height: 5rem; }
 .configuration-card .configuration-check { display: flex; align-items: center; justify-content: space-between; min-height: var(--control-size); gap: .75rem; border-bottom: 1px solid var(--line); padding: .35rem .4rem .35rem 0; cursor: pointer; }
 .configuration-check input { flex: none; width: 1.25rem; height: 1.25rem; margin: 0; accent-color: var(--brand); }
 .configuration-backend select { max-width: 28rem; }

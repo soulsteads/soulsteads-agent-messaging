@@ -52,6 +52,10 @@ pub(super) enum Change {
         backend: String,
         values: Map<String, Value>,
     },
+    AgentNetwork {
+        revision: String,
+        network: super::NetworkConfig,
+    },
 }
 
 #[derive(Debug)]
@@ -146,6 +150,19 @@ impl ConfigurationEditor {
 
     fn view(&self, bytes: &[u8], raw: &Value, checked: Gateway) -> Value {
         let revision = revision(self.nonce, bytes);
+        let mut network = checked
+            .workspace
+            .as_ref()
+            .map(|workspace| workspace.agent_network().clone())
+            .unwrap_or_default();
+        network.peers.retain(|peer| {
+            self.agents.contains(&peer.agent)
+                && matches!(peer.backend.as_str(), "codex" | "opencode")
+        });
+        for peer in &mut network.peers {
+            peer.allowed_senders
+                .retain(|sender| sender != &peer.agent && self.agents.contains(sender));
+        }
         let agents: Vec<_> = checked.agents.into_iter().filter(|agent| self.agents.contains(&agent.id))
             .filter_map(|agent| {
                 let raw_agent = raw["agents"].as_array()?.iter().find(|row| row["id"].as_str() == Some(&agent.id))?;
@@ -162,7 +179,8 @@ impl ConfigurationEditor {
                 Some(json!({"id":agent.id, "connectors":configuration_fields::connector_cards(&raw_agent["config"], &agent.config),
                     "backends":backends, "defaultBackend":selected}))
             }).collect();
-        json!({"pendingRestart": revision != self.started, "revision":revision, "agents":agents})
+        json!({"pendingRestart": revision != self.started, "revision":revision, "agents":agents,
+            "agentNetwork":{"supported":cfg!(feature = "agent-network"),"settings":network}})
     }
 
     pub(super) fn get(&self) -> std::result::Result<Value, Failure> {
@@ -176,6 +194,22 @@ impl ConfigurationEditor {
     pub(super) fn save(&self, change: Change) -> std::result::Result<Value, Failure> {
         let disk = self.disk.lock().map_err(|_| Failure::Unavailable)?;
         let (bytes, mut raw) = self.read(&disk)?;
+        if let Change::AgentNetwork {
+            revision: expected,
+            network,
+        } = &change
+        {
+            if &revision(self.nonce, &bytes) != expected {
+                return Err(Failure::Changed);
+            }
+            if !cfg!(feature = "agent-network") || network.peers.len() > 32 {
+                return Err(Failure::InvalidGateway);
+            }
+            let value = serde_json::to_value(network).map_err(|_| Failure::InvalidField)?;
+            let changed = raw["privateWorkspace"].get("agentNetwork") != Some(&value);
+            raw["privateWorkspace"]["agentNetwork"] = value;
+            return self.persist(&disk, &bytes, raw, changed, None);
+        }
         let (agent, expected) = match &change {
             Change::Connector {
                 agent, revision, ..
@@ -186,6 +220,7 @@ impl ConfigurationEditor {
             | Change::BackendProfile {
                 agent, revision, ..
             } => (agent, revision),
+            Change::AgentNetwork { .. } => unreachable!("handled above"),
         };
         if &revision(self.nonce, &bytes) != expected {
             return Err(Failure::Changed);
@@ -259,12 +294,30 @@ impl ConfigurationEditor {
                 acp.insert("defaultBackend".into(), Value::String(backend.clone()));
                 Some(backend)
             }
+            Change::AgentNetwork { .. } => unreachable!("handled above"),
         };
         let changed = before != row["config"];
+        self.persist(
+            &disk,
+            &bytes,
+            raw,
+            changed,
+            selected.map(|id| (agent_name, id)),
+        )
+    }
+
+    fn persist(
+        &self,
+        disk: &Disk,
+        bytes: &[u8],
+        raw: Value,
+        changed: bool,
+        selected: Option<(String, String)>,
+    ) -> std::result::Result<Value, Failure> {
         // Use the same gateway validation as startup, but never start or probe connectors.
         let checked =
             Gateway::load(raw.clone(), &self.environment).map_err(|_| Failure::InvalidGateway)?;
-        if let Some(id) = selected {
+        if let Some((agent_name, id)) = selected {
             let agent = checked
                 .agents
                 .iter()
@@ -274,12 +327,12 @@ impl ConfigurationEditor {
                 .map_err(|_| Failure::InvalidBackend)?;
         }
         if !changed {
-            return Ok(self.view(&bytes, &raw, checked));
+            return Ok(self.view(bytes, &raw, checked));
         }
         let mut saved = serde_json::to_vec_pretty(&raw).map_err(|_| Failure::InvalidField)?;
         saved.push(b'\n');
         // Serialize browser edits and detect host changes again just before atomic replacement.
-        if disk.read().map_err(|_| Failure::Unavailable)?.as_deref() != Some(bytes.as_slice()) {
+        if disk.read().map_err(|_| Failure::Unavailable)?.as_deref() != Some(bytes) {
             return Err(Failure::Changed);
         }
         disk.write(&saved, false)

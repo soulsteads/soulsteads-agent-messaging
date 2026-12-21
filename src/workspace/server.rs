@@ -167,7 +167,10 @@ impl Document {
             if let Some(link) = &row.home_link {
                 link.validate()?;
                 if let HomeBinding::Native { thread, .. } = &link.binding {
-                    ensure!(native_bindings.insert((&row.agent, *thread)), "Duplicate Workspace Home native binding");
+                    ensure!(
+                        native_bindings.insert((&row.agent, *thread)),
+                        "Duplicate Workspace Home native binding"
+                    );
                 }
             }
             ensure!(
@@ -1025,13 +1028,54 @@ const EDITOR_DISABLED: Error = (
     "Gateway configuration is not available in this workspace.",
 );
 
+/// Pair the direct-chat journal identity with its persisted ACP backend,
+/// which is independent of the currently configured default for new chats.
+fn network_candidate(app: &Core, doc: &Document, agent: &str) -> Option<(Uuid, String)> {
+    let chat = direct_chat(doc, agent)?;
+    let bridge = app.agents.get(agent)?;
+    let execution = bridge
+        .workspace_execution(Some(chat.id), chat.home_link.as_ref())
+        .ok()?;
+    if execution.home_link.is_some()
+        || !matches!(execution.backend.as_str(), "codex" | "opencode")
+        || execution.transport != crate::backend::Transport::Acp
+        || !matches!(execution.binding, crate::runtime::WorkspaceBinding::Saved)
+    {
+        return None;
+    }
+    Some((chat.id, execution.backend))
+}
+
+async fn network_candidates(app: &App, value: &mut Value) -> Result<(), Error> {
+    if !cfg!(feature = "agent-network") {
+        return Ok(());
+    }
+    let source = app.clone();
+    let peers = app
+        .journal(move |doc| {
+            let peers = source
+                .agents
+                .keys()
+                .filter_map(|agent| {
+                    let (conversation, backend) = network_candidate(&source, doc, agent)?;
+                    Some(json!({"agent":agent,"conversation":conversation,"backend":backend}))
+                })
+                .collect::<Vec<_>>();
+            Ok((peers, false))
+        })
+        .await?;
+    value["agentNetwork"]["candidates"] = json!(peers);
+    Ok(())
+}
+
 async fn gateway_configuration(State(app): State<App>) -> Api<Json<Value>> {
     let editor = app.editor.clone().ok_or(EDITOR_DISABLED)?;
-    tokio::task::spawn_blocking(move || editor.get())
+    let mut value = tokio::task::spawn_blocking(move || editor.get())
         .await
         .map_err(|_| STORAGE)?
-        .map(Json)
-        .map_err(configuration_failure)
+        .map_err(configuration_failure)?;
+    network_candidates(&app, &mut value).await?;
+    Ok(Json(value))
 }
 
 async fn save_gateway_configuration(
@@ -1042,11 +1086,36 @@ async fn save_gateway_configuration(
         return Err(STOPPING);
     }
     let editor = app.editor.clone().ok_or(EDITOR_DISABLED)?;
-    tokio::task::spawn_blocking(move || editor.save(input))
+    if let super::configuration::Change::AgentNetwork { network, .. } = &input
+        && network.enabled
+    {
+        let peers = network.peers.clone();
+        let source = app.clone();
+        let valid = app
+            .journal(move |doc| {
+                Ok((
+                    peers.iter().all(|peer| {
+                        network_candidate(&source, doc, &peer.agent).is_some_and(
+                            |(chat, backend)| chat == peer.conversation && backend == peer.backend,
+                        )
+                    }),
+                    false,
+                ))
+            })
+            .await?;
+        if !valid {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Agent Network peers must use current private Workspace chats.",
+            ));
+        }
+    }
+    let mut value = tokio::task::spawn_blocking(move || editor.save(input))
         .await
         .map_err(|_| STORAGE)?
-        .map(Json)
-        .map_err(configuration_failure)
+        .map_err(configuration_failure)?;
+    network_candidates(&app, &mut value).await?;
+    Ok(Json(value))
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -1431,13 +1500,22 @@ async fn older_turns(
     Query(query): Query<HistoryQuery>,
 ) -> Api<Json<Value>> {
     let agents = app.agents.clone();
-    let mut value = app.journal_with(move |doc, tx| {
-        if !doc.conversations.iter().any(|row| row.id == id && agents.contains_key(&row.agent)) {
-            return Err(NOT_FOUND);
-        }
-        let page = tx.page(id, Some(query.before)).map_err(storage)?.ok_or(NOT_FOUND)?;
-        Ok((serde_json::to_value(page).map_err(|_| STORAGE)?, false))
-    }).await?;
+    let mut value = app
+        .journal_with(move |doc, tx| {
+            if !doc
+                .conversations
+                .iter()
+                .any(|row| row.id == id && agents.contains_key(&row.agent))
+            {
+                return Err(NOT_FOUND);
+            }
+            let page = tx
+                .page(id, Some(query.before))
+                .map_err(storage)?
+                .ok_or(NOT_FOUND)?;
+            Ok((serde_json::to_value(page).map_err(|_| STORAGE)?, false))
+        })
+        .await?;
     let retained = app.turns.lock().unwrap().activity_turn_ids(id);
     mark_recent_activity(&mut value, &retained);
     Ok(Json(value))
@@ -1451,35 +1529,53 @@ async fn past_activity(
     // Verify the turn belongs to this enabled conversation before consulting
     // the process-wide cache. No activity is stored in the journal.
     app.journal_with(move |doc, tx| {
-        if !doc.conversations.iter().any(|row| row.id == id && agents.contains_key(&row.agent))
-            || !tx.get(turn).map_err(storage)?.is_some_and(|row| row.conversation == id && row.state != TurnState::Running)
+        if !doc
+            .conversations
+            .iter()
+            .any(|row| row.id == id && agents.contains_key(&row.agent))
+            || !tx
+                .get(turn)
+                .map_err(storage)?
+                .is_some_and(|row| row.conversation == id && row.state != TurnState::Running)
         {
             return Err(NOT_FOUND);
         }
         Ok(((), false))
-    }).await?;
+    })
+    .await?;
     let turns = app.turns.lock().unwrap();
-    let activity = turns.recent_activity.iter()
+    let activity = turns
+        .recent_activity
+        .iter()
         .find(|entry| entry.conversation == id && entry.turn == turn)
         .ok_or(NOT_FOUND)?;
     Ok(Json(activity.log.view()))
 }
 
-async fn recovery_context(
-    app: &App,
-    id: Uuid,
-    turn: Uuid,
-) -> Api<(String, u64)> {
+async fn recovery_context(app: &App, id: Uuid, turn: Uuid) -> Api<(String, u64)> {
     let disk = app.disk.lock().await;
     // The normal live read can settle pending turn results. This particular
     // inspection only reads the existing committed turn and conversation.
     let tx = disk.begin().map_err(storage)?;
     let doc = tx.load(&app.config.owner).map_err(storage)?;
-    let row = doc.conversations.into_iter().find(|row| {
-        row.id == id && !row.archived && row.home_link.is_none() && app.agents.contains_key(&row.agent)
-    }).ok_or(NOT_FOUND)?;
-    if !app.config.goal_status(&row.agent).is_some_and(|config| config.local_recovery_status)
-        || !tx.page(id, None).map_err(storage)?.and_then(|page| page.turns.into_iter().last())
+    let row = doc
+        .conversations
+        .into_iter()
+        .find(|row| {
+            row.id == id
+                && !row.archived
+                && row.home_link.is_none()
+                && app.agents.contains_key(&row.agent)
+        })
+        .ok_or(NOT_FOUND)?;
+    if !app
+        .config
+        .goal_status(&row.agent)
+        .is_some_and(|config| config.local_recovery_status)
+        || !tx
+            .page(id, None)
+            .map_err(storage)?
+            .and_then(|page| page.turns.into_iter().last())
             .is_some_and(|latest| latest.id == turn && latest.state == TurnState::Interrupted)
     {
         return Err(NOT_FOUND);
@@ -1493,7 +1589,10 @@ fn recovery_binding(
     turn: Uuid,
 ) -> Option<(recovery::Binding, crate::goal_status::Projection)> {
     let turns = app.turns.lock().ok()?;
-    let mut entries = turns.recent_activity.iter().filter(|row| row.conversation == id && row.turn == turn);
+    let mut entries = turns
+        .recent_activity
+        .iter()
+        .filter(|row| row.conversation == id && row.turn == turn);
     let entry = entries.next()?;
     if entries.next().is_some() {
         return None;
@@ -1515,9 +1614,16 @@ async fn recovery_outcome(
         return Ok(Json(None));
     }
     let _probe = app.recovery_probe.try_acquire().map_err(|_| {
-        (StatusCode::TOO_MANY_REQUESTS, "Another recovery status check is running")
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            "Another recovery status check is running",
+        )
     })?;
-    if app.login.as_ref().is_some_and(|login| !login.admitted(&headers)) {
+    if app
+        .login
+        .as_ref()
+        .is_some_and(|login| !login.admitted(&headers))
+    {
         return Err((StatusCode::UNAUTHORIZED, "Workspace sign-in expired"));
     }
     let outcome = recovery::inspect(&binding, &projection).await;
@@ -1527,7 +1633,11 @@ async fn recovery_outcome(
     {
         return Ok(Json(None));
     }
-    if app.login.as_ref().is_some_and(|login| !login.admitted(&headers)) {
+    if app
+        .login
+        .as_ref()
+        .is_some_and(|login| !login.admitted(&headers))
+    {
         return Err((StatusCode::UNAUTHORIZED, "Workspace sign-in expired"));
     }
     if *app.stop.borrow() || app.stop.has_changed().is_err() {
@@ -1537,10 +1647,16 @@ async fn recovery_outcome(
 }
 
 fn mark_recent_activity(value: &mut Value, retained: &[Uuid]) {
-    let Some(rows) = value["turns"].as_array_mut() else { return; };
+    let Some(rows) = value["turns"].as_array_mut() else {
+        return;
+    };
     for row in rows {
-        if row["state"] == "running" { continue; }
-        let Some(id) = row["id"].as_str().and_then(|id| Uuid::parse_str(id).ok()) else { continue; };
+        if row["state"] == "running" {
+            continue;
+        }
+        let Some(id) = row["id"].as_str().and_then(|id| Uuid::parse_str(id).ok()) else {
+            continue;
+        };
         if retained.contains(&id) {
             row["activityAvailable"] = true.into();
         }
@@ -1897,7 +2013,13 @@ impl Sink for TurnSink {
         }
         if matches!(
             event["type"].as_str(),
-            Some("activity" | "tool_output" | "tool_result" | "team_activity" | "team_activity_limit")
+            Some(
+                "activity"
+                    | "tool_output"
+                    | "tool_result"
+                    | "team_activity"
+                    | "team_activity_limit"
+            )
         ) {
             let mut progress = self.progress.lock().await;
             if progress.activity.record(&event) {
@@ -2239,7 +2361,10 @@ async fn run_turn(
         .and_then(crate::goal_status::Status::latest)
         .map(crate::goal_status::Projection::after_turn);
     let goal_absent = sink.goal.is_some() && goal.is_none() && result.is_ok();
-    let recovery = sink.goal.as_ref().and_then(crate::goal_status::Status::recovery);
+    let recovery = sink
+        .goal
+        .as_ref()
+        .and_then(crate::goal_status::Status::recovery);
     let home_failure = result
         .as_ref()
         .err()

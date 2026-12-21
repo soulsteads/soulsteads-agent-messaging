@@ -246,6 +246,10 @@ struct RegistryState {
 pub(crate) struct OwnerRegistry {
     config: AdmissionConfig,
     default_backend: String,
+    /// Empty for the legacy single-store Bridge. A Workspace registry pins each
+    /// owner to its own store and default backend before any caller is issued.
+    scoped_stores: BTreeMap<AgentId, (PathBuf, String)>,
+    bound_stores: Mutex<BTreeMap<AgentId, Weak<Store>>>,
     state: Mutex<RegistryState>,
 }
 
@@ -254,8 +258,68 @@ impl OwnerRegistry {
         Arc::new(Self {
             config,
             default_backend,
+            scoped_stores: BTreeMap::new(),
+            bound_stores: Mutex::default(),
             state: Mutex::new(RegistryState::default()),
         })
+    }
+
+    #[cfg(feature = "agent-network")]
+    pub(crate) fn new_scoped(
+        config: AdmissionConfig,
+        stores: BTreeMap<AgentId, (PathBuf, String)>,
+    ) -> anyhow::Result<Arc<Self>> {
+        use std::collections::BTreeSet;
+        let mut paths = BTreeSet::new();
+        anyhow::ensure!(
+            !stores.is_empty()
+                && stores.len() == config.owners().count()
+                && stores.iter().all(|(agent, (path, backend))| {
+                    config.owner(agent).is_some()
+                        && path.is_absolute()
+                        && !backend.is_empty()
+                        && paths.insert(path.clone())
+                }),
+            "Agent Network requires one distinct, absolute session store per owner"
+        );
+        Ok(Arc::new(Self {
+            config,
+            default_backend: String::new(),
+            scoped_stores: stores,
+            bound_stores: Mutex::default(),
+            state: Mutex::new(RegistryState::default()),
+        }))
+    }
+
+    #[cfg(feature = "agent-network")]
+    pub(crate) fn bind_store(&self, agent: AgentId, store: &Arc<Store>) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.scoped_stores.is_empty() && self.owns_store(&agent, &store.0),
+            "Invalid Agent Network store registration"
+        );
+        let mut bound = self
+            .bound_stores
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Agent Network store registry is unavailable"))?;
+        anyhow::ensure!(
+            !bound.contains_key(&agent),
+            "Agent Network store already registered"
+        );
+        bound.insert(agent, Arc::downgrade(store));
+        Ok(())
+    }
+
+    pub(crate) fn owns_store(&self, agent: &AgentId, path: &std::path::Path) -> bool {
+        self.scoped_stores.is_empty()
+            || self
+                .scoped_stores
+                .get(agent)
+                .is_some_and(|(expected, _)| expected == path)
+    }
+
+    #[cfg(feature = "agent-network")]
+    pub(crate) fn has_distinct_stores(&self) -> bool {
+        !self.scoped_stores.is_empty()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -272,7 +336,10 @@ impl OwnerRegistry {
     ) -> Option<LocalClient> {
         let configured = self.config.owner_at(platform, context, backend)?;
         let key = ConversationKey::new(platform, context).ok()?;
-        if origin.platform != platform || origin.conversation != key {
+        if !self.owns_store(&configured.agent, &store_path)
+            || origin.platform != platform
+            || origin.conversation != key
+        {
             return None;
         }
         let mut state = self.state.lock().ok()?;
@@ -409,26 +476,60 @@ impl OwnerRegistry {
     }
 
     pub(crate) fn revoke(&self, platform: &str, context: &str) {
+        self.revoke_inner(platform, context, None);
+    }
+
+    #[cfg(feature = "agent-network")]
+    pub(crate) fn revoke_scoped(&self, platform: &str, context: &str, path: &std::path::Path) {
+        self.revoke_inner(platform, context, Some(path));
+    }
+
+    fn revoke_inner(&self, platform: &str, context: &str, path: Option<&std::path::Path>) {
         let Ok(key) = ConversationKey::new(platform, context) else {
             return;
         };
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        if let Some(agent) = state.by_key.remove(&key) {
-            state.by_agent.remove(&agent);
-            state.return_routes.retain(|_, route| {
-                route.sender.agent != agent && route.expected_answerer.agent != agent
-            });
-            if let Some(next) = state
-                .generations
-                .get(&agent)
-                .copied()
-                .unwrap_or(0)
-                .checked_add(1)
-            {
-                state.generations.insert(agent, next);
-            }
+        let Some(agent) = state.by_key.get(&key) else {
+            return;
+        };
+        if (!self.scoped_stores.is_empty() && path.is_none())
+            || path.is_some_and(|path| !self.owns_store(agent, path))
+        {
+            return;
+        }
+        let agent = agent.clone();
+        state.by_key.remove(&key);
+        state.by_agent.remove(&agent);
+        state.return_routes.retain(|_, route| {
+            route.sender.agent != agent && route.expected_answerer.agent != agent
+        });
+        if let Some(next) = state
+            .generations
+            .get(&agent)
+            .copied()
+            .unwrap_or(0)
+            .checked_add(1)
+        {
+            state.generations.insert(agent, next);
+        }
+    }
+
+    #[cfg(feature = "agent-network")]
+    pub(crate) fn revoke_store(&self, path: &std::path::Path) {
+        let Ok(state) = self.state.lock() else {
+            return;
+        };
+        let keys: Vec<_> = state
+            .by_key
+            .iter()
+            .filter(|(_, agent)| self.owns_store(agent, path))
+            .map(|(key, _)| key.clone())
+            .collect();
+        drop(state);
+        for key in keys {
+            self.revoke_scoped(key.platform(), key.context(), path);
         }
     }
 
@@ -460,7 +561,8 @@ impl OwnerRegistry {
         let Some(binding) = state.by_agent.get(&caller.agent) else {
             return false;
         };
-        if binding.generation != caller.generation
+        if !self.owns_store(&caller.agent, store_path)
+            || binding.generation != caller.generation
             || binding.key != caller.key
             || binding.scope_epoch != caller.scope_epoch
         {
@@ -482,11 +584,28 @@ impl OwnerRegistry {
             return false;
         }
         drop(state);
-        let store = Store::new(store_path);
+        let (store, default_backend) = match self.scoped_stores.get(&snapshot.agent) {
+            Some((path, backend)) => {
+                let Some(store) = self
+                    .bound_stores
+                    .lock()
+                    .ok()
+                    .and_then(|bound| bound.get(&snapshot.agent).and_then(Weak::upgrade))
+                    .filter(|store| store.0 == *path)
+                else {
+                    return false;
+                };
+                (store, backend)
+            }
+            None if self.scoped_stores.is_empty() => {
+                (Arc::new(Store::new(store_path)), &self.default_backend)
+            }
+            None => return false,
+        };
         let Ok(selected) = store.selected(
             snapshot.key.platform(),
             snapshot.key.context(),
-            &self.default_backend,
+            default_backend,
         ) else {
             return false;
         };
@@ -576,7 +695,8 @@ impl OwnerRegistry {
     #[cfg(feature = "agent-network")]
     fn review_route(&self, sender: &AgentId, recipient: &AgentId) -> Option<reviews::Route> {
         let target = self.config.owner(recipient)?;
-        if sender == recipient
+        if !self.scoped_stores.is_empty()
+            || sender == recipient
             || !target.accept_queued_reviews
             || !target.allowed_senders.contains(sender)
         {
@@ -919,6 +1039,64 @@ mod tests {
         registry.revoke("web", "alpha");
         assert_eq!(alpha.list_visible().await, Err(LocalRefusal::NotVisible));
         assert_eq!(alpha.status("missing").await, Err(LocalRefusal::NotVisible));
+    }
+
+    #[cfg(feature = "agent-network")]
+    #[tokio::test]
+    async fn scoped_registry_never_uses_the_sender_store_for_recipient_authority() {
+        let directory = tempfile::tempdir().unwrap();
+        let alpha_path = directory.path().join("alpha.json");
+        let beta_path = directory.path().join("beta.json");
+        let alpha_store = Arc::new(Store::new(&alpha_path));
+        let beta_store = Arc::new(Store::new(&beta_path));
+        alpha_store.set(entry("alpha", "session-a"), true).unwrap();
+        // A copied recipient entry in the caller's store is not authority.
+        alpha_store.set(entry("beta", "session-b"), true).unwrap();
+        let config = registry().config.clone();
+        let alpha_id = AgentId::try_from("alpha").unwrap();
+        let beta_id = AgentId::try_from("beta").unwrap();
+        let scoped = OwnerRegistry::new_scoped(
+            config,
+            BTreeMap::from([
+                (alpha_id.clone(), (alpha_path.clone(), "opencode".into())),
+                (beta_id.clone(), (beta_path.clone(), "opencode".into())),
+            ]),
+        )
+        .unwrap();
+        scoped.bind_store(alpha_id, &alpha_store).unwrap();
+        scoped.bind_store(beta_id.clone(), &beta_store).unwrap();
+        let issue = |context: &str, session: &str, path| {
+            scoped.issue(
+                "web",
+                context,
+                "opencode",
+                "backend-id".into(),
+                "/trusted".into(),
+                session.into(),
+                path,
+            )
+        };
+        let alpha = issue("alpha", "session-a", alpha_path.clone()).unwrap();
+        assert!(issue("beta", "session-b", alpha_path.clone()).is_none());
+        let _beta = issue("beta", "session-b", beta_path.clone()).unwrap();
+        assert_eq!(
+            alpha.list_visible().await.unwrap()[0].state(),
+            RecipientState::Unavailable
+        );
+        assert!(alpha.admit_direct(&beta_id).is_err());
+        beta_store.set(entry("beta", "session-b"), true).unwrap();
+        let admitted = alpha.admit_direct(&beta_id).unwrap();
+        assert!(admitted.is_current());
+        scoped.revoke_scoped("web", "beta", &alpha_path);
+        assert!(
+            admitted.is_current(),
+            "a different bridge cannot revoke the target"
+        );
+        scoped.revoke_scoped("web", "beta", &beta_path);
+        assert!(
+            !admitted.is_current(),
+            "the target store can revoke its own binding"
+        );
     }
 
     #[tokio::test]

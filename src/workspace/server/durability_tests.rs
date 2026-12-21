@@ -14,6 +14,7 @@ fn fixture() -> (tempfile::TempDir, Workspace) {
         tool_approvals: false,
         browser_login: false,
         configuration_editor: None,
+        network: Default::default(),
         goal_status: None,
     };
     let workspace = Workspace::bind(config, BTreeMap::new()).unwrap();
@@ -42,7 +43,10 @@ fn goal_status_only_turns_use_the_bounded_activity_cache() {
         recovery: None,
         goal_absent: false,
     });
-    assert_eq!(workers.recent_activity.front().unwrap().goal.as_ref(), Some(&goal));
+    assert_eq!(
+        workers.recent_activity.front().unwrap().goal.as_ref(),
+        Some(&goal)
+    );
     assert!(workers.activity_turn_ids(conversation).is_empty());
 
     for _ in 0..MAX_RECENT_ACTIVITY {
@@ -57,7 +61,12 @@ fn goal_status_only_turns_use_the_bounded_activity_cache() {
         });
     }
     assert_eq!(workers.recent_activity.len(), MAX_RECENT_ACTIVITY);
-    assert!(workers.recent_activity.iter().all(|entry| entry.turn != original));
+    assert!(
+        workers
+            .recent_activity
+            .iter()
+            .all(|entry| entry.turn != original)
+    );
 }
 
 #[test]
@@ -351,6 +360,7 @@ async fn journal_recovers_abandoned_turns_after_write_failures() {
             tool_approvals: false,
             browser_login: false,
             configuration_editor: None,
+            network: Default::default(),
             goal_status: None,
         };
         let workspace = Workspace::bind(config, BTreeMap::new()).unwrap();
