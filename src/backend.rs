@@ -11,6 +11,7 @@ pub(crate) struct PromptControl {
     cancel: watch::Receiver<bool>,
     dispatched: watch::Sender<bool>,
     collected: CollectedReply,
+    pub(crate) goal: Option<crate::goal_status::Active>,
 }
 
 #[derive(Debug)]
@@ -35,6 +36,7 @@ impl PromptControl {
                 cancel,
                 dispatched,
                 collected,
+                goal: None,
             },
             receipt,
         )
@@ -119,12 +121,21 @@ impl Client {
     }
     pub async fn connect(
         transport: Transport,
+        options: Options,
+        servers: Vec<Value>,
+    ) -> Result<Self> {
+        Self::connect_scoped(transport, options, servers, false).await
+    }
+
+    pub(crate) async fn connect_scoped(
+        transport: Transport,
         mut options: Options,
         servers: Vec<Value>,
+        goal_status: bool,
     ) -> Result<Self> {
         match transport {
             Transport::Acp => Ok(Self::Acp(
-                crate::acp::Client::connect_with_servers(options, servers).await?,
+                crate::acp::Client::connect_scoped(options, servers, goal_status).await?,
             )),
             Transport::OpenCodeNative => {
                 if options.args == ["acp"] {

@@ -1,5 +1,7 @@
 # Local agent tools
 
+**[Agent Messaging](../README.md)**  /  [All guides](guide.md)
+
 An optional Codex or OpenCode integration lets one Messaging-managed conversation ask another
 configured agent a question. It reuses the existing conversation owner and
 `Bridge::direct_request`; it does not launch a second agent runtime.

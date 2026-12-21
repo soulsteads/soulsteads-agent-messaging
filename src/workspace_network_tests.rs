@@ -22,9 +22,13 @@ async fn boot(root: &Path, manifest: &Value) -> (oneshot::Sender<()>, JoinHandle
     let mut agents = Vec::new();
     let mut bindings = BTreeMap::new();
     for agent in gateway.agents {
-        let mut bridge =
-            Bridge::new_for_gateway(agent.config, BTreeMap::new(), agent.state.join("sessions"))
-                .unwrap();
+        let mut bridge = Bridge::new_for_gateway(
+            agent.config,
+            BTreeMap::new(),
+            agent.state.join("sessions"),
+            agent.home_link,
+        )
+        .unwrap();
         bridge.bind_workspace_state(&agent.state).unwrap();
         if let Some(network) = &network {
             network.enroll(&agent.id, &mut bridge).unwrap();
@@ -162,6 +166,15 @@ async fn tool(client: &Client, server: &Value, name: &str, arguments: Value) -> 
 
 #[tokio::test]
 async fn workspace_network_saves_exact_chats_and_routes_across_two_private_stores() {
+    exercise_workspace_network(false).await;
+}
+
+#[tokio::test]
+async fn workspace_network_retires_a_failed_peer_turn_before_human_recovery() {
+    exercise_workspace_network(true).await;
+}
+
+async fn exercise_workspace_network(peer_error: bool) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     for dir in ["", "state", "state/builder", "state/reviewer", "work"] {
@@ -189,7 +202,8 @@ async fn workspace_network_saves_exact_chats_and_routes_across_two_private_store
         json!([
             {"text":"Warm reviewer","stopReason":"end_turn"},
             {"text":"Reviewer attached","stopReason":"end_turn"},
-            {"text":"Scoped peer reply","stopReason":"end_turn"}
+            {"text":"Scoped peer reply","stopReason":"end_turn","error":peer_error},
+            {"text":"Human turn after peer","stopReason":"end_turn"}
         ])
         .to_string(),
     )
@@ -198,7 +212,7 @@ async fn workspace_network_saves_exact_chats_and_routes_across_two_private_store
         json!({"defaultBackend":"codex","backends":{"codex":{
             "command":fixture_path::acp_fixture(),"args":[],
             "env":{"ACP_FIXTURE_RPC_AUDIT":audit,"ACP_FIXTURE_MATRIX_SCRIPT":script,"ACP_FIXTURE_MATRIX_COUNTER":root.join(name)}
-        }}})
+        },"opencode":{"command":fixture_path::acp_fixture(),"args":[]}}})
     };
     let initial = json!({"stateDir":root.join("state"),"agents":[
         {"id":"builder","config":{"rateLimitSeconds":0,"acp":profile(&builder_audit,&builder_script,"builder-count")}},
@@ -218,6 +232,25 @@ async fn workspace_network_saves_exact_chats_and_routes_across_two_private_store
     let reviewer = say(&client, &origin, &cookie, "reviewer", "First reviewer turn").await;
     wait_turn(&client, &origin, &cookie, "reviewer", &reviewer).await;
     let settings = request(&client, &origin, &cookie, "/api/configuration").await;
+    let settings = client
+        .patch(format!("{origin}/api/configuration"))
+        .header("cookie", &cookie)
+        .header("origin", &origin)
+        .json(&json!({"kind":"backend","revision":settings["revision"],
+            "agent":"reviewer","backend":"opencode"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(settings["agents"][1]["defaultBackend"], "opencode");
+    assert_eq!(
+        settings["agentNetwork"]["candidates"][1]["backend"],
+        "codex"
+    );
     assert_eq!(settings["agentNetwork"]["supported"], true);
     assert_eq!(
         settings["agentNetwork"]["candidates"]
@@ -233,9 +266,16 @@ async fn workspace_network_saves_exact_chats_and_routes_across_two_private_store
     ]}});
     let mut wrong = edit.clone();
     wrong["network"]["peers"][0]["conversation"] = reviewer["conversation"].clone();
+    let mut wrong_backend = edit.clone();
+    wrong_backend["network"]["peers"][1]["backend"] = "opencode".into();
     for (cookie, request, expected) in [
         ("", &edit, StatusCode::UNAUTHORIZED),
         (cookie.as_str(), &wrong, StatusCode::UNPROCESSABLE_ENTITY),
+        (
+            cookie.as_str(),
+            &wrong_backend,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
         (cookie.as_str(), &edit, StatusCode::OK),
     ] {
         let response = client
@@ -303,13 +343,19 @@ async fn workspace_network_saves_exact_chats_and_routes_across_two_private_store
         json!({"recipient":"reviewer","text":"Give your short reply"}),
     )
     .await;
-    assert!(
-        reply["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("Scoped peer reply"),
-        "{reply}"
-    );
+    if peer_error {
+        assert_eq!(reply["error"]["code"], -32005, "{reply}");
+        let turn = say(&client, &origin, &cookie, "reviewer", "Resume human chat").await;
+        wait_turn(&client, &origin, &cookie, "reviewer", &turn).await;
+    } else {
+        assert!(
+            reply["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Scoped peer reply"),
+            "{reply}"
+        );
+    }
     let repeat = tool(
         &client,
         &caller,

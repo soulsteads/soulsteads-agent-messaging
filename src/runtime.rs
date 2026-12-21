@@ -227,6 +227,7 @@ struct PromptPresentation {
     platform: String,
     terminal_thread: Value,
     matrix_full_paths: bool,
+    workspace_teams: bool,
     // Some(show_preview) selects the shared grouped presentation.
     chat_tool_groups: Option<bool>,
 }
@@ -272,6 +273,7 @@ impl<'a> ResolvedPrompt<'a> {
             presentation.tool_messages = Value::Null;
             presentation.terminal_thread = Value::Null;
             presentation.matrix_full_paths = false;
+            presentation.workspace_teams = false;
             presentation.chat_tool_groups = None;
             PromptInteraction {
                 permissions: false,
@@ -305,6 +307,11 @@ pub trait Sink: Send + Sync {
     async fn finish_typing(&self) {}
 
     async fn emit(&self, event: Value) -> Result<()>;
+
+    /// A browser may still show history tied to the current backend binding.
+    fn preserve_established_web_session(&self) -> bool {
+        false
+    }
 
     /// Called for completed assistant text, not notices or partial responses.
     async fn emit_final_answer(&self, text: &str) -> Result<()> {
@@ -567,6 +574,8 @@ struct MatrixAdmission {
     control_pending: bool,
     requests: usize,
     direct_owner: bool,
+    #[cfg(unix)]
+    workspace_peer_recovery: bool,
 }
 
 #[cfg(feature = "agent-network")]
@@ -637,7 +646,6 @@ impl Drop for RequestAdmissionGuard<'_> {
 #[derive(Default)]
 struct MatrixTurn {
     cancelled: std::sync::atomic::AtomicBool,
-    forwarded: std::sync::atomic::AtomicBool,
     cancel_dispatch: Mutex<()>,
 }
 struct MatrixAdmissionGuard<'a>(&'a ConversationSlot, Option<Arc<MatrixTurn>>);
@@ -783,6 +791,7 @@ pub(crate) fn normalize_agent_homes(
 pub struct Bridge {
     pub config: Value,
     pub env: BTreeMap<String, String>,
+    home_link: Option<crate::gateway::HomeLink>,
     inherit_opencode_env: bool,
     workspace: PathBuf,
     store: Arc<Store>,
@@ -803,6 +812,45 @@ pub struct Bridge {
     #[cfg(feature = "agent-network")]
     pub(crate) review_queue: Option<crate::delivery::reviews::Store>,
 }
+
+#[cfg(unix)]
+pub(crate) struct WorkspaceExecution {
+    pub backend: String,
+    pub transport: crate::backend::Transport,
+    pub configured_home: Option<PathBuf>,
+    pub binding: WorkspaceBinding,
+    pub home_link: Option<&'static str>,
+    pub home_link_active: Option<bool>,
+    pub native_execution: Option<&'static str>,
+    pub reviewed_native_model: Option<String>,
+}
+
+#[cfg(unix)]
+pub(crate) enum WorkspaceBinding {
+    None,
+    Saved,
+    Unverified,
+}
+
+#[cfg(unix)]
+pub(crate) struct WorkspaceHomeTurn<'a> {
+    pub selection: crate::home_link::WorkspaceHomeLink,
+    pub publish: Box<
+        dyn FnOnce(crate::home_link::HomeBinding) -> futures::future::BoxFuture<'a, Result<()>>
+            + Send
+            + 'a,
+    >,
+}
+
+#[cfg(unix)]
+pub(crate) enum WorkspaceHomeAttachment {
+    New,
+    Reconnect,
+    Linked,
+    ChangedApproval,
+    MissingBinding,
+}
+
 impl Bridge {
     fn permission_scope(
         &self,
@@ -828,6 +876,14 @@ impl Bridge {
             .unwrap_or_else(|| session_dir(&self.workspace, &event.platform, &self.context(event)))
     }
     fn agent_home(&self, backend: &str) -> Result<Option<PathBuf>> {
+        let backend = if matches!(
+            backend,
+            crate::home_link::LINKED | crate::home_link::DETACHED
+        ) {
+            "codex"
+        } else {
+            backend
+        };
         if let Some(home) = self.config["acp"]["backends"][backend]
             .get("agentHome")
             .and_then(Value::as_str)
@@ -933,9 +989,11 @@ impl Bridge {
         config: Value,
         env: BTreeMap<String, String>,
         workspace: PathBuf,
+        home_link: Option<crate::gateway::HomeLink>,
     ) -> Result<Self> {
         let mut bridge = Self::new(config, env, workspace)?;
         bridge.inherit_opencode_env = false;
+        bridge.home_link = home_link;
         Ok(bridge)
     }
     /// Pin the private agent state directory before admitting workspace traffic.
@@ -945,7 +1003,9 @@ impl Bridge {
             self.workspace == state.join("sessions"),
             "Workspace agent state does not match the bridge session paths"
         );
-        Arc::get_mut(&mut self.store).context("Workspace store already attached")?.bind_workspace_directory(state)
+        Arc::get_mut(&mut self.store)
+            .context("Workspace store already attached")?
+            .bind_workspace_directory(state)
     }
 
     #[cfg(unix)]
@@ -995,6 +1055,7 @@ impl Bridge {
         Ok(Self {
             config,
             env,
+            home_link: None,
             inherit_opencode_env: true,
             workspace,
             store,
@@ -1049,18 +1110,297 @@ impl Bridge {
             .selected(platform, context, self.default_backend())
     }
     #[cfg(unix)]
+    fn workspace_backend(
+        &self,
+        conversation: Option<uuid::Uuid>,
+        selection: Option<&crate::home_link::WorkspaceHomeLink>,
+    ) -> Result<String> {
+        use crate::home_link::{DETACHED, HomeState, LINKED};
+        if let Some(selection) = selection {
+            return Ok(if selection.state == HomeState::Active {
+                LINKED
+            } else {
+                DETACHED
+            }
+            .into());
+        }
+        if self.home_link.is_some() {
+            return Ok(DETACHED.into());
+        }
+        let backend = match conversation {
+            Some(id) => self.selected("workspace", &id.to_string())?,
+            None => self.default_backend().to_owned(),
+        };
+        // Legacy selectors carry no authority, including during an incomplete recovery.
+        if historical_home_selector(&backend) {
+            bail!(crate::home_link::LinkFailure::Binding);
+        }
+        Ok(backend)
+    }
+
+    #[cfg(unix)]
+    fn workspace_home_scope(&self, owner: &str) -> Result<(&crate::gateway::HomeLink, PathBuf)> {
+        use crate::home_link::LinkFailure;
+        let link = self
+            .home_link
+            .as_ref()
+            .filter(|link| link.owner == owner)
+            .context(LinkFailure::Unavailable)?;
+        let home = self
+            .agent_home("codex")?
+            .context(LinkFailure::Unavailable)?;
+        Ok((link, home))
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn workspace_home_preview(&self, owner: &str) -> Result<Value> {
+        let (link, home) = self.workspace_home_scope(owner)?;
+        Ok(link.preview(&home).await?.view)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn workspace_legacy_home(
+        &self,
+        conversation: uuid::Uuid,
+        has_turns: bool,
+    ) -> Result<Option<crate::home_link::WorkspaceHomeLink>> {
+        use crate::home_link::{
+            DETACHED, HomeBinding, HomeState, LINKED, WorkspaceHomeLink, valid_binding_identity,
+        };
+        let (selections, entries) = self.store.legacy_home_entries(&conversation.to_string())?;
+        if entries.is_empty()
+            && !selections
+                .iter()
+                .any(|backend| historical_home_selector(backend))
+        {
+            return Ok(None);
+        }
+
+        let mut selection = WorkspaceHomeLink {
+            approval: None,
+            state: HomeState::UpgradeReview,
+            binding: HomeBinding::Missing,
+        };
+        let [selected] = selections.as_slice() else {
+            return Ok(Some(selection));
+        };
+        let Some((mode, identity)) = selected.split_once(':') else {
+            return Ok(Some(selection));
+        };
+        if !matches!(mode, LINKED | DETACHED) {
+            return Ok(Some(selection));
+        }
+        let (identity, established) = identity
+            .strip_suffix(":established")
+            .map_or((identity, false), |identity| (identity, true));
+        if !valid_binding_identity(identity) {
+            return Ok(Some(selection));
+        }
+        selection.approval = Some(identity.into());
+        if mode == DETACHED {
+            selection.state = HomeState::Detached;
+        }
+        selection.binding = match entries.as_slice() {
+            [entry] if established && entry.backend_id == identity => {
+                match uuid::Uuid::parse_str(&entry.session_id) {
+                    Ok(thread) if !thread.is_nil() && Path::new(&entry.cwd).is_absolute() => {
+                        HomeBinding::Native {
+                            thread,
+                            workspace: PathBuf::from(&entry.cwd),
+                        }
+                    }
+                    _ => HomeBinding::Missing,
+                }
+            }
+            [] if !established && !has_turns => HomeBinding::Pending,
+            _ => HomeBinding::Missing,
+        };
+        if selection.validate().is_err() {
+            selection.binding = HomeBinding::Missing;
+        }
+        Ok(Some(selection))
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn workspace_home_attachment(
+        &self,
+        owner: &str,
+        selection: Option<&crate::home_link::WorkspaceHomeLink>,
+    ) -> Result<WorkspaceHomeAttachment> {
+        use crate::home_link::{HomeBinding, HomeState, LinkFailure};
+        use WorkspaceHomeAttachment::*;
+        let Some(selection) = selection else {
+            return Ok(New);
+        };
+        if selection.binding == HomeBinding::Missing {
+            return Ok(MissingBinding);
+        }
+        let (_, home) = match self.check_workspace_home_scope(owner, selection) {
+            Ok(scope) => scope,
+            Err(error) if error.is::<LinkFailure>() => return Ok(ChangedApproval),
+            Err(error) => return Err(error),
+        };
+        let exact_native = matches!(&selection.binding, HomeBinding::Native { workspace, .. } if *workspace == home);
+        if matches!(selection.binding, HomeBinding::Native { .. }) && !exact_native {
+            return Ok(MissingBinding);
+        }
+        Ok(if selection.state == HomeState::Active {
+            Linked
+        } else if exact_native {
+            Reconnect
+        } else {
+            New
+        })
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn workspace_admit_backend(
+        &self,
+        owner: &str,
+        conversation: Option<uuid::Uuid>,
+        selection: Option<&crate::home_link::WorkspaceHomeLink>,
+    ) -> Result<String> {
+        use crate::home_link::{DETACHED, HomeBinding, HomeState, LINKED, LinkFailure};
+        let backend = self.workspace_backend(conversation, selection)?;
+        if let Some(selection) = selection {
+            if selection.binding == HomeBinding::Missing {
+                bail!(LinkFailure::Binding);
+            }
+            if selection.state == HomeState::UpgradeReview {
+                bail!(LinkFailure::UpgradeReview);
+            }
+        }
+        match backend.as_str() {
+            DETACHED => bail!(LinkFailure::Detached),
+            LINKED => {
+                let selection = selection.context(LinkFailure::Binding)?;
+                let (_, home) = self.check_workspace_home_scope(owner, selection)?;
+                if matches!(&selection.binding, HomeBinding::Native { workspace, .. } if *workspace != home)
+                {
+                    bail!(LinkFailure::Binding);
+                }
+            }
+            _ => {}
+        }
+        Ok(backend)
+    }
+
+    #[cfg(unix)]
+    fn check_workspace_home_scope(
+        &self,
+        owner: &str,
+        saved: &crate::home_link::WorkspaceHomeLink,
+    ) -> Result<(&crate::gateway::HomeLink, PathBuf)> {
+        let (link, home) = self.workspace_home_scope(owner)?;
+        let identity = link.identity(&home)?;
+        if saved.approval.as_ref() != Some(&identity) {
+            bail!(crate::home_link::LinkFailure::Approval);
+        }
+        Ok((link, home))
+    }
+
+    #[cfg(unix)]
     pub(crate) fn workspace_transport(
         &self,
         conversation: Option<uuid::Uuid>,
+        selection: Option<&crate::home_link::WorkspaceHomeLink>,
     ) -> Result<crate::backend::Transport> {
-        let backend = match conversation {
-            Some(id) => self.selected("workspace", &id.to_string())?,
-            None => self.config["acp"]["defaultBackend"]
-                .as_str()
-                .unwrap_or("opencode")
-                .to_owned(),
+        let backend = self.workspace_backend(conversation, selection)?;
+        self.workspace_backend_transport(&backend)
+    }
+
+    #[cfg(unix)]
+    fn workspace_backend_transport(&self, backend: &str) -> Result<crate::backend::Transport> {
+        if matches!(
+            backend,
+            crate::home_link::LINKED | crate::home_link::DETACHED
+        ) {
+            return Ok(crate::backend::Transport::Acp);
+        }
+        crate::backend::Transport::select(backend, self.backend_config(backend)?)
+    }
+
+    /// Describe the authorized chat snapshot without returning private binding data.
+    #[cfg(unix)]
+    pub(crate) fn workspace_execution(
+        &self,
+        conversation: Option<uuid::Uuid>,
+        selection: Option<&crate::home_link::WorkspaceHomeLink>,
+    ) -> Result<WorkspaceExecution> {
+        use crate::home_link::{DETACHED, HomeBinding, HomeState};
+        let backend = self.workspace_backend(conversation, selection)?;
+        let transport = self.workspace_backend_transport(&backend)?;
+        let configured_home = self.agent_home(&backend)?;
+        let owner = self
+            .home_link
+            .as_ref()
+            .map_or("", |link| link.owner.as_str());
+        let mut binding = WorkspaceBinding::None;
+        let home_link = if let Some(selection) = selection {
+            let scope_matches = self.check_workspace_home_scope(owner, selection).is_ok();
+            binding = match &selection.binding {
+                HomeBinding::Pending => WorkspaceBinding::None,
+                HomeBinding::Native { workspace, .. }
+                    if scope_matches && Some(workspace) == configured_home.as_ref() =>
+                {
+                    WorkspaceBinding::Saved
+                }
+                _ => WorkspaceBinding::Unverified,
+            };
+            Some(if self.home_link.is_none() {
+                "unavailable"
+            } else if !scope_matches || matches!(binding, WorkspaceBinding::Unverified) {
+                "review-needed"
+            } else {
+                match selection.state {
+                    HomeState::Active => "linked",
+                    HomeState::Detached => "unlinked",
+                    HomeState::UpgradeReview => "reconnect-required",
+                }
+            })
+        } else if backend == DETACHED {
+            Some("unlinked")
+        } else {
+            if let Some(id) = conversation {
+                let context = id.to_string();
+                if let Some(saved) = self.store.get("workspace", &context, &backend)? {
+                    let expected = configured_home
+                        .clone()
+                        .unwrap_or_else(|| session_dir(&self.workspace, "workspace", &context));
+                    binding = if !saved.session_id.trim().is_empty()
+                        && self
+                            .backend_identity(&backend)
+                            .is_ok_and(|identity| saved.backend_id == identity)
+                        && Path::new(&saved.cwd) == expected
+                    {
+                        WorkspaceBinding::Saved
+                    } else {
+                        WorkspaceBinding::Unverified
+                    };
+                }
+            }
+            None
         };
-        crate::backend::Transport::select(&backend, self.backend_config(&backend)?)
+        let native_execution = (home_link == Some("linked")
+            && matches!(binding, WorkspaceBinding::Saved))
+        .then_some("Codex app-server (stdio)");
+        let reviewed_native_model = native_execution
+            .and(self.home_link.as_ref())
+            .map(|link| link.model().to_owned());
+        Ok(WorkspaceExecution {
+            backend: if home_link.is_some() {
+                "codex".into()
+            } else {
+                backend
+            },
+            transport,
+            configured_home,
+            binding,
+            home_link,
+            home_link_active: selection.map(|selection| selection.state == HomeState::Active),
+            native_execution,
+            reviewed_native_model,
+        })
     }
 
     pub fn has_persisted(&self, platform: &str, context: &str) -> Result<bool> {
@@ -1186,10 +1526,16 @@ impl Bridge {
             return Err(DirectRefusal::Denied);
         }
         let bridge = match &self.gateway_peer {
-            Some((network, _)) => network.target(admission.recipient_id()).ok_or(DirectRefusal::Unavailable)?,
+            Some((network, _)) => network
+                .target(admission.recipient_id())
+                .ok_or(DirectRefusal::Unavailable)?,
             None => self.clone(),
         };
-        if !bridge.owner_registry.as_ref().is_some_and(|target| admission.matches_registry(target)) {
+        if !bridge
+            .owner_registry
+            .as_ref()
+            .is_some_and(|target| admission.matches_registry(target))
+        {
             return Err(DirectRefusal::Denied);
         }
         let (conversation, client, reservation) = bridge.reserve_direct(&admission).await?;
@@ -1349,13 +1695,42 @@ impl Bridge {
                 platform: String::new(),
                 terminal_thread: Value::Null,
                 matrix_full_paths: false,
+                workspace_teams: false,
                 chat_tool_groups: None,
             },
         );
-        let (response, _, _, _, _) = self
+        let outcome = self
             .prompt_attempt(&client, &submission, &InertSink, None, None)
-            .await
-            .map_err(|_| DirectRefusal::Uncertain)?;
+            .await;
+        let (response, _, _, _, _) = match outcome {
+            Ok(response) => response,
+            Err(_) => {
+                #[cfg(unix)]
+                if admission.platform() == "workspace" {
+                    // Keep direct ownership until the old process is confirmed
+                    // retired. A failed retirement stays fenced for retry.
+                    use std::sync::atomic::Ordering;
+                    conversation
+                        .workspace_needs_retirement
+                        .store(true, Ordering::Release);
+                    let mut state = conversation.lock().await;
+                    if conversation
+                        .retire_workspace_client(&mut state)
+                        .await
+                        .is_ok()
+                    {
+                        reservation.release_after_terminal_result();
+                    } else {
+                        conversation
+                            .matrix_admission
+                            .lock()
+                            .unwrap()
+                            .workspace_peer_recovery = true;
+                    }
+                }
+                return Err(DirectRefusal::Uncertain);
+            }
+        };
         // This recheck is the terminal ownership decision: a revocation observed
         // here makes the already-completed backend outcome uncertain. A later
         // revocation is ordered after this decision and cannot retract the result.
@@ -1396,6 +1771,9 @@ impl Bridge {
         turn_id: uuid::Uuid,
         text: &str,
         images: Vec<Value>,
+        home: Option<WorkspaceHomeTurn<'_>>,
+        goal_status: Option<crate::goal_status::Status>,
+        recovery_opted_in: bool,
         control: (
             &dyn Sink,
             tokio::sync::watch::Receiver<bool>,
@@ -1418,39 +1796,127 @@ impl Bridge {
         }
         let conversation = self.conversation(&event.platform, &context).await?;
         let _workspace = conversation.workspace_gate.lock().await;
-        {
+        let recover_peer = {
             let mut admission = conversation.matrix_admission.lock().unwrap();
-            if admission.direct_owner {
+            if admission.direct_owner && !admission.workspace_peer_recovery {
                 bail!("This Workspace chat is answering a peer request; retry when it finishes");
             }
             admission.requests += 1;
-        }
+            admission.workspace_peer_recovery
+        };
         let _admitted = RequestAdmissionGuard(&conversation);
-        let backend = self.selected(&event.platform, &context)?;
-        let client = {
+        let backend = self.workspace_admit_backend(
+            owner,
+            Some(conversation_id),
+            home.as_ref().map(|turn| &turn.selection),
+        )?;
+        let linked = home.is_some();
+        let workspace_teams = !linked && backend == "soulsteads";
+        let goal_status = goal_status.filter(|_| workspace_teams);
+        let goal_enabled = goal_status.is_some();
+        let recovery = if goal_enabled && recovery_opted_in {
+            crate::workspace::recovery::LocalHarness::from_backend(self.backend_config(&backend)?)
+        } else {
+            None
+        };
+        let (client, binding) = {
             let mut state = conversation.lock().await;
             conversation.retire_workspace_client(&mut state).await?;
-            self.open(&event.platform, &context, &backend, &mut state)
-                .await?
+            if recover_peer {
+                let mut admission = conversation.matrix_admission.lock().unwrap();
+                admission.workspace_peer_recovery = false;
+                admission.direct_owner = false;
+            }
+            if *cancel.borrow() {
+                return Err(crate::backend::PromptNotDispatched.into());
+            }
+            if let Some(home) = &home {
+                let (client, binding) = self.open_workspace_home(owner, &home.selection).await?;
+                state.backend = backend.clone();
+                state.client = Some(client.clone());
+                conversation
+                    .workspace_needs_retirement
+                    .store(true, Ordering::Release);
+                (client, binding)
+            } else if goal_enabled {
+                // A connection belongs to one observed prompt. A delayed
+                // notification from an earlier run cannot reach the next one.
+                let stored = self.store.get(&event.platform, &context, &backend)?;
+                let client = self
+                    .open_session_scoped(
+                        &event.platform,
+                        &context,
+                        &backend,
+                        &mut state,
+                        SessionOpen::Ensure(stored),
+                        true,
+                    )
+                    .await?;
+                conversation
+                    .workspace_needs_retirement
+                    .store(true, Ordering::Release);
+                (client, None)
+            } else {
+                (
+                    self.open(&event.platform, &context, &backend, &mut state)
+                        .await?,
+                    None,
+                )
+            }
         };
+        let attempt = async {
         self.check_workspace_state()?;
+        if let Some(home) = home
+            && let Some(binding) = binding
+        {
+            (home.publish)(binding).await?;
+        }
         if *cancel.borrow() {
             return Err(crate::backend::PromptNotDispatched.into());
         }
-        let tool_approvals = approval_sink.is_some();
+        let approval_sink = if linked { None } else { approval_sink };
         let submission = tokio::select! {
             biased;
             Ok(_) = cancel.wait_for(|requested| *requested) => return Err(crate::backend::PromptNotDispatched.into()),
-            result = self.resolve_workspace_prompt(&client, &event, tool_approvals) => result?,
+            result = self.resolve_workspace_prompt(&client, &event, approval_sink.is_some(), workspace_teams) => result?,
         };
         #[cfg(feature = "agent-network")]
         let budget = crate::delivery::agent_tools::HumanRootAskBudget::new();
         #[cfg(feature = "agent-network")]
         let _peer_scope = if self.gateway_peer.is_some() {
-            let local = self.issue_local_client(&event, &context, &backend, &client, sink).await;
-            self.activate_human_tool_scope(&conversation,local,&budget).await
-        } else { None };
-        let (control, mut dispatched) = PromptControl::new(cancel.clone(), collected);
+            let local = self
+                .issue_local_client(&event, &context, &backend, &client, sink)
+                .await;
+            self.activate_human_tool_scope(&conversation, local, &budget)
+                .await
+        } else {
+            None
+        };
+        let (mut control, mut dispatched) = PromptControl::new(cancel.clone(), collected);
+        if let Some(status) = goal_status {
+            let entry = self
+                .store
+                .get(&event.platform, &context, "soulsteads")?
+                .context("Workspace goal session has no binding")?;
+            anyhow::ensure!(
+                entry.backend_id == self.backend_identity("soulsteads")?
+                    && client.session_id().await.as_deref() == Some(entry.session_id.as_str()),
+                "Workspace goal session differs from the authorized binding"
+            );
+            if let Some(harness) = recovery
+                && harness.matches_cwd(&entry.cwd)
+                && self.workspace_recovery_entry(conversation_id).ok().flatten().as_ref() == Some(&entry)
+            {
+                status.bind_recovery(crate::workspace::recovery::Binding {
+                    entry: entry.clone(),
+                    harness,
+                });
+            }
+            control.goal = Some(crate::goal_status::Active {
+                session: entry.session_id,
+                status,
+            });
+        }
         // Arm before polling the adapter, including its admission setup. If
         // this future is dropped, the conversation still owns the old client.
         conversation
@@ -1487,9 +1953,11 @@ impl Bridge {
             },
             () = &mut cancellation => attempt.await,
         };
-        if cancellation_started.load(Ordering::Relaxed)
-            || (control.was_dispatched() && result.is_err())
-        {
+        let retire = cancellation_started.load(Ordering::Relaxed) || (control.was_dispatched() && result.is_err());
+        Ok::<_, anyhow::Error>((result.map(|_| ()), retire))
+        }.await;
+        let (result, retire) = attempt.unwrap_or_else(|error| (Err(error), false));
+        if linked || retire || goal_enabled {
             let mut state = conversation.lock().await;
             conversation.retire_workspace_client(&mut state).await?;
         } else {
@@ -1497,7 +1965,23 @@ impl Bridge {
                 .workspace_needs_retirement
                 .store(false, Ordering::Release);
         }
-        result.map(|_| ())
+        result
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn workspace_recovery_entry(&self, id: uuid::Uuid) -> Result<Option<Entry>> {
+        let entry = self
+            .store
+            .workspace_recovery_entry(&id.to_string(), self.default_backend())?;
+        Ok(entry.filter(|entry| {
+            self.home_link.is_none()
+                && self
+                    .backend_identity("soulsteads")
+                    .is_ok_and(|identity| identity == entry.backend_id)
+                && self
+                    .configured_cwd_allows("soulsteads", &entry.cwd)
+                    .unwrap_or(false)
+        }))
     }
 
     async fn take_rate(&self, event: &Event, sink: &dyn Sink) -> Result<bool> {
@@ -1527,8 +2011,12 @@ impl Bridge {
         rates.insert(rate_key, Instant::now());
         Ok(true)
     }
+}
 
-
+#[cfg(unix)]
+fn historical_home_selector(backend: &str) -> bool {
+    let mode = backend.split_once(':').map_or(backend, |(mode, _)| mode);
+    matches!(mode, crate::home_link::LINKED | crate::home_link::DETACHED)
 }
 
 pub fn csv(value: &str) -> Vec<String> {
@@ -1612,6 +2100,7 @@ mod resolved_prompt_tests {
                 platform: "matrix".into(),
                 terminal_thread: json!(true),
                 matrix_full_paths: true,
+                workspace_teams: false,
                 chat_tool_groups: Some(true),
             },
         );
@@ -1653,6 +2142,7 @@ mod resolved_prompt_tests {
                 platform: "matrix".into(),
                 terminal_thread: json!(true),
                 matrix_full_paths: true,
+                workspace_teams: false,
                 chat_tool_groups: Some(true),
             },
         );

@@ -45,6 +45,30 @@ pub struct Config {
     configuration_editor: Option<bool>,
     #[serde(default, rename = "agentNetwork")]
     network: NetworkConfig,
+    #[serde(default, rename = "goalStatus")]
+    goal_status: Option<GoalStatusConfig>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct GoalStatusConfig {
+    agent: String,
+    workboard_origin: Option<String>,
+    #[serde(default)]
+    local_recovery_status: bool,
+}
+
+impl GoalStatusConfig {
+    fn workboard_origin(&self) -> Option<url::Url> {
+        let text = self.workboard_origin.as_ref()?;
+        let origin = url::Url::parse(text).ok()?;
+        (origin.origin().ascii_serialization() == *text
+            && !text.contains('*')
+            && (origin.scheme() == "https"
+                || (origin.scheme() == "http"
+                    && origin.host() == Some(url::Host::Ipv4(Ipv4Addr::LOCALHOST)))))
+        .then_some(origin)
+    }
 }
 
 fn optional_configuration_editor<'de, D: serde::Deserializer<'de>>(
@@ -100,10 +124,8 @@ impl Config {
                 .find(|agent| agent.id == peer.agent)
                 .context("Unknown Workspace Agent Network agent")?;
             ensure!(
-                matches!(peer.backend.as_str(), "opencode" | "codex")
-                    && agent.config["acp"]["defaultBackend"].as_str()
-                        == Some(peer.backend.as_str()),
-                "Workspace Agent Network requires the peer's configured Codex or OpenCode default backend"
+                matches!(peer.backend.as_str(), "opencode" | "codex"),
+                "Workspace Agent Network requires a configured Codex or OpenCode backend"
             );
             let acp = &agent.config["acp"];
             let backend = acp["backends"]
@@ -139,8 +161,22 @@ impl Config {
         Ok(())
     }
 
+    pub(crate) fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    pub(crate) fn owner(&self) -> &str {
+        &self.owner
+    }
+
     pub fn includes(&self, id: &str) -> bool {
         self.agents.iter().any(|agent| agent == id)
+    }
+
+    fn goal_status(&self, agent: &str) -> Option<&GoalStatusConfig> {
+        self.goal_status
+            .as_ref()
+            .filter(|config| config.agent == agent)
     }
 
     fn listener_address(&self) -> Result<Option<SocketAddrV4>> {
@@ -230,6 +266,37 @@ impl Config {
                 "Workspace owner must meet the selected agent's Web admission settings"
             );
         }
+        if let Some(goal) = &self.goal_status {
+            let agent = agents
+                .iter()
+                .find(|agent| agent.id == goal.agent && self.includes(&agent.id))
+                .context(
+                    "privateWorkspace.goalStatus.agent must identify an enabled Workspace agent",
+                )?;
+            let acp = &agent.config["acp"];
+            let backend = &acp["backends"]["soulsteads"];
+            ensure!(
+                agent.home_link.is_none()
+                    && acp["defaultBackend"] == "soulsteads"
+                    && backend["command"]
+                        .as_str()
+                        .is_some_and(|command| !command.is_empty())
+                    && crate::backend::Transport::select("soulsteads", backend)?
+                        == crate::backend::Transport::Acp,
+                "privateWorkspace.goalStatus requires a configured soulsteads ACP agent"
+            );
+            ensure!(
+                goal.workboard_origin.is_none() || goal.workboard_origin().is_some(),
+                "privateWorkspace.goalStatus.workboardOrigin must be an exact HTTPS or loopback HTTP origin"
+            );
+            #[cfg(unix)]
+            if goal.local_recovery_status {
+                ensure!(
+                    recovery::LocalHarness::from_backend(backend).is_some(),
+                    "privateWorkspace.goalStatus.localRecoveryStatus requires a trusted direct native Harness installation with explicit config, home and agentHome"
+                );
+            }
+        }
         Ok(http_port)
     }
 
@@ -245,6 +312,12 @@ impl Config {
 
 pub(crate) fn validate_private_directory(path: &Path) -> Result<()> {
     Disk::validate_directory(path)?;
+    validate_private_ancestry(path)
+}
+
+fn validate_private_ancestry(path: &Path) -> Result<()> {
+    #[cfg(not(unix))]
+    let _ = path;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -275,8 +348,45 @@ pub use configuration::ConfigurationEditor;
 #[cfg(unix)]
 mod login;
 #[cfg(unix)]
+pub(crate) mod recovery;
+#[cfg(unix)]
 pub use login::issue_access_key;
 #[cfg(unix)]
 mod server;
 #[cfg(unix)]
 pub use server::Workspace;
+
+#[cfg(unix)]
+pub mod setup;
+
+#[cfg(test)]
+mod goal_status_tests {
+    use super::*;
+
+    #[test]
+    fn workboard_links_require_an_explicit_canonical_origin() {
+        for origin in ["https://workboard.example.org", "http://127.0.0.1:4242"] {
+            let config = GoalStatusConfig {
+                agent: "build".into(),
+                workboard_origin: Some(origin.into()),
+                local_recovery_status: false,
+            };
+            assert!(config.workboard_origin().is_some());
+        }
+        for origin in [
+            "https://workboard.example.org/",
+            "https://workboard.example.org/?issue=QA-1",
+            "https://operator@workboard.example.org",
+            "https://*.example.org",
+            "http://workboard.example.org",
+            "data:text/plain,https://workboard.example.org",
+        ] {
+            let config = GoalStatusConfig {
+                agent: "build".into(),
+                workboard_origin: Some(origin.into()),
+                local_recovery_status: false,
+            };
+            assert!(config.workboard_origin().is_none(), "{origin}");
+        }
+    }
+}

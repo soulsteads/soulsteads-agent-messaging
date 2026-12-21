@@ -246,11 +246,9 @@
     }
     section.append(node('p','Invite existing Codex or OpenCode ACP Workspace chats. A recipient accepts requests only from agents you select below. No permissions are granted by default.'));
     const saved = network.settings || {enabled:false,peers:[]};
-    const candidates = (network.candidates || []).flatMap(candidate => {
-      const agent = model.agents.find(entry=>entry.id === candidate.agent);
-      return agent && ['codex','opencode'].includes(agent.defaultBackend)
-        ? [{...candidate,backend:agent.defaultBackend}] : [];
-    });
+    const candidates = (network.candidates || []).filter(candidate =>
+      model.agents.some(agent => agent.id === candidate.agent)
+      && ['codex', 'opencode'].includes(candidate.backend));
     if (candidates.length < 2) section.append(node('p','Start chats with at least two eligible agents, then reload configuration.'));
     const fields = [{...control({kind:'boolean',key:'enabled',value:saved.enabled}),label:'Enable Agent Network after restart'}];
     const peers = [];
@@ -337,8 +335,13 @@
         info.className = 'connector-instructions';
         card.append(info);
       }
+      for (const field of current.fields.filter(field => field.hostManaged)) {
+        const info = node('p', field.label + ' is managed on the host.');
+        info.className = 'connector-instructions';
+        card.append(info);
+      }
       addForm(card, JSON.stringify([agent.id, 'connector', current.id]),
-        current.fields.map(field => ({...control(field), label: field.label})),
+        current.fields.filter(field => !field.hostManaged).map(field => ({...control(field), label: field.label})),
         values => ({kind: 'connector', agent: agent.id, connector: current.id, values}));
       container.append(card);
     } else {

@@ -61,9 +61,21 @@ impl GatewayNetwork {
             "Workspace bridge already has an owner registry"
         );
         ensure!(
-            bridge.default_backend() == peer.backend,
+            bridge.selected("workspace", &peer.conversation.to_string())? == peer.backend
+                && bridge.has_persisted("workspace", &peer.conversation.to_string())?,
             "Workspace peer backend changed"
         );
+        #[cfg(unix)]
+        {
+            let execution = bridge.workspace_execution(Some(peer.conversation), None)?;
+            ensure!(
+                execution.home_link.is_none()
+                    && execution.backend == peer.backend
+                    && execution.transport == crate::backend::Transport::Acp
+                    && matches!(execution.binding, crate::runtime::WorkspaceBinding::Saved),
+                "Workspace peer is not an attached configured ACP session"
+            );
+        }
         let agent = AgentId::try_from(id)?;
         ensure!(
             self.registry.owns_store(&agent, &bridge.store.0),

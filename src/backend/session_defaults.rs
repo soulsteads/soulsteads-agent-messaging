@@ -92,32 +92,34 @@ async fn apply_choice(
     known_ids: &[&str],
 ) -> Result<()> {
     let advertised = client.config_options().await;
-    let option = advertised
+    if let Some(id) = choice_to_set(&advertised, value, category, known_ids)? {
+        client
+            .set_option(id, value)
+            .await
+            .context("The backend rejected its configured session default")?;
+    }
+    Ok(())
+}
+
+fn choice_to_set<'a>(
+    advertised: &'a [Value],
+    value: &str,
+    category: &str,
+    known_ids: &[&str],
+) -> Result<Option<&'a str>> {
+    let (option, id) = advertised
         .iter()
-        .find(|entry| {
-            entry["category"]
-                .as_str()
-                .is_none_or(|reported| reported == category)
-                && entry["id"]
-                    .as_str()
-                    .is_some_and(|id| known_ids.contains(&id))
+        .filter_map(|entry| Some((entry, entry["id"].as_str().filter(|id| !id.is_empty())?)))
+        .find(|(entry, id)| match entry.get("category") {
+            None | Some(Value::Null) => known_ids.contains(id),
+            Some(reported) => reported.as_str() == Some(category),
         })
         .context("The backend does not advertise the configured session setting")?;
-    let id = option["id"]
-        .as_str()
-        .context("The backend did not supply a session-setting ID")?;
-    if option["currentValue"].as_str() == Some(value) {
-        return Ok(());
-    }
     ensure!(
         supports_choice(&option["options"], value, 0),
         "The configured session value is not advertised by the backend"
     );
-    client
-        .set_option(id, value)
-        .await
-        .context("The backend rejected its configured session default")?;
-    Ok(())
+    Ok((option["currentValue"].as_str() != Some(value)).then_some(id))
 }
 
 fn supports_choice(choices: &Value, requested: &str, depth: u8) -> bool {
@@ -128,4 +130,34 @@ fn supports_choice(choices: &Value, requested: &str, depth: u8) -> bool {
                     || supports_choice(&entry["options"], requested, depth + 1)
             })
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn categorized_option_uses_the_harness_id() {
+        let options = [json!({"id":"local-engine", "category":"model",
+            "currentValue":"a", "options":[{"value":"a"},{"value":"b"}]})];
+        assert_eq!(
+            choice_to_set(&options, "b", "model", &["model"]).unwrap(),
+            Some("local-engine")
+        );
+        assert_eq!(
+            choice_to_set(&options, "a", "model", &["model"]).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn conventional_id_without_category_validates_even_a_matching_current_value() {
+        let options = [json!({"id":"model", "currentValue":"old", "options":[{"value":"new"}]})];
+        assert!(choice_to_set(&options, "old", "model", &["model"]).is_err());
+        assert_eq!(
+            choice_to_set(&options, "new", "model", &["model"]).unwrap(),
+            Some("model")
+        );
+    }
 }

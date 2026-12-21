@@ -24,7 +24,11 @@ pub struct InstallRequest {
 
 pub fn install(request: InstallRequest) -> Result<String> {
     let current_directory = env::current_dir().context("could not determine current directory")?;
-    let config = absolute_from(&current_directory, &request.config)?;
+    install_in(request, &current_directory)
+}
+
+pub(crate) fn install_in(request: InstallRequest, current_directory: &Path) -> Result<String> {
+    let config = absolute_from(current_directory, &request.config)?;
     let executable = env::current_exe().context("could not determine executable path")?;
     let run_as = match request.scope {
         Scope::User => {
@@ -41,12 +45,12 @@ pub fn install(request: InstallRequest) -> Result<String> {
         )?),
     };
     let unit = if cfg!(target_os = "macos") {
-        launchd_plist(run_as.as_deref(), &current_directory, &executable, &config)?
+        launchd_plist(run_as.as_deref(), current_directory, &executable, &config)?
     } else {
         unit_text(
             request.scope,
             run_as.as_deref(),
-            &current_directory,
+            current_directory,
             &executable,
             &config,
         )?
@@ -80,6 +84,11 @@ pub fn install(request: InstallRequest) -> Result<String> {
         "Installed {}. It has not been loaded or started.",
         destination.display()
     ))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn user_destination() -> Result<PathBuf> {
+    destination(Scope::User)
 }
 
 fn destination(scope: Scope) -> Result<PathBuf> {
