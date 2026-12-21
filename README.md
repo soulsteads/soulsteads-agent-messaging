@@ -25,8 +25,9 @@ carries the conversation and shows the progress your agent reports.
   changed in the latest release, and is there anything I need to do?” It can
   inspect the project you pointed it at and reply where you asked.
 - **Turn project work into something you can share.** In the private web
-  workspace, ask Claude Code to draft release notes. Follow its tool activity,
-  read the reply, and download the generated notes as a text file.
+  workspace, use `/file` to draft a file request, then ask Claude Code to turn
+  the latest changes into release notes. Follow its progress and download the
+  text file from the reply.
 - **Keep personal and team chat separate.** Use the private browser workspace
   for your own project and connect an allowed team channel separately. People
   can ask about the project from the chat app they already use.
@@ -42,7 +43,9 @@ other chat apps.
 <a name="homebrew-macos-and-linux"></a><a name="private-workspace-installer-linux"></a>
 [Install with Homebrew](docs/install-and-deploy.md#homebrew-macos-and-linux) · [Private Workspace installer](docs/install-and-deploy.md#private-workspace-installer-linux)
 
-On Linux, set up private browser chat with an installed, signed-in agent:
+On x86-64 Linux (glibc 2.39+) with a systemd user session, install and sign in
+to your agent first. [Download and inspect the installer](https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh)
+before running it with Bash, or use this quickstart:
 
 ```bash
 (set -o pipefail; curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh | bash)
