@@ -321,6 +321,14 @@ pub fn validate_connector_access(config: &Value, env: &BTreeMap<String, String>)
     Ok(())
 }
 
+/// Resolve the same project-scoped Discord credential for preflight and live startup.
+pub fn discord_bot_token(env: &BTreeMap<String, String>) -> Result<&str> {
+    env.get("DISCORD_BOT_TOKEN")
+        .map(String::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Discord connector requires DISCORD_BOT_TOKEN"))
+}
+
 // Channel IDs are canonical nonzero Discord snowflakes, not names or JSON numbers.
 pub(crate) fn discord_channel_id(id: &str) -> bool {
     id.as_bytes()
