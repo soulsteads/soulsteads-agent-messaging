@@ -242,11 +242,26 @@ async fn mattermost_attachment_caption_and_text_reach_the_same_agent_session() {
     event.text = "Please summarize these notes.".into();
     bridge
         .handle_mattermost_files(
-            event,
+            event.clone(),
             &sink,
             Box::pin(async {
                 Ok(ChatFileInput {
                     text: "\n\nDocumentation passed review.".into(),
+                    images: Vec::new(),
+                })
+            }),
+        )
+        .await
+        .unwrap();
+    event.id = "team:command-caption".into();
+    event.text = "/reset".into();
+    bridge
+        .handle_mattermost_files(
+            event,
+            &sink,
+            Box::pin(async {
+                Ok(ChatFileInput {
+                    text: String::new(),
                     images: Vec::new(),
                 })
             }),
@@ -265,11 +280,12 @@ async fn mattermost_attachment_caption_and_text_reach_the_same_agent_session() {
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
         .filter(|entry| entry["method"] == "session/prompt")
         .collect();
-    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert_eq!(prompts.len(), 3, "{prompts:?}");
     assert_eq!(
         prompts[1]["text"],
         "Please summarize these notes.\n\nDocumentation passed review."
     );
+    assert_eq!(prompts[2]["text"], "/reset");
     bridge.shutdown().await.unwrap();
 }
 
