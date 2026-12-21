@@ -50,6 +50,18 @@ pub struct Gateway {
     pub workspace: Option<crate::workspace::Config>,
 }
 
+/// Fixed startup hint; it contains neither of the configured bind addresses.
+#[derive(Debug)]
+pub struct WorkspaceLoopbackWebPortConflict;
+
+impl std::fmt::Display for WorkspaceLoopbackWebPortConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("privateWorkspace.origin loopback port conflicts with an enabled agent's web.port; use different ports")
+    }
+}
+
+impl std::error::Error for WorkspaceLoopbackWebPortConflict {}
+
 impl Gateway {
     pub fn load(value: Value, environment: &BTreeMap<String, String>) -> Result<Self> {
         let Manifest { state_dir, agents, private_workspace } = serde_json::from_value(value).map_err(|_| {
@@ -230,7 +242,7 @@ impl Gateway {
                 !web_ports
                     .get(&port)
                     .is_some_and(|host| binds_ipv4_loopback(host)),
-                "privateWorkspace.origin loopback port conflicts with an enabled agent's web.port; use different ports"
+                WorkspaceLoopbackWebPortConflict
             );
         }
         Ok(Self {

@@ -1077,6 +1077,11 @@ impl Bridge {
             review_queue,
         })
     }
+    /// Load the same local session document used when admitting a turn.
+    pub fn check_startup_session_store(&self) -> Result<()> {
+        self.store.check_readable()
+    }
+
     pub async fn prepare_agent_tools(self: &Arc<Self>) -> Result<()> {
         #[cfg(feature = "agent-network")]
         let gateway_enrolled = self.gateway_peer.is_some();

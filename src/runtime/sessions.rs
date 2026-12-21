@@ -371,6 +371,88 @@ impl Bridge {
                 })
     }
 
+    fn backend_launch_command(
+        &self,
+        backend: &str,
+        config: &Value,
+    ) -> Result<(String, Vec<String>)> {
+        let command = string(config, "command");
+        if command.is_empty() {
+            bail!("Backend executable not configured");
+        }
+        crate::adapters::launch::resolve(
+            backend,
+            command,
+            strings(config, "args"),
+            self.env
+                .get("OPENCODE_PATH")
+                .filter(|path| Path::new(path).is_file())
+                .map(String::as_str),
+            Transport::select(backend, config)?,
+        )
+    }
+
+    /// Inspect the default ACP launch target without spawning it.
+    /// This does not validate a built-in adapter's downstream runtime or login.
+    pub fn check_startup_adapter(&self) -> Result<()> {
+        let backend = self.config["acp"]["defaultBackend"]
+            .as_str()
+            .unwrap_or("opencode");
+        let config = self.backend_config(backend)?;
+        let (command, _) = self.backend_launch_command(backend, config)?;
+        let command = Path::new(&command);
+        let cwd = self
+            .agent_home(backend)?
+            .unwrap_or(std::env::current_dir()?);
+        let executable = |path: &Path| {
+            std::fs::metadata(path).is_ok_and(|metadata| {
+                if !metadata.is_file() {
+                    return false;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::ffi::OsStrExt;
+                    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+                        return false;
+                    };
+                    // SAFETY: the path is a live, NUL-terminated string.
+                    // Check the effective service identity, not a mode bit
+                    // that might apply only to a different user.
+                    unsafe {
+                        libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS)
+                            == 0
+                    }
+                }
+                #[cfg(not(unix))]
+                true
+            })
+        };
+        let found = if command.is_absolute() || command.components().count() > 1 {
+            executable(&cwd.join(command))
+        } else {
+            let search = config["env"]["PATH"]
+                .as_str()
+                .map(std::ffi::OsString::from)
+                .or_else(|| {
+                    (backend == "opencode")
+                        .then(|| self.env.get("PATH").map(std::ffi::OsString::from))
+                        .flatten()
+                })
+                .or_else(|| std::env::var_os("PATH"));
+            search.is_some_and(|search| {
+                std::env::split_paths(&search).any(|directory| {
+                    let path = cwd.join(directory).join(command);
+                    executable(&path)
+                        || (cfg!(windows)
+                            && path.extension().is_none()
+                            && executable(&path.with_extension("exe")))
+                })
+            })
+        };
+        anyhow::ensure!(found, "Default adapter executable is not available");
+        Ok(())
+    }
+
     async fn launch_with_extra(
         &self,
         backend: &str,
@@ -390,20 +472,7 @@ impl Bridge {
             }
         }
         let config = self.backend_config(backend)?;
-        let command = string(config, "command");
-        if command.is_empty() {
-            bail!("Backend executable not configured");
-        }
-        let (command, args) = crate::adapters::launch::resolve(
-            backend,
-            command,
-            strings(config, "args"),
-            self.env
-                .get("OPENCODE_PATH")
-                .filter(|path| Path::new(path).is_file())
-                .map(String::as_str),
-            Transport::select(backend, config)?,
-        )?;
+        let (command, args) = self.backend_launch_command(backend, config)?;
         let identity = self.backend_identity(backend)?;
         let mut env: BTreeMap<String, String> = if backend == "opencode" {
             self.env.clone()

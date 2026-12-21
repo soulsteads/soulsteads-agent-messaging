@@ -301,6 +301,17 @@ impl Config {
     }
 
     /// Requires only verifier metadata; preflight never opens the verifier or journal.
+    /// Check the same verifier as Workspace::bind without opening a listener
+    /// or reading/recovering the conversation journal.
+    #[cfg(unix)]
+    pub fn check_startup_login_readiness(&self) -> Result<()> {
+        if self.browser_login {
+            let disk = Disk::open(&self.directory, login::VERIFIER_FILE, login::VERIFIER_LIMIT)?;
+            let _ = login::Login::load(&disk)?;
+        }
+        Ok(())
+    }
+
     #[cfg(unix)]
     pub fn check_login_readiness(&self) -> Result<()> {
         if self.browser_login {

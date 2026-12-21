@@ -15,7 +15,9 @@ use std::{
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 mod cli_images;
+mod startup_diagnostic;
 use cli_images::Console;
+use startup_diagnostic::{Failure, Phase, ResultExt};
 
 #[derive(Parser)]
 #[command(
@@ -24,15 +26,18 @@ use cli_images::Console;
     after_help = "Read-only settings: soulsteads-messaging --settings <list|validate|get> --help"
 )]
 struct Arguments {
-    #[arg(long, value_enum, conflicts_with_all = ["config", "check_config", "check_session_paths", "serve", "no_images", "prompt"])]
+    #[arg(long, value_enum, conflicts_with_all = ["config", "check_config", "check_startup", "check_session_paths", "serve", "no_images", "prompt"])]
     acp_adapter: Option<soulsteads_messaging::adapters::Kind>,
     #[arg(long, global = true)]
     config: Option<PathBuf>,
     #[arg(long, visible_alias = "check")]
     check_config: bool,
     /// Audit saved session working directories without launching a backend.
-    #[arg(long, conflicts_with_all = ["check_config", "serve", "no_images", "prompt"])]
+    #[arg(long, conflicts_with_all = ["check_config", "check_startup", "serve", "no_images", "prompt"])]
     check_session_paths: bool,
+    /// Check local startup prerequisites without starting adapters or connectors.
+    #[arg(long, conflicts_with_all = ["check_config", "serve", "no_images", "prompt"])]
+    check_startup: bool,
     #[arg(long)]
     serve: bool,
     #[arg(long)]
@@ -219,7 +224,9 @@ async fn run_bridge() {
         if let Some(usage) = error.downcast_ref::<clap::Error>() {
             usage.exit();
         }
-        if let Some(diagnostic) = error.downcast_ref::<config::Diagnostic>() {
+        if let Some(failure) = error.downcast_ref::<Failure>() {
+            eprintln!("{failure}");
+        } else if let Some(diagnostic) = error.downcast_ref::<config::Diagnostic>() {
             eprintln!("{diagnostic}");
         } else if !error.is::<OneShotRejected>() && !error.is::<SavedSessionAuditFailed>() {
             eprintln!("Chat bridge failed; verify local configuration and connector availability.");
@@ -237,6 +244,7 @@ async fn start() -> Result<()> {
         if arguments.acp_adapter.is_some()
             || arguments.check_config
             || arguments.check_session_paths
+            || arguments.check_startup
             || arguments.serve
             || arguments.no_images
             || !arguments.prompt.is_empty()
@@ -248,14 +256,25 @@ async fn start() -> Result<()> {
     if let Some(adapter) = arguments.acp_adapter {
         return adapter.serve().await;
     }
-    let cwd = std::env::current_dir()?;
-    let environment =
-        config::project_environment(&cwd, std::env::vars().collect::<BTreeMap<_, _>>())?;
-    let mut configuration = if arguments.check_config || arguments.check_session_paths {
-        config::load_for_check(&cwd, arguments.config.as_deref(), &environment)?
-    } else {
-        config::Loader::default().load(&cwd, arguments.config.as_deref(), &environment)?
-    };
+    let cwd = std::env::current_dir().startup(Phase::Configuration, "working-directory")?;
+    let environment = config::project_environment(&cwd, std::env::vars().collect())
+        .startup(Phase::Configuration, "environment")?;
+    let mut configuration =
+        if arguments.check_config || arguments.check_startup || arguments.check_session_paths {
+            config::load_for_check(&cwd, arguments.config.as_deref(), &environment).map_err(
+                |error| {
+                    if arguments.check_config || arguments.check_session_paths {
+                        error
+                    } else {
+                        Failure::new(Phase::Configuration, "load-or-resolve").into()
+                    }
+                },
+            )?
+        } else {
+            config::Loader::default()
+                .load(&cwd, arguments.config.as_deref(), &environment)
+                .startup(Phase::Configuration, "load-or-resolve")?
+        };
     if arguments.check_session_paths {
         return check_saved_session_paths(configuration, &environment).map_err(|error| {
             if !error.is::<SavedSessionAuditFailed>() {
@@ -265,17 +284,20 @@ async fn start() -> Result<()> {
         });
     }
     if configuration.get("agents").is_some() {
-        if !arguments.serve && !arguments.check_config
+        if !arguments.serve && !arguments.check_config && !arguments.check_startup
             || !arguments.prompt.is_empty()
             || arguments.no_images
         {
-            bail!("Gateway manifests require --serve or --check-config without CLI prompt options");
+            bail!(
+                "Gateway manifests require --serve, --check-config or --check-startup without CLI prompt options"
+            );
         }
         let explicit_path = arguments.config.as_ref().map(|path| cwd.join(path));
         return start_gateway(
             configuration,
             &environment,
             arguments.check_config,
+            arguments.check_startup,
             explicit_path.as_deref(),
         )
         .await;
@@ -283,17 +305,22 @@ async fn start() -> Result<()> {
     if configuration.get("privateWorkspace").is_some() {
         bail!("privateWorkspace requires a multi-agent gateway manifest");
     }
-    config::apply_runtime_overrides(&mut configuration, &environment)?;
+    config::apply_runtime_overrides(&mut configuration, &environment)
+        .startup(Phase::Configuration, "runtime-overrides")?;
     // Validate even for --check-config, before connecting any chat service.
-    config::validate_connector_access(&configuration, &environment).map_err(|error| {
-        eprintln!("Connector access configuration: {error}");
-        error
-    })?;
+    config::validate_connector_access(&configuration, &environment)
+        .inspect_err(|error| {
+            if arguments.check_config {
+                eprintln!("Connector access configuration: {error}");
+            }
+        })
+        .startup(Phase::Configuration, "connector-access")?;
     let home = environment
         .get("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| cwd.clone());
-    if (arguments.check_config || arguments.serve) && boolean(&configuration["discord"], "enabled")
+    if (arguments.check_config || arguments.check_startup || arguments.serve)
+        && boolean(&configuration["discord"], "enabled")
     {
         config::discord_bot_token(&environment).map_err(|error| {
             eprintln!("Connector credential configuration: {error}");
@@ -304,17 +331,29 @@ async fn start() -> Result<()> {
         .get("SESSION_BASE_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".cache/soulsteads-messaging/sessions"));
-    let bridge = Arc::new(Bridge::new(
-        configuration.clone(),
-        environment.clone(),
-        sessions,
-    )?);
+    let bridge = Arc::new(
+        Bridge::new(configuration.clone(), environment.clone(), sessions).map_err(|error| {
+            if error.is::<config::Diagnostic>() {
+                error
+            } else {
+                Failure::new(Phase::State, "bridge-initialization").into()
+            }
+        })?,
+    );
     if arguments.check_config {
         verify_backend_executable(&bridge, None)?;
         println!("Configuration loaded successfully; no connectors started.");
         return Ok(());
     }
-    bridge.prepare_agent_tools().await?;
+    if arguments.check_startup {
+        verify_local_startup(&bridge, false, None).await?;
+        print_startup_checked();
+        return Ok(());
+    }
+    bridge
+        .prepare_agent_tools()
+        .await
+        .startup(Phase::Adapter, "tool-preparation")?;
     if !arguments.serve {
         let console = Console::new(!arguments.no_images);
         if !arguments.prompt.is_empty() {
@@ -508,25 +547,53 @@ async fn start_gateway(
     configuration: serde_json::Value,
     environment: &BTreeMap<String, String>,
     check_only: bool,
+    startup_only: bool,
     manifest_path: Option<&Path>,
 ) -> Result<()> {
-    use soulsteads_messaging::gateway::{Gateway, agent_environment};
+    use soulsteads_messaging::gateway::{
+        Gateway, WorkspaceLoopbackWebPortConflict, agent_environment,
+    };
     #[cfg(unix)]
     let initial = configuration
         .get("privateWorkspace")
         .map(|_| configuration.clone());
     #[cfg(not(unix))]
     let _ = manifest_path;
-    let gateway = Gateway::load(configuration, environment).map_err(|error| {
-        eprintln!("Gateway configuration: {error}");
-        error
-    })?;
+    let gateway = Gateway::load(configuration, environment)
+        .inspect_err(|error| {
+            if check_only {
+                eprintln!("Gateway configuration: {error}");
+            } else if let Some(hint) = error.downcast_ref::<WorkspaceLoopbackWebPortConflict>() {
+                eprintln!("Gateway configuration: {hint}");
+            } else if error.to_string()
+                == "Workspace socket path is too long; use a shorter privateWorkspace.directory"
+            {
+                eprintln!(
+                    "Workspace socket path is too long; use a shorter privateWorkspace.directory"
+                );
+            }
+        })
+        .startup(Phase::Configuration, "gateway-manifest")?;
+    // Do not read or open service stores concurrently with an active gateway.
+    // Configuration-only validation retains its existing lock-free behavior.
+    let _lock = if check_only {
+        None
+    } else {
+        Some(lock_gateway_state(&gateway.state)?)
+    };
     #[cfg(unix)]
-    if check_only && let Some(workspace) = &gateway.workspace {
-        workspace.check_login_readiness().map_err(|error| {
-            eprintln!("Private workspace: {error}");
-            error
-        })?;
+    if let Some(workspace) = &gateway.workspace {
+        if check_only {
+            workspace.check_login_readiness().map_err(|error| {
+                eprintln!("Private workspace: {error}");
+                error
+            })?;
+        }
+        if startup_only {
+            workspace
+                .check_startup_login_readiness()
+                .startup(Phase::Connector("workspace"), "login-verifier")?;
+        }
     }
     #[cfg(unix)]
     let mut editor = None;
@@ -540,7 +607,7 @@ async fn start_gateway(
         if let Some(path) = manifest_path {
             let start_editor = || -> Result<Option<WorkspaceEditor>> {
                 WorkspaceEditor::validate_manifest_path(path)?;
-                if check_only {
+                if check_only || startup_only {
                     return Ok(None);
                 }
                 let initial = initial
@@ -592,7 +659,13 @@ async fn start_gateway(
             agent.state.join("sessions"),
             agent.home_link,
         )
-        .with_context(|| format!("Invalid bridge configuration for agent {}", agent.id))?;
+        .map_err(|error| {
+            if error.is::<config::Diagnostic>() {
+                error
+            } else {
+                Failure::new(Phase::State, "bridge-initialization").into()
+            }
+        })?;
         if check_only {
             verify_backend_executable(&bridge, Some(&agent.id))?;
         }
@@ -602,7 +675,9 @@ async fn start_gateway(
             .is_some_and(|config| config.includes(&agent.id));
         #[cfg(unix)]
         if private {
-            bridge.bind_workspace_state(&agent.state)?;
+            bridge
+                .bind_workspace_state(&agent.state)
+                .startup(Phase::State, "workspace-session-store")?;
         }
         #[cfg(feature = "agent-network")]
         if let Some(network) = &network {
@@ -614,7 +689,6 @@ async fn start_gateway(
             if let Some(network) = &network {
                 network.register(&agent.id, &bridge)?;
             }
-            bridge.prepare_agent_tools().await?;
         }
         if private {
             workspace_agents.insert(agent.id, bridge.clone());
@@ -632,9 +706,28 @@ async fn start_gateway(
         println!("Configuration loaded successfully; no connectors started.");
         return Ok(());
     }
-    // A second gateway must not poll bots or write stores under the same root.
-    let lock = std::fs::File::open(&gateway.state)?;
-    lock.try_lock().context("Gateway state is already in use")?;
+    if startup_only {
+        for agent in &agents {
+            let has_workspace = workspace_agents
+                .values()
+                .any(|bridge| Arc::ptr_eq(bridge, &agent.bridge));
+            verify_local_startup(
+                &agent.bridge,
+                has_workspace,
+                Some(&agent.socket_credentials),
+            )
+            .await?;
+        }
+        print_startup_checked();
+        return Ok(());
+    }
+    for agent in &agents {
+        agent
+            .bridge
+            .prepare_agent_tools()
+            .await
+            .startup(Phase::Adapter, "tool-preparation")?;
+    }
     serve_agents(
         &agents,
         true,
@@ -643,6 +736,55 @@ async fn start_gateway(
             .map(|config| (config, workspace_agents, editor)),
     )
     .await
+}
+
+fn lock_gateway_state(path: &std::path::Path) -> Result<std::fs::File> {
+    let lock = std::fs::File::open(path).startup(Phase::State, "gateway-open-failed")?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            Err(Failure::new(Phase::State, "gateway-in-use").into())
+        }
+        Err(std::fs::TryLockError::Error(error)) => {
+            Err(error).startup(Phase::State, "gateway-lock-failed")
+        }
+    }
+}
+
+async fn verify_local_startup(
+    bridge: &Arc<Bridge>,
+    has_workspace: bool,
+    credentials: Option<&GatewaySocketCredentials>,
+) -> Result<()> {
+    let web_port = validate_service_configuration(bridge)?;
+    let mut has_connector = has_workspace || web_port.is_some();
+    for platform in HTTP_CONNECTORS {
+        has_connector |=
+            connector_settings(bridge, platform, credentials, &ProviderOrigins::default())?
+                .is_some();
+    }
+    #[cfg(feature = "platform-sdks")]
+    {
+        has_connector |= ["matrix", "whatsapp"]
+            .into_iter()
+            .any(|platform| boolean(&bridge.config[platform], "enabled"));
+    }
+    ensure_service_route(has_connector)?;
+    bridge
+        .check_startup_session_store()
+        .startup(Phase::State, "session-store")?;
+    bridge
+        .check_startup_adapter()
+        .startup(Phase::Adapter, "default-executable")?;
+    bridge
+        .prepare_agent_tools()
+        .await
+        .startup(Phase::Adapter, "tool-preparation")?;
+    Ok(())
+}
+
+fn print_startup_checked() {
+    println!("Local startup checks passed; no adapters, connector clients, or listeners started.");
 }
 
 type ServiceTask = futures_util::future::BoxFuture<'static, Result<()>>;
@@ -664,6 +806,86 @@ impl ProviderOrigins {
     }
 }
 
+const HTTP_CONNECTORS: [&str; 4] = ["telegram", "mattermost", "slack", "discord"];
+
+fn validate_service_configuration(bridge: &Bridge) -> Result<Option<u16>> {
+    config::validate_platform_sdk_support(&bridge.config)
+        .startup(Phase::Configuration, "connector-unavailable-in-build")?;
+    config::enabled_web_port(&bridge.config).startup(Phase::Configuration, "web-port-invalid")
+}
+
+// Resolve local prerequisites without creating an HTTP client or starting a consumer.
+fn connector_settings(
+    bridge: &Bridge,
+    platform: &'static str,
+    credentials: Option<&GatewaySocketCredentials>,
+    origins: &ProviderOrigins,
+) -> Result<Option<(String, String)>> {
+    let configuration = &bridge.config;
+    let environment = &bridge.env;
+    if !boolean(&configuration[platform], "enabled") {
+        return Ok(None);
+    }
+    let (base, token) = match platform {
+        "telegram" => (
+            origins.socket_origin("https://api.telegram.org"),
+            string(&configuration[platform], "token").to_owned(),
+        ),
+        "mattermost" => (
+            string(&configuration[platform], "url")
+                .trim_end_matches('/')
+                .to_owned(),
+            string(&configuration[platform], "token").to_owned(),
+        ),
+        "slack" if credentials.is_some() => (
+            origins.socket_origin("https://slack.com"),
+            credentials
+                .and_then(|keys| keys.slack_bot.clone())
+                .unwrap_or_default(),
+        ),
+        "discord" if credentials.is_some() => (
+            origins.socket_origin("https://discord.com"),
+            credentials
+                .and_then(|keys| keys.discord_bot.clone())
+                .unwrap_or_default(),
+        ),
+        "slack" => {
+            let missing = ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"]
+                .into_iter()
+                .find(|key| {
+                    environment
+                        .get(*key)
+                        .is_none_or(|token| token.trim().is_empty())
+                });
+            if let Some(key) = missing {
+                // Skip Slack before any transport setup, without masking
+                // the no-connector error when nothing else can start.
+                eprintln!("Slack connector not started: {key} is missing");
+                return Ok(None);
+            }
+            (
+                origins.socket_origin("https://slack.com"),
+                environment["SLACK_BOT_TOKEN"].clone(),
+            )
+        }
+        _ => (
+            origins.socket_origin("https://discord.com"),
+            config::discord_bot_token(environment)?.to_owned(),
+        ),
+    };
+    if token.is_empty() {
+        return Err(Failure::new(Phase::Connector(platform), "missing-credentials").into());
+    }
+    Ok(Some((base, token)))
+}
+
+fn ensure_service_route(has_connector: bool) -> Result<()> {
+    if !has_connector {
+        return Err(Failure::new(Phase::Configuration, "no-connectors").into());
+    }
+    Ok(())
+}
+
 async fn prepare_agent_tasks(
     agent: &ServiceAgent,
     multi_agent: bool,
@@ -674,86 +896,41 @@ async fn prepare_agent_tasks(
 ) -> Result<Vec<ServiceTask>> {
     let bridge = &agent.bridge;
     let configuration = &bridge.config;
-    let environment = &bridge.env;
-    let web_port = config::enabled_web_port(configuration)?;
-    config::validate_platform_sdk_support(configuration)?;
+    let web_port = validate_service_configuration(bridge)?;
     let mut tasks: Vec<ServiceTask> = Vec::new();
-    for platform in ["telegram", "mattermost", "slack", "discord"] {
-        if !boolean(&configuration[platform], "enabled") {
+    for platform in HTTP_CONNECTORS {
+        let phase = Phase::Connector(platform);
+        let Some((base, token)) = connector_settings(
+            bridge,
+            platform,
+            multi_agent.then_some(&agent.socket_credentials),
+            origins,
+        )?
+        else {
             continue;
-        }
-        let (base, token) = match platform {
-            "telegram" => (
-                origins.socket_origin("https://api.telegram.org"),
-                string(&configuration[platform], "token").to_owned(),
-            ),
-            "mattermost" => (
-                string(&configuration[platform], "url")
-                    .trim_end_matches('/')
-                    .to_owned(),
-                string(&configuration[platform], "token").to_owned(),
-            ),
-            "slack" if multi_agent => (
-                origins.socket_origin("https://slack.com"),
-                agent
-                    .socket_credentials
-                    .slack_bot
-                    .clone()
-                    .unwrap_or_default(),
-            ),
-            "discord" if multi_agent => (
-                origins.socket_origin("https://discord.com"),
-                agent
-                    .socket_credentials
-                    .discord_bot
-                    .clone()
-                    .unwrap_or_default(),
-            ),
-            "slack" => {
-                let missing = ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"]
-                    .into_iter()
-                    .find(|key| {
-                        environment
-                            .get(*key)
-                            .is_none_or(|token| token.trim().is_empty())
-                    });
-                if let Some(key) = missing {
-                    // Skip Slack before any transport setup, without masking
-                    // the no-connector error when nothing else can start.
-                    eprintln!("Slack connector not started: {key} is missing");
-                    continue;
-                }
-                (
-                    origins.socket_origin("https://slack.com"),
-                    environment["SLACK_BOT_TOKEN"].clone(),
-                )
-            }
-            _ => (
-                origins.socket_origin("https://discord.com"),
-                config::discord_bot_token(environment)?.to_owned(),
-            ),
         };
-        if token.is_empty() {
-            bail!("Enabled connector lacks credentials");
-        }
         let connector = Platform::new(platform, &base, &token, "", "");
         let bridge = bridge.clone();
         let receiver = receiver.clone();
         if multi_agent {
             let connector = if platform == "slack" {
-                connector.identify_gateway_slack().await?
+                connector.identify_gateway_slack().await
             } else {
-                connector.identify().await?
-            };
+                connector.identify().await
+            }
+            .startup(phase, "identity-check-failed")?;
             let scope = if platform == "slack" {
                 connector.slack_team.clone()
             } else {
-                url::Url::parse(&base)?.origin().ascii_serialization()
+                url::Url::parse(&base)
+                    .startup(phase, "endpoint-invalid")?
+                    .origin()
+                    .ascii_serialization()
             };
             if connector.bot.is_empty()
                 || !identities.insert((platform.into(), scope, connector.bot.clone()))
             {
-                bail!("Gateway connector account is missing or assigned more than once");
+                return Err(Failure::new(phase, "identity-missing-or-duplicate").into());
             }
             if platform == "slack" {
                 let app = agent
@@ -761,19 +938,34 @@ async fn prepare_agent_tasks(
                     .slack_app
                     .clone()
                     .context("Missing Slack app token")?;
-                tasks.push(Box::pin(
-                    connector.run_slack_with_app_token(bridge, receiver, app),
-                ));
+                tasks.push(Box::pin(async move {
+                    connector
+                        .run_slack_with_app_token(bridge, receiver, app)
+                        .await
+                        .startup(phase, "consumer-failed")
+                }));
             } else {
-                tasks.push(Box::pin(connector.run_identified(bridge, receiver)));
+                tasks.push(Box::pin(async move {
+                    connector
+                        .run_identified(bridge, receiver)
+                        .await
+                        .startup(phase, "consumer-failed")
+                }));
             }
         } else {
-            tasks.push(Box::pin(connector.run(bridge, receiver)));
+            tasks.push(Box::pin(async move {
+                connector
+                    .run(bridge, receiver)
+                    .await
+                    .startup(phase, "consumer-failed")
+            }));
         }
     }
     if let Some(port) = web_port {
         let address = format!("{}:{port}", string(&configuration["web"], "host"));
-        let listener = tokio::net::TcpListener::bind(address).await?;
+        let listener = tokio::net::TcpListener::bind(address)
+            .await
+            .startup(Phase::Connector("web"), "bind-failed")?;
         let router =
             soulsteads_messaging::web::router(bridge.clone(), configuration["web"].clone());
         let mut receiver = receiver.clone();
@@ -783,7 +975,7 @@ async fn prepare_agent_tasks(
                     let _ = receiver.changed().await;
                 })
                 .await
-                .map_err(Into::into)
+                .startup(Phase::Connector("web"), "consumer-failed")
         }));
     }
     #[cfg(feature = "platform-sdks")]
@@ -793,22 +985,26 @@ async fn prepare_agent_tasks(
         }
         let bridge = bridge.clone();
         let receiver = receiver.clone();
+        let phase = Phase::Connector(platform);
         if platform == "matrix" {
             let client = soulsteads_messaging::connectors::matrix::connect(
                 &configuration[platform],
                 &agent.matrix_storage,
             )
-            .await?;
+            .await
+            .startup(phase, "client-preparation-failed")?;
             if multi_agent {
                 let user = client
                     .user_id()
-                    .context("Gateway Matrix account is missing")?;
+                    .ok_or_else(|| Failure::new(phase, "identity-missing-or-duplicate"))?;
                 if !identities.insert((platform.into(), String::new(), user.to_string())) {
-                    bail!("Gateway Matrix account assigned more than once");
+                    return Err(Failure::new(phase, "identity-missing-or-duplicate").into());
                 }
             }
             tasks.push(Box::pin(async move {
-                soulsteads_messaging::connectors::matrix::run(client, bridge, receiver).await
+                soulsteads_messaging::connectors::matrix::run(client, bridge, receiver)
+                    .await
+                    .startup(phase, "consumer-failed")
             }));
         } else {
             let settings = &configuration[platform];
@@ -819,15 +1015,17 @@ async fn prepare_agent_tasks(
                     "WhatsApp gateway state does not match its agent binding"
                 );
             }
-            let bot = prepare_whatsapp(settings, bridge, origins).await?;
+            let bot = prepare_whatsapp(settings, bridge, origins)
+                .await
+                .startup(phase, "client-preparation-failed")?;
             tasks.push(Box::pin(async move {
-                soulsteads_messaging::connectors::whatsapp::run(bot, receiver).await
+                soulsteads_messaging::connectors::whatsapp::run(bot, receiver)
+                    .await
+                    .startup(phase, "consumer-failed")
             }));
         }
     }
-    if tasks.is_empty() && !has_workspace {
-        bail!("No connectors enabled");
-    }
+    ensure_service_route(!tasks.is_empty() || has_workspace)?;
     let mirror_bridge = bridge.clone();
     let mut mirror_shutdown = receiver.clone();
     tasks.push(Box::pin(async move {
@@ -939,16 +1137,30 @@ async fn serve_agents_until(
             #[cfg(unix)]
             {
                 let workspace = soulsteads_messaging::workspace::Workspace::bind(config, bindings)
-                    .map_err(|error| {
-                        eprintln!("Private workspace: {error}");
-                        error
-                    })?;
+                    .inspect_err(|error| {
+                        // Retain existing operator hints without printing a backend error.
+                        let hint = match error.to_string().as_str() {
+                            "Missing workspace access key; run workspace issue-key --directory <privateWorkspace.directory> while stopped" =>
+                                "Missing workspace access key; run workspace issue-key --directory <privateWorkspace.directory> while stopped",
+                            "Invalid workspace access-key verifier" => "Invalid workspace access-key verifier",
+                            "Unsafe or oversized journal" => "Unsafe or oversized journal",
+                            _ => "unable to prepare local bindings",
+                        };
+                        eprintln!("Private workspace: {hint}");
+                    })
+                    .startup(Phase::Connector("workspace"), "bind-failed")?;
                 let workspace = if let Some(editor) = editor {
                     workspace.with_configuration_editor(editor)
                 } else {
                     workspace
                 };
-                workspace_task = Some(Box::pin(workspace.serve(receiver.clone())));
+                let receiver = receiver.clone();
+                workspace_task = Some(Box::pin(async move {
+                    workspace
+                        .serve(receiver)
+                        .await
+                        .startup(Phase::Connector("workspace"), "consumer-failed")
+                }));
             }
             #[cfg(not(unix))]
             {

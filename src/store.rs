@@ -168,6 +168,10 @@ impl Store {
         Self::decode(&data)
     }
 
+    pub(crate) fn check_readable(&self) -> Result<()> {
+        self.read().map(|_| ())
+    }
+
     fn decode(data: &[u8]) -> Result<Document> {
         let parsed: serde_json::Value = serde_json::from_slice(data)?;
         if parsed["version"] == 2 && !parsed["selectedBackends"].is_array() {
