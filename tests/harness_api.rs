@@ -422,13 +422,18 @@ async fn compiled_web_api_codex_compact_failure_has_no_ack_and_ordinary_empty_pr
 
     let empty = prompt(&mut socket, "empty").await;
     assert!(
-        empty.iter().any(|event| event["type"] == "error"),
+        empty.iter().any(|event| {
+            event["type"] == "error"
+                && event["message"]
+                    == "The agent returned no usable reply. Your current session was kept; the message was not resent."
+        }),
         "{empty:?}"
     );
+    assert!(visible(&empty).is_empty(), "{empty:?}");
     assert!(
         empty
             .iter()
-            .any(|event| event["type"] == "session_state" && event["state"] == "stale-invalidated"),
+            .all(|event| event["type"] != "session_state" || event["state"] != "stale-invalidated"),
         "{empty:?}"
     );
     let native = audit(root.path(), Backend::Codex);
@@ -440,13 +445,33 @@ async fn compiled_web_api_codex_compact_failure_has_no_ack_and_ordinary_empty_pr
         1,
         "{native:?}"
     );
+    let turns_before_followup: Vec<_> = native
+        .iter()
+        .filter(|request| request["method"] == "turn/start")
+        .collect();
+    assert_eq!(turns_before_followup.len(), 2, "{native:?}");
+    let thread_id = turns_before_followup[0]["params"]["threadId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .expect("initial Codex thread");
+    assert_eq!(turns_before_followup[1]["params"]["threadId"], thread_id);
+
+    let followup = prompt(&mut socket, "hello").await;
+    assert_eq!(visible(&followup), "native reply", "{followup:?}");
+    let after = audit(root.path(), Backend::Codex);
+    let turns_after_followup: Vec<_> = after
+        .iter()
+        .filter(|request| request["method"] == "turn/start")
+        .collect();
+    assert_eq!(turns_after_followup.len(), 3, "{after:?}");
+    assert_eq!(turns_after_followup[2]["params"]["threadId"], thread_id);
     assert_eq!(
-        native
+        after
             .iter()
-            .filter(|request| request["method"] == "turn/start")
+            .filter(|request| request["method"] == "thread/start")
             .count(),
-        3,
-        "{native:?}"
+        1,
+        "{after:?}"
     );
     assert!(
         native

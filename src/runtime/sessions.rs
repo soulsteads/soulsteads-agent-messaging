@@ -49,6 +49,19 @@ impl Bridge {
         state: &mut Conversation,
         operation: SessionOpen,
     ) -> Result<Client> {
+        self.open_session_scoped(platform, context, backend, state, operation, false)
+            .await
+    }
+
+    pub(super) async fn open_session_scoped(
+        &self,
+        platform: &str,
+        context: &str,
+        backend: &str,
+        state: &mut Conversation,
+        operation: SessionOpen,
+        goal_status: bool,
+    ) -> Result<Client> {
         let (stored, resume_only, allow_missing_pi) = match operation {
             SessionOpen::Ensure(stored) => (stored, false, false),
             SessionOpen::Select(stored) => (stored, false, backend == "pi"),
@@ -99,7 +112,7 @@ impl Bridge {
             None
         };
         #[cfg(feature = "agent-network")]
-        let (client, identity) = if let Some(session) = &tool_session {
+        let extra = if let Some(session) = &tool_session {
             let config = self.backend_config(backend)?;
             let servers = config["mcpServers"].as_array().cloned().unwrap_or_default();
             if servers
@@ -108,13 +121,15 @@ impl Bridge {
             {
                 bail!("Backend already declares reserved MCP server soulsteads_agents");
             }
-            self.launch_with_extra(backend, &directory, Some(session.registration()))
-                .await?
+            Some(session.registration())
         } else {
-            self.launch(backend, &directory).await?
+            None
         };
         #[cfg(not(feature = "agent-network"))]
-        let (client, identity) = self.launch(backend, &directory).await?;
+        let extra = None;
+        let (client, identity) = self
+            .launch_with_extra(backend, &directory, extra, goal_status)
+            .await?;
         let publication = async {
             if let Some(applied) = &applied {
                 applied.verify()?;
@@ -141,18 +156,16 @@ impl Bridge {
                 applied.verify()?;
             }
             if !resume_only {
-                self.store.set(
-                    Entry {
-                        connector: platform.into(),
-                        thread_id: context.into(),
-                        session_id: session,
-                        cwd: directory.to_string_lossy().into(),
-                        backend_id: identity,
-                        updated_at: chrono::Utc::now().to_rfc3339(),
-                        backend: backend.into(),
-                    },
-                    true,
-                )?;
+                let entry = Entry {
+                    connector: platform.into(),
+                    thread_id: context.into(),
+                    session_id: session,
+                    cwd: directory.to_string_lossy().into(),
+                    backend_id: identity,
+                    updated_at: chrono::Utc::now().to_rfc3339(),
+                    backend: backend.into(),
+                };
+                self.store.set(entry, true)?;
             }
             Result::<()>::Ok(())
         }
@@ -265,7 +278,79 @@ impl Bridge {
         Ok(false)
     }
     pub(super) async fn launch(&self, backend: &str, directory: &Path) -> Result<(Client, String)> {
-        self.launch_with_extra(backend, directory, None).await
+        self.launch_with_extra(backend, directory, None, false).await
+    }
+
+    #[cfg(unix)]
+    pub(super) async fn open_workspace_home(
+        &self,
+        owner: &str,
+        selection: &crate::home_link::WorkspaceHomeLink,
+    ) -> Result<(Client, Option<crate::home_link::HomeBinding>)> {
+        use crate::home_link::{HomeBinding, LAUNCH_ENV, LinkFailure};
+        let (link, directory) = self.check_workspace_home_scope(owner, selection)?;
+        if std::fs::canonicalize(&directory).ok().as_deref() != Some(&directory) {
+            bail!(LinkFailure::Unavailable);
+        }
+        let approved = link
+            .preview(&directory)
+            .await?
+            .launch
+            .context(LinkFailure::Approval)?;
+        let (command, args) = crate::adapters::launch::resolve(
+            "codex",
+            "builtin:codex",
+            Vec::new(),
+            None,
+            Transport::Acp,
+        )?;
+        let client = Client::connect(
+            Transport::Acp,
+            Options {
+                command,
+                args,
+                cwd: directory.clone(),
+                env: BTreeMap::from([(LAUNCH_ENV.into(), serde_json::to_string(&approved)?)]),
+                inherit_env: false,
+                timeout: Duration::from_secs(300),
+            },
+            Vec::new(),
+        )
+        .await
+        .map_err(|_| LinkFailure::Unavailable)?;
+
+        let attachment: Result<Option<HomeBinding>> = async {
+            match &selection.binding {
+                HomeBinding::Pending => {
+                    let id = client
+                        .new_session()
+                        .await
+                        .map_err(|_| LinkFailure::NewThread)?;
+                    let thread =
+                        uuid::Uuid::parse_str(&id).map_err(|_| LinkFailure::NewThread)?;
+                    Ok(Some(HomeBinding::Native {
+                        thread,
+                        workspace: directory,
+                    }))
+                }
+                HomeBinding::Native { thread, workspace } if *workspace == directory => {
+                    client
+                        .load_session(&thread.to_string(), true)
+                        .await
+                        .map_err(|_| LinkFailure::History)?;
+                    Ok(None)
+                }
+                _ => bail!(LinkFailure::Binding),
+            }
+        }
+        .await;
+        match attachment {
+            Ok(binding) => Ok((client, binding)),
+            Err(error) => {
+                let _ = client.shutdown().await;
+                Err(error)
+            }
+        }
     }
 
     #[cfg(feature = "agent-network")]
@@ -288,6 +373,7 @@ impl Bridge {
         backend: &str,
         directory: &Path,
         extra_server: Option<Value>,
+        goal_status: bool,
     ) -> Result<(Client, String)> {
         if let Some(home) = self.agent_home(backend)? {
             let actual = std::fs::canonicalize(directory).with_context(|| {
@@ -332,6 +418,7 @@ impl Bridge {
         const REVIEW_TOOLS_GRANT: &str = "SOULSTEADS_LOCAL_AGENT_REVIEW_GRANT";
         env.remove(LOCAL_TOOLS_GRANT);
         env.remove(REVIEW_TOOLS_GRANT);
+        env.remove(crate::home_link::LAUNCH_ENV);
         #[cfg(feature = "agent-network")]
         if backend == "codex"
             && let Some(server) = extra_server.as_ref()
@@ -347,7 +434,7 @@ impl Bridge {
         if let Some(server) = extra_server {
             servers.push(server);
         }
-        let client = Client::connect(
+        let client = Client::connect_scoped(
             Transport::select(backend, config)?,
             Options {
                 command,
@@ -358,6 +445,7 @@ impl Bridge {
                 timeout: Duration::from_secs(300),
             },
             servers,
+            goal_status,
         )
         .await?;
         if backend == "soulsteads" {
@@ -403,7 +491,12 @@ impl Bridge {
         };
         #[cfg(feature = "agent-network")]
         let launch = if let Some(session) = &tool_session {
-            self.launch_with_extra(backend, Path::new(cwd), Some(session.registration()))
+            self.launch_with_extra(
+                backend,
+                Path::new(cwd),
+                Some(session.registration()),
+                false,
+            )
                 .await
         } else {
             self.launch(backend, Path::new(cwd)).await

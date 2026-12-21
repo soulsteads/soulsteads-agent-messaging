@@ -154,7 +154,7 @@ impl ConfigurationEditor {
                     let raw_acp = &raw_agent["config"]["acp"];
                     let profile = raw_acp["backends"].get(*id).or_else(|| (*id == "opencode").then_some(raw_acp));
                     let defaults = profile.and_then(|profile| SessionDefaults::read(profile).ok()).unwrap_or_default();
-                    json!({"id":id, "label":label, "available": valid_backend(&agent.config, id).is_ok(),
+                    json!({"id":id, "label":label, "available": valid_backend(&agent.config, id, &self.environment).is_ok(),
                         "sessionDefaults":defaults})
                 }).collect();
                 let selected = acp["defaultBackend"].as_str().unwrap_or("opencode");
@@ -270,7 +270,8 @@ impl ConfigurationEditor {
                 .iter()
                 .find(|agent| agent.id == agent_name)
                 .ok_or(Failure::UnknownAgent)?;
-            valid_backend(&agent.config, &id).map_err(|_| Failure::InvalidBackend)?;
+            valid_backend(&agent.config, &id, &self.environment)
+                .map_err(|_| Failure::InvalidBackend)?;
         }
         if !changed {
             return Ok(self.view(&bytes, &raw, checked));
@@ -294,7 +295,7 @@ fn revision(nonce: Uuid, bytes: &[u8]) -> String {
     format!("{:x}", hash.finalize())
 }
 
-fn valid_backend(config: &Value, id: &str) -> Result<()> {
+fn valid_backend(config: &Value, id: &str, environment: &BTreeMap<String, String>) -> Result<()> {
     let acp = &config["acp"];
     let backend = acp["backends"]
         .get(id)
@@ -311,13 +312,54 @@ fn valid_backend(config: &Value, id: &str) -> Result<()> {
     };
     let transport = Transport::select(id, backend)?;
     let (executable, _) = crate::adapters::launch::resolve(id, command, args, None, transport)?;
-    if Path::new(&executable).is_absolute() {
-        use std::os::unix::fs::PermissionsExt;
-        let info = std::fs::metadata(executable)?;
-        ensure!(
-            info.is_file() && info.permissions().mode() & 0o111 != 0,
-            "Backend is not executable"
-        );
-    }
+    let path = backend["env"]["PATH"]
+        .as_str()
+        .or_else(|| environment.get("PATH").map(String::as_str))
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PATH"));
+    ensure!(
+        executable_available(Path::new(&executable), path.as_deref()),
+        "Backend is not executable in the gateway environment"
+    );
     Ok(())
+}
+
+fn executable_available(executable: &Path, path: Option<&std::ffi::OsStr>) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let runnable = |candidate: &Path| {
+        std::fs::metadata(candidate)
+            .is_ok_and(|info| info.is_file() && info.permissions().mode() & 0o111 != 0)
+    };
+    if executable.is_absolute() {
+        runnable(executable)
+    } else if executable.parent() == Some(Path::new("")) {
+        // The process working directory changes per session. Only a fixed PATH entry
+        // can tell us whether this command will be available consistently.
+        path.is_some_and(|path| {
+            std::env::split_paths(path)
+                .filter(|directory| directory.is_absolute())
+                .any(|directory| runnable(&directory.join(executable)))
+        })
+    } else {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backend_choices_use_the_gateway_and_backend_search_paths() {
+        let executable = std::env::current_exe().unwrap();
+        let name = executable.file_name().unwrap().to_str().unwrap();
+        let mut config = json!({"acp":{"backends":{"copilot":{"command":name,"args":[]}}}});
+        let environment = BTreeMap::from([(
+            "PATH".to_owned(),
+            executable.parent().unwrap().to_str().unwrap().to_owned(),
+        )]);
+        assert!(valid_backend(&config, "copilot", &environment).is_ok());
+        config["acp"]["backends"]["copilot"]["env"] = json!({"PATH":""});
+        assert!(valid_backend(&config, "copilot", &environment).is_err());
+    }
 }

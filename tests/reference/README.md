@@ -1,5 +1,7 @@
 # TypeScript conformance reference
 
+**[Agent Messaging](../../README.md)**  /  [All guides](../../docs/guide.md)
+
 `opencode-chat-bridge` is an external test reference, not included in this
 repository. The comparison baseline is commit
 `506fbb3bbe72d4e710c15373bea3f73f10c34b2c`. Supply an authorized copy at

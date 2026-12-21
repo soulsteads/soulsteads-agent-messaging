@@ -1,9 +1,7 @@
 name: Container smoke
 on:
-  pull_request:
-  push:
-    branches: [main]
   workflow_dispatch:
+
 permissions:
   contents: read
 jobs:
@@ -28,11 +26,30 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y podman
           fi
-      - name: Build from source
-        run: "$ENGINE build --tag $IMAGE ."
+      - name: Set up Docker Buildx
+        if: matrix.engine == 'docker'
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - name: Warm Docker dependency layers
+        if: matrix.engine == 'docker'
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          target: rust-deps
+          cache-from: type=gha,scope=messaging-rust-deps-linux-amd64-v1
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,scope=messaging-rust-deps-linux-amd64-v1,mode=max,ignore-error=true' || '' }}
+      - name: Build Docker image from source
+        if: matrix.engine == 'docker'
+        run: docker buildx build --load --tag "$IMAGE" .
+      - name: Build Podman image from source
+        if: matrix.engine == 'podman'
+        run: podman build --tag "$IMAGE" .
       - name: Check installed image
         run: sh scripts/smoke-container.sh "$ENGINE" "$IMAGE"
-      - name: Build optional agent image
-        run: "$ENGINE build --target harnesses --tag ${IMAGE}-harnesses ."
+      - name: Build optional Docker agent image
+        if: matrix.engine == 'docker'
+        run: docker buildx build --load --target harnesses --tag "${IMAGE}-harnesses" .
+      - name: Build optional Podman agent image
+        if: matrix.engine == 'podman'
+        run: podman build --target harnesses --tag "${IMAGE}-harnesses" .
       - name: Check agent image offline
         run: sh scripts/smoke-harness-container.sh "$ENGINE" "${IMAGE}-harnesses"

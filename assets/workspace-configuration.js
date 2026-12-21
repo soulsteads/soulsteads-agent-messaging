@@ -283,8 +283,13 @@
         info.className = 'connector-instructions';
         card.append(info);
       }
+      for (const field of current.fields.filter(field => field.hostManaged)) {
+        const info = node('p', field.label + ' is managed on the host.');
+        info.className = 'connector-instructions';
+        card.append(info);
+      }
       addForm(card, JSON.stringify([agent.id, 'connector', current.id]),
-        current.fields.map(field => ({...control(field), label: field.label})),
+        current.fields.filter(field => !field.hostManaged).map(field => ({...control(field), label: field.label})),
         values => ({kind: 'connector', agent: agent.id, connector: current.id, values}));
       container.append(card);
     } else {

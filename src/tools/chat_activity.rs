@@ -37,7 +37,10 @@ impl ChatActivity {
             return vec![];
         };
         let mut key = RowKey::Call(id.to_owned());
-        let position = self.rows.iter().position(|(candidate, _)| *candidate == key);
+        let position = self
+            .rows
+            .iter()
+            .position(|(candidate, _)| *candidate == key);
         let previous = position.map(|index| &self.rows[index].1);
         let terminal = terminal || previous.is_some_and(|row| row["kind"] == "terminal");
         let row = if terminal {
@@ -119,10 +122,30 @@ impl ChatActivity {
                 let Some(text) = notice["message"].as_str() else {
                     return vec![];
                 };
-                json!({"kind":"notice","text":bounded_notice(text)})
+                if presentation["standardNotice"] == true {
+                    // `hermes` appends its legacy failure line. In a grouped
+                    // notice the explicit status is shown on the same row.
+                    let label = bounded_notice(text.strip_suffix("\n⚠️ failed").unwrap_or(text));
+                    let status = match previous.and_then(|row| row["status"].as_str()) {
+                        Some(status @ ("completed" | "failed")) => status,
+                        _ => match presentation["status"].as_str() {
+                            Some(status @ ("completed" | "failed")) => status,
+                            Some("pending") => "pending",
+                            _ => "running",
+                        },
+                    };
+                    let mut row = json!({"kind":"notice","label":label,"status":status});
+                    set_standard_notice_text(&mut row);
+                    row
+                } else {
+                    json!({"kind":"notice","text":bounded_notice(text)})
+                }
             }
         };
-        let position = self.rows.iter().position(|(candidate, _)| *candidate == key);
+        let position = self
+            .rows
+            .iter()
+            .position(|(candidate, _)| *candidate == key);
         if let Some(index) = position
             && row["repeatCount"].is_u64()
             && self.rows[index].1["text"] == row["text"]
@@ -156,6 +179,9 @@ impl ChatActivity {
                 } else if row["repeatCount"].is_u64() {
                     row["status"] = "unreported".into();
                     set_repeated_notice_text(row);
+                } else if row["label"].is_string() {
+                    row["status"] = "unreported".into();
+                    set_standard_notice_text(row);
                 } else {
                     continue;
                 }
@@ -185,6 +211,17 @@ impl ChatActivity {
     }
 }
 
+fn set_standard_notice_text(row: &mut Value) {
+    let status = match row["status"].as_str() {
+        Some("completed") => "completed",
+        Some("failed") => "failed",
+        Some("unreported") => "outcome unavailable",
+        Some("pending") => "pending",
+        _ => "running",
+    };
+    row["text"] = format!("{} — {status}", super::string(row, "label")).into();
+}
+
 fn set_repeated_notice_text(row: &mut Value) {
     let mut heading = super::string(row, "repeatLabel").to_owned();
     if let Some(count) = row["repeatCount"].as_u64().filter(|count| *count > 1) {
@@ -193,8 +230,9 @@ fn set_repeated_notice_text(row: &mut Value) {
     let status = match row["status"].as_str() {
         Some("completed") => "completed",
         Some("failed") => "failed",
-        Some("unreported") if row["repeatHasFailure"] == true =>
-            "failed; some outcomes unavailable",
+        Some("unreported") if row["repeatHasFailure"] == true => {
+            "failed; some outcomes unavailable"
+        }
         Some("unreported") => "outcome unavailable",
         _ => "running",
     };
@@ -216,7 +254,10 @@ pub(crate) enum DisplayRow<'a> {
         status: &'static str,
         command: Option<&'a str>,
     },
-    Notice { text: &'a str, emphasized: bool },
+    Notice {
+        text: &'a str,
+        emphasized: bool,
+    },
 }
 
 pub(crate) fn display_rows(presentation: &Value) -> Option<impl Iterator<Item = DisplayRow<'_>>> {
@@ -243,7 +284,10 @@ pub(crate) fn display_rows(presentation: &Value) -> Option<impl Iterator<Item = 
                 "notice" => row["text"]
                     .as_str()
                     .filter(|text| !text.is_empty())
-                    .map(|text| DisplayRow::Notice { text, emphasized: row["emphasized"] == true }),
+                    .map(|text| DisplayRow::Notice {
+                        text,
+                        emphasized: row["emphasized"] == true,
+                    }),
                 _ => None,
             }),
     )
@@ -273,6 +317,83 @@ fn literal_command_preview(command: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standard_tool_rows_keep_status_and_settle_interrupted_calls() {
+        let mut presenter = Presenter::new(json!({"mode":"events"}));
+        presenter.grouped_tool_repeats = true;
+        let mut group = ChatActivity::default();
+        let running = group.update(
+            &mut presenter,
+            &json!({
+                "sessionUpdate":"tool_call", "toolCallId":"read-1", "kind":"read",
+                "title":"Reading file.txt", "status":"in_progress"
+            }),
+        );
+        assert_eq!(
+            running[0]["toolPresentation"]["rows"][0]["status"],
+            "running"
+        );
+        let failed = group.update(
+            &mut presenter,
+            &json!({
+                "sessionUpdate":"tool_call_update", "toolCallId":"read-1",
+                "title":"Read file.txt", "status":"failed"
+            }),
+        );
+        assert_eq!(failed[0]["toolPresentation"]["rows"][0]["status"], "failed");
+        assert_eq!(
+            failed[0]["toolPresentation"]["rows"][0]["text"],
+            "📖 Reading — failed"
+        );
+
+        group.update(
+            &mut presenter,
+            &json!({
+                "sessionUpdate":"tool_call", "toolCallId":"search-1", "kind":"search",
+                "title":"Searching", "status":"in_progress"
+            }),
+        );
+        let settled = group.finish();
+        assert_eq!(settled.len(), 1);
+        assert_eq!(
+            settled[0]["toolPresentation"]["rows"][1]["status"],
+            "unreported"
+        );
+        assert_eq!(
+            settled[0]["toolPresentation"]["rows"][1]["text"],
+            "🔎 Searching files — outcome unavailable"
+        );
+    }
+
+    #[test]
+    fn additional_acp_operations_use_labels_without_disclosing_raw_input() {
+        for (kind, label) in [
+            ("delete", "Deleting"),
+            ("move", "Moving"),
+            ("fetch", "Fetching"),
+            ("think", "Planning"),
+            ("switch_mode", "Switching mode"),
+        ] {
+            let mut presenter = Presenter::new(json!({"mode":"events","showArguments":true}));
+            presenter.grouped_tool_repeats = true;
+            let mut group = ChatActivity::default();
+            let pages = group.update(
+                &mut presenter,
+                &json!({
+                    "sessionUpdate":"tool_call","toolCallId":"fixture","kind":kind,
+                    "title":"sensitive-title","status":"pending",
+                    "rawInput":{"content":"sensitive-content"}
+                }),
+            );
+            let rows = &pages[0]["toolPresentation"]["rows"];
+            assert!(
+                rows.to_string().contains(&format!("{label} — pending")),
+                "{rows}"
+            );
+            assert!(!rows.to_string().contains("sensitive-"));
+        }
+    }
 
     #[test]
     fn same_label_calls_keep_identity_and_no_outcome_is_invented() {
@@ -358,22 +479,39 @@ mod tests {
         let mut presenter = Presenter::new(json!({})).with_connector_presentation(true);
         presenter.grouped_tool_repeats = true;
         let mut group = ChatActivity::default();
-        let call = |id, status| json!({"sessionUpdate":"tool_call","toolCallId":id,
+        let call = |id, status| {
+            json!({"sessionUpdate":"tool_call","toolCallId":id,
             "title":"github.get_pr_info","kind":"other","status":status,
-            "rawInput":{"type":"mcpToolCall","server":"fixture","tool":"github.get_pr_info"}});
+            "rawInput":{"type":"mcpToolCall","server":"fixture","tool":"github.get_pr_info"}})
+        };
         group.update(&mut presenter, &call("a", "in_progress"));
         for i in 1..MAX_ROWS {
-            group.update(&mut presenter, &json!({"sessionUpdate":"tool_call",
-                "toolCallId":format!("shell-{i}"), "kind":"execute","status":"completed"}));
+            group.update(
+                &mut presenter,
+                &json!({"sessionUpdate":"tool_call",
+                "toolCallId":format!("shell-{i}"), "kind":"execute","status":"completed"}),
+            );
         }
         assert_eq!(group.rows.len(), MAX_ROWS);
         let repeated = group.update(&mut presenter, &call("b", "in_progress"));
-        assert!(repeated[0]["toolPresentation"]["rows"][0]["text"]
-            .as_str().unwrap().contains("(2x) — running"));
-        assert!(group.update(&mut presenter, &call("a", "completed")).is_empty());
+        assert!(
+            repeated[0]["toolPresentation"]["rows"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("(2x) — running")
+        );
+        assert!(
+            group
+                .update(&mut presenter, &call("a", "completed"))
+                .is_empty()
+        );
         let settled = group.update(&mut presenter, &call("b", "completed"));
-        assert!(settled[0]["toolPresentation"]["rows"][0]["text"]
-            .as_str().unwrap().contains("(2x) — completed"));
+        assert!(
+            settled[0]["toolPresentation"]["rows"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("(2x) — completed")
+        );
         assert_eq!(group.rows.len(), MAX_ROWS);
     }
 
@@ -399,15 +537,32 @@ mod tests {
         }
         assert_eq!(group.rows.len(), 4);
         for (index, suffix) in [
-            " (2x) — running", " — running", " (2x) — running", " (3x) — running",
-        ].into_iter().enumerate() {
-            assert_eq!(group.rows[index].1["text"], format!("⚙️ read-record{suffix}"));
+            " (2x) — running",
+            " — running",
+            " (2x) — running",
+            " (3x) — running",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                group.rows[index].1["text"],
+                format!("⚙️ read-record{suffix}")
+            );
         }
         for (id, status) in [
-            ("a", "failed"), ("d", "completed"), ("c", "completed"), ("e", "completed"),
-            ("f", "completed"), ("g", "failed"), ("h", "completed"),
+            ("a", "failed"),
+            ("d", "completed"),
+            ("c", "completed"),
+            ("e", "completed"),
+            ("f", "completed"),
+            ("g", "failed"),
+            ("h", "completed"),
         ] {
-            group.update(&mut presenter, &json!({"sessionUpdate":"tool_call_update","toolCallId":id,"status":status}));
+            group.update(
+                &mut presenter,
+                &json!({"sessionUpdate":"tool_call_update","toolCallId":id,"status":status}),
+            );
         }
         assert_eq!(group.rows[0].1["text"], "⚙️ read-record (2x) — failed");
         assert_eq!(group.rows[1].1["text"], "⚙️ read-record — running");
@@ -430,7 +585,14 @@ mod tests {
                     "rawInput":{"type":"mcpToolCall","server":"fixture","tool":"fetch"}
                 }));
             }
-            assert!(group.update(&mut presenter, &json!({"sessionUpdate":"tool_call_update","toolCallId":"a","status":known})).is_empty());
+            assert!(
+                group
+                    .update(
+                        &mut presenter,
+                        &json!({"sessionUpdate":"tool_call_update","toolCallId":"a","status":known})
+                    )
+                    .is_empty()
+            );
             let edits = group.finish();
             assert_eq!(edits.len(), 1);
             assert_eq!(edits[0]["activityId"], "chat-tools:0");
@@ -438,7 +600,10 @@ mod tests {
             let row = &edits[0]["toolPresentation"]["rows"][0];
             assert_eq!(row["status"], "unreported");
             assert_eq!(row["text"], format!("⚙️ fetch (2x) — {expected}"));
-            assert!(group.finish().is_empty(), "do not emit duplicate settlement");
+            assert!(
+                group.finish().is_empty(),
+                "do not emit duplicate settlement"
+            );
         }
     }
 

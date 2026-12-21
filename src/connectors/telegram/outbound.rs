@@ -619,7 +619,7 @@ pub(crate) async fn upload(
 ) -> Result<()> {
     let client = platform.client()?;
     platform
-        .upload_multipart(&client, "sendDocument", name, bytes, |part| {
+        .upload_multipart(&client, "sendDocument", name, None, bytes, |part| {
             let form = reqwest::multipart::Form::new()
                 .text("chat_id", event.room.clone())
                 .part("document", part);
