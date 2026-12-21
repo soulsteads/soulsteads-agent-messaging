@@ -185,6 +185,24 @@ try {
   assert.equal(backendResponse.status(),200);
   assert.equal((await persisted()).agents[0].config.acp.defaultBackend,'copilot');
   assert.equal((await (await mobile.context.request.get(api)).json()).pendingRestart,true);
+  await mobile.panel.getByLabel('Backend profile',{exact:true}).selectOption('copilot');
+  const modelId = mobile.panel.getByLabel('Model ID',{exact:true});
+  await modelId.fill('provider/model-two');
+  await mobile.panel.getByLabel('Reasoning effort ID',{exact:true}).fill('high');
+  const [savedProfile] = await Promise.all([
+    mobile.page.waitForResponse(r=>r.request().method()==='PATCH' && new URL(r.url()).pathname===api),
+    mobile.panel.locator('form').filter({has:mobile.page.getByLabel('Model ID',{exact:true})}).getByRole('button',{name:'Save changes'}).click(),
+  ]);
+  assert.equal(savedProfile.status(),200);
+  let rawBackend = (await persisted()).agents[0].config.acp.backends.copilot;
+  assert.deepEqual(rawBackend.sessionDefaults,{model:'provider/model-two',reasoningEffort:'high'});
+  assert.equal(rawBackend.command,fixture);
+  const profileEdit = await (await mobile.context.request.get(api)).json();
+  const badProfile = await mobile.context.request.patch(api,{headers:{Origin:origin},data:{
+    kind:'backendProfile',agent:'research',backend:'copilot',revision:profileEdit.revision,values:{command:'/outside'},
+  }});
+  assert.equal(badProfile.status(),422);
+  assert.equal((await persisted()).agents[0].config.acp.backends.copilot.command,fixture);
   for (const [connector, key, value] of [
     ['matrix','formatHtml',true],
     ['mattermost','respondToMentions',false],
@@ -205,6 +223,7 @@ try {
   await start(visitor.request);
   const resumed = await visit({width:1280,height:800},accessKey);
   assert.equal(await resumed.panel.getByLabel('Default backend').evaluate(el=>el.value),'copilot');
+  assert.equal(await resumed.panel.getByLabel('Model ID',{exact:true}).inputValue(),'provider/model-two');
   assert.equal((await (await resumed.context.request.get(api)).json()).pendingRestart,false);
   const draft = await persisted();
   draft.privateWorkspace.configurationEditor = false;

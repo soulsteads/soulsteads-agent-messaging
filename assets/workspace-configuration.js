@@ -13,7 +13,7 @@
   ]);
   const request = (method = 'GET', body) => api(endpoint, method, body);
   let model, busy = false, stale = false, attempted = false;
-  let forms = [], updateCards = [], selectedAgent, selectedConnector;
+  let forms = [], updateCards = [], selectedAgent, selectedConnector, selectedProfile;
   const node = (tag, text) => {
     const element = document.createElement(tag);
     if (text !== undefined) element.textContent = text;
@@ -192,6 +192,48 @@
     }], ({backend}) => ({kind: 'backend', agent: agent.id, backend}));
     parent.append(section);
   }
+  function addBackendProfile(agent, parent) {
+    const ready = agent.backends.filter(backend => backend.available);
+    const current = ready.find(backend => backend.id === selectedProfile)
+      || ready.find(backend => backend.id === agent.defaultBackend) || ready[0];
+    if (!current) return;
+    selectedProfile = current.id;
+    const section = node('section');
+    section.className = 'panel configuration-card configuration-backend';
+    section.append(node('h3','Backend session defaults'),
+      node('p','Optional model and effort IDs for new sessions. Find the available IDs with /model or /effort in a chat first. Existing sessions keep their settings.'));
+    const picker = node('div');
+    picker.className = 'configuration-agent';
+    const label = node('label','Backend profile');
+    label.htmlFor = 'configuration-backend-profile';
+    const selector = node('select');
+    selector.id = label.htmlFor;
+    selector.dataset.configurationNavigation = '';
+    for (const backend of ready) {
+      const option = node('option',backend.label);
+      option.value = backend.id;
+      selector.append(option);
+    }
+    selector.value = current.id;
+    selector.addEventListener('change', () => {
+      const drafts = captureDrafts();
+      selectedProfile = selector.value;
+      render(drafts);
+      container.querySelector('#configuration-backend-profile')?.focus();
+    });
+    picker.append(label,selector);
+    section.append(picker);
+    const fields = [['model','Model ID'],['reasoningEffort','Reasoning effort ID']].map(([key,label]) => {
+      const field = control({kind:'text', key, value:current.sessionDefaults?.[key] ?? ''});
+      field.input.maxLength = 128;
+      field.input.placeholder = 'Use backend default';
+      return {...field,label};
+    });
+    addForm(section, JSON.stringify([agent.id, 'backend-profile', current.id]), fields,
+      values => ({kind:'backendProfile',agent:agent.id,backend:current.id,values}));
+    parent.append(section);
+  }
+
   // Keep a separate draft map for forms that are temporarily off-screen.
   let retained = new Map();
   function captureDrafts() {
@@ -282,6 +324,7 @@
       container.append(toolbar);
       addConnectorCards(agent, container);
       addBackend(agent, container);
+      addBackendProfile(agent, container);
     }
     for (const form of forms) {
       const edits = retained.get(form.key);
@@ -333,7 +376,7 @@
     refresh.addEventListener('click', () => { if (!panel.hidden) void load(); });
     document.addEventListener('workspace-access-cleared', () => {
       model = undefined;
-      selectedConnector = selectedAgent = undefined;
+      selectedConnector = selectedAgent = selectedProfile = undefined;
       forms = [];
       updateCards = [];
       retained.clear();

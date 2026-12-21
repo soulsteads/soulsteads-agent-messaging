@@ -361,7 +361,11 @@ makes startup fail if the editor cannot initialize instead of continuing without
 Open **Configuration** in the Workspace header and select an agent. Open a
 connector card to edit Telegram, Matrix, Mattermost, Slack, Discord, WhatsApp, or
 Workspace chat attachment settings. Use **Agent backend** to choose a
-host-provisioned default for new sessions. Existing chats keep their backend.
+host-provisioned default for new sessions. **Backend session defaults** can
+also select a model or reasoning effort by ID. Find the IDs with `/model` or
+`/effort` in a chat. The harness must advertise the setting when a new
+session opens; unsupported values fail before a prompt is sent. Leave a field
+blank to use the harness default. Existing chats keep their backend and settings.
 You do not need a separate Web widget listener.
 
 The editor validates and saves changes without starting connectors or
