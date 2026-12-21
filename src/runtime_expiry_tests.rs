@@ -253,6 +253,9 @@ async fn dropped_workspace_worker_reaps_old_transport_before_resuming() {
                     uuid::Uuid::new_v4(),
                     "Hold for cancellation",
                     vec![],
+                    None,
+                    None,
+                    false,
                     (&sink, receiver, Arc::new(|_, _| {}), None),
                 )
                 .await
@@ -283,6 +286,9 @@ async fn dropped_workspace_worker_reaps_old_transport_before_resuming() {
             uuid::Uuid::new_v4(),
             "Resume after retirement",
             vec![],
+            None,
+            None,
+            false,
             (&sink, receiver, Arc::new(|_, _| {}), None),
         ),
     )

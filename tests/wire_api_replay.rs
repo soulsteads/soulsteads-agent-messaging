@@ -493,12 +493,19 @@ fn assert_routing(case: &ProtocolCase, request: &RecordedRequest, id: u64) -> Re
 }
 
 fn is_tool_activity(case: &ProtocolCase, request: &RecordedRequest) -> bool {
+    if request.method != "POST" || !request.path.ends_with(case.activity_path) {
+        return false;
+    }
+    if case.kind == "discord" {
+        return request.path.ends_with(case.activity_path)
+            && output_text(case, request) == Some(r"📖 Reading wire\.md — running");
+    }
     if case.kind == "telegram" {
         return request.path.ends_with(case.activity_path)
-            && output_text(case, request).is_some_and(|text| text == "📖 Reading — running")
+            && output_text(case, request) == Some("📖 Reading wire.md — running")
             && request.body["entities"]
                 .as_array()
-                .is_some_and(|entities| entities.iter().any(|entity| entity["type"] == "bold"));
+                .is_none_or(Vec::is_empty);
     }
     if case.kind == "slack" {
         let block = &request.body["blocks"][0];
@@ -506,13 +513,22 @@ fn is_tool_activity(case: &ProtocolCase, request: &RecordedRequest) -> bool {
         return request.path.ends_with(case.activity_path)
             && block["type"] == "rich_text"
             && title["type"] == "text"
-            && title["style"]["bold"] == true
-            && title["text"] == "📖 Reading — running";
+            && title["style"]["bold"] != true
+            && title["text"] == "📖 Reading wire.md — running";
     }
-    request.path.ends_with(case.activity_path) && output_text(case, request) == Some("> 📖 Reading")
+    let expected = if case.kind == "mattermost" {
+        r"📖 Reading wire\.md — running"
+    } else {
+        "> 📖 Reading"
+    };
+    request.path.ends_with(case.activity_path) && output_text(case, request) == Some(expected)
 }
 
-fn assert_activity_routing(case: &ProtocolCase, request: &RecordedRequest) -> Result<()> {
+fn assert_activity_routing(
+    case: &ProtocolCase,
+    request: &RecordedRequest,
+    message_id: u64,
+) -> Result<()> {
     ensure!(
         request.method == "POST",
         "{} activity was not POST: {request:?}",
@@ -542,10 +558,14 @@ fn assert_activity_routing(case: &ProtocolCase, request: &RecordedRequest) -> Re
             );
         }
         "discord" => {
-            ensure!(request.path.ends_with("/messages"), "{request:?}");
+            ensure!(
+                request.path == format!("/api/v10/channels/{ROOM}/messages"),
+                "{request:?}"
+            );
             ensure!(request.body["content"].is_string(), "{request:?}");
             ensure!(
-                request.body.get("message_reference").is_none(),
+                request.body["message_reference"]["message_id"] == format!("discord-{message_id}")
+                    && request.body["allowed_mentions"]["replied_user"] == false,
                 "{request:?}"
             );
         }
@@ -611,18 +631,18 @@ struct RunningReplay {
 
 impl RunningReplay {
     async fn start(case: &ProtocolCase, held: bool) -> Result<(Self, tempfile::TempDir)> {
-        Self::start_with_fixture(case, held, false, None).await
+        Self::start_with_fixture(case, held, false, None, None).await
     }
 
     async fn start_with_controls(
         case: &ProtocolCase,
         config_options: Value,
     ) -> Result<(Self, tempfile::TempDir)> {
-        Self::start_with_fixture(case, false, false, Some(config_options)).await
+        Self::start_with_fixture(case, false, false, Some(config_options), None).await
     }
 
     async fn start_with_cancellable_hold(case: &ProtocolCase) -> Result<(Self, tempfile::TempDir)> {
-        Self::start_with_fixture(case, true, true, None).await
+        Self::start_with_fixture(case, true, true, None, None).await
     }
 
     async fn start_with_fixture(
@@ -630,6 +650,7 @@ impl RunningReplay {
         held: bool,
         cancellable_hold: bool,
         config_options: Option<Value>,
+        connector_settings: Option<(Value, u64)>,
     ) -> Result<(Self, tempfile::TempDir)> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let base = format!("http://{}", listener.local_addr()?);
@@ -682,7 +703,7 @@ impl RunningReplay {
                     .to_string(),
             );
         }
-        let settings = json!({
+        let mut settings = json!({
             "rateLimitSeconds": 0,
             "sessionStorePath": root.path().join("store.json"),
             "mattermost": {"allowedChannels": [ROOM]},
@@ -693,6 +714,10 @@ impl RunningReplay {
                 "env": acp_env,
             },
         });
+        if let Some((connector, cooldown)) = connector_settings {
+            settings[case.kind] = connector;
+            settings["rateLimitSeconds"] = json!(cooldown);
+        }
         let configuration = config::load(&settings.to_string(), &BTreeMap::new())?;
         let bridge = Arc::new(Bridge::new(
             configuration,
@@ -910,10 +935,10 @@ async fn advertised_controls(case: &ProtocolCase) -> Result<()> {
     let (mut running, root) = RunningReplay::start_with_controls(case, options).await?;
     let result: Result<()> = async {
         for &(id, command, expected) in CONTROL_COMMANDS {
-            let expected = if case.kind == "telegram" && command == "/model two" {
-                "Current model: two"
-            } else {
-                expected
+            let expected = match (case.kind, command) {
+                ("telegram", "/model two") => "Current model: two",
+                ("slack" | "discord" | "mattermost", "/model two") => "Current model:",
+                _ => expected,
             };
             let prior = running
                 .fixture
@@ -932,6 +957,11 @@ async fn advertised_controls(case: &ProtocolCase) -> Result<()> {
                 })
                 .await?;
             assert_routing(case, &response, id)?;
+            if command == "/model two" {
+                let reply = output_text(case, &response).context("Missing model reply")?;
+                ensure!(reply.lines().next().is_some_and(|line| line.contains("two")), "{reply}");
+                ensure!(!reply.contains("currentValue"), "{reply}");
+            }
         }
         if case.kind == "slack" {
             for &(id, _, _) in CONTROL_COMMANDS {
@@ -1058,7 +1088,7 @@ async fn held_turn_cancellation(case: &ProtocolCase) -> Result<()> {
                 is_tool_activity(case, request)
             })
             .await?;
-        assert_activity_routing(case, &activity)?;
+        assert_activity_routing(case, &activity, prompt_id)?;
         running.dispatch(case, "/cancel", cancel_id).await;
         let cancellation = running
             .fixture
@@ -1144,7 +1174,7 @@ async fn held_tool_activity(case: &ProtocolCase) -> Result<()> {
                 request.ordinal > prior && is_tool_activity(case, request)
             })
             .await?;
-        assert_activity_routing(case, &activity)?;
+        assert_activity_routing(case, &activity, id)?;
         ensure!(
             running
                 .fixture
@@ -1226,6 +1256,119 @@ async fn held_tool_activity(case: &ProtocolCase) -> Result<()> {
         "expected one ACP prompt for {}, got {prompts}",
         case.kind
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn mattermost_socket_typing_refreshes_only_while_the_thread_turn_is_held() -> Result<()> {
+    let case = PROTOCOLS
+        .iter()
+        .find(|case| case.kind == "mattermost")
+        .unwrap();
+    let (mut running, root) = RunningReplay::start(case, true).await?;
+    let result: Result<()> = async {
+        running.dispatch(case, "question", 302).await;
+        wait_for_file(&root.path().join("prompt-started"), "held ACP prompt start").await?;
+        let fixture = &running.fixture;
+        let start = fixture
+            .wait_for_socket_input("Mattermost typing", |frame| {
+                frame["action"] == "user_typing"
+            })
+            .await?;
+        let sequence = start["seq"].as_u64().context("typing sequence number")?;
+        ensure!(sequence > 1, "typing reused the authentication sequence");
+        let refresh = fixture
+            .wait_for_socket_input("Mattermost typing refresh", |frame| {
+                frame["action"] == "user_typing"
+                    && frame["seq"].as_u64().is_some_and(|seq| seq > sequence)
+            })
+            .await?;
+        for frame in [&start, &refresh] {
+            ensure!(frame["data"]["channel_id"] == ROOM, "{frame:?}");
+            ensure!(frame["data"]["parent_id"] == ROOT, "{frame:?}");
+        }
+        let last = refresh["seq"].as_u64().unwrap();
+        std::fs::write(root.path().join("prompt-release"), "release")?;
+        let reply = fixture
+            .wait_for_request("Mattermost terminal response", |request| {
+                is_output(case, request) && output_text(case, request) == Some(HELD_TEXT)
+            })
+            .await?;
+        assert_routing(case, &reply, 302)?;
+        ensure!(
+            fixture
+                .wait_for_socket_input("unexpected typing after reply", |frame| {
+                    frame["action"] == "user_typing"
+                        && frame["seq"].as_u64().is_some_and(|seq| seq > last)
+                })
+                .await
+                .is_err(),
+            "Mattermost typing continued after the reply"
+        );
+        Ok(())
+    }
+    .await;
+    let cleanup = running.cleanup().await;
+    result?;
+    cleanup?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn slack_socket_typing_sets_and_clears_thread_status_around_held_turn() -> Result<()> {
+    let case = PROTOCOLS.iter().find(|case| case.kind == "slack").unwrap();
+    let (mut running, root) = RunningReplay::start(case, true).await?;
+    let result: Result<()> = async {
+        running.dispatch(case, "question", 301).await;
+        wait_for_file(&root.path().join("prompt-started"), "held ACP prompt start").await?;
+        let started = running
+            .fixture
+            .wait_for_request("Slack thinking status", |request| {
+                request.path.ends_with("assistant.threads.setStatus")
+                    && request.body["status"] == "is thinking"
+            })
+            .await?;
+        ensure!(started.method == "POST", "{started:?}");
+        ensure!(started.body["channel_id"] == ROOM, "{started:?}");
+        ensure!(started.body["thread_ts"] == SLACK_THREAD, "{started:?}");
+        ensure!(
+            running.fixture.requests().await.iter().all(|request| {
+                request.path.ends_with("assistant.threads.setStatus")
+                    || !is_output(case, request)
+                    || output_text(case, request) != Some(HELD_TEXT)
+            }),
+            "terminal response escaped before turn release"
+        );
+
+        std::fs::write(root.path().join("prompt-release"), "release")?;
+        let terminal = running
+            .fixture
+            .wait_for_request("Slack terminal response", |request| {
+                is_output(case, request) && output_text(case, request) == Some(HELD_TEXT)
+            })
+            .await?;
+        let cleared = running
+            .fixture
+            .wait_for_request("Slack cleared thread status", |request| {
+                request.ordinal > started.ordinal
+                    && request.path.ends_with("assistant.threads.setStatus")
+                    && request.body["status"] == ""
+            })
+            .await?;
+        ensure!(cleared.method == "POST", "{cleared:?}");
+        ensure!(cleared.body["channel_id"] == ROOM, "{cleared:?}");
+        ensure!(cleared.body["thread_ts"] == SLACK_THREAD, "{cleared:?}");
+        ensure!(
+            started.ordinal < cleared.ordinal,
+            "expected typing start before clear, got {started:?}, {cleared:?}"
+        );
+        ensure!(terminal.ordinal > started.ordinal, "{terminal:?}");
+        Ok(())
+    }
+    .await;
+    let cleanup = running.cleanup().await;
+    result?;
+    cleanup?;
     Ok(())
 }
 
@@ -1411,6 +1554,106 @@ async fn http_wire_replay_advertised_controls_use_real_ingress_without_prompts()
 }
 
 #[tokio::test]
+async fn chat_model_overview_uses_advertised_modes_and_keeps_copyable_rows() -> Result<()> {
+    for case in PROTOCOLS.iter().filter(|case| case.kind != "telegram") {
+        let (mut running, root) = RunningReplay::start(case, false).await?;
+        running.dispatch(case, "/model", 171).await;
+        let result: Result<()> = async {
+            let reply = running
+                .fixture
+                .wait_for_request("model overview", |request| is_output(case, request))
+                .await?;
+            assert_routing(case, &reply, 171)?;
+            let text = output_text(case, &reply).context("Missing model overview")?;
+            ensure!(text.contains("Mode:") && text.contains("`build`"), "{text}");
+            ensure!(!text.contains("currentModeId"), "{text}");
+            Ok(())
+        }
+        .await;
+        let cleanup = running.cleanup().await;
+        result?;
+        cleanup?;
+        let audit = rpc_audit(&root.path().join("rpc-audit.jsonl"), false)?;
+        ensure!(
+            !audit.iter().any(|row| matches!(
+                row["method"].as_str(),
+                Some("session/prompt" | "session/set_mode" | "session/set_config_option")
+            )),
+            "model overview unexpectedly mutated or prompted the session: {audit:?}"
+        );
+
+        let ids: Vec<_> = (0..19)
+            .map(|i| format!("vendor/model-{i:02}-{}", "p".repeat(64)))
+            .collect();
+        let models: Vec<_> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| json!({"value":id,"name":format!("Model {i:02} {}", "界".repeat(48))}))
+            .collect();
+        let options = json!([
+            {"id":"backend-model","category":"model","currentValue":ids[0],"options":[{"name":"Vendor","options":models}]},
+            {"id":"effort","currentValue":"gentle","options":[{"value":"gentle","name":"Gentle"},{"value":"full","name":"Full"}]},
+            {"id":"alternate","category":"thought_level","currentValue":"other","options":[{"value":"other","name":"Ignored effort"}]}
+        ]);
+        let (mut running, root) = RunningReplay::start_with_controls(case, options).await?;
+        let result: Result<()> = async {
+            running.dispatch(case, "/model", 172).await;
+            running
+                .fixture
+                .wait_for_request("last model overview row", |request| {
+                    is_output(case, request)
+                        && output_text(case, request).is_some_and(|text| text.contains("`/effort full`"))
+                })
+                .await?;
+            let requests = running.fixture.requests().await;
+            let overview: Vec<_> = requests.iter().filter(|request| is_output(case, request)).collect();
+            ensure!(overview.len() > 1, "long overview fit in one reply");
+            let mut text = String::new();
+            for post in overview {
+                assert_routing(case, post, 172)?;
+                let body = output_text(case, post).context("Missing overview text")?;
+                ensure!(body.encode_utf16().count() <= 1900, "oversized reply");
+                text.push_str(body);
+                text.push('\n');
+            }
+            ensure!(text.contains("Reasoning effort: `Gentle`"), "{text}");
+            ensure!(!text.contains("Ignored effort") && !text.contains("currentValue"), "{text}");
+            ensure!(text.contains("and 3 more choices"), "{text}");
+            for (i, id) in ids.iter().enumerate() {
+                let count = text.matches(&format!("`/model {id}`")).count();
+                ensure!(count == usize::from(i < 16), "incomplete or duplicate row {id}");
+            }
+            running.dispatch(case, "/effort full", 173).await;
+            let reply = running
+                .fixture
+                .wait_for_request("effort setter result", |request| {
+                    is_output(case, request)
+                        && output_text(case, request).is_some_and(|body| body.contains(r#""currentValue":"full""#))
+                })
+                .await?;
+            assert_routing(case, &reply, 173)?;
+            Ok(())
+        }
+        .await;
+        let cleanup = running.cleanup().await;
+        result?;
+        cleanup?;
+        let audit = rpc_audit(&root.path().join("rpc-audit.jsonl"), false)?;
+        let sessions: Vec<_> = audit.iter().filter(|row| row["method"] == "session/new").collect();
+        let setters: Vec<_> = audit.iter().filter(|row| row["method"] == "session/set_config_option").collect();
+        ensure!(sessions.len() == 1, "overview and setter moved off the original session: {audit:?}");
+        ensure!(
+            setters.len() == 1
+                && setters[0]["params"]["configId"] == "effort"
+                && setters[0]["params"]["value"] == "full",
+            "the advertised effort did not match the setter: {audit:?}"
+        );
+        ensure!(!audit.iter().any(|row| row["method"] == "session/prompt"), "{audit:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn http_wire_replay_picker_disabled_commands_are_explicit_and_do_not_open_acp() {
     assert_protocol_closure();
     for case in &PROTOCOLS {
@@ -1524,3 +1767,6 @@ async fn discord_generated_attachment_replies_to_originating_prompt() -> Result<
     );
     Ok(())
 }
+
+#[path = "connectors/conversation_access.rs"]
+mod conversation_access;
