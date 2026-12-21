@@ -56,6 +56,19 @@ enum Command {
 #[cfg(unix)]
 #[derive(Subcommand)]
 enum WorkspaceCommand {
+    /// Create a standalone local Workspace and start a user service.
+    Setup {
+        #[arg(long)]
+        directory: Option<PathBuf>,
+        #[arg(long, value_enum)]
+        backend: Option<soulsteads_messaging::workspace::setup::Backend>,
+        #[arg(long, default_value_t = 8787)]
+        port: u16,
+        #[arg(long, conflicts_with = "foreground")]
+        prepare: bool,
+        #[arg(long, conflicts_with = "prepare")]
+        foreground: bool,
+    },
     /// Generate a private browser access key while the gateway is stopped.
     IssueKey {
         /// Existing absolute privateWorkspace.directory (owned by you, mode 0700).
@@ -226,7 +239,7 @@ async fn start() -> Result<()> {
         {
             bail!("administrative commands cannot be combined with gateway execution options");
         }
-        return run_command(command, arguments.config);
+        return run_command(command, arguments.config).await;
     }
     if let Some(adapter) = arguments.acp_adapter {
         return adapter.serve().await;
@@ -461,9 +474,13 @@ async fn start_gateway(
     for mut agent in gateway.agents {
         let socket_credentials = GatewaySocketCredentials::resolve(&mut agent.config);
         #[allow(unused_mut)]
-        let mut bridge =
-            Bridge::new_for_gateway(agent.config, env.clone(), agent.state.join("sessions"))
-                .with_context(|| format!("Invalid bridge configuration for agent {}", agent.id))?;
+        let mut bridge = Bridge::new_for_gateway(
+            agent.config,
+            env.clone(),
+            agent.state.join("sessions"),
+            agent.home_link,
+        )
+        .with_context(|| format!("Invalid bridge configuration for agent {}", agent.id))?;
         if check_only {
             verify_backend_executable(&bridge, Some(&agent.id))?;
         }
@@ -603,7 +620,11 @@ async fn prepare_agent_tasks(
         let bridge = bridge.clone();
         let receiver = receiver.clone();
         if multi_agent {
-            let connector = connector.identify().await?;
+            let connector = if platform == "slack" {
+                connector.identify_gateway_slack().await?
+            } else {
+                connector.identify().await?
+            };
             let scope = if platform == "slack" {
                 connector.slack_team.clone()
             } else {
@@ -870,8 +891,43 @@ async fn serve_agents_until(
         .and(cleanup.into_iter().collect::<Result<()>>())
 }
 
-fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
+async fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
     match command {
+        #[cfg(unix)]
+        Command::Workspace {
+            command:
+                WorkspaceCommand::Setup {
+                    directory,
+                    backend,
+                    port,
+                    prepare,
+                    foreground,
+                },
+        } => {
+            use soulsteads_messaging::workspace::setup::{self, Mode, Request};
+            if config.is_some() {
+                eprintln!("workspace setup takes --directory, not --config");
+                bail!("Unexpected config option");
+            }
+            let mode = if prepare {
+                Mode::Prepare
+            } else if foreground {
+                Mode::Foreground
+            } else {
+                Mode::Service
+            };
+            setup::run(Request {
+                directory,
+                backend,
+                port,
+                mode,
+            })
+            .await
+            .map_err(|error| {
+                eprintln!("Workspace setup: {error}");
+                error
+            })
+        }
         #[cfg(unix)]
         Command::Workspace {
             command: WorkspaceCommand::IssueKey { directory, rotate },

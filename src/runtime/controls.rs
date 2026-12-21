@@ -10,7 +10,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::{collections::HashMap, path::Path, time::Instant};
+use std::{collections::{HashMap, HashSet}, path::Path, time::Instant};
 
 pub(super) fn telegram_model_view(options: &[Value]) -> String {
     fn short(text: &str) -> String {
@@ -97,6 +97,182 @@ mod telegram_model_view_tests {
     }
 }
 
+pub(super) fn effort_config_option(options: &[Value]) -> Option<&Value> {
+    options.iter().find(|option| {
+        option["id"] == "thought_level"
+            || option["category"] == "thought_level"
+            || option["id"] == "effort"
+    })
+}
+
+fn model_settings_label(value: &str) -> String {
+    value
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .map(|c| if c == '`' { '′' } else { c })
+        .collect()
+}
+
+fn choice_label(choice: &Value, value: &str) -> String {
+    let name = model_settings_label(choice["name"].as_str().unwrap_or_default());
+    if name.is_empty() {
+        model_settings_label(value)
+    } else {
+        name
+    }
+}
+
+fn current_config_label(option: &Value) -> Option<String> {
+    let value = option["currentValue"].as_str()?;
+    let label = config_choices(&option["options"])
+        .into_iter()
+        .find(|choice| choice["value"] == value)
+        .map_or_else(|| model_settings_label(value), |choice| choice_label(choice, value));
+    (!label.is_empty()).then_some(label)
+}
+
+fn advertised_mode_label(modes: &Value) -> Option<String> {
+    let current = modes["currentModeId"].as_str()?;
+    let label = modes["availableModes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|mode| mode["id"] == current)
+        .map_or_else(|| model_settings_label(current), |mode| choice_label(mode, current));
+    (!label.is_empty()).then_some(label)
+}
+
+fn append_model_commands(
+    lines: &mut Vec<String>,
+    option: &Value,
+    heading: &str,
+    command: &str,
+    max_rows: usize,
+) {
+    let mut seen = HashSet::new();
+    let mut count = 0;
+    for choice in config_choices(&option["options"]) {
+        let Some(value) = choice["value"].as_str() else {
+            continue;
+        };
+        if value.is_empty()
+            || value.len() > 96
+            || matches!(value, "list" | "status")
+            || value.chars().any(|c| c.is_whitespace() || c.is_control() || c == '`')
+            || !seen.insert(value)
+        {
+            continue;
+        }
+        if count == 0 {
+            lines.push(heading.to_owned());
+        }
+        count += 1;
+        if count <= max_rows {
+            let selected = if option["currentValue"] == value { " (current)" } else { "" };
+            lines.push(format!("• `{}` — `{command} {value}`{selected}", choice_label(choice, value)));
+        }
+    }
+    if count > max_rows {
+        lines.push(format!("… and {} more choices.", count - max_rows));
+    }
+}
+
+pub(super) fn model_settings_messages(options: &[Value], modes: &Value) -> Vec<String> {
+    let find = |key: &str| {
+        options.iter().find(|option| option["id"] == key || option["category"] == key)
+    };
+    let model = find("model");
+    let mut rows = vec![match model {
+        Some(option) => current_config_label(option).map_or_else(
+            || "Current model: Not reported".to_owned(),
+            |label| format!("Current model: `{label}`"),
+        ),
+        None => "This backend did not report any models.".to_owned(),
+    }];
+    if let Some(mode) = find("mode")
+        .and_then(current_config_label)
+        .or_else(|| advertised_mode_label(modes))
+    {
+        rows.push(format!("Mode: `{mode}`"));
+    }
+    let effort = effort_config_option(options);
+    if let Some(label) = effort.and_then(current_config_label) {
+        rows.push(format!("Reasoning effort: `{label}`"));
+    }
+    if let Some(option) = model {
+        append_model_commands(&mut rows, option, "Available models:", "/model", 16);
+    }
+    if let Some(option) = effort {
+        append_model_commands(&mut rows, option, "Available reasoning levels:", "/effort", 8);
+    }
+
+    // Leave room below all three connector limits. Each row is already
+    // bounded, so the connector never receives a partial copyable command.
+    const MAX_MESSAGE_BYTES: usize = 1600;
+    let mut messages = Vec::new();
+    let mut message = String::new();
+    for row in rows {
+        if message.len() + 1 + row.len() > MAX_MESSAGE_BYTES {
+            messages.push(std::mem::take(&mut message));
+        }
+        if !message.is_empty() {
+            message.push('\n');
+        }
+        message.push_str(&row);
+    }
+    messages.push(message);
+    messages
+}
+
+#[cfg(test)]
+mod chat_model_settings_tests {
+    use super::*;
+
+    #[test]
+    fn empty_and_partial_catalogs_keep_reported_settings() {
+        assert_eq!(
+            model_settings_messages(&[], &Value::Null),
+            ["This backend did not report any models."]
+        );
+        let options = [
+            json!({"id":"model"}),
+            json!({"category":"mode","currentValue":"linked","options":[{"value":"linked","name":"Linked Workspace"}]}),
+            json!({"id":"effort","currentValue":"medium"}),
+        ];
+        let modes = json!({"currentModeId":"stale","availableModes":[{"id":"stale","name":"Stale fallback"}]});
+        assert_eq!(
+            model_settings_messages(&options, &modes),
+            ["Current model: Not reported\nMode: `Linked Workspace`\nReasoning effort: `medium`"]
+        );
+    }
+
+    #[test]
+    fn options_list_skips_duplicate_and_noncopyable_values() {
+        let options = [json!({
+            "id":"model",
+            "currentValue":"vendor/one",
+            "options":[{"options":[
+                {"value":"vendor/one","name":"An unusual `label`"},
+                {"value":"vendor/one","name":"Repeated"},
+                {"value":"broken id"},
+                {"value":"broken\nrow"},
+                {"value":"status"},
+                {"value":"bad`value"}
+            ]}]
+        })];
+        let rendered = model_settings_messages(&options, &Value::Null).join("\n");
+        assert!(rendered.contains("An unusual ′label′"));
+        assert_eq!(rendered.matches("`/model vendor/one`").count(), 1);
+        for invalid in ["Repeated", "broken", "/model status", "bad`value"] {
+            assert!(!rendered.contains(invalid), "{rendered}");
+        }
+    }
+}
+
 pub(super) fn matrix_control(command: &str) -> bool {
     matches!(
         command,
@@ -146,7 +322,7 @@ pub(super) const MATRIX_COMMAND_MENU: &str = "Matrix commands:
 - /clear - Reset this binding and request deletion of current session history
 - /reset - Alias of clear; starts a fresh session
 - /restart - Restart the configured service when idle (if enabled)";
-fn matrix_config_choices(options: &Value) -> Vec<&Value> {
+fn config_choices(options: &Value) -> Vec<&Value> {
     fn collect<'a>(options: &'a Value, choices: &mut Vec<&'a Value>, depth: usize) {
         if depth > 32 {
             return;
@@ -237,7 +413,7 @@ pub(super) async fn matrix_session_control(client: &Client, command: &str, argum
             bail!("Usage: /models");
         }
         let choices = option
-            .map(|option| matrix_config_choices(&option["options"]))
+            .map(|option| config_choices(&option["options"]))
             .unwrap_or_default();
         if choices.is_empty() {
             bail!("This ACP session advertises no model choices");
@@ -276,7 +452,7 @@ pub(super) async fn matrix_session_control(client: &Client, command: &str, argum
         if key == "model" {
             return Ok(format!("Current model: {current}"));
         }
-        let choices = matrix_config_choices(&option["options"])
+        let choices = config_choices(&option["options"])
             .iter()
             .map(|choice| string(choice, "value"))
             .collect::<Vec<_>>()

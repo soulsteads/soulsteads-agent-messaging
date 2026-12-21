@@ -144,6 +144,7 @@ mod tests {
             bot: String::new(),
             username: String::new(),
             slack_team: String::new(),
+            slack_app_id: None,
         };
         (platform, state, server)
     }
