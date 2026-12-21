@@ -80,6 +80,15 @@ jobs:
         export SOULSTEADS_PLAYWRIGHT_MODULE="$RUNNER_TEMP/messaging-browser/node_modules/playwright/index.mjs"
         python3 -B tests/private_workspace_ingress.py
         SOULSTEADS_WORKSPACE_TEST_HTTPS=1 node tests/fixtures/browser-workspace.mjs
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24.24.0'
+    - name: Test scoped Pi provider key through the gateway
+      run: |
+        set -euo pipefail
+        pi_dir="$RUNNER_TEMP/messaging-pi"
+        npm install --prefix "$pi_dir" --no-save --ignore-scripts --no-audit --no-fund '@earendil-works/pi-coding-agent@1.10.0'
+        python3 -B tests/gateway_pi_scope.py target/debug/soulsteads-messaging "$pi_dir/node_modules/.bin/pi"
     - name: Runner resources after qualification
       if: always()
       run: |
