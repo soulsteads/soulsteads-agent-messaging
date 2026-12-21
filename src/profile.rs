@@ -1,9 +1,9 @@
 use anyhow::{Result, bail};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::Component;
 use std::path::{Path, PathBuf};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn absolute(path: &Path) -> Result<PathBuf> {
     let path = if path.is_absolute() {
         path.to_owned()
@@ -24,36 +24,38 @@ fn absolute(path: &Path) -> Result<PathBuf> {
 }
 
 pub(crate) fn apply(profile: &str, workspace: &Path) -> Result<Applied> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        linux::apply(
+        unix::apply(
             &absolute(Path::new(profile))?,
             &absolute(workspace)?,
             &mut |_| {},
         )
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (profile, workspace);
-        bail!("ACP profile copying requires Linux descriptor publication")
+        bail!("ACP profile copying requires Linux or macOS descriptor publication")
     }
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) use linux::Applied;
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use unix::Applied;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) struct Applied {
     pub(crate) directory: PathBuf,
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 impl Applied {
     pub(crate) fn verify(&self) -> Result<()> {
         bail!("Unsupported ACP profile filesystem")
     }
 }
 
-#[cfg(target_os = "linux")]
-mod linux {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unix {
+    #![allow(clippy::unnecessary_cast)]
+
     use super::*;
     use std::{
         ffi::{CStr, CString},
@@ -92,11 +94,11 @@ mod linux {
     impl Identity {
         fn from(stat: libc::stat) -> Self {
             Self {
-                device: stat.st_dev,
+                device: stat.st_dev as u64,
                 inode: stat.st_ino,
                 owner: stat.st_uid,
-                mode: stat.st_mode,
-                links: stat.st_nlink,
+                mode: stat.st_mode as u32,
+                links: stat.st_nlink as u64,
                 size: stat.st_size,
                 modified: (stat.st_mtime, stat.st_mtime_nsec),
                 changed: (stat.st_ctime, stat.st_ctime_nsec),
@@ -108,7 +110,7 @@ mod linux {
         }
         fn directory(self, owned: bool) -> Result<()> {
             let owner = unsafe { libc::geteuid() };
-            if self.mode & libc::S_IFMT != libc::S_IFDIR
+            if self.mode & libc::S_IFMT as u32 != libc::S_IFDIR as u32
                 || (self.owner != owner && (owned || self.owner != 0))
             {
                 bail!("ACP profile requires owned directories without symlinks");
@@ -116,7 +118,7 @@ mod linux {
             Ok(())
         }
         fn regular(self) -> Result<()> {
-            if self.mode & libc::S_IFMT != libc::S_IFREG
+            if self.mode & libc::S_IFMT as u32 != libc::S_IFREG as u32
                 || self.links != 1
                 || self.owner != unsafe { libc::geteuid() }
             {
@@ -277,7 +279,14 @@ mod linux {
         let mut result = Vec::new();
         loop {
             unsafe {
-                *libc::__errno_location() = 0;
+                #[cfg(target_os = "linux")]
+                {
+                    *libc::__errno_location() = 0;
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    *libc::__error() = 0;
+                }
             }
             let entry = unsafe { libc::readdir(stream.0) };
             if entry.is_null() {
@@ -361,7 +370,7 @@ mod linux {
             directory.verify_source()?;
             let observed = named(&directory, &name)?
                 .ok_or_else(|| anyhow::anyhow!("ACP profile entry disappeared"))?;
-            if observed.mode & libc::S_IFMT == libc::S_IFDIR {
+            if observed.mode & libc::S_IFMT as u32 == libc::S_IFDIR as u32 {
                 let nested = child(directory.clone(), name.clone(), false, true)?;
                 let entries = scan(nested.clone(), depth + 1, count, total, hook)?;
                 children.push(Source::Directory {
@@ -457,7 +466,11 @@ mod linux {
                     let admitted = observed
                         .map(|observed| -> Result<Leaf> {
                             observed.regular()?;
-                            let file = open(&parent.unwrap().file, name, libc::O_PATH)?;
+                            #[cfg(target_os = "linux")]
+                            let metadata_only = libc::O_PATH;
+                            #[cfg(target_os = "macos")]
+                            let metadata_only = libc::O_EVTONLY;
+                            let file = open(&parent.unwrap().file, name, metadata_only)?;
                             let leaf = Leaf {
                                 file,
                                 admitted: observed,
@@ -497,6 +510,24 @@ mod linux {
         }
         Ok(())
     }
+    #[cfg(target_os = "macos")]
+    struct StagingName<'a> {
+        parent: &'a Directory,
+        name: &'a CStr,
+        identity: Identity,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for StagingName<'_> {
+        fn drop(&mut self) {
+            if let Ok(Some(bound)) = named(self.parent, self.name)
+                && (bound.device, bound.inode) == (self.identity.device, self.identity.inode)
+            {
+                unsafe { libc::unlinkat(self.parent.file.as_raw_fd(), self.name.as_ptr(), 0) };
+            }
+        }
+    }
+
     fn publish(
         source: &SourceFile,
         parent: &Arc<Directory>,
@@ -506,10 +537,24 @@ mod linux {
         source.verify()?;
         parent.verify()?;
         verify_leaf(parent, &source.name, expected)?;
+        let stage_name = CString::new(format!(".bridge-profile-{}", uuid::Uuid::new_v4()))?;
+        #[cfg(target_os = "linux")]
         let mut stage = open(&parent.file, c".", libc::O_TMPFILE | libc::O_WRONLY)?;
+        #[cfg(target_os = "macos")]
+        let mut stage = open(
+            &parent.file,
+            &stage_name,
+            libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY,
+        )?;
         let initial = identity(&stage)?;
-        if initial.mode & libc::S_IFMT != libc::S_IFREG
-            || initial.links != 0
+        #[cfg(target_os = "macos")]
+        let _cleanup = StagingName {
+            parent,
+            name: &stage_name,
+            identity: initial,
+        };
+        if initial.mode & libc::S_IFMT as u32 != libc::S_IFREG as u32
+            || initial.links != u64::from(cfg!(target_os = "macos"))
             || initial.owner != unsafe { libc::geteuid() }
         {
             bail!("Unsafe ACP profile staging file");
@@ -520,8 +565,9 @@ mod linux {
         source.verify()?;
         parent.verify()?;
         verify_leaf(parent, &source.name, expected)?;
-        let stage_name = CString::new(format!(".bridge-profile-{}", uuid::Uuid::new_v4()))?;
+        #[cfg(target_os = "linux")]
         let descriptor_path = CString::new(format!("/proc/self/fd/{}", stage.as_raw_fd()))?;
+        #[cfg(target_os = "linux")]
         checked(unsafe {
             libc::linkat(
                 libc::AT_FDCWD,
@@ -539,14 +585,31 @@ mod linux {
         source.verify()?;
         parent.verify()?;
         verify_leaf(parent, &source.name, expected)?;
-        checked(unsafe {
-            libc::renameat(
-                parent.file.as_raw_fd(),
+        let parent_fd = parent.file.as_raw_fd();
+        #[cfg(target_os = "macos")]
+        let renamed = unsafe {
+            libc::renameatx_np(
+                parent_fd,
                 stage_name.as_ptr(),
-                parent.file.as_raw_fd(),
+                parent_fd,
+                source.name.as_ptr(),
+                if expected.is_none() {
+                    libc::RENAME_EXCL
+                } else {
+                    0
+                },
+            )
+        };
+        #[cfg(target_os = "linux")]
+        let renamed = unsafe {
+            libc::renameat(
+                parent_fd,
+                stage_name.as_ptr(),
+                parent_fd,
                 source.name.as_ptr(),
             )
-        })?;
+        };
+        checked(renamed)?;
         hook(Phase::AfterPublish);
         parent.file.sync_all()?;
         let published = identity(&stage)?;
@@ -667,6 +730,7 @@ mod linux {
             std::fs::write(path, bytes).unwrap();
         }
 
+        #[cfg(target_os = "linux")]
         #[test]
         fn profile_destination_collision_descriptor_is_retained_through_admission() {
             use std::os::unix::fs::MetadataExt;
@@ -898,7 +962,7 @@ mod linux {
                     device: 1,
                     inode: 2,
                     owner,
-                    mode: libc::S_IFREG | 0o600,
+                    mode: libc::S_IFREG as u32 | 0o600,
                     links: 1,
                     size: 0,
                     modified: (0, 0),

@@ -1,9 +1,12 @@
 //! Opt-in private browser workspace. Its listener and stores are separate from the widget.
 
 use crate::{gateway::Agent, private_journal::Disk};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
-use std::path::{Path, PathBuf};
+use std::{
+    net::{Ipv4Addr, SocketAddrV4},
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -14,19 +17,101 @@ pub struct Config {
     agents: Vec<String>,
     #[serde(default, rename = "toolApprovals")]
     pub(crate) tool_approvals: bool,
+    #[serde(default, rename = "browserLogin")]
+    browser_login: bool,
+    #[serde(default, rename = "goalStatus")]
+    goal_status: Option<GoalStatusConfig>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct GoalStatusConfig {
+    agent: String,
+    workboard_origin: Option<String>,
+    #[serde(default)]
+    local_recovery_status: bool,
+}
+
+impl GoalStatusConfig {
+    fn workboard_origin(&self) -> Option<url::Url> {
+        let text = self.workboard_origin.as_ref()?;
+        let origin = url::Url::parse(text).ok()?;
+        (origin.origin().ascii_serialization() == *text
+            && !text.contains('*')
+            && (origin.scheme() == "https"
+                || (origin.scheme() == "http"
+                    && origin.host() == Some(url::Host::Ipv4(Ipv4Addr::LOCALHOST)))))
+            .then_some(origin)
+    }
 }
 
 impl Config {
+    pub(crate) fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    pub(crate) fn owner(&self) -> &str {
+        &self.owner
+    }
+
     pub fn includes(&self, id: &str) -> bool {
         self.agents.iter().any(|agent| agent == id)
     }
 
-    fn validate_directory(&self) -> Result<()> {
-        validate_private_directory(&self.directory)
+    fn goal_status(&self, agent: &str) -> Option<&GoalStatusConfig> {
+        self.goal_status
+            .as_ref()
+            .filter(|config| config.agent == agent)
     }
 
-    pub(crate) fn validate(&self, state_dir: &Path, agents: &[Agent]) -> Result<()> {
-        self.validate_directory()?;
+    fn listener_address(&self) -> Result<Option<SocketAddrV4>> {
+        let url = url::Url::parse(&self.origin)
+            .ok()
+            .filter(|url| {
+                !self.origin.contains('*') && url.origin().ascii_serialization() == self.origin
+            })
+            .context(
+                "privateWorkspace.origin must be an exact HTTPS origin or http://127.0.0.1:PORT",
+            )?;
+        let address = match url.scheme() {
+            "https" => None,
+            "http" => {
+                let port = url.port();
+                ensure!(
+                    url.host() == Some(url::Host::Ipv4(Ipv4Addr::LOCALHOST))
+                        && port.is_some_and(|port| port >= 1024),
+                    "Private workspace HTTP requires http://127.0.0.1:PORT with a port of 1024 or higher"
+                );
+                ensure!(
+                    self.browser_login,
+                    "Private workspace HTTP requires browserLogin: true"
+                );
+                Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port.unwrap()))
+            }
+            _ => anyhow::bail!(
+                "privateWorkspace.origin must be an exact HTTPS origin or http://127.0.0.1:PORT"
+            ),
+        };
+        validate_private_directory(&self.directory)?;
+        #[cfg(unix)]
+        if address.is_none() {
+            std::os::unix::net::SocketAddr::from_pathname(self.socket_path()).map_err(|_| {
+                anyhow::anyhow!(
+                    "Workspace socket path is too long; use a shorter privateWorkspace.directory"
+                )
+            })?;
+        }
+        Ok(address)
+    }
+
+    #[cfg(unix)]
+    fn socket_path(&self) -> PathBuf {
+        self.directory.join("workspace.sock")
+    }
+
+    /// Return the reserved loopback port, if any, after validating the manifest.
+    pub(crate) fn validate(&self, state_dir: &Path, agents: &[Agent]) -> Result<Option<u16>> {
+        let http_port = self.listener_address()?.map(|address| address.port());
         ensure!(
             !self.directory.starts_with(state_dir) && !state_dir.starts_with(&self.directory),
             "privateWorkspace.directory must be separate from stateDir"
@@ -38,15 +123,9 @@ impl Config {
                     .owner
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"_.@-".contains(&b)),
-            "privateWorkspace.owner must be an exact, nonempty proxy username"
+            "privateWorkspace.owner must be an exact, nonempty username"
         );
-        ensure!(
-            !self.origin.contains('*')
-                && url::Url::parse(&self.origin).is_ok_and(|url| {
-                    url.scheme() == "https" && url.origin().ascii_serialization() == self.origin
-                }),
-            "privateWorkspace.origin must be an exact HTTPS origin"
-        );
+
         ensure!(
             !self.agents.is_empty()
                 && self.agents.len() <= 32
@@ -67,12 +146,54 @@ impl Config {
                 "Workspace owner must meet the selected agent's Web admission settings"
             );
         }
+        if let Some(goal) = &self.goal_status {
+            let agent = agents
+                .iter()
+                .find(|agent| agent.id == goal.agent && self.includes(&agent.id))
+                .context("privateWorkspace.goalStatus.agent must identify an enabled Workspace agent")?;
+            let acp = &agent.config["acp"];
+            let backend = &acp["backends"]["soulsteads"];
+            ensure!(
+                agent.home_link.is_none()
+                    && acp["defaultBackend"] == "soulsteads"
+                    && backend["command"].as_str().is_some_and(|command| !command.is_empty())
+                    && crate::backend::Transport::select("soulsteads", backend)?
+                        == crate::backend::Transport::Acp,
+                "privateWorkspace.goalStatus requires a configured soulsteads ACP agent"
+            );
+            ensure!(
+                goal.workboard_origin.is_none() || goal.workboard_origin().is_some(),
+                "privateWorkspace.goalStatus.workboardOrigin must be an exact HTTPS or loopback HTTP origin"
+            );
+            #[cfg(unix)]
+            if goal.local_recovery_status {
+                ensure!(
+                    recovery::LocalHarness::from_backend(backend).is_some(),
+                    "privateWorkspace.goalStatus.localRecoveryStatus requires a trusted direct native Harness installation with explicit config, home and agentHome"
+                );
+            }
+        }
+        Ok(http_port)
+    }
+
+    /// Requires only verifier metadata; preflight never opens the verifier or journal.
+    #[cfg(unix)]
+    pub fn check_login_readiness(&self) -> Result<()> {
+        if self.browser_login {
+            login::check_verifier_metadata(&self.directory)?;
+        }
         Ok(())
     }
 }
 
 pub(crate) fn validate_private_directory(path: &Path) -> Result<()> {
     Disk::validate_directory(path)?;
+    validate_private_ancestry(path)
+}
+
+fn validate_private_ancestry(path: &Path) -> Result<()> {
+    #[cfg(not(unix))]
+    let _ = path;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -95,6 +216,47 @@ pub(crate) fn validate_private_directory(path: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
+mod login;
+#[cfg(unix)]
+pub(crate) mod recovery;
+#[cfg(unix)]
+pub use login::issue_access_key;
+#[cfg(unix)]
 mod server;
 #[cfg(unix)]
 pub use server::Workspace;
+
+#[cfg(unix)]
+pub mod setup;
+
+#[cfg(test)]
+mod goal_status_tests {
+    use super::*;
+
+    #[test]
+    fn workboard_links_require_an_explicit_canonical_origin() {
+        for origin in ["https://workboard.example.org", "http://127.0.0.1:4242"] {
+            let config = GoalStatusConfig {
+                agent: "build".into(),
+                workboard_origin: Some(origin.into()),
+                local_recovery_status: false,
+            };
+            assert!(config.workboard_origin().is_some());
+        }
+        for origin in [
+            "https://workboard.example.org/",
+            "https://workboard.example.org/?issue=QA-1",
+            "https://operator@workboard.example.org",
+            "https://*.example.org",
+            "http://workboard.example.org",
+            "data:text/plain,https://workboard.example.org",
+        ] {
+            let config = GoalStatusConfig {
+                agent: "build".into(),
+                workboard_origin: Some(origin.into()),
+                local_recovery_status: false,
+            };
+            assert!(config.workboard_origin().is_none(), "{origin}");
+        }
+    }
+}

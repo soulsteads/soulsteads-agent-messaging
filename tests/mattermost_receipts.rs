@@ -85,6 +85,14 @@ impl Fixture {
         }
     }
 
+    fn script(&mut self, actions: Value) {
+        let script = self.root.path().join("script.json");
+        std::fs::write(&script, actions.to_string()).unwrap();
+        self.config["acp"]["env"]["ACP_FIXTURE_MATRIX_SCRIPT"] = json!(script);
+        self.config["acp"]["env"]["ACP_FIXTURE_MATRIX_COUNTER"] =
+            json!(self.root.path().join("counter"));
+    }
+
     fn bridge(&self) -> Bridge {
         Bridge::new(
             self.config.clone(),
@@ -155,6 +163,183 @@ impl Sink for FailBeforeDelivery {
         _before_first_post: &mut (dyn FnMut() -> anyhow::Result<()> + Send),
     ) -> anyhow::Result<Vec<String>> {
         anyhow::bail!("fixture stopped before the first post")
+    }
+}
+
+#[tokio::test]
+async fn mattermost_reset_reports_unconfirmed_backend_deletion() {
+    for (restart, command, deleted) in [
+        (false, "/reset", false),
+        (true, "/clear", false),
+        (false, "/reset", true),
+    ] {
+        let mut f = Fixture::new().await;
+        let audit = f.root.path().join("clear-audit.jsonl");
+        f.config["acp"]["command"] = json!("/usr/bin/python3");
+        f.config["acp"]["args"] = json!([concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/failed-clear-peer.py"
+        )]);
+        f.config["acp"]["env"] =
+            json!({"CLEAR_AUDIT":audit,"CLEAR_DELETE_OK":if deleted {"1"} else {"0"}});
+        let mut bridge = f.bridge();
+        f.handle(&bridge, "root", "", "human", "!oc before reset", false)
+            .await
+            .unwrap();
+        if restart {
+            bridge.shutdown().await.unwrap();
+            drop(bridge);
+            bridge = f.bridge();
+        }
+        f.handle(
+            &bridge,
+            "reset",
+            "root",
+            "human",
+            &format!("!oc {command}"),
+            false,
+        )
+        .await
+        .unwrap();
+        f.handle(&bridge, "after", "root", "human", "!oc after reset", false)
+            .await
+            .unwrap();
+        bridge.shutdown().await.unwrap();
+        let requests: Vec<Value> = std::fs::read_to_string(audit)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r["method"] == "session/delete")
+                .count(),
+            1
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r["method"] == "session/new")
+                .count(),
+            2
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r["method"] == "session/load")
+                .count(),
+            usize::from(restart)
+        );
+        let posts = f.posts.0.lock().await;
+        let expected = if deleted {
+            "Session cleared. Next message will start a fresh session."
+        } else {
+            "Local session reset. The backend did not confirm deletion of previous history, which may remain; the next message will start a fresh session."
+        };
+        assert_eq!(posts.len(), 3, "{posts:?}");
+        assert_eq!(posts[1]["root_id"], "root");
+        assert_eq!(
+            posts[1]["message"], expected,
+            "restart={restart}, command={command}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn mattermost_cancelled_partial_reply_is_labelled() {
+    for receipts in [false, true] {
+        let mut f = Fixture::new().await;
+        if !receipts {
+            f.config["mattermost"]
+                .as_object_mut()
+                .unwrap()
+                .remove("turnReceiptDir");
+        }
+        f.script(json!([
+            {"text":"Partial inventory", "stopReason":"cancelled"},
+            {"text":"", "stopReason":"cancelled"},
+            {"text":"Complete inventory", "stopReason":"end_turn"}
+        ]));
+        let bridge = f.bridge();
+        for id in ["partial", "empty", "completed"] {
+            f.handle(&bridge, id, "root", "human", "!oc count inventory", false)
+                .await
+                .unwrap();
+        }
+        bridge.shutdown().await.unwrap();
+        let posts = f.posts.0.lock().await;
+        assert!(
+            posts
+                .iter()
+                .all(|p| p["channel_id"] == "channel" && p["root_id"] == "root")
+        );
+        let messages: Vec<_> = posts
+            .iter()
+            .map(|p| p["message"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                "Partial response (cancelled): Partial inventory\nRequest cancelled.",
+                "Request cancelled.",
+                "Complete inventory"
+            ],
+            "receipts={receipts}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn mattermost_long_reply_preserves_graphemes_in_each_post() {
+    for receipts in [false, true] {
+        let mut f = Fixture::new().await;
+        if !receipts {
+            f.config["mattermost"]
+                .as_object_mut()
+                .unwrap()
+                .remove("turnReceiptDir");
+        }
+        let prefix = "a".repeat(3898);
+        let reply = format!("{prefix}👩‍💻 tail");
+        let accent_prefix = "b".repeat(3899);
+        let accented = format!("{accent_prefix}e\u{301} tail");
+        let oversized = format!("e{} tail", "\u{301}".repeat(3900));
+        f.script(json!([
+            {"text":reply,"stopReason":"end_turn"},
+            {"text":accented,"stopReason":"end_turn"},
+            {"text":oversized,"stopReason":"end_turn"}
+        ]));
+        let bridge = f.bridge();
+        for id in ["joined", "combining", "oversized"] {
+            f.handle(&bridge, id, "root", "human", "!oc long reply", false)
+                .await
+                .unwrap();
+        }
+        bridge.shutdown().await.unwrap();
+        let posts = f.posts.0.lock().await;
+        let messages: Vec<_> = posts
+            .iter()
+            .map(|p| p["message"].as_str().unwrap())
+            .collect();
+        assert!(
+            posts
+                .iter()
+                .all(|p| p["channel_id"] == "channel" && p["root_id"] == "root")
+        );
+        assert_eq!(messages.len(), 6, "receipts={receipts}");
+        assert!(messages.iter().all(|m| m.encode_utf16().count() <= 3900));
+        assert_eq!(
+            messages[..4],
+            [
+                prefix.as_str(),
+                "👩‍💻 tail",
+                accent_prefix.as_str(),
+                "e\u{301} tail"
+            ],
+            "receipts={receipts}"
+        );
+        assert_eq!(messages[4..].concat(), oversized);
     }
 }
 

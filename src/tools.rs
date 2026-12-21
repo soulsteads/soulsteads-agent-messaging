@@ -1,9 +1,31 @@
+pub(crate) mod chat_activity;
+mod workspace_team;
+
 use crate::config::string;
 use serde_json::{Value, json};
 use std::io::{self, Write};
 
 pub(crate) const WORKSPACE_TOOL_LIMIT: usize = 64;
+
+pub(crate) fn tool_calls_visible(options: &Value) -> bool {
+    options["showCalls"] != false && options["mode"] != "off"
+}
+
 const HIDDEN_COMMAND_LABEL: &str = "Command";
+
+fn utf16_prefix(text: &str, limit: usize) -> &str {
+    let mut used = 0;
+    let mut end = 0;
+    for (index, character) in text.char_indices() {
+        let width = character.len_utf16();
+        if used + width > limit {
+            break;
+        }
+        used += width;
+        end = index + character.len_utf8();
+    }
+    &text[..end]
+}
 
 fn is_console_tool(kind: &Value, tool: &str) -> bool {
     kind == "execute"
@@ -17,8 +39,9 @@ pub struct OutputPresenter {
     options: Value,
     platform: String,
     connector_presentation: bool,
+    hide_grouped_output_labels: bool,
     seen: std::collections::HashMap<String, usize>,
-    sent: std::collections::HashSet<String>,
+    sent: std::collections::HashSet<(String, String)>,
     connector_tools: std::collections::HashMap<String, (String, bool)>,
 }
 impl OutputPresenter {
@@ -26,6 +49,7 @@ impl OutputPresenter {
         Self {
             options,
             connector_presentation: connector_presentation(platform),
+            hide_grouped_output_labels: false,
             platform: platform.into(),
             seen: Default::default(),
             sent: Default::default(),
@@ -69,7 +93,10 @@ impl OutputPresenter {
                     id.into(),
                     (
                         name.into(),
-                        self.platform == "workspace" && is_console_tool(&update["kind"], name),
+                        ((self.platform == "workspace" || self.hide_grouped_output_labels)
+                            && is_console_tool(&update["kind"], name))
+                            || (self.hide_grouped_output_labels
+                                && update["nativeOpenCodeShell"] == true),
                     ),
                 );
             }
@@ -129,12 +156,9 @@ impl OutputPresenter {
                         .unwrap_or("")
                         .to_owned()
                 };
-                let units: Vec<_> = text.encode_utf16().take(2001).collect();
-                let text = if units.len() > 2000 {
-                    format!(
-                        "{}\n... (truncated)",
-                        String::from_utf16_lossy(&units[..2000])
-                    )
+                let prefix = utf16_prefix(&text, 2000);
+                let text = if prefix.len() < text.len() {
+                    format!("{prefix}\n... (truncated)")
                 } else {
                     text
                 };
@@ -176,14 +200,30 @@ impl OutputPresenter {
             Some(json!({"type":kind,"activityId":identity,"tool":label,"text":text}))
         } else if self.platform != "web" {
             let key = String::from_utf16_lossy(&text.encode_utf16().take(100).collect::<Vec<_>>());
-            if self.sent.len() >= 1024 || !self.sent.insert(key) {
+            if identity.len() <= 1024
+                && (self.sent.len() >= 1024 || !self.sent.insert((identity.into(), key)))
+            {
                 return None;
             }
             let mut event = json!({"type":"response","text":text});
             if self.connector_presentation {
+                // A sparse completion can retain a native command as its title.
+                // The original title still controls selection, not the heading.
+                let label = if self.hide_grouped_output_labels {
+                    if update["nativeOpenCodeShell"] == true
+                        || is_console_tool(&update["kind"], tool)
+                        || remembered.as_ref().is_some_and(|(_, console)| *console)
+                    {
+                        HIDDEN_COMMAND_LABEL.to_owned()
+                    } else {
+                        "Tool".to_owned()
+                    }
+                } else {
+                    bounded_presentation_text(tool)
+                };
                 event["toolPresentation"] = json!({
                     "kind":"tool_output",
-                    "tool":bounded_presentation_text(tool)
+                    "tool":label
                 });
             }
             Some(event)
@@ -197,6 +237,8 @@ impl OutputPresenter {
 /// per call so an aggregate trace never moves unrelated tools into its thread.
 pub struct TurnPresenter {
     calls: Presenter,
+    chat: Option<chat_activity::ChatActivity>,
+    teams: Option<workspace_team::WorkspaceTeams>,
     output: OutputPresenter,
     options: Value,
     policy: Option<Value>,
@@ -209,14 +251,42 @@ impl TurnPresenter {
         let mut calls = Presenter::new(options.clone())
             .with_connector_presentation(connector_presentation(platform));
         calls.workspace = platform == "workspace";
+        calls.slack = platform == "slack";
+        calls.compact_tool_notices = platform == "telegram";
         calls.matrix_file_paths = (platform == "matrix").then_some(false);
+        calls.matrix_file_labels = platform == "matrix";
         Self {
             calls,
+            chat: None,
+            teams: None,
             output: OutputPresenter::new(options.clone(), platform),
             options,
             policy: enabled.then_some(policy),
             terminals: Default::default(),
         }
+    }
+    pub(crate) fn with_workspace_teams(mut self, enabled: bool) -> Self {
+        self.teams = enabled.then(workspace_team::WorkspaceTeams::default);
+        self
+    }
+    pub(crate) fn with_chat_tool_groups(mut self, show_preview: Option<bool>) -> Self {
+        if let Some(show_preview) = show_preview
+            && self.policy.is_none()
+            && self.options["mode"].as_str().unwrap_or("events") == "events"
+        {
+            // Explicitly selected output can still be sent without activity
+            // rows. Its heading must honor the same preview policy.
+            self.output.hide_grouped_output_labels = !show_preview;
+            if self.options["showCalls"] != false {
+                // Reuse basename-only file notices in the mixed group.
+                self.calls.matrix_file_paths.get_or_insert(false);
+                self.calls.grouped_tool_repeats = true;
+                let mut group = chat_activity::ChatActivity::default();
+                group.hide_commands = !show_preview;
+                self.chat = Some(group);
+            }
+        }
+        self
     }
     /// Matrix-only display preference; must be configured before the first update.
     pub fn with_matrix_full_paths(mut self, enabled: bool) -> Self {
@@ -226,6 +296,16 @@ impl TurnPresenter {
         self
     }
     pub fn update(&mut self, update: &Value) -> Vec<Value> {
+        if let Some(teams) = &mut self.teams
+            && let Some(events) = teams.update(update, tool_calls_visible(&self.options))
+        {
+            return events;
+        }
+        if let Some(chat) = &mut self.chat {
+            let mut events = chat.update(&mut self.calls, update);
+            events.extend(self.output.update(update));
+            return events;
+        }
         let Some(policy) = self.policy.clone() else {
             let mut events = self.calls.update(update);
             events.extend(self.output.update(update));
@@ -301,13 +381,28 @@ impl TurnPresenter {
         }
         events
     }
+
+    pub(crate) fn finish(&mut self) -> Vec<Value> {
+        if let Some(teams) = &mut self.teams {
+            return teams.finish();
+        }
+        self.chat
+            .as_mut()
+            .map_or_else(Vec::new, chat_activity::ChatActivity::finish)
+    }
 }
 
 pub struct Presenter {
+    compact_tool_notices: bool,
+    grouped_tool_repeats: bool,
+    tool_repeats:
+        std::collections::HashMap<String, (String, std::collections::HashMap<String, String>)>,
     options: Value,
     matrix_file_paths: Option<bool>,
+    matrix_file_labels: bool,
     connector_presentation: bool,
     workspace: bool,
+    slack: bool,
     entries: Vec<Value>,
     pages: std::collections::HashMap<usize, String>,
     event_states: std::collections::HashMap<String, String>,
@@ -321,8 +416,13 @@ impl Presenter {
         Self {
             options,
             matrix_file_paths: None,
+            matrix_file_labels: false,
             connector_presentation: false,
+            compact_tool_notices: false,
+            grouped_tool_repeats: false,
+            tool_repeats: Default::default(),
             workspace: false,
+            slack: false,
             entries: vec![],
             pages: Default::default(),
             event_states: Default::default(),
@@ -393,6 +493,20 @@ impl Presenter {
             self.entries.len() - 1
         };
         let entry = &mut self.entries[index];
+        // Structured operation names outrank display titles and coarse ACP
+        // kinds. Sparse status updates keep the previously resolved action.
+        if let Some(action) = update["name"].as_str().and_then(tool_action).or_else(|| {
+            if entry["action"].is_null() {
+                update["title"]
+                    .as_str()
+                    .and_then(tool_action)
+                    .or_else(|| update["kind"].as_str().and_then(tool_action))
+            } else {
+                None
+            }
+        }) {
+            entry["action"] = action.into();
+        }
         if self.workspace
             && let Some(kind) = update["kind"].as_str()
             && entry["operation"] != "execute"
@@ -424,6 +538,11 @@ impl Presenter {
                 )
             {
                 entry["tool"] = "exec".into();
+            } else if self.matrix_file_labels
+                && let Some(name) = update["name"].as_str().filter(|name| file_tool(name))
+            {
+                // The adapter's display title may be prose rather than a tool name.
+                entry["tool"] = name.into();
             }
             if let Some(kind) = update["kind"]
                 .as_str()
@@ -512,19 +631,72 @@ impl Presenter {
             _ => entry["status"].as_str().unwrap_or("pending"),
         }
         .into();
+        let arguments_visible = self.options["showArguments"] == true;
+        let sanitized_files = self.matrix_file_paths.is_some();
+        let matrix_file_labels = self.matrix_file_labels;
+        let text_details_visible = |entry: &Value| {
+            entry_text_details_visible(
+                entry,
+                arguments_visible,
+                sanitized_files,
+                matrix_file_labels,
+            )
+        };
+        let telegram_label = self
+            .compact_tool_notices
+            .then(|| telegram_tool_label(entry, self.options["showSkillNames"] == true))
+            .flatten();
+        let compact_adapter_event = self.compact_tool_notices
+            && matches!(
+                entry["details"]["type"].as_str(),
+                Some("commandExecution" | "mcpToolCall" | "dynamicToolCall" | "fileChange")
+            );
+        let compact_event = compact_adapter_event || telegram_label.is_some();
+        if update["nativeOpenCodeShell"] == true {
+            entry["nativeOpenCodeShell"] = true.into();
+        }
+        let telegram_shell =
+            self.compact_tool_notices && entry["nativeOpenCodeShell"] == true && !compact_event;
         if mode == "events" {
-            if (!self.connector_presentation && self.started.contains(&id))
-                || (!self.workspace
-                    && entry["description"] == ""
-                    && !matches!(entry["status"].as_str(), Some("completed" | "failed")))
+            let details = &entry["details"];
+            // Only calls with an explicit backend tool identity can be
+            // correlated. Shell commands keep their own keyed rows.
+            let grouped_repeat_key = (self.grouped_tool_repeats
+                && entry["action"] != "skill"
+                && details["tool"].as_str().and_then(tool_action) != Some("skill"))
+            .then(|| mcp_repeat_key(details))
+            .flatten();
+            let grouped_repeat = grouped_repeat_key.is_some();
+            let grouped_standard = self.grouped_tool_repeats
+                && entry["action"]
+                    .as_str()
+                    .is_some_and(|action| action != "skill");
+            let structured = self.connector_presentation || grouped_repeat || grouped_standard;
+            let terminal = matches!(entry["status"].as_str(), Some("completed" | "failed"));
+            // Matrix emits one notice per call. Wait for the filename instead
+            // of letting an input-start update consume that notice.
+            let waiting_for_matrix_read = self.matrix_file_paths.is_some()
+                && entry["action"] == "read"
+                && first_text_argument(&entry["details"], &FILE_ARGUMENTS).is_none();
+            if (!structured && self.started.contains(&id))
+                || (!grouped_repeat
+                    && !grouped_standard
+                    && !terminal
+                    && (waiting_for_matrix_read
+                        || (!self.workspace
+                            && entry["action"].is_null()
+                            && entry["description"] == "")))
             {
                 return vec![];
             }
             self.started.insert(id.clone());
-            let message = if (self.options["showArguments"] == true
-                || (self.matrix_file_paths.is_some() && file_tool(string(entry, "tool"))))
-                && entry["description"] != ""
-            {
+            let text_details_visible =
+                text_details_visible(entry) && !compact_event && !telegram_shell && !grouped_repeat;
+            let message = if let Some(label) = &telegram_label {
+                label.clone()
+            } else if !entry["action"].is_null() {
+                hermes(entry, text_details_visible)
+            } else if text_details_visible && entry["description"] != "" {
                 format!(
                     "{} [{}]",
                     string(entry, "description"),
@@ -533,22 +705,84 @@ impl Presenter {
             } else {
                 format!("[{}]", string(entry, "tool"))
             };
-            if !self.connector_presentation && self.last_event == message {
+            if !structured && self.last_event == message {
                 return vec![];
             }
             self.last_event = message.clone();
             let mut event = json!({"type":"activity","activityId":id,"message":message});
-            if self.connector_presentation {
-                let presentation = tool_activity_presentation(
+            if structured {
+                let mut presentation = tool_activity_presentation(
                     entry,
-                    self.options["showArguments"] == true,
+                    arguments_visible && !compact_event && !telegram_shell && !grouped_repeat,
                     self.workspace,
                 );
-                if self.event_states.get(&id) == Some(&presentation.to_string()) {
+                if let Some(label) = telegram_label {
+                    presentation["tool"] = label.into();
+                }
+                if grouped_standard && !grouped_repeat {
+                    presentation["standardNotice"] = true.into();
+                }
+                if telegram_shell
+                    && self.options["showOpenCodeCommandPreview"] == true
+                    && let Some(command) = entry["details"]["command"]
+                        .as_str()
+                        .and_then(telegram_shell_preview)
+                {
+                    presentation["command"] = command.into();
+                }
+                let mut notice_id = id.clone();
+                let repeat_key = if grouped_repeat {
+                    presentation["tool"] =
+                        bounded_presentation_text(details["tool"].as_str().unwrap()).into();
+                    grouped_repeat_key
+                } else if self.compact_tool_notices && telegram_label_is_command(&presentation) {
+                    if details["type"] == "commandExecution" {
+                        details["command"]
+                            .as_str()
+                            .map(|command| format!("command:{command}"))
+                    } else {
+                        mcp_repeat_key(details)
+                    }
+                } else {
+                    None
+                };
+                if let Some(key) = repeat_key {
+                    let (first, calls) = self
+                        .tool_repeats
+                        .entry(key)
+                        .or_insert_with(|| (id.clone(), Default::default()));
+                    let status = string(&presentation, "status");
+                    let previous = calls.entry(id.clone()).or_default();
+                    if !matches!(previous.as_str(), "completed" | "failed") {
+                        *previous = status.to_owned();
+                    }
+                    if grouped_repeat {
+                        presentation["repeatCount"] = calls.len().into();
+                        presentation["repeatHasFailure"] =
+                            calls.values().any(|status| status == "failed").into();
+                    } else if calls.len() > 1 {
+                        let label = string(&presentation, "tool");
+                        presentation["tool"] = format!("{label} ({}x)", calls.len()).into();
+                    }
+                    presentation["status"] = if calls
+                        .values()
+                        .any(|s| !matches!(s.as_str(), "completed" | "failed"))
+                    {
+                        "running"
+                    } else if calls.values().any(|s| s == "failed") {
+                        "failed"
+                    } else {
+                        "completed"
+                    }
+                    .into();
+                    notice_id = first.clone();
+                    event["activityId"] = notice_id.clone().into();
+                }
+                if self.event_states.get(&notice_id) == Some(&presentation.to_string()) {
                     return vec![];
                 }
                 self.event_states
-                    .insert(id.clone(), presentation.to_string());
+                    .insert(notice_id, presentation.to_string());
                 event["toolPresentation"] = presentation;
             }
             return vec![event];
@@ -557,6 +791,9 @@ impl Presenter {
             .as_u64()
             .unwrap_or(20)
             .clamp(1, 1024) as usize;
+        // A Slack trace page is one editable message. Bound it before assigning
+        // page IDs so larger configured traces get more pages, not fewer rows.
+        let maximum = if self.slack { maximum.min(20) } else { maximum };
         let page_count = if mode == "status" {
             1
         } else {
@@ -581,24 +818,14 @@ impl Presenter {
                 match active {
                     Some(entry) => format!(
                         "Working...\nCurrent: {}\nCompleted: {completed} tool{plural}",
-                        format_entry(
-                            entry,
-                            self.options["showArguments"] == true
-                                || (self.matrix_file_paths.is_some()
-                                    && file_tool(string(entry, "tool")))
-                        )
+                        format_entry(entry, text_details_visible(entry))
                     ),
                     None => format!("Completed {completed} tool{plural}."),
                 }
             } else if mode == "hermes" {
                 let mut groups: Vec<(String, usize)> = vec![];
                 for entry in entries {
-                    let message = hermes(
-                        entry,
-                        self.options["showArguments"] == true
-                            || (self.matrix_file_paths.is_some()
-                                && file_tool(string(entry, "tool"))),
-                    );
+                    let message = hermes(entry, text_details_visible(entry));
                     if let Some((previous, count)) = groups.last_mut()
                         && previous == &message
                         && !message.contains("```")
@@ -639,12 +866,7 @@ impl Presenter {
                     "Tool trace ({part}{phase})\n\n{}",
                     entries
                         .iter()
-                        .map(|entry| format_entry(
-                            entry,
-                            self.options["showArguments"] == true
-                                || (self.matrix_file_paths.is_some()
-                                    && file_tool(string(entry, "tool")))
-                        ))
+                        .map(|entry| format_entry(entry, text_details_visible(entry)))
                         .collect::<Vec<_>>()
                         .join("\n")
                 )
@@ -652,12 +874,19 @@ impl Presenter {
             let mut event =
                 json!({"type":"activity","activityId":format!("trace:{page}"),"message":message});
             let key = if self.connector_presentation {
+                // Slack shows the current tool on the newest page if it is not
+                // already a row there. Don't copy it onto every historical page.
+                let page_active = if self.slack && mode != "status" {
+                    active.filter(|entry| page + 1 == page_count && !entries.contains(entry))
+                } else {
+                    active
+                };
                 let presentation = tool_page_presentation(
                     mode,
                     entries,
                     self.options["showArguments"] == true,
                     completed,
-                    active,
+                    page_active,
                     page,
                     page_count,
                     self.workspace,
@@ -669,7 +898,9 @@ impl Presenter {
                 if mode != "status" {
                     // Non-status pages use only whether work remains, not the
                     // arguments of an active tool on another page.
-                    visible["active"] = (!presentation["active"].is_null()).into();
+                    if !self.slack {
+                        visible["active"] = (!presentation["active"].is_null()).into();
+                    }
                     visible.as_object_mut().unwrap().remove("completed");
                 }
                 event["toolPresentation"] = presentation;
@@ -790,8 +1021,27 @@ fn filename(path: &str) -> String {
         .unwrap_or(path)
         .to_owned()
 }
+fn entry_text_details_visible(
+    entry: &Value,
+    configured: bool,
+    sanitized_files: bool,
+    matrix_file_labels: bool,
+) -> bool {
+    // This exception is for rendered file labels only, not structured arguments.
+    // Other grouped connectors reuse path sanitation without opting in here.
+    configured
+        || (sanitized_files
+            && file_tool(string(entry, "tool"))
+            && match entry["action"].as_str() {
+                None | Some("read") => true,
+                Some("write" | "edit") => matrix_file_labels,
+                _ => false,
+            })
+}
 fn format_entry(entry: &Value, arguments: bool) -> String {
-    let detail = if arguments && entry["description"] != "" {
+    let detail = if let Some(text) = action_text(entry, arguments) {
+        text
+    } else if arguments && entry["description"] != "" {
         format!(
             "{} [{}]",
             string(entry, "description"),
@@ -1034,6 +1284,245 @@ pub fn rich_tool_header(tool: &str, status: &str) -> String {
     };
     format!("{label} — {status}")
 }
+fn tool_action(name: &str) -> Option<&'static str> {
+    match name.to_ascii_lowercase().as_str() {
+        "skill" | "skill_view" | "skill_activate" => Some("skill"),
+        "read" | "read_file" | "readfile" | "skill_read" => Some("read"),
+        "write" | "write_file" | "writefile" | "create_file" => Some("write"),
+        "edit" | "edit_file" | "editfile" | "patch" | "apply_patch" | "multiedit" => Some("edit"),
+        "delete" | "delete_file" | "remove_file" => Some("delete"),
+        "move" | "move_file" | "rename_file" => Some("move"),
+        "search" | "grep" | "glob" | "search_files" => Some("file_search"),
+        "websearch" | "web_search" | "webfetch" | "web_fetch" => Some("web_search"),
+        "fetch" => Some("fetch"),
+        "think" | "plan" => Some("think"),
+        "switch_mode" => Some("switch_mode"),
+        _ => None,
+    }
+}
+
+fn action_label(action: &str) -> Option<(&'static str, &'static str)> {
+    Some(match action {
+        "skill" => ("📚", "Loading skill"),
+        "read" => ("📖", "Reading"),
+        "write" => ("📝", "Writing"),
+        "edit" => ("🔧", "Editing"),
+        "delete" => ("🗑️", "Deleting"),
+        "move" => ("📁", "Moving"),
+        "file_search" => ("🔎", "Searching files"),
+        "web_search" => ("🌐", "Searching the web"),
+        "fetch" => ("🌐", "Fetching"),
+        "think" => ("📝", "Planning"),
+        "switch_mode" => ("⚙️", "Switching mode"),
+        _ => return None,
+    })
+}
+
+fn first_text_argument<'a>(details: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|key| {
+        details[key]
+            .as_str()
+            .filter(|value| !value.trim().is_empty())
+    })
+}
+
+fn action_text(entry: &Value, arguments: bool) -> Option<String> {
+    let action = entry["action"]
+        .as_str()
+        .or_else(|| tool_action(string(entry, "tool")))?;
+    let (icon, label) = action_label(action)?;
+    let (keys, separator): (&[&str], _) = match action {
+        "skill" => (&["name", "id"], " "),
+        "read" | "write" | "edit" => (&FILE_ARGUMENTS, " "),
+        "file_search" => (&["pattern", "query"], " for "),
+        "web_search" => (&["query", "url"], " — "),
+        _ => (&[], ""),
+    };
+    let mut text = format!("{icon} {label}");
+    if arguments && let Some(value) = first_text_argument(&entry["details"], keys) {
+        text.push_str(separator);
+        text.push_str(&compact(value, matches!(action, "read" | "write" | "edit")));
+    }
+    if action == "read"
+        && let Some(range) = entry["read_range"].as_str().filter(|s| !s.is_empty())
+    {
+        text.push_str(&format!(" ({range})"));
+    }
+    Some(text)
+}
+
+fn mcp_repeat_key(details: &Value) -> Option<String> {
+    let kind = details["type"].as_str()?;
+    let scope = match kind {
+        "mcpToolCall" => &details["server"],
+        "dynamicToolCall" => &details["namespace"],
+        _ => return None,
+    };
+    let tool = details["tool"]
+        .as_str()
+        .filter(|tool| !tool.trim().is_empty())?;
+    Some(json!([kind, scope, tool]).to_string())
+}
+
+fn telegram_label_is_command(presentation: &Value) -> bool {
+    !string(presentation, "tool").starts_with("📚 Skill")
+}
+
+#[cfg(test)]
+#[test]
+fn telegram_skill_name_requires_opt_in_and_a_short_identifier() {
+    for (name, allowed) in [
+        ("forge", true),
+        ("build-tools_2", true),
+        ("/private/forge", false),
+        ("forge\nsecret", false),
+        ("<forge>", false),
+        ("", false),
+    ] {
+        let entry = json!({"tool":"skill", "action":"skill", "details":{"arguments":{"name":name,"query":"not-for-chat"}}});
+        assert_eq!(
+            telegram_tool_label(&entry, false).as_deref(),
+            Some("📚 Loading skill")
+        );
+        let expected = if allowed {
+            format!("📚 Loading skill {name}")
+        } else {
+            "📚 Loading skill".into()
+        };
+        assert_eq!(
+            telegram_tool_label(&entry, true).as_deref(),
+            Some(expected.as_str())
+        );
+    }
+}
+
+fn telegram_tool_label(entry: &Value, show_skill_names: bool) -> Option<String> {
+    let details = &entry["details"];
+    let skill_notice = |name: Option<&str>| {
+        let (icon, label) = action_label("skill")?;
+        let name = name.filter(|name| {
+            let bytes = name.as_bytes();
+            show_skill_names
+                && (1..=64).contains(&bytes.len())
+                && bytes[0].is_ascii_alphanumeric()
+                && bytes
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        });
+        Some(match name {
+            Some(name) => format!("{icon} {label} {name}"),
+            None => format!("{icon} {label}"),
+        })
+    };
+    if details["type"] == "commandExecution" {
+        let actions = details["commandActions"].as_array()?;
+        if let [action] = actions.as_slice()
+            && action["type"] == "read"
+            && let Some(path) = action["path"].as_str()
+        {
+            let mut parts = std::path::Path::new(path).components().rev();
+            if let (Some(file), Some(name), Some(skills), Some(root)) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+                && file.as_os_str() == "SKILL.md"
+                && skills.as_os_str() == "skills"
+                && matches!(
+                    root.as_os_str().to_str(),
+                    Some(".agents" | ".codex" | ".hermes" | ".claude")
+                )
+                && let std::path::Component::Normal(name) = name
+            {
+                return skill_notice(name.to_str());
+            }
+        }
+    }
+    if details["type"] == "fileChange" {
+        let changes = details["changes"].as_array()?;
+        let names: Vec<_> = changes
+            .iter()
+            .filter_map(|change| {
+                let path = std::path::Path::new(change["path"].as_str()?);
+                let name = path.file_name()?.to_str()?;
+                Some(bounded_presentation_text(name))
+            })
+            .take(3)
+            .collect();
+        if names.is_empty() {
+            return Some("📝 File change".into());
+        }
+        let more = changes.len().saturating_sub(names.len());
+        let suffix = if more > 0 {
+            format!(" (+{more} more)")
+        } else {
+            String::new()
+        };
+        return Some(format!("📝 File change: {}{suffix}", names.join(", ")));
+    }
+    let tool = details["tool"]
+        .as_str()
+        .or_else(|| entry["tool"].as_str())?;
+    if entry["action"].as_str().or_else(|| tool_action(tool)) == Some("skill") {
+        return skill_notice(
+            details["arguments"]["name"]
+                .as_str()
+                .or_else(|| details["name"].as_str()),
+        );
+    }
+    None
+}
+
+// Compact notices are chat-visible. Do not echo arbitrary shell arguments, which
+// can contain secrets even when they are not in a recognizable token format.
+fn telegram_shell_preview(command: &str) -> Option<&str> {
+    let command = command.trim_matches(' ');
+    if command.len() > 160 || command.chars().any(char::is_control) {
+        return None;
+    }
+    let mut words = command.split_ascii_whitespace();
+    match (words.next(), words.next()) {
+        (Some("git"), Some("status"))
+            if words.all(|word| {
+                matches!(word, "--short" | "-s" | "--branch" | "-b" | "--porcelain")
+            }) =>
+        {
+            Some(command)
+        }
+        (Some("gh"), Some("pr")) if words.next() == Some("list") => {
+            while let Some(flag) = words.next() {
+                let valid = match flag {
+                    "--state" | "-s" => {
+                        matches!(words.next(), Some("open" | "closed" | "merged" | "all"))
+                    }
+                    "--limit" | "-L" => words
+                        .next()
+                        .and_then(|word| word.parse::<u16>().ok())
+                        .is_some_and(|limit| (1..=1000).contains(&limit)),
+                    "--json" => words.next().is_some_and(|fields| {
+                        fields.split(',').all(|field| {
+                            matches!(
+                                field,
+                                "number"
+                                    | "title"
+                                    | "url"
+                                    | "isDraft"
+                                    | "state"
+                                    | "baseRefName"
+                                    | "headRefName"
+                                    | "updatedAt"
+                            )
+                        })
+                    }),
+                    _ => false,
+                };
+                if !valid {
+                    return None;
+                }
+            }
+            Some(command)
+        }
+        _ => None,
+    }
+}
+
 fn tool_activity_presentation(entry: &Value, arguments_visible: bool, workspace: bool) -> Value {
     let tool = bounded_presentation_text(entry["tool"].as_str().unwrap_or("unknown"));
     let details = &entry["details"];
@@ -1043,9 +1532,13 @@ fn tool_activity_presentation(entry: &Value, arguments_visible: bool, workspace:
         "status":bounded_presentation_text(entry["status"].as_str().unwrap_or("pending")),
         "arguments":arguments_visible.then(|| literal_arguments(details))
     });
+    if let Some((icon, label)) = entry["action"].as_str().and_then(action_label) {
+        presentation["icon"] = icon.into();
+        presentation["label"] = label.into();
+    }
     if workspace {
         let terminal = is_console_tool(&entry["operation"], &tool);
-        let skill = matches!(tool.to_ascii_lowercase().as_str(), "skill" | "skill_view");
+        let skill = entry["action"] == "skill";
         let preview = |keys: &[&str]| {
             keys.iter()
                 .filter_map(|key| details[*key].as_str())
@@ -1095,7 +1588,7 @@ fn tool_page_presentation(
     })
 }
 fn connector_presentation(platform: &str) -> bool {
-    matches!(platform, "telegram" | "workspace")
+    matches!(platform, "telegram" | "workspace" | "slack")
 }
 pub fn hermes(entry: &Value, arguments: bool) -> String {
     let first = |keys: &[&str]| {
@@ -1111,44 +1604,16 @@ pub fn hermes(entry: &Value, arguments: bool) -> String {
     };
     let file = first(&FILE_ARGUMENTS);
     let tool = string(entry, "tool").to_lowercase();
-    let mut result = match tool.as_str() {
+    let mut result = action_text(entry, arguments).unwrap_or_else(|| match tool.as_str() {
         "bash" | "terminal" | "shell" | "exec" => format!(
             "💻 terminal{}",
             first(&["command", "cmd"])
                 .map(|command| format!("\n```\n{}\n```", compact(command, false)))
                 .unwrap_or_default()
         ),
-        "read" | "read_file" | "readfile" => format!(
-            "📖 Reading{}{}",
-            file.map(|file| format!(" {}", compact(file, true)))
-                .unwrap_or_default(),
-            entry["read_range"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(|range| format!(" ({range})"))
-                .unwrap_or_default()
-        ),
         "edit" | "write" | "write_file" | "apply_patch" | "patch" | "multiedit" => format!(
             "🔧 Editing{}",
             file.map(|file| format!(" {}", compact(file, true)))
-                .unwrap_or_default()
-        ),
-        "grep" | "glob" | "search_files" => format!(
-            "🔎 Searching files{}",
-            first(&["pattern", "query"])
-                .map(|query| format!(" for {}", compact(query, false)))
-                .unwrap_or_default()
-        ),
-        "websearch" | "web_search" | "webfetch" | "web_fetch" => format!(
-            "🌐 Searching the web{}",
-            first(&["query", "url"])
-                .map(|query| format!(" — {}", compact(query, false)))
-                .unwrap_or_default()
-        ),
-        "skill" | "skill_view" => format!(
-            "📚 Loading skill{}",
-            first(&["name", "id"])
-                .map(|name| format!(" {}", compact(name, false)))
                 .unwrap_or_default()
         ),
         "subagent" if entry["matrix_subagent"] == true => {
@@ -1171,7 +1636,7 @@ pub fn hermes(entry: &Value, arguments: bool) -> String {
         }
         "todowrite" | "todo" => "📝 Updating task list".into(),
         _ => format!("⚙️ {}", compact(string(entry, "tool"), false)),
-    };
+    });
     if entry["status"] == "failed" {
         result.push_str("\n⚠️ failed");
     }
@@ -1268,6 +1733,139 @@ pub fn markdown(text: &str) -> String {
 #[cfg(test)]
 mod terminal_presentation_tests {
     use super::*;
+
+    #[test]
+    fn telegram_groups_distinct_mcp_calls_under_the_first_notice() {
+        let options =
+            json!({"mode":"events","showCalls":true,"showArguments":true,"showOutputFor":[]});
+        let mut telegram = TurnPresenter::new(options, "telegram", Value::Null);
+        let call = |id, status| json!({"sessionUpdate":"tool_call","toolCallId":id,"title":"github.get_pr_info","kind":"other","status":status,"rawInput":{"type":"mcpToolCall","server":"codex_apps","tool":"github.get_pr_info"}});
+        for (id, status, label, aggregate) in [
+            ("a", "in_progress", "github.get_pr_info", "running"),
+            ("b", "in_progress", "github.get_pr_info (2x)", "running"),
+            ("c", "in_progress", "github.get_pr_info (3x)", "running"),
+            ("a", "completed", "", ""),
+            ("b", "completed", "", ""),
+            ("c", "completed", "github.get_pr_info (3x)", "completed"),
+        ] {
+            let out = telegram.calls.update(&call(id, status));
+            if label.is_empty() {
+                assert!(out.is_empty(), "{out:?}");
+                continue;
+            }
+            assert_eq!(out[0]["activityId"], "a");
+            assert_eq!(out[0]["toolPresentation"]["tool"], label);
+            assert_eq!(out[0]["toolPresentation"]["status"], aggregate);
+        }
+    }
+
+    #[test]
+    fn telegram_labels_a_structured_skill_read_but_not_arbitrary_shell_text() {
+        let evidence = json!({"details":{"type":"commandExecution","commandActions":[{"type":"read","path":"/home/user/.codex/skills/forge/SKILL.md"}]}});
+        assert_eq!(
+            telegram_tool_label(&evidence, false).as_deref(),
+            Some("📚 Loading skill")
+        );
+        assert_eq!(
+            telegram_tool_label(&evidence, true).as_deref(),
+            Some("📚 Loading skill forge")
+        );
+        let shell_text = json!({"details":{"type":"commandExecution","command":"echo /home/user/.codex/skills/forge/SKILL.md"}});
+        assert!(telegram_tool_label(&shell_text, true).is_none());
+    }
+
+    #[test]
+    fn telegram_labels_structured_file_changes_and_explicit_skill_calls() {
+        let options = json!({"mode":"events","showArguments":true,"showOutputFor":[]});
+        let mut telegram = TurnPresenter::new(options, "telegram", Value::Null);
+        for (id, title, kind, raw, label) in [
+            (
+                "a",
+                "fileChange",
+                "edit",
+                json!({"type":"fileChange","changes":[{"path":"/private/project/notes.md","diff":"private-diff"}]}),
+                "📝 File change: notes.md",
+            ),
+            (
+                "b",
+                "skill_view",
+                "other",
+                json!({"type":"mcpToolCall","tool":"skill_view","arguments":{"name":"forge","extra":"private-diff"}}),
+                "📚 Loading skill",
+            ),
+            (
+                "c",
+                "github.fetch_workflow_run_jobs",
+                "other",
+                json!({"type":"mcpToolCall","tool":"github.fetch_workflow_run_jobs","arguments":{"marker":"private-diff"}}),
+                "github.fetch_workflow_run_jobs",
+            ),
+        ] {
+            let update = json!({"sessionUpdate":"tool_call","toolCallId":id,"title":title,"kind":kind,"status":"in_progress","rawInput":raw});
+            let output = telegram.calls.update(&update);
+            assert!(
+                output
+                    .iter()
+                    .any(|event| event["toolPresentation"]["tool"] == label),
+                "{output:?}"
+            );
+            let serialized = serde_json::to_string(&output).unwrap();
+            assert!(
+                !serialized.contains("private-diff") && !serialized.contains("/private/project")
+            );
+            assert!(!serialized.contains("forge"), "{serialized}");
+        }
+    }
+
+    #[test]
+    fn telegram_native_opencode_terminal_shows_only_a_safe_command() {
+        for (show, command, expected) in [
+            (true, "gh pr list --state open --json number,title", true),
+            (false, "gh pr list", false),
+            (true, "gh pr list; echo private-preview-fixture", false),
+        ] {
+            let options = json!({"mode":"events","showCalls":true,"showArguments":false,"showOpenCodeCommandPreview":show,"showOutputFor":[]});
+            let mut telegram = TurnPresenter::new(options, "telegram", Value::Null);
+            let update = json!({"sessionUpdate":"tool_call","toolCallId":"one","title":"terminal","kind":"execute","nativeOpenCodeShell":true,"status":"in_progress","rawInput":{"command":command,"description":"private-preview-fixture"}});
+            let _ = telegram.calls.update(&update);
+            let finished = telegram.calls.update(&json!({"sessionUpdate":"tool_call_update","toolCallId":"one","status":"completed"}));
+            let presentation = finished
+                .iter()
+                .find_map(|event| event.get("toolPresentation"))
+                .expect("completion notice");
+            assert_eq!(
+                presentation["command"].as_str(),
+                expected.then_some(command)
+            );
+            assert!(presentation["arguments"].is_null());
+            assert!(
+                !finished
+                    .iter()
+                    .any(|event| event.to_string().contains("private-preview-fixture"))
+            );
+        }
+    }
+
+    #[test]
+    fn telegram_notice_keeps_command_but_not_adapter_arguments() {
+        let options =
+            json!({"mode":"events","showCalls":true,"showArguments":true,"showOutputFor":[]});
+        let mut telegram = TurnPresenter::new(options, "telegram", Value::Null);
+        let update = json!({"sessionUpdate":"tool_call","toolCallId":"one","title":"git status --short","kind":"execute","status":"in_progress","rawInput":{"type":"commandExecution","command":"git status --short","marker":"private-adapter-payload"}});
+        let output = telegram.calls.update(&update);
+        assert!(
+            output
+                .iter()
+                .any(|event| event["toolPresentation"]["tool"] == "git status --short"),
+            "{output:?}"
+        );
+        assert!(
+            !serde_json::to_string(&output)
+                .unwrap()
+                .contains("private-adapter-payload")
+        );
+    }
+
     #[test]
     fn terminal_string_arguments_and_streamed_output_are_routed_and_bounded() {
         let mut presenter = TurnPresenter::new(

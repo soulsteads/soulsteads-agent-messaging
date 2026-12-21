@@ -1,3 +1,15 @@
+//! ACP client, transport coordination and request dispatch.
+
+mod output;
+mod process;
+mod session;
+
+pub(crate) const STDIO_FRAME_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+use crate::goal_status;
+use output::collect_output;
+use process::terminate_owned_group;
+
 use agent_client_protocol::{
     Agent, ConnectionTo, JsonRpcMessage, Lines, Responder, UntypedMessage,
 };
@@ -43,7 +55,6 @@ mod prompt_rate_limit_tests {
 }
 use futures::StreamExt;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     path::PathBuf,
@@ -247,12 +258,14 @@ fn replace_config_options(state: &mut State, options: Vec<Value>) {
 struct SerialFollowups {
     enabled: bool,
     accepting: bool,
-    prompt_generation: u64,
+    generation: u64,
+    active_generation: Option<u64>,
     pending: VecDeque<String>,
 }
 impl SerialFollowups {
     fn discard(&mut self) {
         self.accepting = false;
+        self.active_generation = None;
         self.pending.clear();
     }
 }
@@ -272,6 +285,8 @@ struct Inner {
     active: AtomicBool,
     followups: AtomicUsize,
     serial_followups: std::sync::Mutex<SerialFollowups>,
+    goal_status: AtomicBool,
+    goal_prompt: std::sync::Mutex<Option<goal_status::Active>>,
     state: Mutex<State>,
     events: broadcast::Sender<Value>,
     options: Options,
@@ -288,70 +303,6 @@ impl Drop for Inner {
     }
 }
 
-fn terminate_owned_group(child: &mut Child) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        // Tokio only clears Child::id after wait/try_wait has reaped it. Do not
-        // use a numeric group once that ownership proof has gone away.
-        let pid = child.id().ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "owned ACP process identity is no longer available",
-            )
-        })?;
-        if unsafe { libc::kill(-(pid as i32), libc::SIGKILL) } == -1 {
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error() != Some(libc::ESRCH) {
-                return Err(error);
-            }
-        }
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    child.start_kill()
-}
-// Claude's native process shutdown itself waits up to five seconds. Leave it a
-// small outer margin so its cooperative reap completes before this fallback.
-const OWNED_PROCESS_SHUTDOWN_GRACE: Duration = Duration::from_secs(6);
-const OWNED_PROCESS_POST_FORCE_REAP: Duration = Duration::from_secs(1);
-#[cfg(unix)]
-const OWNED_PROCESS_EXIT_POLL: Duration = Duration::from_millis(5);
-
-#[cfg(unix)]
-fn owned_child_exited_without_reaping(child: &Child) -> std::io::Result<bool> {
-    let pid = child.id().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "owned ACP process identity is no longer available",
-        )
-    })?;
-    // WNOWAIT preserves the leader PID/PGID until the forced group cleanup has
-    // either happened or failed. Tokio's wait is cancellation-safe, but it
-    // reaps a completed child when polled, which would lose that ownership.
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    if unsafe {
-        libc::waitid(
-            libc::P_PID,
-            pid as libc::id_t,
-            &mut info,
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        )
-    } == -1
-    {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(info.si_signo != 0)
-}
-
-#[cfg(unix)]
-async fn wait_for_owned_child_exit_without_reaping(child: &Child) -> std::io::Result<()> {
-    loop {
-        if owned_child_exited_without_reaping(child)? {
-            return Ok(());
-        }
-        tokio::time::sleep(OWNED_PROCESS_EXIT_POLL).await;
-    }
-}
 #[derive(Default)]
 struct History {
     updates: Vec<Value>,
@@ -429,32 +380,17 @@ impl Client {
             .unwrap_or(Value::Null);
         (output, state.stop_reason.clone(), model)
     }
-    pub async fn close_session(&self) -> Result<()> {
-        self.inner.permissions.lock().unwrap().clear();
-        let Some(session) = self.session_id().await else {
-            return Ok(());
-        };
-        self.request("session/close", json!({"sessionId":session}))
-            .await?;
-        self.inner.state.lock().await.session = None;
-        Ok(())
-    }
-    pub async fn delete_session(&self) -> Result<()> {
-        self.inner.permissions.lock().unwrap().clear();
-        let Some(session) = self.session_id().await else {
-            return Ok(());
-        };
-        self.request("session/close", json!({"sessionId":session}))
-            .await?;
-        self.request("session/delete", json!({"sessionId":session}))
-            .await?;
-        self.inner.state.lock().await.session = None;
-        Ok(())
-    }
     pub async fn connect(options: Options) -> Result<Self> {
         Self::connect_with_servers(options, vec![]).await
     }
     pub async fn connect_with_servers(options: Options, mcp_servers: Vec<Value>) -> Result<Self> {
+        Self::connect_scoped(options, mcp_servers, false).await
+    }
+    pub(crate) async fn connect_scoped(
+        options: Options,
+        mcp_servers: Vec<Value>,
+        goal_status: bool,
+    ) -> Result<Self> {
         if mcp_servers.len() > 32 {
             bail!("Too many MCP servers");
         }
@@ -542,6 +478,8 @@ impl Client {
             active: AtomicBool::new(false),
             followups: AtomicUsize::new(0),
             serial_followups: Default::default(),
+            goal_status: AtomicBool::new(false),
+            goal_prompt: Default::default(),
             state: Mutex::new(State::default()),
             events,
             options,
@@ -565,7 +503,7 @@ impl Client {
                         }
                         let mut bytes = Vec::new();
                         let count = (&mut reader)
-                            .take(2 * 1024 * 1024 + 1)
+                            .take(STDIO_FRAME_MAX_BYTES as u64 + 1)
                             .read_until(b'\n', &mut bytes)
                             .await;
                         if matches!(count, Ok(0) | Err(_))
@@ -581,7 +519,7 @@ impl Client {
                                 .pop_front()
                                 .map(|line| (line, (reader, responses))));
                         }
-                        if bytes.len() > 2 * 1024 * 1024 {
+                        if bytes.len() > STDIO_FRAME_MAX_BYTES {
                             if let Some(inner) = weak.upgrade() {
                                 inner.close("ACP frame exceeded limit").await;
                             }
@@ -615,7 +553,7 @@ impl Client {
             move |stdin, mut line: String| {
                 let weak = wire_inner.clone();
                 async move {
-                    if line.len() > 2 * 1024 * 1024 {
+                    if line.len() > STDIO_FRAME_MAX_BYTES {
                         if let Some(inner) = weak.upgrade() {
                             inner.close("ACP frame exceeded limit").await;
                         }
@@ -742,11 +680,34 @@ impl Client {
             while matches!(stderr.read(&mut buffer).await, Ok(count) if count > 0) {}
         });
         let client = Self { inner };
-        let initialized = client.request("initialize", json!({"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}})).await?;
+        let mut params = json!({
+            "protocolVersion": 1,
+            "clientCapabilities": {
+                "fs": {"readTextFile": false, "writeTextFile": false},
+                "terminal": false
+            }
+        });
+        if goal_status {
+            params["clientCapabilities"]["_meta"][goal_status::KEY] = goal_status::capability();
+        }
+        let initialized = client.request("initialize", params).await;
+        let initialized = match initialized {
+            Ok(initialized) => initialized,
+            Err(error) => {
+                let _ = client.shutdown().await;
+                return Err(error);
+            }
+        };
         if initialized["protocolVersion"] != 1 {
             client.shutdown().await?;
             bail!("ACP agent did not negotiate protocol version 1");
         }
+        client.inner.goal_status.store(
+            goal_status
+                && initialized["agentCapabilities"]["_meta"][goal_status::KEY]
+                    == goal_status::capability(),
+            Ordering::SeqCst,
+        );
         client.inner.state.lock().await.capabilities = initialized["agentCapabilities"].clone();
         Ok(client)
     }
@@ -769,111 +730,13 @@ impl Client {
     pub fn queues_followups(&self) -> bool {
         self.inner.serial_followups.lock().unwrap().enabled
     }
-    pub async fn session_id(&self) -> Option<String> {
-        self.inner.state.lock().await.session.clone()
-    }
-    pub async fn config_options(&self) -> Vec<Value> {
-        self.inner.state.lock().await.config_options.clone()
-    }
-    pub async fn commands(&self) -> Vec<Value> {
-        self.inner.state.lock().await.commands.clone()
-    }
-    pub async fn modes(&self) -> Value {
-        self.inner.state.lock().await.modes.clone()
-    }
-    pub async fn new_session(&self) -> Result<String> {
-        self.inner.permissions.lock().unwrap().clear();
-        let result = self
-            .request(
-                "session/new",
-                json!({"cwd":self.inner.options.cwd,"mcpServers":self.inner.mcp_servers}),
-            )
-            .await?;
-        let session = result["sessionId"]
-            .as_str()
-            .context("ACP did not return a session ID")?
-            .to_owned();
-        let mut state = self.inner.state.lock().await;
-        state.session = Some(session.clone());
-        state.config_options = result["configOptions"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        state.modes = result["modes"].clone();
-        state.commands = state.early_commands.remove(&session).unwrap_or_default();
-        state.early_commands.clear();
-        Ok(session)
-    }
-    pub async fn load_session(&self, session: &str, resume: bool) -> Result<Vec<Value>> {
-        self.inner.permissions.lock().unwrap().clear();
-        {
-            let mut history = self.inner.history.lock().unwrap();
-            if history.is_some() || self.accepts_followups() {
-                bail!("A session operation is already active");
-            }
-            *history = Some(History::default());
-        }
-        struct HistoryGuard(Arc<Inner>);
-        impl Drop for HistoryGuard {
-            fn drop(&mut self) {
-                self.0.history.lock().unwrap().take();
-            }
-        }
-        let _guard = HistoryGuard(self.inner.clone());
-        let previous = self.session_id().await;
-        self.inner.state.lock().await.session = Some(session.into());
-        let capabilities = self.inner.state.lock().await.capabilities.clone();
-        let method = if resume && !capabilities["sessionCapabilities"]["resume"].is_null() {
-            "session/resume"
-        } else {
-            "session/load"
-        };
-        let result = self.request(method, json!({"sessionId":session,"cwd":self.inner.options.cwd,"mcpServers":self.inner.mcp_servers})).await;
-        let result = match result {
-            Ok(result) => result,
-            Err(error) => {
-                self.inner.state.lock().await.session = previous;
-                return Err(error);
-            }
-        };
-        let mut state = self.inner.state.lock().await;
-        state.config_options = result["configOptions"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        state.modes = result["modes"].clone();
-        drop(state);
-        let history = self.inner.history.lock().unwrap().take().unwrap();
-        if history.overflow {
-            bail!("ACP loaded history exceeded limit");
-        }
-        Ok(history.updates)
-    }
-    pub async fn list_sessions(&self) -> Result<Vec<Value>> {
-        let mut sessions = vec![];
-        let mut cursor = Value::Null;
-        let mut seen = std::collections::HashSet::new();
-        for _ in 0..100 {
-            let mut params = json!({});
-            if !cursor.is_null() {
-                params["cursor"] = cursor.clone();
-            }
-            let result = self.request("session/list", params).await?;
-            sessions.extend(result["sessions"].as_array().into_iter().flatten().cloned());
-            cursor = result["nextCursor"].clone();
-            if cursor.as_str().unwrap_or("").is_empty() {
-                return Ok(sessions);
-            }
-            if !seen.insert(cursor.to_string()) {
-                bail!("ACP list cursor repeated");
-            }
-        }
-        bail!("ACP session list exceeded page limit")
-    }
     pub(crate) fn steer_generation(&self) -> Option<u64> {
         let queue = self.inner.serial_followups.lock().unwrap();
-        (queue.enabled && queue.accepting && queue.prompt_generation != 0)
-            .then_some(queue.prompt_generation)
+        if queue.enabled && queue.accepting {
+            queue.active_generation
+        } else {
+            None
+        }
     }
 
     pub(crate) async fn steer(&self, text: &str, generation: u64) -> String {
@@ -972,6 +835,19 @@ impl Client {
         let eligible = method == "session/prompt"
             && self.inner.active.load(Ordering::SeqCst)
             && self.inner.state.lock().await.session.as_deref() == params["sessionId"].as_str();
+        let goal = control
+            .and_then(|control| control.goal.as_ref())
+            .filter(|goal| {
+                eligible && self.inner.goal_status.load(Ordering::SeqCst)
+                    && params["sessionId"].as_str() == Some(goal.session.as_str())
+            });
+        struct GoalRequest<'a>(&'a Inner);
+        impl Drop for GoalRequest<'_> {
+            fn drop(&mut self) {
+                self.0.goal_prompt.lock().unwrap().take();
+            }
+        }
+        let _goal_request = goal.map(|_| GoalRequest(&self.inner));
         let clock = eligible.then(|| self.inner.permissions.lock().unwrap().clock.subscribe());
         let _permit = self
             .inner
@@ -984,12 +860,21 @@ impl Client {
             .get()
             .context("ACP SDK connection unavailable")?;
         let mut stopped = self.inner.stop.subscribe();
-        let response = {
+        struct PromptGeneration<'a>(&'a Inner, u64);
+        impl Drop for PromptGeneration<'_> {
+            fn drop(&mut self) {
+                let mut queue = self.0.serial_followups.lock().unwrap();
+                if queue.active_generation == Some(self.1) {
+                    queue.active_generation = None;
+                }
+            }
+        }
+        let (response, _prompt_generation) = {
             // Admission and cancellation share this lock. Once handed to the
             // SDK a prompt has unknown effects and is never retried.
             let mut queue = self.inner.serial_followups.lock().unwrap();
             if steer_generation
-                .is_some_and(|generation| !queue.accepting || queue.prompt_generation != generation)
+                .is_some_and(|expected| !queue.accepting || queue.active_generation != Some(expected))
             {
                 bail!("ACP correction target is no longer active");
             }
@@ -998,24 +883,50 @@ impl Client {
             }
             let request = protocol_request(method, params)?;
             let response = crate::backend::PromptControl::dispatch(control, || {
+                if let Some(goal) = goal {
+                    *self.inner.goal_prompt.lock().unwrap() = Some(goal_status::Active {
+                        session: goal.session.clone(),
+                        status: goal.status.clone(),
+                    });
+                }
                 connection.send_request(request).block_task()
             })?;
-            if method == "session/prompt" && queue.enabled {
-                queue.prompt_generation += 1;
-            }
-            response
+            let generation = if method == "session/prompt" && queue.enabled {
+                queue.generation = queue.generation.wrapping_add(1);
+                queue.active_generation = Some(queue.generation);
+                Some(PromptGeneration(&self.inner, queue.generation))
+            } else {
+                None
+            };
+            (response, generation)
         };
         let operation = async {
             tokio::select! {
-                result = response => result.map_err(|error| {
-                    if let Some(reason) = self.inner.closed_reason.lock().unwrap().clone() {
-                        anyhow::Error::msg(reason)
-                    } else if is_prompt_rate_limited(method, error.data.as_ref()) {
-                        anyhow::Error::new(PromptRateLimited)
-                    } else {
-                        anyhow::Error::from(error)
+                biased;
+                result = response => {
+                    if let Some(goal) = goal {
+                        let terminal = match &result {
+                            Ok(value) => value["_meta"].get(goal_status::KEY),
+                            Err(error) => error.data.as_ref().and_then(|data| data.get(goal_status::KEY)),
+                        };
+                        if let Some(value) = terminal {
+                            goal.accept(value, true);
+                        }
                     }
-                }),
+                    result.map_err(|error| {
+                        if let Some(reason) = self.inner.closed_reason.lock().unwrap().clone() {
+                            anyhow::Error::msg(reason)
+                        } else if is_prompt_rate_limited(method, error.data.as_ref()) {
+                            anyhow::Error::new(PromptRateLimited)
+                        } else if matches!(method, "session/load" | "session/resume")
+                            && error.code == crate::adapters::PI_SESSION_MISSING.into()
+                        {
+                            anyhow::Error::new(crate::adapters::PiSessionMissing)
+                        } else {
+                            anyhow::Error::from(error)
+                        }
+                    })
+                },
                 _ = stopped.changed() => Err(anyhow::anyhow!(self.inner.closed_reason.lock().unwrap().clone().unwrap_or_else(|| "ACP process closed".into()))),
             }
         };
@@ -1249,131 +1160,7 @@ impl Client {
             .context("ACP cancellation write closed")?
             .map_err(anyhow::Error::msg)
     }
-    pub async fn set_mode(&self, mode: &str) -> Result<()> {
-        let modes = self.modes().await;
-        if !modes["availableModes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|item| item["id"] == mode)
-        {
-            bail!("Mode is not advertised");
-        }
-        self.request(
-            "session/set_mode",
-            json!({"sessionId":self.session_id().await,"modeId":mode}),
-        )
-        .await?;
-        self.inner.state.lock().await.modes["currentModeId"] = mode.into();
-        Ok(())
-    }
-    pub async fn set_option(&self, id: &str, value: &str) -> Result<Value> {
-        let state = self.inner.state.lock().await;
-        let option = state
-            .config_options
-            .iter()
-            .find(|item| item["id"] == id)
-            .context("ACP does not advertise this configuration option")?;
-        if !choice_contains(&option["options"], value) {
-            bail!("Value is not advertised for this option");
-        }
-        drop(state);
-        let result = self
-            .request(
-                "session/set_config_option",
-                json!({"sessionId":self.session_id().await,"configId":id,"value":value}),
-            )
-            .await?;
-        let options = result["configOptions"]
-            .as_array()
-            .context("Configuration switch was not confirmed")?;
-        let confirmed = options
-            .iter()
-            .find(|item| item["id"] == id && item["currentValue"] == value)
-            .context("Configuration switch was not confirmed")?
-            .clone();
-        replace_config_options(&mut *self.inner.state.lock().await, options.clone());
-        Ok(confirmed)
-    }
-    pub async fn shutdown(&self) -> Result<()> {
-        #[cfg(test)]
-        if self.inner.shutdown_failure.swap(false, Ordering::SeqCst) {
-            bail!("Synthetic owned ACP shutdown failure");
-        }
-        let mut child = self.inner.child.lock().await;
-        if child.id().is_none() {
-            child.wait().await?;
-            self.inner.close("ACP process closed").await;
-            self.inner.state.lock().await.session = None;
-            return Ok(());
-        }
-        // Mark the client closed before grace begins so a new prompt cannot
-        // race shutdown. The connection driver observes this flag and leaves
-        // cooperative EOF/reap to this serialized owner path.
-        self.inner.close("ACP process closed").await;
-        let stdin_closed =
-            match tokio::time::timeout(OWNED_PROCESS_SHUTDOWN_GRACE, self.inner.stdin.lock()).await
-            {
-                Ok(mut stdin) => {
-                    drop(stdin.take());
-                    true
-                }
-                Err(_) => false,
-            };
-        #[cfg(unix)]
-        if stdin_closed {
-            // Do not call Tokio's wait during the grace period: it reaps an
-            // early-exiting group leader before its still-running descendants
-            // can be signalled. WNOWAIT observes EOF shutdown without giving
-            // up the owned PID/PGID.
-            match tokio::time::timeout(
-                OWNED_PROCESS_SHUTDOWN_GRACE,
-                wait_for_owned_child_exit_without_reaping(&child),
-            )
-            .await
-            {
-                Ok(Ok(())) | Err(_) => {}
-                Ok(Err(error)) => {
-                    self.inner.close("ACP process closed").await;
-                    return Err(error)
-                        .context("checking owned ACP process identity before shutdown");
-                }
-            }
-        }
-        #[cfg(not(unix))]
-        if stdin_closed {
-            match tokio::time::timeout(OWNED_PROCESS_SHUTDOWN_GRACE, child.wait()).await {
-                Ok(Ok(_)) => {
-                    self.inner.state.lock().await.session = None;
-                    return Ok(());
-                }
-                Ok(Err(error)) => return Err(error).context("reaping owned ACP process"),
-                Err(_) => {}
-            }
-        }
-        terminate_owned_group(&mut child).context("forcing owned ACP process group shutdown")?;
-        let reaped = match tokio::time::timeout(OWNED_PROCESS_POST_FORCE_REAP, child.wait()).await {
-            Ok(status) => status.context("reaping forced owned ACP process"),
-            Err(_) => Err(anyhow::anyhow!(
-                "owned ACP process did not reap after forced shutdown"
-            )),
-        };
-        reaped?;
-        self.inner.state.lock().await.session = None;
-        Ok(())
-    }
-    #[cfg(test)]
-    pub(crate) fn fail_expiry_shutdown_once(&self) {
-        self.inner.shutdown_failure.store(true, Ordering::SeqCst);
-    }
-    #[cfg(test)]
-    pub(crate) async fn hold_expiry_shutdown(&self) -> tokio::sync::MutexGuard<'_, Child> {
-        self.inner.child.lock().await
-    }
-    #[cfg(test)]
-    pub(crate) fn same_expiry_client(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.inner, &other.inner)
-    }
+
 }
 
 // Validate and serialize standard requests with the SDK schema. Responses stay
@@ -1421,6 +1208,12 @@ impl Inner {
         self.cancel_writes.lock().unwrap().clear();
     }
     async fn handle_update(self: &Arc<Self>, message: Value) {
+        if message["method"] == goal_status::METHOD {
+            if let Some(goal) = self.goal_prompt.lock().unwrap().as_ref() {
+                goal.accept(&message["params"], false);
+            }
+            return;
+        }
         if let Some(method) = message["method"].as_str()
             && method == "session/update"
         {
@@ -1681,717 +1474,8 @@ fn permission_notice(params: &Value) -> Value {
     json!({"sessionUpdate":"permission_rejected","permission":"tool","path":null,"message":"Permission denied: approval unavailable for this request","sessionId":params["sessionId"]})
 }
 
-fn collect_output(output: &mut Output, update: &Value, root: &std::path::Path) {
-    match update["sessionUpdate"].as_str().unwrap_or("") {
-        "agent_message_chunk" => {
-            if update["content"]["type"] == "text" {
-                if let Some(text) = update["content"]["text"].as_str() {
-                    output.raw_chars += text.encode_utf16().count();
-                    output.chunks += 1;
-                }
-            } else if update["content"]["type"] == "image" {
-                collect_image(output, &update["content"], root);
-            }
-        }
-        "tool_call" | "tool_call_update" => {
-            output.had_tool_activity = true;
-            let identity = update["toolCallId"]
-                .as_str()
-                .filter(|id| !id.is_empty())
-                .or_else(|| update["title"].as_str().filter(|title| !title.is_empty()))
-                .or_else(|| update["name"].as_str().filter(|name| !name.is_empty()))
-                .unwrap_or("unknown");
-            if output.seen_tools.len() < 1024 {
-                if output
-                    .seen_tools
-                    .insert(Sha256::digest(identity.as_bytes()).into())
-                {
-                    output.tool_calls += 1;
-                }
-            } else {
-                output.output_lost = true;
-            }
-            if update["sessionUpdate"] != "tool_call_update" || update["status"] != "completed" {
-                return;
-            }
-            let mut result = String::new();
-            if let Some(contents) = update["content"].as_array() {
-                for item in contents {
-                    let content = &item["content"];
-                    if content["type"] == "image" {
-                        collect_image(output, content, root);
-                    } else if content["type"] == "text"
-                        && let Some(text) = content["text"].as_str()
-                    {
-                        if result.len().saturating_add(text.len()) <= 2 * 1024 * 1024 {
-                            result.push_str(text);
-                        } else {
-                            output.output_lost = true;
-                        }
-                    }
-                }
-            } else if let Some(text) = update["rawOutput"]["output"].as_str() {
-                result.push_str(text);
-            }
-            if let Ok(parsed) = serde_json::from_str::<Value>(&result) {
-                if let Some(items) = parsed.as_array().or_else(|| parsed["content"].as_array()) {
-                    for item in items {
-                        if item["type"] == "image"
-                            && item["data"].as_str().is_some_and(|data| !data.is_empty())
-                        {
-                            collect_image(output, item, root);
-                        }
-                    }
-                } else if parsed["type"] == "image"
-                    && parsed["data"].as_str().is_some_and(|data| !data.is_empty())
-                {
-                    collect_image(output, &parsed, root);
-                }
-            }
-            if !result.is_empty() {
-                if output
-                    .tool_results
-                    .len()
-                    .saturating_add(result.len())
-                    .saturating_add(1)
-                    <= 2 * 1024 * 1024
-                {
-                    output.tool_results.push_str(&result);
-                    output.tool_results.push('\n');
-                } else {
-                    output.output_lost = true;
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-fn collect_image(output: &mut Output, content: &Value, root: &std::path::Path) {
-    output.image_count += 1;
-    if output.images.len() >= 16 {
-        output.output_lost = true;
-        return;
-    }
-    match crate::media::save_inline(root, content) {
-        Ok(path) => output.images.push(InlineImage {
-            path,
-            alt: content["alt"]
-                .as_str()
-                .filter(|alt| !alt.is_empty())
-                .map(str::to_owned),
-        }),
-        Err(_) => output.output_lost = true,
-    }
-}
-
 #[cfg(test)]
-mod permission_tests {
-    use super::*;
-    async fn client(root: &std::path::Path, mode: &str, timeout: Duration) -> Client {
-        client_with_params(root, mode, timeout, json!({})).await
-    }
-    async fn client_with_params(
-        root: &std::path::Path,
-        mode: &str,
-        timeout: Duration,
-        params: Value,
-    ) -> Client {
-        Client::connect(Options {
-            command: "/usr/bin/python3".into(),
-            args: vec![
-                concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/tests/fixtures/matrix-approval-peer.py"
-                )
-                .into(),
-            ],
-            cwd: root.into(),
-            env: BTreeMap::from([
-                (
-                    "APPROVAL_AUDIT".into(),
-                    root.join("rpc.jsonl").to_str().unwrap().into(),
-                ),
-                ("APPROVAL_MODE".into(), mode.into()),
-                ("APPROVAL_REQUEST".into(), params.to_string()),
-            ]),
-            inherit_env: false,
-            timeout,
-        })
-        .await
-        .unwrap()
-    }
-    fn replies(root: &std::path::Path) -> Vec<Value> {
-        std::fs::read_to_string(root.join("rpc.jsonl"))
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .filter(|value| value["id"] == 900 && value.get("method").is_none())
-            .collect()
-    }
-    async fn wait_reply(root: &std::path::Path) -> Vec<Value> {
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let values = replies(root);
-                if !values.is_empty() {
-                    break values;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap()
-    }
-    #[tokio::test]
-    async fn dispatched_permission_wait_does_not_consume_prompt_deadline() {
-        let root = tempfile::tempdir().unwrap();
-        let client = client(root.path(), "", Duration::from_millis(250)).await;
-        client.new_session().await.unwrap();
-        let (mut requests, _guard) = client.permission_handler();
-        let task = {
-            let client = client.clone();
-            tokio::spawn(async move { client.prompt("work", vec![]).await })
-        };
-        let request = tokio::time::timeout(Duration::from_secs(2), requests.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        let alive = request.current.load(Ordering::SeqCst) && !task.is_finished();
-        let _ = request
-            .reply
-            .send(json!({"outcome":"selected", "optionId":"native-once"}));
-        let result = task.await.unwrap();
-        client.shutdown().await.unwrap();
-        assert!(
-            alive,
-            "valid approval wait consumed the ordinary prompt deadline"
-        );
-        result.unwrap();
-        assert_eq!(
-            replies(root.path())[0]["result"]["outcome"]["optionId"],
-            "native-once"
-        );
-    }
-    #[tokio::test]
-    async fn pending_followup_approval_keeps_original_collector_alive() {
-        let root = tempfile::tempdir().unwrap();
-        let client = client(root.path(), "followup", Duration::from_millis(250)).await;
-        client.new_session().await.unwrap();
-        let (mut requests, _guard) = client.permission_handler();
-        let mut events = client.subscribe();
-        let task = {
-            let client = client.clone();
-            tokio::spawn(async move { client.prompt("work", vec![]).await })
-        };
-        tokio::time::timeout(Duration::from_secs(2), events.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let forward = {
-            let client = client.clone();
-            tokio::spawn(async move { client.forward("followup").await })
-        };
-        let request = tokio::time::timeout(Duration::from_secs(2), requests.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        let alive =
-            request.current.load(Ordering::SeqCst) && !task.is_finished() && !forward.is_finished();
-        let _ = request
-            .reply
-            .send(json!({"outcome":"selected", "optionId":"native-once"}));
-        let result = task.await.unwrap();
-        let forwarded = forward.await.unwrap();
-        client.shutdown().await.unwrap();
-        assert!(
-            alive,
-            "original collector timed out during pending followup approval"
-        );
-        result.unwrap();
-        forwarded.unwrap();
-        assert_eq!(
-            replies(root.path())[0]["result"]["outcome"]["optionId"],
-            "native-once"
-        );
-    }
-    #[tokio::test(start_paused = true)]
-    async fn approval_clock_credits_union_without_resetting_the_hard_cap() {
-        let mut permissions = Permissions::default();
-        let clock = permissions.clock.subscribe();
-        let deadline = RequestDeadline::new(Duration::from_secs(300), Some(clock));
-        permissions.begin_wait("a");
-        tokio::time::advance(Duration::from_secs(200)).await;
-        permissions.begin_wait("b");
-        tokio::time::advance(Duration::from_secs(100)).await;
-        permissions.end_wait("a");
-        tokio::time::advance(Duration::from_secs(200)).await;
-        permissions.end_wait("b");
-        assert_eq!(
-            permissions.clock.borrow().elapsed,
-            Duration::from_secs(200 + 100 + 200)
-        );
-        assert!(permissions.clock.borrow().since.is_none());
-        permissions.begin_wait("c");
-        tokio::time::advance(APPROVAL_WAIT_CAP + Duration::from_secs(300)).await;
-        assert!(deadline.wait(std::future::pending::<()>()).await.is_none());
-        permissions.clear();
-        assert!(permissions.waiting.is_empty());
-        assert!(permissions.clock.borrow().since.is_none());
-    }
-    #[tokio::test]
-    async fn silent_prompt_waits_for_transport_failure_not_control_timeout() {
-        let root = tempfile::tempdir().unwrap();
-        let client = client(root.path(), "quiet", Duration::from_millis(250)).await;
-        client.new_session().await.unwrap();
-        let (_requests, _guard) = client.permission_handler();
-        let worker = client.clone();
-        let task = tokio::spawn(async move { worker.prompt("work", vec![]).await });
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        let alive = !task.is_finished() && client.accepts_followups();
-        client.shutdown().await.unwrap();
-        let result = tokio::time::timeout(Duration::from_secs(1), task)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(alive, "silent prompt expired at control deadline");
-        assert!(result.is_err(), "shutdown must settle the pending prompt");
-    }
-    #[tokio::test]
-    async fn approval_wait_does_not_extend_unrelated_control_rpc() {
-        let root = tempfile::tempdir().unwrap();
-        let client = client(root.path(), "", Duration::from_millis(250)).await;
-        client.new_session().await.unwrap();
-        let (mut requests, _guard) = client.permission_handler();
-        let task = {
-            let client = client.clone();
-            tokio::spawn(async move { client.prompt("work", vec![]).await })
-        };
-        let request = requests.recv().await.unwrap();
-        let result = tokio::time::timeout(
-            Duration::from_secs(1),
-            client.request("fixture/hang", json!({})),
-        )
-        .await
-        .unwrap();
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("ACP request timed out")
-        );
-        assert!(request.current.load(Ordering::SeqCst) && !task.is_finished());
-        request
-            .reply
-            .send(json!({"outcome":"selected", "optionId":"native-once"}))
-            .unwrap();
-        task.await.unwrap().unwrap();
-        client.shutdown().await.unwrap();
-    }
-    #[tokio::test]
-    async fn approval_decision_keeps_prompt_alive_until_transport_failure_without_replay() {
-        let root = tempfile::tempdir().unwrap();
-        let client = client(
-            root.path(),
-            "hold_after_decision",
-            Duration::from_millis(250),
-        )
-        .await;
-        client.new_session().await.unwrap();
-        let (mut requests, _guard) = client.permission_handler();
-        let task = {
-            let client = client.clone();
-            tokio::spawn(async move { client.prompt("work", vec![]).await })
-        };
-        let request = requests.recv().await.unwrap();
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        assert!(!task.is_finished());
-        request
-            .reply
-            .send(json!({"outcome":"selected", "optionId":"native-once"}))
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        let alive = !task.is_finished() && client.accepts_followups();
-        client.shutdown().await.unwrap();
-        let result = tokio::time::timeout(Duration::from_secs(1), task)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(alive, "approval decision reintroduced a prompt deadline");
-        assert!(result.is_err(), "shutdown must settle the pending prompt");
-        assert_eq!(replies(root.path()).len(), 1);
-        let audit = std::fs::read_to_string(root.path().join("rpc.jsonl")).unwrap();
-        assert_eq!(
-            audit
-                .lines()
-                .filter(
-                    |line| serde_json::from_str::<Value>(line).unwrap()["method"]
-                        == "session/prompt"
-                )
-                .count(),
-            1
-        );
-    }
-    #[tokio::test]
-    async fn permission_stdout_reader_remains_live_and_fabricated_always_outcomes_cancel() {
-        for outcome in [
-            json!({"outcome":"selected", "optionId":"fabricated"}),
-            json!({"outcome":"selected", "optionId":"native-always"}),
-            json!({"outcome":"selected", "optionId":"native-once"}),
-        ] {
-            let root = tempfile::tempdir().unwrap();
-            let client = client_with_params(root.path(), "", Duration::from_secs(3), json!({"options":[{"kind":"allow_once","optionId":"native-once"},{"kind":"allow_always","optionId":"native-always"}]})).await;
-            client.new_session().await.unwrap();
-            let (mut requests, _guard) = client.permission_handler();
-            let task = {
-                let client = client.clone();
-                tokio::spawn(async move { client.prompt("work", vec![]).await })
-            };
-            let request = tokio::time::timeout(Duration::from_secs(2), requests.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(request.current.load(Ordering::SeqCst));
-            assert!(
-                tokio::time::timeout(Duration::from_secs(1), client.list_sessions())
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .is_empty()
-            );
-            assert!(
-                replies(root.path()).is_empty(),
-                "no early permission response"
-            );
-            let expected = if outcome["optionId"] == "native-once" {
-                outcome.clone()
-            } else {
-                json!({"outcome":"cancelled"})
-            };
-            request.reply.send(outcome).unwrap();
-            task.await.unwrap().unwrap();
-            assert_eq!(
-                wait_reply(root.path()).await[0]["result"]["outcome"],
-                expected
-            );
-            client.shutdown().await.unwrap();
-        }
-    }
-    #[tokio::test]
-    async fn permission_malformed_native_options_never_reach_the_handler() {
-        for options in [
-            json!([{"kind":"allow_once","optionId":"same"},{"kind":"reject_once","optionId":"same"}]),
-            json!([{"kind":"allow_once","optionId":"once"},{"kind":"reject_once","optionId":12}]),
-            json!([{"kind":"allow_always","optionId":"always"}]),
-        ] {
-            let root = tempfile::tempdir().unwrap();
-            let client = client_with_params(
-                root.path(),
-                "",
-                Duration::from_secs(3),
-                json!({"options":options}),
-            )
-            .await;
-            client.new_session().await.unwrap();
-            let (mut requests, _guard) = client.permission_handler();
-            let mut task = {
-                let client = client.clone();
-                tokio::spawn(async move { client.prompt("work", vec![]).await })
-            };
-            let received =
-                tokio::select! { request = requests.recv() => request, _ = &mut task => None };
-            let dispatched = received.is_some();
-            if let Some(request) = received {
-                let _ = request.reply.send(json!({"outcome":"cancelled"}));
-                let _ = task.await;
-            }
-            client.shutdown().await.unwrap();
-            assert!(
-                !dispatched,
-                "malformed or missing allow_once options reached handler: {options}"
-            );
-            assert_eq!(
-                replies(root.path())[0]["result"]["outcome"],
-                json!({"outcome":"cancelled"})
-            );
-        }
-    }
-    #[tokio::test]
-    async fn permission_lifecycle_invalidates_current_operation_once() {
-        for action in [
-            "cancel",
-            "new",
-            "load",
-            "close",
-            "delete",
-            "replace",
-            "shutdown",
-            "abort",
-            "handler-drop",
-        ] {
-            let root = tempfile::tempdir().unwrap();
-            let timeout = if action == "handler-drop" {
-                Duration::from_millis(150)
-            } else {
-                Duration::from_secs(3)
-            };
-            let client = client(root.path(), "", timeout).await;
-            client.new_session().await.unwrap();
-            let (mut requests, _guard) = client.permission_handler();
-            let task = {
-                let client = client.clone();
-                tokio::spawn(async move { client.prompt("work", vec![]).await })
-            };
-            let request = tokio::time::timeout(Duration::from_secs(2), requests.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            match action {
-                "cancel" => client.cancel().await.unwrap(),
-                "new" => {
-                    client.new_session().await.unwrap();
-                }
-                "load" => {
-                    assert!(
-                        client
-                            .load_session("approval-session", false)
-                            .await
-                            .is_err()
-                    );
-                }
-                "close" => client.close_session().await.unwrap(),
-                "delete" => client.delete_session().await.unwrap(),
-                "replace" => {
-                    let (_requests, _new_guard) = client.permission_handler();
-                }
-                "shutdown" => client.shutdown().await.unwrap(),
-                "abort" => {
-                    task.abort();
-                    tokio::task::yield_now().await;
-                }
-                "handler-drop" => drop(_guard),
-                _ => unreachable!(),
-            }
-            assert!(
-                !request.current.load(Ordering::SeqCst),
-                "current after {action}"
-            );
-            let _ = request
-                .reply
-                .send(json!({"outcome":"selected", "optionId":"native-once"}));
-            let _ = tokio::time::timeout(Duration::from_secs(2), task)
-                .await
-                .unwrap();
-            if action != "shutdown" {
-                let values = wait_reply(root.path()).await;
-                assert_eq!(values.len(), 1, "replies after {action}");
-                assert_eq!(
-                    values[0]["result"]["outcome"],
-                    json!({"outcome":"cancelled"}),
-                    "outcome after {action}"
-                );
-            }
-            client.shutdown().await.unwrap();
-        }
-    }
-    #[tokio::test]
-    async fn permission_duplicate_completion_and_process_loss_invalidate_without_replay() {
-        for mode in ["duplicate", "complete", "exit"] {
-            let root = tempfile::tempdir().unwrap();
-            let client = client(root.path(), mode, Duration::from_secs(3)).await;
-            client.new_session().await.unwrap();
-            let (mut requests, _guard) = client.permission_handler();
-            let task = {
-                let client = client.clone();
-                tokio::spawn(async move { client.prompt("work", vec![]).await })
-            };
-            let request = tokio::time::timeout(Duration::from_secs(2), requests.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while request.current.load(Ordering::SeqCst) {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-            let _ = request
-                .reply
-                .send(json!({"outcome":"selected", "optionId":"native-once"}));
-            let _ = tokio::time::timeout(Duration::from_secs(2), task)
-                .await
-                .unwrap();
-            if mode != "exit" {
-                let values = wait_reply(root.path()).await;
-                assert_eq!(values.len(), 1);
-                assert_eq!(
-                    values[0]["result"]["outcome"],
-                    json!({"outcome":"cancelled"})
-                );
-            }
-            client.shutdown().await.unwrap();
-        }
-    }
-    #[tokio::test]
-    async fn permission_dropping_last_client_has_no_retained_task_cycle() {
-        let root = tempfile::tempdir().unwrap();
-        let client = client(root.path(), "", Duration::from_secs(3)).await;
-        client.new_session().await.unwrap();
-        let (mut requests, guard) = client.permission_handler();
-        let task = {
-            let client = client.clone();
-            tokio::spawn(async move { client.prompt("work", vec![]).await })
-        };
-        let request = tokio::time::timeout(Duration::from_secs(2), requests.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let weak = Arc::downgrade(&client.inner);
-        task.abort();
-        let _ = task.await;
-        drop(guard);
-        drop(client);
-        drop(request);
-        drop(requests);
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while weak.upgrade().is_some() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-    }
-    #[tokio::test]
-    async fn permission_cancel_while_reply_write_is_blocked_cannot_deliver_a_stale_grant() {
-        let root = tempfile::tempdir().unwrap();
-        let client = client(root.path(), "", Duration::from_secs(3)).await;
-        client.new_session().await.unwrap();
-        let (mut requests, _guard) = client.permission_handler();
-        let task = {
-            let client = client.clone();
-            tokio::spawn(async move { client.prompt("work", vec![]).await })
-        };
-        let request = tokio::time::timeout(Duration::from_secs(2), requests.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let stdin = client.inner.stdin.lock().await;
-        let generation = client.inner.permissions.lock().unwrap().generation;
-        request
-            .reply
-            .send(json!({"outcome":"selected", "optionId":"native-once"}))
-            .unwrap();
-        tokio::task::yield_now().await;
-        let cancel = {
-            let client = client.clone();
-            tokio::spawn(async move { client.cancel().await })
-        };
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while client.inner.permissions.lock().unwrap().generation == generation {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        drop(stdin);
-        cancel.await.unwrap().unwrap();
-        task.await.unwrap().unwrap();
-        let actual = wait_reply(root.path()).await;
-        client.shutdown().await.unwrap();
-        assert_eq!(actual.len(), 1);
-        assert_eq!(
-            actual[0]["result"]["outcome"],
-            json!({"outcome":"cancelled"}),
-            "cancellation must revalidate a decision after waiting for stdin"
-        );
-    }
-    #[tokio::test]
-    async fn abandoned_cancel_receipt_cannot_acknowledge_the_next_cancel() {
-        for abort in [true, false] {
-            let root = tempfile::tempdir().unwrap();
-            let client = client(root.path(), "", Duration::from_millis(150)).await;
-            client.new_session().await.unwrap();
-            let stdin = client.inner.stdin.lock().await;
-            let first = {
-                let client = client.clone();
-                tokio::spawn(async move { client.cancel().await })
-            };
-            tokio::time::timeout(Duration::from_secs(1), async {
-                while client.inner.cancel_writes.lock().unwrap().is_empty() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-            if abort {
-                first.abort();
-                let _ = first.await;
-            } else {
-                assert!(
-                    first
-                        .await
-                        .unwrap()
-                        .unwrap_err()
-                        .to_string()
-                        .contains("timed out")
-                );
-            }
-            let second = {
-                let client = client.clone();
-                tokio::spawn(async move { client.cancel().await })
-            };
-            tokio::time::timeout(Duration::from_secs(1), async {
-                while client.inner.cancel_writes.lock().unwrap().len() != 2 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-            assert!(!second.is_finished());
-            drop(stdin);
-            second.await.unwrap().unwrap();
-            assert!(client.inner.cancel_writes.lock().unwrap().is_empty());
-            client.shutdown().await.unwrap();
-        }
-    }
+mod permission_tests;
 
-    #[tokio::test]
-    async fn permission_reply_write_timeout_invalidates_transport_without_replay() {
-        let root = tempfile::tempdir().unwrap();
-        let client = client(root.path(), "", Duration::from_millis(150)).await;
-        client.new_session().await.unwrap();
-        let (mut requests, _guard) = client.permission_handler();
-        let task = {
-            let client = client.clone();
-            tokio::spawn(async move { client.prompt("work", vec![]).await })
-        };
-        let request = tokio::time::timeout(Duration::from_secs(2), requests.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let stdin = client.inner.stdin.lock().await;
-        request
-            .reply
-            .send(json!({"outcome":"selected", "optionId":"native-once"}))
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !client.inner.closed.load(Ordering::SeqCst) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        assert!(client.inner.permissions.lock().unwrap().pending.is_empty());
-        assert!(client.inner.permissions.lock().unwrap().handler.is_none());
-        drop(stdin);
-        assert!(task.await.unwrap().is_err());
-        assert!(client.prompt("no replay", vec![]).await.is_err());
-        assert!(
-            replies(root.path()).is_empty(),
-            "no stale grant after failed write"
-        );
-        client.shutdown().await.unwrap();
-    }
-}
+#[cfg(all(test, unix))]
+mod goal_tests;

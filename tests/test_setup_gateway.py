@@ -4,9 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.util
+import io
 import json
 import os
+import plistlib
 import shlex
 import stat
 import subprocess
@@ -22,10 +25,11 @@ REPO = Path(__file__).resolve().parents[1]
 HELPER = REPO / "scripts" / "setup_gateway.py"
 
 
+@unittest.skipUnless(sys.platform == "linux", "systemd-specific setup fixtures")
 class GatewaySetupTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
-        self.work = Path(self.temporary.name)
+        self.work = Path(self.temporary.name).resolve()
         self.root = self.work / "gateway"
         self.source_env = self.work / "caller.env"
         self.source_env.write_text("TELEGRAM_BOT_TOKEN=fixture-secret-token\n")
@@ -351,6 +355,127 @@ class GatewaySetupTests(unittest.TestCase):
                 "--user is-active --quiet soulsteads-telegram-gateway.service",
             ],
         )
+
+
+@unittest.skipUnless(sys.platform == "darwin", "launchd setup fixtures")
+class LaunchdSetupTests(unittest.TestCase):
+    setUp = GatewaySetupTests.setUp
+    tearDown = GatewaySetupTests.tearDown
+    prepare = GatewaySetupTests.prepare
+    run_helper = GatewaySetupTests.run_helper
+
+    def test_prepare_stages_token_free_launch_agent(self) -> None:
+        self.root = self.work / "gateway & spaces"
+        result = self.prepare()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("fixture-secret-token", result.stdout + result.stderr)
+        name = "org.soulsteads.telegram-gateway.plist"
+        source = self.root / "launchd" / name
+        plist = plistlib.loads(source.read_bytes())
+        self.assertEqual(plist["ProgramArguments"], [str(self.root / "run-gateway")])
+        self.assertEqual(plist["WorkingDirectory"], str(self.root / "runtime"))
+        self.assertNotIn("EnvironmentVariables", plist)
+        home = self.work / "home"
+        home.mkdir()
+        result = self.run_helper("install-service", "--root", str(self.root),
+                                 environment={"HOME": str(home)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((home / "Library/LaunchAgents").exists())
+        self.assertEqual(plistlib.loads(source.read_bytes()), plist)
+
+
+class LaunchdActivationTests(unittest.TestCase):
+    def test_only_explicit_start_publishes_launch_agent(self) -> None:
+        specification = importlib.util.spec_from_file_location("setup_gateway_launchd", HELPER)
+        module = importlib.util.module_from_spec(specification)
+        specification.loader.exec_module(module)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "gateway"
+            home = Path(temporary) / "home"
+            home.mkdir()
+            name = "org.soulsteads.telegram-gateway.plist"
+            source = root / "launchd" / name
+            source.parent.mkdir(parents=True)
+            source.write_text(module.launch_agent(root))
+            destination = home / "Library/LaunchAgents" / name
+            arguments = ["install-service", "--root", str(root)]
+            with mock.patch.object(module.sys, "platform", "darwin"), \
+                 mock.patch.dict(os.environ, {"HOME": str(home)}), \
+                 mock.patch.object(module.subprocess, "run") as manager:
+                self.assertEqual(module.main(arguments), 0)
+                manager.assert_not_called()
+                self.assertFalse(destination.parent.exists(), "install-only must not register a login job")
+                self.assertTrue(plistlib.loads(source.read_bytes())["RunAtLoad"])
+
+                manager.side_effect = [
+                    subprocess.CompletedProcess([], 1),
+                    subprocess.CompletedProcess([], 1),
+                ]
+                stderr, stdout = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(stdout):
+                    self.assertEqual(module.main([*arguments, "--start"]), 1)
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertEqual(destination.read_bytes(), source.read_bytes())
+                self.assertIn(f"remains installed at {destination}", stderr.getvalue())
+                self.assertIn("may start at a later login", stderr.getvalue())
+
+                manager.reset_mock()
+                manager.side_effect = [
+                    subprocess.CompletedProcess([], 1),
+                    subprocess.CompletedProcess([], 0),
+                ]
+                self.assertEqual(module.main([*arguments, "--start"]), 0)
+                self.assertEqual(destination.read_bytes(), source.read_bytes())
+                domain = f"gui/{os.getuid()}"
+                self.assertEqual([call.args[0] for call in manager.call_args_list], [
+                    ["/bin/launchctl", "print", f"{domain}/{module.LAUNCHD_LABEL}"],
+                    ["/bin/launchctl", "bootstrap", domain, str(destination)],
+                ])
+
+                destination.write_text("unrelated service")
+                manager.reset_mock()
+                self.assertEqual(module.main([*arguments, "--start"]), 1)
+                manager.assert_not_called()
+                self.assertEqual(destination.read_text(), "unrelated service")
+
+    def test_launchctl_exception_reports_retained_login_job(self) -> None:
+        specification = importlib.util.spec_from_file_location("setup_gateway_launchd", HELPER)
+        module = importlib.util.module_from_spec(specification)
+        specification.loader.exec_module(module)
+        for operation in ("print", "bootstrap"):
+            for error in (
+                subprocess.TimeoutExpired(["/bin/launchctl", operation], 20),
+                OSError("simulated process launch error"),
+            ):
+                with self.subTest(operation=operation, error=type(error).__name__), \
+                     tempfile.TemporaryDirectory() as temporary:
+                    root = Path(temporary) / "gateway"
+                    home = Path(temporary) / "home"
+                    home.mkdir()
+                    name = "org.soulsteads.telegram-gateway.plist"
+                    source = root / "launchd" / name
+                    source.parent.mkdir(parents=True)
+                    source.write_text(module.launch_agent(root))
+                    destination = home / "Library/LaunchAgents" / name
+                    domain = f"gui/{os.getuid()}"
+                    commands = [["/bin/launchctl", "print", f"{domain}/{module.LAUNCHD_LABEL}"]]
+                    results = [error]
+                    if operation == "bootstrap":
+                        commands.append(["/bin/launchctl", "bootstrap", domain, str(destination)])
+                        results.insert(0, subprocess.CompletedProcess(commands[0], 1))
+                    stderr, stdout = io.StringIO(), io.StringIO()
+                    with mock.patch.object(module.sys, "platform", "darwin"), \
+                         mock.patch.dict(os.environ, {"HOME": str(home)}), \
+                         mock.patch.object(module.subprocess, "run", side_effect=results) as manager, \
+                         contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(stdout):
+                        self.assertEqual(module.main(["install-service", "--root", str(root), "--start"]), 1)
+                    self.assertEqual([call.args[0] for call in manager.call_args_list], commands)
+                    self.assertEqual(stdout.getvalue(), "")
+                    self.assertEqual(destination.read_bytes(), source.read_bytes())
+                    self.assertTrue(plistlib.loads(destination.read_bytes())["RunAtLoad"])
+                    self.assertIn(f"remains installed at {destination}", stderr.getvalue())
+                    self.assertIn("may start at a later login", stderr.getvalue())
+                    self.assertIn("could not confirm whether the LaunchAgent loaded", stderr.getvalue())
 
 
 if __name__ == "__main__":

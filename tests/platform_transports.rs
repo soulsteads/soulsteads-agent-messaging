@@ -337,11 +337,16 @@ async fn native_adapter_edits_one_cumulative_tool_trace_preserving_initial_names
         .map(|(_, _, body)| serde_json::from_str(body).unwrap())
         .collect();
     assert!(
-        messages.iter().any(|body| body["message"]
-            .as_str()
-            .is_some_and(|text| text.contains("Tool trace (completed)")
-                && text.contains("[completed] filePath=notes.txt [read]")
-                && text.contains("[completed] pattern=test [grep]")))
+        messages
+            .iter()
+            .any(|body| body["message"].as_str().is_some_and(|text| text
+                .contains("Tool trace (completed)")
+                && text
+                    .lines()
+                    .any(|line| line == "[completed] 📖 Reading notes.txt")
+                && text
+                    .lines()
+                    .any(|line| line == "[completed] 🔎 Searching files for test")))
     );
     assert_eq!(
         messages
@@ -399,4 +404,50 @@ async fn mattermost_system_posts_are_rejected_and_allowed_channels_gate_admissio
         "rejected events must not trigger REST or ACP work"
     );
     task.abort();
+}
+
+#[tokio::test]
+async fn mattermost_upload_keeps_image_metadata_bytes_caption_and_thread() {
+    use axum::{Json, extract::Multipart, routing::post};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let png = STANDARD
+        .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4n6DwHwAGYAJ/t9do/QAAAABJRU5ErkJggg==")
+        .unwrap();
+    let expected = png.clone();
+    let app = Router::new()
+        .route("/api/v4/files", post(move |mut fields: Multipart| {
+            let expected = expected.clone();
+            async move {
+                let room = fields.next_field().await.unwrap().unwrap();
+                assert_eq!(room.name(), Some("channel_id"));
+                assert_eq!(room.text().await.unwrap(), "room");
+                let image = fields.next_field().await.unwrap().unwrap();
+                assert_eq!(image.name(), Some("files"));
+                assert_eq!(image.file_name(), Some("Image.png"));
+                assert_eq!(image.content_type(), Some("image/png"));
+                assert_eq!(image.bytes().await.unwrap().as_ref(), &expected[..]);
+                assert!(fields.next_field().await.unwrap().is_none());
+                Json(json!({"file_infos":[{"id":"file-1"}]}))
+            }
+        }))
+        .route("/api/v4/posts", post(|Json(post): Json<Value>| async move {
+            assert_eq!(post, json!({
+                "channel_id":"room","root_id":"original-root","message":"Image","file_ids":["file-1"]
+            }));
+            Json(json!({"id":"posted-image"}))
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    let platform = Platform::new("mattermost", &base, "fixture-token", "bot", "bridge");
+    let event = platform.map(&json!({
+        "event":"posted",
+        "data":{
+           "post":json!({"id":"input","channel_id":"room","user_id":"7","root_id":"original-root","message":"fixture:media"}).to_string(),
+           "channel_type":"O"
+        }
+    })).unwrap();
+    let sink = soulsteads_messaging::connectors::http::PlatformSink::new(platform, event);
+    sink.upload("Image", "image/png", png).await.unwrap();
+    server.abort();
 }

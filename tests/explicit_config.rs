@@ -41,3 +41,78 @@ fn implicit_missing_config_retains_default_startup_contract() {
         .unwrap();
     assert!(output.status.success());
 }
+
+fn config_check(root: &std::path::Path, config: Option<&str>) -> std::process::Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_soulsteads-messaging"));
+    command
+        .current_dir(root)
+        .env_clear()
+        .env("HOME", root)
+        .arg("--check-config");
+    if let Some(config) = config {
+        command.args(["--config", config]);
+    }
+    command.output().unwrap()
+}
+
+#[test]
+fn config_check_rejects_malformed_discovered_file_without_echoing_values() {
+    let root = tempfile::tempdir().unwrap();
+    let filename = "soulsteads-messaging.json";
+    let path = root.path().join(filename);
+    for content in [
+        r#"{"botName":"private_fixture_marker",}"#,
+        r#"["private_fixture_marker"]"#,
+    ] {
+        std::fs::write(&path, content).unwrap();
+        for config in [None, Some(filename)] {
+            let output = config_check(root.path(), config);
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(output.status.code(), Some(1));
+            assert!(output.stdout.is_empty());
+            assert!(stderr.contains("valid JSON object"), "{stderr}");
+            assert!(!stderr.contains("private_fixture_marker"), "{stderr}");
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+    }
+    std::fs::write(&path, r#"{"botName":"private_fixture_marker"}"#).unwrap();
+    assert!(config_check(root.path(), None).status.success());
+    std::fs::remove_file(path).unwrap();
+    assert!(config_check(root.path(), None).status.success());
+    assert!(!config_check(root.path(), Some(filename)).status.success());
+}
+
+#[test]
+fn config_check_names_missing_agent_network_feature() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("soulsteads-messaging.json");
+    let mut config = serde_json::json!({
+        "agentMessaging": {
+            "enabled": true,
+            "tools": {"enabled": true, "harness": "codex"},
+            "agents": []
+        }
+    });
+    std::fs::write(&path, config.to_string()).unwrap();
+    let output = config_check(root.path(), Some("soulsteads-messaging.json"));
+    if cfg!(feature = "agent-network") {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    } else {
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(stderr.contains("agent-network build feature"), "{stderr}");
+        assert!(
+            stderr.contains("agentMessaging.tools.enabled to false"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("Chat bridge failed"), "{stderr}");
+    }
+    config["agentMessaging"]["tools"]["enabled"] = false.into();
+    std::fs::write(&path, config.to_string()).unwrap();
+    assert!(config_check(root.path(), None).status.success());
+}

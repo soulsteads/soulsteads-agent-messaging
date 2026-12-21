@@ -47,6 +47,32 @@ fn normalize_matrix_message(
     serde_json::from_value(event).context("invalid Matrix room message")
 }
 
+fn is_replacement_content(content: &RoomMessageEventContent) -> bool {
+    matches!(content.relates_to.as_ref(), Some(Relation::Replacement(_)))
+}
+
+fn prompt_body(body: &str, rich_fallback: bool, explicit_reply: bool) -> &str {
+    if !rich_fallback || !explicit_reply {
+        return body;
+    }
+    let mut lines = body.split_inclusive('\n');
+    let mut offset = 0;
+    let mut saw_quote = false;
+    for line in lines.by_ref() {
+        let content = line.strip_suffix('\n').unwrap_or(line);
+        if content.starts_with("> ") {
+            saw_quote = true;
+            offset += line.len();
+        } else if saw_quote && content.is_empty() {
+            offset += line.len();
+            return &body[offset..];
+        } else {
+            return body;
+        }
+    }
+    body
+}
+
 struct NativeTyping(Client);
 #[async_trait]
 impl TypingClient for NativeTyping {
@@ -219,6 +245,69 @@ pub async fn connect(config: &Value, storage: &Path) -> Result<Client> {
     Ok(client)
 }
 
+fn native_activity_notice(event: &Value) -> Option<Value> {
+    let page = &event["toolPresentation"];
+    use crate::tools::chat_activity::{DisplayRow, display_rows};
+    let mut plain = Vec::new();
+    let mut html = Vec::new();
+    for row in display_rows(page)? {
+        let (heading, command, emphasized) = match row {
+            DisplayRow::Terminal { status, command } => (format!("💻 terminal · {status}"), command, false),
+            DisplayRow::Notice { text, emphasized } => (text.to_owned(), None, emphasized),
+        };
+        let mut rich = crate::tools::escape(&heading).replace('\n', "<br>");
+        if emphasized {
+            rich = format!("<strong>{rich}</strong>");
+        }
+        let mut fallback = heading;
+        if let Some(command) = command {
+            rich.push_str(&format!(
+                "<pre><code>{}</code></pre>",
+                crate::tools::escape(command)
+            ));
+            fallback.push('\n');
+            fallback.push_str(command);
+        }
+        plain.push(fallback);
+        html.push(rich);
+    }
+    if plain.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "msgtype":"m.notice", "body":plain.join("\n\n"), "m.mentions":{},
+        "format":"org.matrix.custom.html", "formatted_body":html.join("<br>")
+    }))
+}
+
+#[cfg(test)]
+mod native_activity_tests {
+    use super::*;
+
+    #[test]
+    fn shell_notice_keeps_two_distinct_outcomes_and_escapes_code() {
+        let event = json!({"toolPresentation":{"kind":"chat_tool_activity","rows":[
+            {"kind":"terminal","command":"printf '<a>&'","status":"completed"},
+            {"kind":"terminal","command":"false","status":"failed"},
+            {"kind":"terminal","command":null,"status":"pending","arguments":"private"},
+            {"kind":"notice","text":"📖 Reading README.md"}
+        ]}});
+        let rendered = native_activity_notice(&event).unwrap();
+        assert_eq!(rendered["msgtype"], "m.notice");
+        assert_eq!(rendered["format"], "org.matrix.custom.html");
+        let html = rendered["formatted_body"].as_str().unwrap();
+        let plain = rendered["body"].as_str().unwrap();
+        assert!(html.contains("completed<pre><code>printf "));
+        assert!(html.contains("&lt;a&gt;&amp;"));
+        assert!(html.contains("failed<pre><code>false</code></pre>"));
+        assert!(!html.contains("<a>") && !html.contains("private"));
+        assert!(plain.contains("completed\nprintf '<a>&'"));
+        assert!(plain.contains("failed\nfalse"));
+        assert_eq!(plain.matches("completed").count(), 1);
+        assert!(plain.contains("📖 Reading README.md"));
+    }
+}
+
 struct MatrixReplyContext {
     events: tokio::sync::Mutex<HashMap<String, OwnedEventId>>,
     sends: [tokio::sync::Mutex<()>; 64],
@@ -247,6 +336,7 @@ impl std::ops::Deref for MatrixReplyContext {
 #[derive(Default)]
 struct MatrixActivities {
     ids: HashMap<String, OwnedEventId>,
+    native_attempted: std::collections::HashSet<String>,
     destinations: HashMap<String, Option<OwnedEventId>>,
     terminal_calls: std::collections::HashSet<String>,
     terminal_destinations: HashMap<String, Option<OwnedEventId>>,
@@ -464,7 +554,10 @@ impl Sink for MatrixSink {
                 .unwrap_or_default(),
         )
     }
-    async fn emit_approval_notice(&self, text: String) -> Result<()> {
+    async fn emit_approval_notice(&self, mut text: String) -> Result<()> {
+        text.push_str(
+            "\n\nThe lines above are ordinary messages in Element. For the older slash forms, choose \"Send as message\" if prompted, or enter //approve or //deny with the same ID.",
+        );
         self.send_message_to(
             RoomMessageEventContent::notice_plain(text),
             self.approval_thread(),
@@ -591,7 +684,8 @@ impl Sink for MatrixSink {
         }
         if matches!(kind, "activity" | "activity_update") {
             let text = event["message"].as_str().unwrap_or("");
-            if text.is_empty() {
+            let native = native_activity_notice(&event);
+            if text.is_empty() && native.is_none() {
                 return Ok(());
             }
             let mut activities = self.activities.lock().await;
@@ -601,7 +695,9 @@ impl Sink for MatrixSink {
             } else {
                 self.terminal_destination(&event, &mut activities).await
             };
-            let mut notice = crate::tools::matrix_notice(text, self.rich_tools);
+            let native_edit = native.is_some();
+            let mut notice =
+                native.unwrap_or_else(|| crate::tools::matrix_notice(text, self.rich_tools));
             if event["terminalToolCallId"].is_string()
                 && let Some(root) = &destination
             {
@@ -614,11 +710,22 @@ impl Sink for MatrixSink {
                 edit["m.relates_to"] = json!({"rel_type":"m.replace","event_id":id});
                 #[cfg(not(feature = "matrix-encryption"))]
                 ensure_plaintext_room(&self.room).await?;
-                if self.room.send_raw("m.room.message", edit).await.is_ok() {
+                let result = self.room.send_raw("m.room.message", edit).await;
+                if native_edit {
+                    // Do not turn a failed or ambiguous edit into a second
+                    // activity bubble. A later update can still edit this ID.
+                    return result.map(|_| ()).context("Cannot update Matrix tool notice");
+                }
+                if result.is_ok() {
                     return Ok(());
                 }
             }
             let content: RoomMessageEventContent = serde_json::from_value(notice)?;
+            // A request may have been delivered even when its acknowledgement
+            // is lost. Later updates must not post a second native group.
+            if native_edit && !activities.native_attempted.insert(key.clone()) {
+                return Ok(());
+            }
             let id = self.send_message_to(content, destination.as_ref()).await?;
             activities.destinations.insert(key.clone(), destination);
             activities.ids.insert(key, id);
@@ -720,6 +827,9 @@ pub async fn run(
                 let Ok(message) = normalize_matrix_message(raw) else {
                     return;
                 };
+                if is_replacement_content(&message.content) {
+                    return;
+                }
                 if !accepting.load(std::sync::atomic::Ordering::Acquire) {
                     return;
                 }
@@ -743,6 +853,19 @@ pub async fn run(
                 let mentioned = message.content.mentions.as_ref().is_some_and(|mentions| {
                     mentions.user_ids.iter().any(|user| user.as_str() == bot)
                 });
+                let explicit_reply = match message.content.relates_to.as_ref() {
+                    Some(Relation::Thread(thread)) => !thread.is_falling_back,
+                    Some(Relation::Reply { .. }) => true,
+                    _ => false,
+                };
+                let rich_fallback = match &message.content.msgtype {
+                    matrix_sdk::ruma::events::room::message::MessageType::Text(text) => text
+                        .formatted
+                        .as_ref()
+                        .is_some_and(|formatted| formatted.body.starts_with("<mx-reply>")),
+                    _ => false,
+                };
+                let body = prompt_body(&body, rich_fallback, explicit_reply);
                 let thread = match &message.content.relates_to {
                     Some(Relation::Thread(thread)) => Some(thread.event_id.clone()),
                     _ => Some(message.event_id.clone()),
@@ -770,7 +893,7 @@ pub async fn run(
                     thread: thread.map(|id| id.to_string()).unwrap_or_default(),
                     id: message.event_id.to_string(),
                     user: message.sender.to_string(),
-                    text: body,
+                    text: body.to_owned(),
                     direct: false,
                     mentioned,
                     bot: false,

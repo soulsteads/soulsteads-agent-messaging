@@ -1,6 +1,6 @@
 [package]
 name = "soulsteads-agent-messaging"
-version = "0.4.0"
+version = "0.7.0"
 edition = "2024"
 authors = ["Scott Glover"]
 license = "Apache-2.0"
@@ -43,6 +43,7 @@ name = "acp-fixture"
 path = "tests/fixtures/acp.rs"
 
 [dependencies]
+unicode-segmentation = "1.12.0"
 anyhow = "1"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws", "multipart"] }
@@ -67,11 +68,15 @@ matrix-sdk = { version = "0.19.1", optional = true, default-features = false, fe
 whatsapp-rust = { version = "0.7.0", optional = true, default-features = false, features = ["tokio-transport", "tokio-runtime", "ureq-client", "tokio-native"] }
 whatsapp-rust-sqlite-storage = { version = "0.7.0", optional = true, default-features = false }
 sha2 = "0.10"
+ring = "0.17"
 libc = "0.2"
 qrcode = { version = "0.14", default-features = false, features = ["svg"], optional = true }
 agent-client-protocol = { version = "3.3.0", features = ["stdio"] }
 futures = "0.3"
 tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+rusqlite = { version = "0.40.2", features = ["bundled", "limits"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

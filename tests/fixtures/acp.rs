@@ -89,7 +89,68 @@ fn echo_prompt() {
         }
     }
 }
+fn matrix_steering_fixture() {
+    use std::sync::{Arc, Mutex};
+    let log = std::path::PathBuf::from(std::env::var_os("ACP_STEERING_FIXTURE").unwrap());
+    let sequence = Arc::new(Mutex::new(0usize));
+    let mut prompt_count = 0;
+    for line in io::stdin().lock().lines() {
+        let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let id = &request["id"];
+        let params = &request["params"];
+        if id.is_null() {
+            continue;
+        }
+        let result = match request["method"].as_str() {
+            Some("initialize") => json!({"protocolVersion": 1, "agentCapabilities": {"_meta": {"soulsteads/steer": {"version": 1, "maxBytes": 8192}}}}),
+            Some("session/new") => json!({"sessionId": "steer-fixture"}),
+            Some("session/prompt") => {
+                prompt_count += 1;
+                let prompt = prompt_count;
+                let id = id.clone();
+                let sequence = sequence.clone();
+                let started = log.with_extension(format!("start{prompt}"));
+                let release = log.with_extension(format!("release{prompt}"));
+                *sequence.lock().unwrap() = prompt;
+                std::fs::write(started, params["prompt"][0]["text"].as_str().unwrap()).unwrap();
+                std::thread::spawn(move || {
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    while !release.exists() && std::time::Instant::now() < until {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    *sequence.lock().unwrap() = 0;
+                    update("steer-fixture", "agent_message_chunk", json!({"type":"text","text":"Done"}));
+                    send(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}));
+                });
+                continue;
+            }
+            Some("_soulsteads/steer-status") => {
+                let prompt = *sequence.lock().unwrap();
+                if prompt == 0 {
+                    json!({"sessionId":"steer-fixture","state":"idle"})
+                } else {
+                    let run = uuid::Uuid::from_u128(prompt as u128);
+                    json!({"sessionId":"steer-fixture","state":"active","runId":run})
+                }
+            }
+            Some("_soulsteads/steer") => {
+                let mut entries = std::fs::OpenOptions::new().append(true).create(true).open(&log).unwrap();
+                writeln!(entries, "{params}").unwrap();
+                json!({"sessionId":params["sessionId"],"runId":params["runId"],"followupId":params["followupId"],"state":"queued"})
+            }
+            _ => json!({}),
+        };
+        send(json!({"jsonrpc":"2.0","id":id,"result":result}));
+    }
+}
+
 fn main() {
+    if std::env::var_os("ACP_STEERING_FIXTURE").is_some() {
+        return matrix_steering_fixture();
+    }
+    if std::env::args().nth(1).as_deref() == Some("--reviewed-codex-fixture") {
+        return codex_app_server::run_reviewed();
+    }
     if std::env::args().any(|arg| arg == "--echo-prompt") {
         echo_prompt();
         return;
@@ -210,16 +271,6 @@ fn main() {
                 json!({})
             }
             "initialize" => {
-                if let Ok(counter) = std::env::var("ACP_FIXTURE_MATRIX_COUNTER")
-                    && std::fs::read_to_string(counter).is_ok_and(|value| value == "1")
-                    && let Ok(started) = std::env::var("ACP_FIXTURE_RETRY_STARTED_FILE")
-                {
-                    std::fs::write(started, "started").unwrap();
-                    let release = std::env::var("ACP_FIXTURE_RETRY_RELEASE_FILE").unwrap();
-                    while !std::path::Path::new(&release).exists() {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
-                    }
-                }
                 if let Ok(started) = std::env::var("ACP_FIXTURE_INIT_STARTED_FILE") {
                     std::fs::write(started, "started").unwrap();
                     let release = std::env::var("ACP_FIXTURE_INIT_RELEASE_FILE").unwrap();
@@ -307,6 +358,11 @@ fn main() {
                         .unwrap();
                     std::fs::write(counter, (index + 1).to_string()).unwrap();
                     let action = &script[index];
+                    if let Some(gate) = action["beforeUpdatesFile"].as_str() {
+                        while !std::path::Path::new(gate).exists() {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                    }
                     for entry in action["updates"].as_array().into_iter().flatten() {
                         let mut params = entry.clone();
                         params["sessionId"] =
@@ -401,10 +457,79 @@ fn main() {
                 }
                 let text = params["prompt"][0]["text"].as_str().unwrap_or("");
                 match text {
+                    "telegram-repeated-mcp-activity" | "repeated-mcp-with-failure" => {
+                        for id in ["mcp-a", "mcp-b"] {
+                            send(
+                                json!({"method":"session/update","params":{"sessionId":"fixture","update":{
+                                    "sessionUpdate":"tool_call","toolCallId":id,"title":"github.get_pr_info",
+                                    "kind":"other","status":"in_progress","rawInput":{"type":"mcpToolCall","server":"fixture","tool":"github.get_pr_info","arguments":{"query":"private-mcp-argument"}}
+                                }}}),
+                            );
+                        }
+                        // The native adapter puts MCP identity on start and can
+                        // omit both the title and raw input on completion.
+                        for id in ["mcp-a", "mcp-b"] {
+                            let status = if id == "mcp-b" && text == "repeated-mcp-with-failure" {
+                                "failed"
+                            } else {
+                                "completed"
+                            };
+                            send(
+                                json!({"method":"session/update","params":{"sessionId":"fixture","update":{
+                                    "sessionUpdate":"tool_call_update","toolCallId":id,"status":status
+                                }}}),
+                            );
+                        }
+                        for (id, status) in [("shell-a", "completed"), ("shell-b", "failed")] {
+                            send(
+                                json!({"method":"session/update","params":{"sessionId":"fixture","update":{
+                                    "sessionUpdate":"tool_call","toolCallId":id,"title":"terminal",
+                                    "kind":"execute","status":status,"rawInput":{"command":"printf hello"}
+                                }}}),
+                            );
+                        }
+                        update(
+                            "fixture",
+                            "agent_message_chunk",
+                            json!({"type":"text","text":"Repeated activity fixture done."}),
+                        );
+                    }
+                    "cancel-repeated-mcp-completed" | "cancel-repeated-mcp-failed" => {
+                        for id in ["mcp-a", "mcp-b"] {
+                            send(
+                                json!({"method":"session/update","params":{"sessionId":"fixture","update":{
+                                    "sessionUpdate":"tool_call","toolCallId":id,"title":"fixture.lookup",
+                                    "kind":"other","status":"in_progress","rawInput":{"type":"mcpToolCall","server":"fixture","tool":"fixture.lookup"}
+                                }}}),
+                            );
+                        }
+                        let status = if text == "cancel-repeated-mcp-failed" {
+                            "failed"
+                        } else {
+                            "completed"
+                        };
+                        send(
+                            json!({"method":"session/update","params":{"sessionId":"fixture","update":{
+                                "sessionUpdate":"tool_call_update","toolCallId":"mcp-a","status":status
+                            }}}),
+                        );
+                        // Observe this row before cancelling so mcp-a's outcome
+                        // has been processed even if it didn't change the heading.
+                        send(
+                            json!({"method":"session/update","params":{"sessionId":"fixture","update":{
+                                "sessionUpdate":"tool_call","toolCallId":"barrier","kind":"execute",
+                                "status":"completed","rawInput":{"command":"printf fixture-barrier"}
+                            }}}),
+                        );
+                        waiting = Some(id);
+                        continue;
+                    }
                     "workspace-tool-presentation" => {
                         for notice in [
-                            json!({"sessionUpdate":"tool_call","toolCallId":"skill-1","title":"skill","status":"in_progress","rawInput":{"name":"release-checklist"}}),
+                            json!({"sessionUpdate":"tool_call","toolCallId":"skill-1","name":"skill_activate","title":"Load instructions","kind":"read","status":"in_progress","rawInput":{"name":"release-checklist"}}),
                             json!({"sessionUpdate":"tool_call_update","toolCallId":"skill-1","status":"completed","rawOutput":{"output":"unselected skill output"}}),
+                            json!({"sessionUpdate":"tool_call","toolCallId":"read-1","name":"skill_read","title":"Read instructions","kind":"read","status":"completed","rawInput":{"path":"references/notes.md"}}),
+                            json!({"sessionUpdate":"tool_call","toolCallId":"search-1","title":"grep","kind":"search","status":"completed","rawInput":{"pattern":"workspace"}}),
                             json!({"sessionUpdate":"tool_call","toolCallId":"command-1","title":"bash","kind":"execute","status":"in_progress","rawInput":{"command":"printf 'workspace demo'"}}),
                             json!({"sessionUpdate":"tool_call_update","toolCallId":"command-1","status":"in_progress","rawOutput":{"output":"**literal** <b data-demo>output</b>\n"}}),
                             json!({"sessionUpdate":"tool_call_update","toolCallId":"command-1","status":"completed","rawOutput":{"output":"**literal** <b data-demo>output</b>\nworkspace demo"}}),
@@ -435,6 +560,55 @@ fn main() {
                             json!({"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"fixture","toolCall":{"toolCallId":"workspace-tool","title":"Run fixture command","kind":"execute","rawInput":{"command":"printf workspace-approval"}},"options":[{"optionId":"allow-once","kind":"allow_once"},{"optionId":"deny-once","kind":"reject_once"},{"optionId":"allow-always","kind":"allow_always"}]}}),
                         );
                         continue;
+                    }
+                    "standard-tool-parity" => {
+                        for (id, kind, name, path, status) in [
+                            (
+                                "read-1",
+                                "read",
+                                "read_file",
+                                "/private/file.txt",
+                                Some("completed"),
+                            ),
+                            (
+                                "write-1",
+                                "other",
+                                "write_file",
+                                "/private/written.txt",
+                                Some("completed"),
+                            ),
+                            (
+                                "edit-1",
+                                "edit",
+                                "apply_patch",
+                                "/private/edited.txt",
+                                Some("failed"),
+                            ),
+                            ("search-1", "search", "grep", "/private/file.txt", None),
+                        ] {
+                            let mut input = json!({"path":path,"pattern":"private-pattern","content":"private-content"});
+                            if name == "apply_patch" {
+                                input.as_object_mut().unwrap().remove("path");
+                                input["patchText"] = format!("*** Begin Patch\n*** Update File: {path}\n@@\n-private-patch-line\n+replacement-line\n*** End Patch").into();
+                            }
+                            let start = json!({"sessionUpdate":"tool_call","toolCallId":id,
+                                "kind":kind,"name":name,"title":"private-adapter-title",
+                                "status":"in_progress","rawInput":input});
+                            send(
+                                json!({"method":"session/update","params":{"sessionId":"fixture","update":start}}),
+                            );
+                            if let Some(status) = status {
+                                let update = json!({"sessionUpdate":"tool_call_update","toolCallId":id,"status":status});
+                                send(
+                                    json!({"method":"session/update","params":{"sessionId":"fixture","update":update}}),
+                                );
+                            }
+                        }
+                        update(
+                            "fixture",
+                            "agent_message_chunk",
+                            json!({"type":"text","text":"Standard activity fixture done."}),
+                        );
                     }
                     "tools" => {
                         for update in [

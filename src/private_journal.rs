@@ -90,10 +90,30 @@ mod platform {
         }
 
         pub(crate) fn read(&self) -> Result<Option<Vec<u8>>> {
+            self.read_private(self.filename, self.limit)
+        }
+
+        pub(crate) fn read_private(&self, filename: &str, limit: usize) -> Result<Option<Vec<u8>>> {
+            self.read_bounded(filename, limit, false)
+        }
+
+        pub(crate) fn read_prefix(&self, limit: usize) -> Result<Option<Vec<u8>>> {
+            self.read_bounded(self.filename, limit, true)
+        }
+
+        fn read_bounded(
+            &self,
+            filename: &str,
+            limit: usize,
+            prefix: bool,
+        ) -> Result<Option<Vec<u8>>> {
             self.rebind()?;
-            let path = self.path.join(self.filename);
-            let name = CString::new(self.filename)?;
-            ensure!(!self.filename.contains('/'), "Invalid journal filename");
+            let path = self.path.join(filename);
+            let name = CString::new(filename)?;
+            ensure!(
+                !filename.is_empty() && !filename.contains('/') && !matches!(filename, "." | ".."),
+                "Invalid private filename"
+            );
             // SAFETY: the directory and NUL-terminated name remain live for openat.
             let fd = unsafe {
                 libc::openat(
@@ -118,13 +138,12 @@ mod platform {
                     && before.nlink() == 1
                     && before.mode() & 0o777 == 0o600
                     && before.uid() == self.directory.metadata()?.uid()
-                    && before.len() <= self.limit as u64,
+                    && (prefix || before.len() <= limit as u64),
                 "Unsafe or oversized journal"
             );
             let mut bytes = Vec::new();
-            (&file)
-                .take(self.limit as u64 + 1)
-                .read_to_end(&mut bytes)?;
+            let read_limit = limit as u64 + u64::from(!prefix);
+            (&file).take(read_limit).read_to_end(&mut bytes)?;
             let identity = |m: fs::Metadata| {
                 (
                     m.dev(),
@@ -140,7 +159,7 @@ mod platform {
                 )
             };
             ensure!(
-                bytes.len() as u64 == before.len()
+                bytes.len() as u64 == before.len().min(read_limit)
                     && identity(before.clone()) == identity(file.metadata()?)
                     && identity(before) == identity(fs::symlink_metadata(path)?),
                 "journal changed during read"
@@ -150,15 +169,48 @@ mod platform {
         }
 
         pub(crate) fn write(&self, bytes: &[u8], initialize: bool) -> Result<()> {
+            self.write_private(self.filename, bytes, initialize)
+        }
+
+        pub(crate) fn write_private(
+            &self,
+            filename: &'static str,
+            bytes: &[u8],
+            initialize: bool,
+        ) -> Result<()> {
             ensure!(bytes.len() <= self.limit, "Private journal is too large");
             self.rebind()?;
             let mut tmp = tempfile::NamedTempFile::new_in(&self.path)?;
             tmp.as_file()
                 .set_permissions(fs::Permissions::from_mode(0o600))?;
             tmp.write_all(bytes)?;
+            self.publish_private(filename, tmp, initialize)
+        }
+
+        pub(crate) fn publish_private(
+            &self,
+            filename: &'static str,
+            tmp: tempfile::NamedTempFile,
+            initialize: bool,
+        ) -> Result<()> {
+            ensure!(
+                !filename.is_empty() && !filename.contains('/') && !matches!(filename, "." | ".."),
+                "Invalid private filename"
+            );
+            let staged = tmp.as_file().metadata()?;
+            let named = fs::symlink_metadata(tmp.path())?;
+            ensure!(
+                tmp.path().parent() == Some(self.path.as_path())
+                    && staged.is_file()
+                    && staged.mode() & 0o777 == 0o600
+                    && staged.nlink() == 1
+                    && staged.uid() == self.directory.metadata()?.uid()
+                    && (staged.dev(), staged.ino()) == (named.dev(), named.ino()),
+                "Unsafe private publication"
+            );
             tmp.as_file().sync_all()?;
             self.rebind()?;
-            let path = self.path.join(self.filename);
+            let path = self.path.join(filename);
             let file = if initialize {
                 tmp.persist_noclobber(&path)
             } else {
@@ -167,14 +219,14 @@ mod platform {
             .map_err(|e| e.error)?;
             self.pending_publication.store(true, Ordering::Relaxed);
             self.sync_directory()?;
-            let named = fs::symlink_metadata(self.path.join(self.filename))?;
+            let named = fs::symlink_metadata(path)?;
             let opened = file.metadata()?;
             ensure!(
                 named.is_file()
                     && named.nlink() == 1
                     && named.dev() == opened.dev()
                     && named.ino() == opened.ino()
-                    && named.len() == bytes.len() as u64,
+                    && named.len() == staged.len(),
                 "Journal publication changed"
             );
             self.pending_publication.store(false, Ordering::Relaxed);
@@ -194,6 +246,10 @@ mod platform {
                 self.pending_publication.store(false, Ordering::Relaxed);
             }
             Ok(())
+        }
+
+        pub(crate) fn has_pending_publication(&self) -> bool {
+            self.pending_publication.load(Ordering::Relaxed)
         }
 
         pub(crate) fn sync_directory(&self) -> Result<()> {

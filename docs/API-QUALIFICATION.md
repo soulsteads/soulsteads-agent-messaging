@@ -1,5 +1,7 @@
 # API qualification boundaries
 
+**[Agent Messaging](../README.md)**  /  [All guides](guide.md)
+
 The execution owner remains `Bridge` and its conversation slots. Human connector
 admission and owner-issued agent capabilities are different sources of authority;
 an agent request must not be converted into a human event to obtain commands or

@@ -155,6 +155,9 @@ pub fn attachments(input: &Value) -> Value {
             output.push(item);
         }
     }
+    let animation_file_id = input["animation"]["file_id"]
+        .as_str()
+        .filter(|file_id| !file_id.is_empty());
     for (kind, mime, filename) in [
         ("document", "application/octet-stream", true),
         ("video", "video/mp4", true),
@@ -165,6 +168,11 @@ pub fn attachments(input: &Value) -> Value {
         ("sticker", "image/webp", false),
     ] {
         let file = &input[kind];
+        if kind == "document"
+            && animation_file_id.is_some_and(|file_id| file_id == scalar(&file["file_id"]))
+        {
+            continue;
+        }
         if !file.is_object() || scalar(&file["file_id"]).is_empty() {
             continue;
         }

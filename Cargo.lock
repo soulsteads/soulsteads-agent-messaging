@@ -3887,6 +3887,7 @@ dependencies = [
  "hashlink",
  "libsqlite3-sys",
  "smallvec",
+ "sqlite-wasm-rs",
 ]
 
 [[package]]
@@ -4427,7 +4428,7 @@ dependencies = [
 
 [[package]]
 name = "soulsteads-agent-messaging"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -4446,6 +4447,8 @@ dependencies = [
  "qrcode",
  "regex",
  "reqwest 0.12.28",
+ "ring",
+ "rusqlite",
  "rustls",
  "serde",
  "serde_json",
@@ -4453,6 +4456,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-tungstenite 0.28.0",
+ "unicode-segmentation",
  "url",
  "uuid",
  "webpki-roots 0.26.11",

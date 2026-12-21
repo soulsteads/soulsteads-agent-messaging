@@ -173,7 +173,14 @@ async fn copilot_acp_tools_reach_native_telegram_with_independent_privacy_gates(
 
     const ARGUMENT: &str = "copilot-argument 😀 ``` <b>literal</b>";
     const OUTPUT: &str = "copilot-output 😀 `@here` <b>literal</b>";
-    for mode in ["events", "trace", "status", "hermes"] {
+    for (mode, command_preview) in [
+        ("events", None),
+        ("events", Some(false)),
+        ("events", Some(true)),
+        ("trace", None),
+        ("status", None),
+        ("hermes", None),
+    ] {
         for show_calls in [false, true] {
             for show_arguments in [false, true] {
                 for show_output in [false, true] {
@@ -187,7 +194,7 @@ async fn copilot_acp_tools_reach_native_telegram_with_independent_privacy_gates(
                         ],
                         "text":"copilot-final-answer", "stopReason":"end_turn"
                     }]).to_string()).unwrap();
-                    let configuration = config::load(&json!({
+                    let mut settings = json!({
                         "rateLimitSeconds":0,
                         "sessionStorePath":root.path().join("store.json"),
                         "toolMessages":{
@@ -206,7 +213,12 @@ async fn copilot_acp_tools_reach_native_telegram_with_independent_privacy_gates(
                                 }
                             }}
                         }
-                    }).to_string(), &BTreeMap::new()).unwrap();
+                    });
+                    if let Some(visible) = command_preview {
+                        settings["toolMessages"]["showCommandPreview"] = json!(visible);
+                    }
+                    let configuration =
+                        config::load(&settings.to_string(), &BTreeMap::new()).unwrap();
                     let bridge =
                         Bridge::new(configuration, BTreeMap::new(), root.path().join("sessions"))
                             .unwrap();
@@ -292,12 +304,19 @@ async fn copilot_acp_tools_reach_native_telegram_with_independent_privacy_gates(
                             "{mode}: {requests:?}"
                         );
                     }
+                    // Grouped events use their own command-preview gate. Other modes
+                    // retain the general argument visibility rule.
+                    let command_visible = if mode == "events" {
+                        command_preview.unwrap_or(true)
+                    } else {
+                        show_arguments
+                    };
                     assert_eq!(
                         bodies
                             .iter()
                             .any(|body| body["text"].as_str().unwrap().contains(ARGUMENT)),
-                        show_calls && show_arguments,
-                        "{mode}: {requests:?}"
+                        show_calls && command_visible,
+                        "{mode}, preview={command_preview:?}, calls={show_calls}, arguments={show_arguments}, output={show_output}: {requests:?}"
                     );
                     let outputs: Vec<_> = bodies
                         .iter()
@@ -340,6 +359,48 @@ async fn copilot_acp_tools_reach_native_telegram_with_independent_privacy_gates(
                 }
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn telegram_renders_shared_skill_label_on_send_and_sparse_edit() {
+    for mode in ["events", "hermes", "trace", "status"] {
+        let (platform, event, requests, server) = fixture().await;
+        let sink = PlatformSink::new(platform, event);
+        let mut calls = TurnPresenter::new(options(mode, false), "telegram", Value::Null);
+        for update in [
+            json!({"sessionUpdate":"tool_call","toolCallId":"one","name":"skill_activate","title":"Load instructions","kind":"read","status":"in_progress","rawInput":{"name":"hidden-name"}}),
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"one","status":"completed"}),
+        ] {
+            for output in calls.update(&update) {
+                sink.emit(output).await.unwrap();
+            }
+        }
+        let bodies = requests.lock().await;
+        assert_eq!(bodies.len(), 2, "{mode}");
+        assert!(
+            bodies[0].1["text"]
+                .as_str()
+                .unwrap()
+                .contains("📚 Loading skill — running")
+        );
+        let completed = bodies[1].1["text"].as_str().unwrap();
+        assert!(
+            completed.contains(if mode == "status" {
+                "Completed: 1 tools"
+            } else {
+                "📚 Loading skill — completed"
+            }),
+            "{mode}: {completed}"
+        );
+        for (_, body) in bodies.iter() {
+            assert!(!body["text"].as_str().unwrap().contains("hidden-name"));
+            assert_eq!(body["entities"][0]["type"], "bold");
+            assert!(body.get("parse_mode").is_none());
+        }
+        drop(bodies);
+        server.abort();
+        let _ = server.await;
     }
 }
 
@@ -457,6 +518,32 @@ async fn telegram_http_activity_matrix_edits_each_mode_with_both_argument_polici
             server.abort();
         }
     }
+}
+
+#[tokio::test]
+async fn telegram_repeated_mcp_calls_edit_one_notice_and_keep_final_reply_separate() {
+    let (platform, event, requests, server) = fixture().await;
+    let sink = PlatformSink::new(platform, event);
+    let options = json!({"mode":"events","showCalls":true,"showArguments":true,"showOutputFor":[]});
+    let mut presenter = soulsteads_messaging::tools::TurnPresenter::new(options, "telegram", Value::Null);
+    for (id, status) in [("a", "in_progress"), ("b", "in_progress"), ("c", "in_progress"), ("b", "completed"), ("a", "completed"), ("c", "completed")] {
+        let frame = json!({"sessionUpdate":"tool_call","toolCallId":id,"title":"github.get_pr_info","kind":"other","status":status,"rawInput":{"type":"mcpToolCall","server":"codex_apps","tool":"github.get_pr_info","arguments":{"marker":"private-adapter-payload"}}});
+        for notice in presenter.update(&frame) {
+            sink.emit(notice).await.unwrap();
+        }
+    }
+    sink.emit(json!({"type":"response","text":"Final reply"})).await.unwrap();
+    let captured = requests.lock().await;
+    assert_eq!(captured.iter().filter(|(path, _)| path.ends_with("/sendMessage")).count(), 2);
+    let edits: Vec<_> = captured.iter().filter(|(path, _)| path.ends_with("/editMessageText")).collect();
+    assert_eq!(edits.len(), 3);
+    assert!(edits.iter().all(|(_, body)| body["message_id"] == edits[0].1["message_id"]));
+    assert!(edits[0].1["text"].as_str().unwrap().contains("(2x)"));
+    assert!(edits[2].1["text"].as_str().unwrap().contains("(3x) — completed"));
+    assert_eq!(captured.last().unwrap().1["text"], "Final reply");
+    assert!(!serde_json::to_string(&*captured).unwrap().contains("private-adapter-payload"));
+    drop(captured);
+    server.abort();
 }
 
 #[tokio::test]
@@ -830,6 +917,44 @@ async fn telegram_edit_and_delete_lost_responses_converge_on_retry() {
 }
 
 #[tokio::test]
+async fn telegram_formats_each_chunk_after_rendering() {
+    let (platform, event, requests, server) = fixture().await;
+    let sink = PlatformSink::new(platform, event);
+    let non_ascii = format!("**{}**", "é".repeat(2100));
+    sink.emit(json!({"type":"response","text":non_ascii}))
+        .await
+        .unwrap();
+    let long = format!(
+        "**{}**\n\n```text\n{}\n```",
+        "😀".repeat(2400),
+        "<&>".repeat(1600)
+    );
+    sink.emit(json!({"type":"response","text":long}))
+        .await
+        .unwrap();
+    let sent = requests.lock().await;
+    let messages: Vec<_> = sent
+        .iter()
+        .filter(|(method, _)| method.ends_with("sendMessage"))
+        .map(|(_, body)| body)
+        .collect();
+    assert!(messages.len() >= 4);
+    assert_eq!(messages[0]["text"], format!("<b>{}</b>", "é".repeat(2100)));
+    for chunk in messages {
+        assert_eq!(chunk["parse_mode"], "HTML");
+        let html = chunk["text"].as_str().unwrap();
+        assert_eq!(html.matches("<b>").count(), html.matches("</b>").count());
+        assert_eq!(
+            html.matches("<pre>").count(),
+            html.matches("</pre>").count()
+        );
+        assert!(!html.contains("```"));
+    }
+    drop(sent);
+    server.abort();
+}
+
+#[tokio::test]
 async fn telegram_tool_output_and_ordinary_response_remain_distinct() {
     let (platform, event, requests, server) = fixture().await;
     let sink = PlatformSink::new(platform, event);
@@ -852,8 +977,38 @@ async fn telegram_tool_output_and_ordinary_response_remain_distinct() {
         json!({"type":"bold","offset":0,"length":header.encode_utf16().count()})
     );
     assert_eq!(bodies[0].1["entities"][1]["type"], "pre");
-    assert_eq!(bodies[1].1["text"], "**ordinary** `literal` <b>text</b>");
+    assert_eq!(bodies[1].1["text"], "<b>ordinary</b> <code>literal</code> &lt;b&gt;text&lt;/b&gt;");
+    assert_eq!(bodies[1].1["parse_mode"], "HTML");
+    assert_eq!(bodies[1].1["link_preview_options"]["is_disabled"], true);
     assert!(bodies[1].1.get("entities").is_none());
     drop(bodies);
     server.abort();
+}
+
+#[tokio::test]
+async fn telegram_ambiguous_reply_ack_is_not_retried_for_plain_or_rendered_sends() {
+    for rendered in [false, true] {
+        let (platform, mut event, fixture, server) = fixture().await;
+        event.thread.clear();
+        event.reply_to = Some("411".into());
+        event.direct = false;
+        fixture.lost_responses.lock().await.insert(1);
+        let sink = PlatformSink::new(platform, event);
+        let result = if rendered {
+            sink.emit(json!({
+                "type":"response", "text":"answer",
+                "toolPresentation":{"kind":"tool_output","tool":"bash"}
+            }))
+            .await
+        } else {
+            sink.emit(json!({"type":"response","text":"answer"})).await
+        };
+        assert!(result.is_err());
+        let requests = fixture.requests.lock().await;
+        assert_eq!(requests.len(), 1, "rendered={rendered}: {requests:?}");
+        assert_eq!(requests[0].1["reply_to_message_id"], 411);
+        assert_eq!(fixture.messages.lock().await.len(), 1);
+        drop(requests);
+        server.abort();
+    }
 }

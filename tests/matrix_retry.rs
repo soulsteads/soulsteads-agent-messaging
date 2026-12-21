@@ -48,6 +48,34 @@ fn audit(directory: &Path) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn matrix_intentional_mention_routes_the_original_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = configuration(dir.path(), json!([{"text":"fixture reply"}]), json!({}));
+    config["matrix"]["respondToAllMessages"] = json!(false);
+    let bridge = Bridge::new(config, BTreeMap::new(), dir.path().join("sessions")).unwrap();
+    let sink = Recorder::default();
+    let mut message = event("QA Helper: check the inventory");
+    bridge.handle(message.clone(), &sink).await.unwrap();
+    assert!(sink.0.lock().await.is_empty());
+    message.id = uuid::Uuid::new_v4().to_string();
+    message.mentioned = true;
+    bridge.handle(message, &sink).await.unwrap();
+    assert!(
+        sink.0
+            .lock()
+            .await
+            .iter()
+            .any(|value| value["text"] == "fixture reply")
+    );
+    assert!(
+        audit(dir.path())
+            .iter()
+            .any(|row| row.to_string().contains("QA Helper: check the inventory"))
+    );
+    bridge.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn failed_cancel_write_preserves_active_result_and_reports_failure() {
     let directory = tempfile::tempdir().unwrap();
     let started = directory.path().join("started");
@@ -384,62 +412,43 @@ async fn matrix_active_and_pending_controls_refuse_before_receipts_or_state_lock
 }
 
 #[tokio::test]
-async fn matrix_empty_response_retry_is_fresh_once_and_never_replays_errors_or_side_effects() {
-    for (script, attempts, expected) in [
+async fn matrix_first_turn_reports_empty_or_failed_completion_without_replaying() {
+    for (script, expected) in [
         (
-            json!([{"text":"   ","stopReason":"end_turn"},{"text":"recovered from whitespace","stopReason":"end_turn"}]),
-            2,
-            "recovered from whitespace",
+            json!([{"text":"   ","stopReason":"end_turn"},{"text":"second answer","stopReason":"end_turn"}]),
+            "completed without returning a usable response",
         ),
         (
             json!([{"text":"backend response","stopReason":""}]),
-            1,
             "backend response",
         ),
         (
-            json!([{"text":"","stopReason":"end_turn"},{"error":true}]),
-            2,
-            "something went wrong",
-        ),
-        (
-            json!([{"text":"","stopReason":"end_turn"},{"text":"recovered answer","stopReason":"end_turn"}]),
-            2,
-            "recovered answer",
-        ),
-        (
-            json!([{"text":"","stopReason":"end_turn"},{"text":"","stopReason":"end_turn"}]),
-            2,
+            json!([{"text":"","stopReason":"end_turn"},{"text":"second answer","stopReason":"end_turn"}]),
             "completed without returning a usable response",
         ),
-        (json!([{"error":true}]), 1, "something went wrong"),
+        (json!([{"error":true}]), "something went wrong"),
         (
             json!([{"tool":true,"stopReason":"end_turn"}]),
-            1,
             "completed without returning a usable response",
         ),
         (
             json!([{"image":true,"stopReason":"end_turn"}]),
-            1,
             "completed without returning a usable response",
         ),
         (
             json!([{"permission":true,"stopReason":"end_turn"}]),
-            1,
             "completed without returning a usable response",
         ),
         (
             json!([{"text":"partial answer","stopReason":"cancelled"}]),
-            1,
             "Request cancelled.",
         ),
         (
             json!([{"text":"partial answer","stopReason":"refusal"}]),
-            1,
             "ACP stopped without normal completion (refusal).",
         ),
         (
-            json!([{"text":"","stopReason":"end_turn"},{"text":"partial","stopReason":"max_tokens"}]),
-            2,
+            json!([{"text":"partial","stopReason":"max_tokens"}]),
             "ACP stopped without normal completion (max_tokens).",
         ),
     ] {
@@ -485,15 +494,69 @@ async fn matrix_empty_response_retry_is_fresh_once_and_never_replays_errors_or_s
             .iter()
             .filter(|event| event["method"] == "session/prompt")
             .collect();
-        assert_eq!(prompts.len(), attempts, "{script}: {audit:?}");
-        if attempts == 2 {
-            assert_ne!(prompts[0]["pid"], prompts[1]["pid"]);
-        }
+        assert_eq!(prompts.len(), 1, "{script}: {audit:?}");
         assert!(
             audit
                 .iter()
                 .all(|event| event["method"] != "session/load"
                     && event["method"] != "session/delete")
+        );
+        bridge.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn matrix_empty_turn_keeps_its_session_for_the_next_explicit_prompt() {
+    for initial_success in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut script = Vec::new();
+        let mut prompts = Vec::new();
+        if initial_success {
+            script.push(json!({"text":"first answer","stopReason":"end_turn"}));
+            prompts.push(("first message", "first answer"));
+        }
+        script.extend([
+            json!({"text":"","stopReason":"end_turn"}),
+            json!({"text":"next answer","stopReason":"end_turn"}),
+        ]);
+        prompts.extend([
+            (
+                "gets empty response",
+                "completed without returning a usable response",
+            ),
+            ("next message", "next answer"),
+        ]);
+        let config = configuration(directory.path(), json!(script), json!({}));
+        let bridge =
+            Bridge::new(config, BTreeMap::new(), directory.path().join("sessions")).unwrap();
+
+        for &(prompt, expected) in &prompts {
+            let sink = Recorder::default();
+            bridge.handle(event(prompt), &sink).await.unwrap();
+            let output = sink.0.lock().await;
+            assert!(
+                output.iter().any(|row| {
+                    row["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains(expected))
+                }),
+                "{output:?}"
+            );
+        }
+
+        let audit = audit(directory.path());
+        let attempts: Vec<_> = audit
+            .iter()
+            .filter(|row| row["method"] == "session/prompt")
+            .collect();
+        assert_eq!(attempts.len(), prompts.len());
+        assert!(attempts.iter().all(|row| row["pid"] == attempts[0]["pid"]));
+        assert_eq!(
+            audit
+                .iter()
+                .filter(|row| row["method"] == "session/new")
+                .count(),
+            1
         );
         bridge.shutdown().await.unwrap();
     }
@@ -541,23 +604,32 @@ async fn matrix_compact_requires_exact_lowercase_command_and_end_turn_without_re
 }
 
 #[tokio::test]
-async fn matrix_cancellation_during_initialization_or_reconnect_never_starts_next_prompt() {
-    for retry in [false, true] {
+async fn matrix_cancellation_during_binding_acquisition_never_starts_prompt() {
+    for prior_session in [false, true] {
         let directory = tempfile::tempdir().unwrap();
+        let sessions = directory.path().join("sessions");
+        if prior_session {
+            let config = configuration(
+                directory.path(),
+                json!([{"text":"first answer","stopReason":"end_turn"}]),
+                json!({}),
+            );
+            let bridge = Bridge::new(config, BTreeMap::new(), sessions.clone()).unwrap();
+            bridge
+                .handle(event("first completed turn"), &Recorder::default())
+                .await
+                .unwrap();
+            bridge.shutdown().await.unwrap();
+        }
         let started = directory.path().join("started");
         let release = directory.path().join("release");
-        let extra = if retry {
-            json!({"ACP_FIXTURE_RETRY_STARTED_FILE":started,"ACP_FIXTURE_RETRY_RELEASE_FILE":release})
-        } else {
-            json!({"ACP_FIXTURE_INIT_STARTED_FILE":started,"ACP_FIXTURE_INIT_RELEASE_FILE":release})
-        };
         let config = configuration(
             directory.path(),
-            json!([{"text":"","stopReason":"end_turn"},{"text":"must not prompt"}]),
-            extra,
+            json!([{"text":"must not prompt"},{"text":"must not prompt"}]),
+            json!({"ACP_FIXTURE_INIT_STARTED_FILE":started,"ACP_FIXTURE_INIT_RELEASE_FILE":release}),
         );
         let bridge = Arc::new(
-            Bridge::new(config, BTreeMap::new(), directory.path().join("sessions")).unwrap(),
+            Bridge::new(config, BTreeMap::new(), sessions).unwrap(),
         );
         let sink = Recorder::default();
         let original = {
@@ -594,7 +666,7 @@ async fn matrix_cancellation_during_initialization_or_reconnect_never_starts_nex
                 .iter()
                 .filter(|event| event["method"] == "session/prompt")
                 .count(),
-            usize::from(retry)
+            usize::from(prior_session)
         );
         assert!(sink.0.lock().await.iter().any(|event| {
             event["text"]

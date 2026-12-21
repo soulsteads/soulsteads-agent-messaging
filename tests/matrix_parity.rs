@@ -335,3 +335,120 @@ async fn matrix_slow_failed_receipt_never_blocks_initialization_prompt_or_final_
             .any(|value| value["type"] == "response" && value["text"] == "hello world")
     );
 }
+
+#[tokio::test]
+async fn matrix_steering_snapshot_is_not_retargeted_during_a_read_receipt() {
+    use std::{path::Path, sync::Arc, time::Duration};
+    struct AwaitReceipt(BlockedReceipt);
+    #[async_trait]
+    impl Sink for AwaitReceipt {
+        async fn emit(&self, value: Value) -> anyhow::Result<()> {
+            self.0.emit(value).await
+        }
+    }
+    async fn wait(path: &Path) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !path.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {}", path.display()));
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("corrections.jsonl");
+    let mut config = configuration(dir.path());
+    config["matrix"]["threadIsolation"] = json!(true);
+    config["acp"]["defaultBackend"] = json!("soulsteads");
+    config["acp"]["backends"]["soulsteads"] = json!({
+        "command":env!("CARGO_BIN_EXE_acp-fixture"),"env":{"ACP_STEERING_FIXTURE":log}
+    });
+    let bridge =
+        Arc::new(Bridge::new(config, BTreeMap::new(), dir.path().join("sessions")).unwrap());
+    let normal = Arc::new(Recorder::default());
+    let first = {
+        let bridge = bridge.clone();
+        let normal = normal.clone();
+        tokio::spawn(async move {
+            bridge
+                .handle(event("@bot:local first task"), normal.as_ref())
+                .await
+                .unwrap();
+        })
+    };
+    let start1 = log.with_extension("start1");
+    tokio::select! {
+        _ = wait(&start1) => {},
+        () = async { while !first.is_finished() { tokio::time::sleep(Duration::from_millis(10)).await; } } => {
+            panic!("first prompt stopped before the fixture started: {:?}", normal.0.lock().await);
+        },
+    }
+    let positive = Recorder::default();
+    bridge
+        .handle(event("@bot:local /steer first correction"), &positive)
+        .await
+        .unwrap();
+    let observed = positive.0.lock().await.clone();
+    assert!(observed.iter().any(|v| {
+        v["text"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("Correction queued (ID:"))
+    }), "{observed:?}");
+    assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
+    let mut attachment = event("@bot:local : /STEER should not become a prompt");
+    attachment
+        .images
+        .push(json!({"type": "image", "data": "test"}));
+    let rejected = Recorder::default();
+    bridge.handle(attachment, &rejected).await.unwrap();
+    assert!(rejected.0.lock().await.iter().any(|v| {
+        v["text"]
+            .as_str()
+            .is_some_and(|s| s.contains("(no attachments)"))
+    }));
+
+    bridge
+        .handle(event("@bot:local ordinary second task"), normal.as_ref())
+        .await
+        .unwrap();
+    let blocked = BlockedReceipt {
+        events: Arc::default(),
+        started: Arc::new(tokio::sync::Semaphore::new(0)),
+        release: Arc::new(tokio::sync::Semaphore::new(0)),
+    };
+    let correction = {
+        let bridge = bridge.clone();
+        let sink = blocked.clone();
+        tokio::spawn(async move {
+            bridge
+                .handle(
+                    event("@bot:local /steer stale correction"),
+                    &AwaitReceipt(sink),
+                )
+                .await
+                .unwrap();
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), blocked.started.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    std::fs::write(log.with_extension("release1"), "").unwrap();
+    wait(&log.with_extension("start2")).await;
+    blocked.release.add_permits(1);
+    correction.await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap().lines().count(),
+        1,
+        "stale correction was never submitted to the later queued prompt"
+    );
+    std::fs::write(log.with_extension("release2"), "").unwrap();
+    first.await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(log.with_extension("start2")).unwrap(),
+        "ordinary second task"
+    );
+    bridge.shutdown().await.unwrap();
+}

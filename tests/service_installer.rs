@@ -27,7 +27,12 @@ fn output_text(output: &Output) -> String {
     )
 }
 
-fn unit_path(xdg_config_home: &Path) -> PathBuf {
+fn unit_path(home: &Path, xdg_config_home: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        return home.join(
+            "Library/Application Support/Soulsteads Messaging/org.soulsteads.messaging.plist",
+        );
+    }
     xdg_config_home
         .join("systemd")
         .join("user")
@@ -57,12 +62,28 @@ fn user_dry_run_previews_explicit_gateway_unit_without_writing() {
 
     assert!(output.status.success(), "{}", output_text(&output));
     assert!(!xdg_config_home.exists());
+    assert!(!home.exists());
     let rendered = String::from_utf8(output.stdout).unwrap();
-    assert!(
-        rendered.contains(&format!("WorkingDirectory={}\n", work.display())),
-        "{rendered}"
-    );
-    assert!(rendered.contains("ExecStart=\""), "{rendered}");
+    if cfg!(target_os = "macos") {
+        let work = work.canonicalize().unwrap();
+        assert!(
+            rendered.contains(&format!(
+                "<key>WorkingDirectory</key><string>{}</string>",
+                work.display()
+            )),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("<key>ProgramArguments</key>"),
+            "{rendered}"
+        );
+    } else {
+        assert!(
+            rendered.contains(&format!("WorkingDirectory={}\n", work.display())),
+            "{rendered}"
+        );
+        assert!(rendered.contains("ExecStart=\""), "{rendered}");
+    }
     assert!(rendered.contains("--serve"), "{rendered}");
     assert!(rendered.contains("--config"), "{rendered}");
     assert!(rendered.contains("bridge config.json"), "{rendered}");
@@ -85,10 +106,29 @@ fn user_install_creates_private_unit_once_and_refuses_conflicts() {
     );
 
     assert!(first.status.success(), "{}", output_text(&first));
-    let unit = unit_path(&xdg_config_home);
+    if cfg!(target_os = "macos") {
+        assert!(
+            !home.join("Library/LaunchAgents").exists(),
+            "install must not register an automatic login job"
+        );
+    }
+    let unit = unit_path(&home, &xdg_config_home);
     let installed = fs::read_to_string(&unit).unwrap();
-    assert!(installed.contains("WorkingDirectory="), "{installed}");
-    assert!(installed.contains("ExecStart="), "{installed}");
+    if cfg!(target_os = "macos") {
+        assert!(
+            installed.contains("<key>WorkingDirectory</key>"),
+            "{installed}"
+        );
+        let lint = Command::new("/usr/bin/plutil")
+            .arg("-lint")
+            .arg(&unit)
+            .output()
+            .unwrap();
+        assert!(lint.status.success(), "{}", output_text(&lint));
+    } else {
+        assert!(installed.contains("WorkingDirectory="), "{installed}");
+        assert!(installed.contains("ExecStart="), "{installed}");
+    }
     assert!(installed.contains("--serve"), "{installed}");
     assert!(!installed.contains("EnvironmentFile="), "{installed}");
     assert_eq!(fs::metadata(&unit).unwrap().permissions().mode() & 0o077, 0);
@@ -101,6 +141,46 @@ fn user_install_creates_private_unit_once_and_refuses_conflicts() {
     );
     assert!(!second.status.success());
     assert_eq!(fs::read_to_string(&unit).unwrap(), installed);
+}
+
+#[test]
+fn service_preview_without_config_names_the_required_flag() {
+    let temporary = temporary_directory("service-config-required-");
+    let work = temporary.path();
+    let home = work.join("home");
+    let xdg_config_home = work.join("xdg-config");
+    let output = messaging(
+        &["service", "install", "--user", "--dry-run"],
+        work,
+        &home,
+        &xdg_config_home,
+    );
+    assert!(!output.status.success(), "{}", output_text(&output));
+    assert!(output.stdout.is_empty(), "{}", output_text(&output));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("service install requires --config PATH"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Chat bridge failed"), "{stderr}");
+    assert!(!home.exists());
+    assert!(!xdg_config_home.exists());
+}
+
+#[test]
+fn service_install_help_explains_required_options() {
+    let temporary = temporary_directory("service-install-help-");
+    let work = temporary.path();
+    let output = messaging(
+        &["service", "install", "--help"],
+        work,
+        &work.join("home"),
+        &work.join("xdg-config"),
+    );
+    assert!(output.status.success(), "{}", output_text(&output));
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(help.contains("--config PATH is required"), "{help}");
+    assert!(help.contains("--system requires --run-as USER"), "{help}");
 }
 
 #[test]
@@ -124,7 +204,23 @@ fn system_preview_requires_an_explicit_non_root_identity_without_writing() {
         &home,
         &xdg_config_home,
     );
-    assert!(!missing_identity.status.success());
+    assert!(
+        !missing_identity.status.success(),
+        "{}",
+        output_text(&missing_identity)
+    );
+    assert!(
+        missing_identity.stdout.is_empty(),
+        "{}",
+        output_text(&missing_identity)
+    );
+    let stderr = String::from_utf8(missing_identity.stderr).unwrap();
+    assert!(
+        stderr.contains("--system requires --run-as USER"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Chat bridge failed"), "{stderr}");
+    assert!(!home.exists());
     assert!(!xdg_config_home.exists());
 
     let root_identity = messaging(
@@ -162,6 +258,11 @@ fn system_preview_requires_an_explicit_non_root_identity_without_writing() {
     );
     assert!(preview.status.success(), "{}", output_text(&preview));
     let rendered = String::from_utf8(preview.stdout).unwrap();
-    assert!(rendered.contains("User=service-user"), "{rendered}");
+    let user = if cfg!(target_os = "macos") {
+        "<key>UserName</key><string>service-user</string>"
+    } else {
+        "User=service-user"
+    };
+    assert!(rendered.contains(user), "{rendered}");
     assert!(!xdg_config_home.exists());
 }

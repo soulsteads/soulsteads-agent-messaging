@@ -1,0 +1,204 @@
+use crate::private_journal::Disk;
+use anyhow::{Context, Result, ensure};
+use axum::http::{HeaderMap, HeaderValue, header};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use ring::{
+    digest, hmac,
+    rand::{SecureRandom, SystemRandom},
+};
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    os::unix::fs::MetadataExt,
+    path::Path,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+const COOKIE: &str = "__Host-messaging-workspace";
+const LIFETIME: Duration = Duration::from_secs(8 * 60 * 60);
+const MAX_SESSIONS: usize = 32;
+const ACCESS_KEY_PREFIX: &str = "swk_";
+const VERIFIER_FILE: &str = "workspace-access-key.sha256";
+const VERIFIER_CONTEXT: &[u8] = b"soulsteads-messaging/workspace-access-key/v1";
+const ENCODED_LEN: usize = 43;
+const MISSING_VERIFIER: &str = "Missing workspace access key; run workspace issue-key --directory <privateWorkspace.directory> while stopped";
+type TokenDigest = [u8; 32];
+
+pub(super) fn check_verifier_metadata(directory: &Path) -> Result<()> {
+    let metadata = match fs::symlink_metadata(directory.join(VERIFIER_FILE)) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => anyhow::bail!(MISSING_VERIFIER),
+        Err(_) => anyhow::bail!("Cannot inspect workspace access-key verifier"),
+    };
+    // SAFETY: geteuid has no preconditions and does not change process state.
+    let uid = unsafe { libc::geteuid() };
+    ensure!(
+        metadata.is_file()
+            && metadata.uid() == uid
+            && metadata.mode() & 0o777 == 0o600
+            && metadata.nlink() == 1
+            && metadata.len() == ENCODED_LEN as u64,
+        "Workspace access-key verifier must be an owner-only regular file; check workspace setup"
+    );
+    Ok(())
+}
+
+fn read_verifier(disk: &Disk) -> Result<Option<TokenDigest>> {
+    disk.read_private(VERIFIER_FILE, ENCODED_LEN)?
+        .map(|bytes| {
+            std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(decode)
+                .context("Invalid workspace access-key verifier")
+        })
+        .transpose()
+}
+
+/// Issue a workspace-only credential from a trusted local operator command.
+/// The journal directory lock excludes a running gateway or another issuer.
+pub fn issue_access_key(directory: &Path, rotate: bool) -> Result<String> {
+    super::validate_private_directory(directory)?;
+    let disk = Disk::open(directory, VERIFIER_FILE, ENCODED_LEN)?;
+    let prior = read_verifier(&disk)?;
+    if rotate {
+        ensure!(prior.is_some(), "No workspace access key to rotate");
+    } else {
+        ensure!(
+            prior.is_none(),
+            "Workspace access key already exists; use --rotate to replace it"
+        );
+    }
+    let mut key = [0_u8; 32];
+    SystemRandom::new()
+        .fill(&mut key)
+        .map_err(|_| anyhow::anyhow!("Could not generate workspace access key"))?;
+    let verifier = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &key), VERIFIER_CONTEXT);
+    disk.write(
+        URL_SAFE_NO_PAD.encode(verifier.as_ref()).as_bytes(),
+        !rotate,
+    )
+    .context("Could not publish the workspace access-key verifier; inspect it before retrying")?;
+    Ok(format!(
+        "{ACCESS_KEY_PREFIX}{}",
+        URL_SAFE_NO_PAD.encode(key)
+    ))
+}
+
+pub(super) struct Login {
+    verifier: TokenDigest,
+    sessions: Mutex<BTreeMap<TokenDigest, Instant>>,
+}
+
+pub(super) enum AttemptError {
+    Invalid,
+    Unavailable,
+}
+
+impl Login {
+    pub(super) fn load(disk: &Disk) -> Result<Self> {
+        Ok(Self {
+            verifier: read_verifier(disk)?.context(MISSING_VERIFIER)?,
+            sessions: Mutex::default(),
+        })
+    }
+
+    pub(super) fn attempt(
+        &self,
+        access_key: &str,
+        headers: &HeaderMap,
+    ) -> std::result::Result<HeaderValue, AttemptError> {
+        let key = access_key
+            .strip_prefix(ACCESS_KEY_PREFIX)
+            .and_then(decode)
+            .ok_or(AttemptError::Invalid)?;
+        hmac::verify(
+            &hmac::Key::new(hmac::HMAC_SHA256, &key),
+            VERIFIER_CONTEXT,
+            &self.verifier,
+        )
+        .map_err(|_| AttemptError::Invalid)?;
+        let mut token = [0_u8; 32];
+        SystemRandom::new()
+            .fill(&mut token)
+            .map_err(|_| AttemptError::Unavailable)?;
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| AttemptError::Unavailable)?;
+        let now = Instant::now();
+        sessions.retain(|_, until| *until > now);
+        if let Some(old) = cookie_digest(headers) {
+            sessions.remove(&old);
+        }
+        if sessions.len() >= MAX_SESSIONS
+            && let Some((&oldest, _)) = sessions.iter().min_by_key(|(_, expiry)| *expiry)
+        {
+            sessions.remove(&oldest);
+        }
+        sessions.insert(token_digest(&token), now + LIFETIME);
+        Ok(cookie(&URL_SAFE_NO_PAD.encode(token), LIFETIME.as_secs()))
+    }
+
+    pub(super) fn admitted(&self, headers: &HeaderMap) -> bool {
+        let Some(key) = cookie_digest(headers) else {
+            return false;
+        };
+        self.sessions.lock().is_ok_and(|sessions| {
+            sessions
+                .get(&key)
+                .is_some_and(|until| *until > Instant::now())
+        })
+    }
+
+    pub(super) fn revoke(&self, headers: &HeaderMap) -> HeaderValue {
+        if let Some(key) = cookie_digest(headers)
+            && let Ok(mut sessions) = self.sessions.lock()
+        {
+            sessions.remove(&key);
+        }
+        cookie("", 0)
+    }
+}
+
+fn decode(value: &str) -> Option<[u8; 32]> {
+    if value.len() != ENCODED_LEN {
+        return None;
+    }
+    let mut decoded = [0; 32];
+    (URL_SAFE_NO_PAD.decode_slice(value, &mut decoded).ok()? == decoded.len()).then_some(decoded)
+}
+
+fn token_digest(token: &[u8; 32]) -> TokenDigest {
+    digest::digest(&digest::SHA256, token)
+        .as_ref()
+        .try_into()
+        .unwrap()
+}
+
+fn cookie_digest(headers: &HeaderMap) -> Option<TokenDigest> {
+    let mut found = None;
+    for line in headers.get_all(header::COOKIE) {
+        for pair in line.to_str().ok()?.split(';') {
+            let Some((name, value)) = pair.trim().split_once('=') else {
+                continue;
+            };
+            if name == COOKIE {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(token_digest(&decode(value)?));
+            }
+        }
+    }
+    found
+}
+
+fn cookie(value: &str, max_age: u64) -> HeaderValue {
+    let mut value = HeaderValue::from_str(&format!(
+        "{COOKIE}={value}; Path=/; Max-Age={max_age}; Secure; HttpOnly; SameSite=Strict"
+    ))
+    .unwrap();
+    value.set_sensitive(true);
+    value
+}

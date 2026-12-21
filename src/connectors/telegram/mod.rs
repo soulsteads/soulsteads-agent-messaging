@@ -13,6 +13,39 @@ use crate::{
 };
 use anyhow::{Result, bail};
 use serde_json::json;
+
+mod commands;
+
+#[derive(Clone, Copy)]
+struct ReceiptScope {
+    connector_id: uuid::Uuid,
+    update_id: i64,
+}
+
+// Only the polled update's handler inherits the receipt correlation key.
+tokio::task_local! {
+    static RECEIPT_SCOPE: Option<ReceiptScope>;
+}
+
+fn observe(scope: Option<ReceiptScope>, stage: &'static str) {
+    if let Some(scope) = scope {
+        eprintln!(
+            "{}",
+            json!({
+                "component":"telegram_delivery",
+                "connector_id":scope.connector_id,
+                "update_id":scope.update_id,
+                "stage":stage,
+            })
+        );
+    }
+}
+
+fn observe_reply(stage: &'static str) {
+    if let Ok(scope) = RECEIPT_SCOPE.try_with(|scope| *scope) {
+        observe(scope, stage);
+    }
+}
 use std::sync::Arc;
 use tokio::sync::{Semaphore, watch};
 
@@ -53,6 +86,13 @@ async fn poll_updates(
     // Keep one bounded lane for approvals so 64 permission-waiting
     // prompts cannot prevent their own approval or denial.
     let controls = Arc::new(Semaphore::new(1));
+    // Separate from handler capacity; dropping this set stops sync on shutdown.
+    let mut menu_worker = tokio::task::JoinSet::new();
+    let menu_queue = (bridge.config["telegram"]["nativeCommands"] == true).then(|| {
+        let (tx, rx) = tokio::sync::mpsc::channel(32);
+        menu_worker.spawn(commands::sync_menus(platform.clone(), rx));
+        tx
+    });
     let drop_pending = bridge
         .env
         .get("TELEGRAM_DROP_PENDING")
@@ -79,6 +119,8 @@ async fn poll_updates(
         }
     }
     let mut failures = 0u32;
+    // One random scope per poller lifetime; never derive it from bot credentials or IDs.
+    let connector_id = uuid::Uuid::new_v4();
     'telegram: loop {
         if *shutdown.borrow() {
             break;
@@ -88,6 +130,12 @@ async fn poll_updates(
             Ok(updates) => {
                 failures = 0;
                 for update in updates.as_array().into_iter().flatten() {
+                    let update_id = update["update_id"].as_i64();
+                    let scope = update_id.map(|update_id| ReceiptScope {
+                        connector_id,
+                        update_id,
+                    });
+                    observe(scope, "update_received");
                     if let Some(reviews) = &reviews
                         && let Some(event) = inbound::map(&platform, update)
                         && skill_reviews::is_control(&event)
@@ -159,17 +207,42 @@ async fn poll_updates(
                     let platform = platform.clone();
                     let bridge = bridge.clone();
                     let update = update.clone();
-                    tasks.spawn(async move {
+                    let menu_queue = menu_queue.clone();
+                    tasks.spawn(RECEIPT_SCOPE.scope(scope, async move {
                         let _permit = permit;
-                        if let Ok(Some(event)) = platform.prepare(&bridge, &update).await {
-                            let sink = PlatformSink::new(platform, event.clone())
-                                .with_thread_isolation(crate::config::boolean(
-                                    &bridge.config[&event.platform],
-                                    "threadIsolation",
-                                ));
-                            let _ = bridge.handle(event, &sink).await;
+                        let event = match platform.prepare(&bridge, &update).await {
+                            Ok(Some(event)) => event,
+                            Ok(None) => {
+                                observe(scope, "update_not_dispatched");
+                                return;
+                            }
+                            Err(_) => {
+                                observe(scope, "prepare_failed");
+                                return;
+                            }
+                        };
+                        if let Some(queue) = menu_queue
+                            && let Some(chat_id) = commands::private_chat_id(&update, &event.room)
+                        {
+                            // Full queues and Telegram registration failures never block a turn.
+                            let _ = queue.try_send(chat_id);
                         }
-                    });
+                        observe(scope, "handler_started");
+                        let sink = PlatformSink::new(platform, event.clone())
+                            .with_thread_isolation(crate::config::boolean(
+                                &bridge.config[&event.platform],
+                                "threadIsolation",
+                            ));
+                        let result = bridge.handle(event, &sink).await;
+                        observe(
+                            scope,
+                            if result.is_ok() {
+                                "handler_returned"
+                            } else {
+                                "handler_failed"
+                            },
+                        );
+                    }));
                 }
             }
             Err(_) => {
