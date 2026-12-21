@@ -72,6 +72,7 @@ jobs:
         export SOULSTEADS_PLAYWRIGHT_MODULE="$browser_dir/node_modules/playwright/index.mjs"
         node tests/fixtures/browser-workspace-cooldown.mjs
         node tests/fixtures/browser-workspace.mjs
+        node tests/fixtures/browser-configuration.mjs
     - name: Private workspace optional HTTPS proxy compatibility
       run: |
         set -euo pipefail

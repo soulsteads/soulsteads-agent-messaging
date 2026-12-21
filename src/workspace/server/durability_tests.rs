@@ -13,6 +13,7 @@ fn fixture() -> (tempfile::TempDir, Workspace) {
         agents: vec![],
         tool_approvals: false,
         browser_login: false,
+        configuration_editor: None,
         goal_status: None,
     };
     let workspace = Workspace::bind(config, BTreeMap::new()).unwrap();
@@ -349,6 +350,7 @@ async fn journal_recovers_abandoned_turns_after_write_failures() {
             agents: vec![],
             tool_approvals: false,
             browser_login: false,
+            configuration_editor: None,
             goal_status: None,
         };
         let workspace = Workspace::bind(config, BTreeMap::new()).unwrap();

@@ -345,6 +345,33 @@ For an HTTPS deployment with Nginx, use [the browser-login example](examples/pri
 
 Open the workspace origin and paste the key into **Workspace access key**. The key is used only to sign in; subsequent requests use a browser session that lasts up to eight hours, is revoked on gateway restart, and can be ended per browser with **Sign out**. This is a single-owner sign-in, not a multi-user account system. It applies only to the private workspace, not the legacy `/chat` page or widget.
 
+## Configure the gateway from Workspace
+
+**Configuration** is available by default in the signed-in, direct loopback
+Workspace (`browserLogin: true` and `http://127.0.0.1:PORT`) when the service
+starts with `--config /absolute/path/to/gateway.json --serve`. Use an owned,
+regular mode-`0600` manifest in a separate, owned mode-`0700` directory.
+Saving requires a writable directory; symlinks and hard links are not supported.
+The panel is not available through the HTTPS proxy or the public widget.
+
+To turn the panel and its API off, set `"configurationEditor": false` inside
+`privateWorkspace` and restart the service. An explicit `true` is optional and
+makes startup fail if the editor cannot initialize instead of continuing without it.
+
+Open **Configuration** in the Workspace header. Select the agent, then open
+a connector card or choose a host-provisioned
+default backend per agent, and adjust Telegram, Matrix, Mattermost, or
+Workspace chat attachment settings. This does not launch or configure a separate
+Web widget listener. The editor validates and saves the selected fields to the gateway
+manifest without starting connectors or restarting the service. Use the
+normal host restart when ready. The editor does not change existing chat
+backend selections. Reload and review your edits if the host manifest changed.
+
+Credentials, credential destinations, executable paths and arguments, access
+policies that grant everyone access, and listener bind addresses are managed
+on the host. Slack, Discord and WhatsApp remain standalone-only; the editor
+does not enable those bindings in a gateway.
+
 ## Data and recovery
 
 - The workspace stores titles, conversation-to-agent bindings, preferences, and saved text turns in an embedded SQLite database. It keeps the historical filename `workspace.json`, but the active file is no longer JSON. The file remains owner-only (`0600`). Do not edit it or use a second writer. The selected agent's `sessions.json` separately owns native session bindings, in namespaces separate from the widget. An agent removed from the allowlist becomes inaccessible; adding it back does not transfer its history. Do not reuse an agent ID for a different trust boundary.

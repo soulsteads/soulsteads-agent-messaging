@@ -123,6 +123,7 @@ function clearWorkspace({clearRoute = true} = {}) {
   for (const id of ['settings', 'prompt']) $(id).reset();
   $('conversation-search').value = '';
   $('default-agent').replaceChildren();
+  document.dispatchEvent(new Event('workspace-access-cleared'));
   show(null);
 }
 
