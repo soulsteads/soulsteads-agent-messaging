@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.0
+
+- Qualify release packages for Linux x86-64 and ARM64, and for macOS Intel
+  and Apple silicon. Add a native Debian package for Linux ARM64.
+- Install and smoke test the four native archives and both Debian packages.
+  Retain locked license and notice text, MPL source references, and the
+  aggregate release checksums and build provenance.
+- Stage trusted main artifacts before publication. Verify the exact existing
+  assets on publication without launching another build.
+
 ## 0.6.1
 
 Changes since [`v0.6.0`](https://github.com/soulsteads/soulsteads-agent-messaging/releases/tag/v0.6.0), peeled to [`ecb58f2`](https://github.com/soulsteads/soulsteads-agent-messaging/commit/ecb58f2fb4f4317d19323af957aa8820930b9e9c).
