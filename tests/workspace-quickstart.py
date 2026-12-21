@@ -1,12 +1,16 @@
 """Test the installer with the newly built Messaging binary on PATH."""
+import errno
+import fcntl
 import http.cookiejar
 import json
 import os
 from pathlib import Path
+import pty
 import signal
 import socket
 import subprocess
 import tempfile
+import termios
 import time
 import urllib.error
 import urllib.parse
@@ -14,6 +18,43 @@ import urllib.request
 
 SCRIPT = Path(__file__).resolve().parents[1] / "install.sh"
 FIXTURE = Path(__file__).resolve().parent / "fixtures/workspace-quickstart-codex.py"
+
+
+def run_interactive(args, env, timeout):
+    master, slave = pty.openpty()
+
+    def acquire_terminal():
+        os.setsid()
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+    try:
+        with subprocess.Popen(args, env=env, stdin=slave, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, preexec_fn=acquire_terminal) as child:
+            os.close(slave)
+            slave = None
+            try:
+                stdout, stderr = child.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.communicate()
+                raise
+            os.set_blocking(master, False)
+            terminal = bytearray()
+            while True:
+                try:
+                    data = os.read(master, 4096)
+                except OSError as error:
+                    if error.errno not in {errno.EIO, errno.EAGAIN}:
+                        raise
+                    break
+                if not data:
+                    break
+                terminal.extend(data)
+            return child.returncode, stdout, stderr, bytes(terminal)
+    finally:
+        if slave is not None:
+            os.close(slave)
+        os.close(master)
 
 
 def smoke():
@@ -66,12 +107,19 @@ def smoke():
         # Like Chromium for a potentially trustworthy loopback origin, accept
         # the Secure cookie on this test's own exact HTTP origin only.
         class LoopbackPolicy(http.cookiejar.DefaultCookiePolicy):
-            def return_ok_secure(self, cookie, request):
-                return request.host == f"127.0.0.1:{port}" or super().return_ok_secure(cookie, request)
+            def __init__(self, allowed_port):
+                super().__init__()
+                self.allowed_host = f"127.0.0.1:{allowed_port}"
 
-        opener = urllib.request.build_opener(
-            urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar(LoopbackPolicy()))
-        )
+            def return_ok_secure(self, cookie, request):
+                return request.host == self.allowed_host or super().return_ok_secure(cookie, request)
+
+        def workspace_opener(allowed_port):
+            return urllib.request.build_opener(
+                urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar(LoopbackPolicy(allowed_port)))
+            )
+
+        opener = workspace_opener(port)
         with (scratch / "server.log").open("wb") as log:
             process = subprocess.Popen([*args, "--foreground", *opts], env=env, stdout=log, stderr=log)
         try:
@@ -147,18 +195,41 @@ def smoke():
             assert service_port != occupied_port
         try:
             service = [*args, "--directory", str(managed), "--port", str(service_port)]
-            boot = subprocess.run(service, env=env, check=True, capture_output=True, timeout=40)
-            assert f"Workspace: http://127.0.0.1:{service_port}/".encode() in boot.stdout
+            status, stdout, stderr, tty = run_interactive(service, env, timeout=40)
+            assert status == 0, ("Fresh interactive managed setup failed while the live editor held its journal lock",
+                                 b"Journal directory is already in use" in stderr)
+            assert f"Workspace: http://127.0.0.1:{service_port}/".encode() in stdout
             assert unit.is_file()
             service_key = (managed / "login-key").read_text().strip()
-            assert service_key and service_key.encode() not in boot.stdout + boot.stderr
+            assert service_key and service_key.encode() not in stdout + stderr
+            assert tty.splitlines().count(b"One-time Workspace key: " + service_key.encode()) == 1
             (managed / "login-key").unlink()
             child = (scratch / "child").read_text()
             service_plan = unit.read_bytes()
-            boot_again = subprocess.run(service, env=env, check=True, capture_output=True, timeout=40)
+            manifest_path = managed / "workspace.json"
+            service_manifest = manifest_path.read_bytes()
+            boot_again = subprocess.run(service, env=env, capture_output=True, timeout=40)
+            assert service_key.encode() not in boot_again.stdout + boot_again.stderr
+            assert boot_again.returncode == 0, "Managed Workspace replay did not succeed"
             assert b"Workspace:" in boot_again.stdout
             assert not (managed / "login-key").exists()
             assert child == (scratch / "child").read_text() and service_plan == unit.read_bytes()
+            assert service_manifest == manifest_path.read_bytes()
+            service_base = f"http://127.0.0.1:{service_port}"
+            service_browser = workspace_opener(service_port)
+            login_again = urllib.request.Request(
+                service_base + "/login",
+                data=urllib.parse.urlencode({"access_key": service_key}).encode(),
+                headers={"Origin": service_base},
+            )
+            with service_browser.open(login_again, timeout=5) as response:
+                assert response.status == 200
+            with service_browser.open(service_base + "/api/workspace", timeout=5) as response:
+                assert response.status == 200
+            with service_browser.open(service_base + "/api/configuration", timeout=5) as response:
+                configuration = json.load(response)
+                assert [agent["id"] for agent in configuration["agents"]] == ["local"]
+                assert configuration["pendingRestart"] is False
             unit.write_bytes(service_plan + b"# external unit change\\n")
             refused = subprocess.run(service, env=env, capture_output=True, timeout=40)
             assert refused.returncode != 0 and b"Existing Messaging user unit differs" in refused.stderr

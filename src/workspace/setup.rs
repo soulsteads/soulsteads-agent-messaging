@@ -154,7 +154,13 @@ fn prepare(root: &Path, backend: Backend, port: u16, mode: Mode) -> Result<bool>
     }
     let fresh = mkdir_private(root)?;
     validate_private_directory(root)?;
-    let disk = Disk::open(root, MANIFEST, 32 * 1024)?;
+    // Initial publication is exclusive. A retry only reads the existing
+    // manifest, which can be locked for edits by the running Workspace.
+    let disk = if fresh {
+        Some(Disk::open(root, MANIFEST, 32 * 1024)?)
+    } else {
+        None
+    };
     let state = root.join("state");
     let workspace = root.join("workspace");
     let files = root.join("files");
@@ -187,7 +193,7 @@ fn prepare(root: &Path, backend: Backend, port: u16, mode: Mode) -> Result<bool>
             "agents": ["local"]
         }
     });
-    if fresh {
+    if let Some(disk) = disk {
         disk.write(&serde_json::to_vec_pretty(&expected)?, true)?;
         let key = issue_access_key(&workspace, false)?;
         disk.write_private(KEY_FILE, format!("{key}\n").as_bytes(), true)?;
@@ -196,7 +202,7 @@ fn prepare(root: &Path, backend: Backend, port: u16, mode: Mode) -> Result<bool>
             root.join(KEY_FILE).display()
         );
     } else {
-        let previous = disk.read()?.context(
+        let previous = Disk::read_snapshot(root, MANIFEST, 32 * 1024)?.context(
             "Setup was incomplete; use a new directory without removing existing state.",
         )?;
         ensure!(
@@ -395,8 +401,7 @@ pub async fn run(request: Request) -> Result<()> {
                 serve_unit(&exe, &root, &manifest, request.port).await?;
                 println!("Workspace: {url}\nStop: systemctl --user stop {UNIT}");
                 if fresh && let Ok(mut tty) = terminal() {
-                    let disk = Disk::open(&root, MANIFEST, 32 * 1024)?;
-                    if let Some(key) = disk.read_private(KEY_FILE, 128)? {
+                    if let Some(key) = Disk::read_snapshot(&root, KEY_FILE, 128)? {
                         let _ = tty
                             .write_all(b"One-time Workspace key: ")
                             .and_then(|_| tty.write_all(&key));
