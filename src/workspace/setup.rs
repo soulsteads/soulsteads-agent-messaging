@@ -401,8 +401,7 @@ pub async fn run(request: Request) -> Result<()> {
                 serve_unit(&exe, &root, &manifest, request.port).await?;
                 println!("Workspace: {url}\nStop: systemctl --user stop {UNIT}");
                 if fresh && let Ok(mut tty) = terminal() {
-                    let disk = Disk::open(&root, MANIFEST, 32 * 1024)?;
-                    if let Some(key) = disk.read_private(KEY_FILE, 128)? {
+                    if let Some(key) = Disk::read_snapshot(&root, KEY_FILE, 128)? {
                         let _ = tty
                             .write_all(b"One-time Workspace key: ")
                             .and_then(|_| tty.write_all(&key));
