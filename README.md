@@ -79,6 +79,12 @@ approvals when your host enables them. The screenshot shows the workspace with d
 
 ![Soulsteads Messaging showing the operations chat, a generated release-notes file, and a collapsed summary of two tool actions](assets/private-workspace-demo.png)
 
+### Approve a tool action from chat
+
+When your host enables approvals, the agent can pause and show the exact command it wants to run. You can deny the request or approve it once without leaving the conversation.
+
+![Desktop Messaging conversation with the operations agent waiting for a decision on cargo test --locked, with Deny and Approve once buttons](assets/private-workspace-approval.png)
+
 ## Know before you connect
 
 > [!CAUTION]

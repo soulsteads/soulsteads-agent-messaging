@@ -49,6 +49,8 @@ notices = bundle / 'dependency-notices'
 notices.mkdir()
 fallback_dir = Path('scripts/release-notices')
 fallback_manifest = (fallback_dir / 'upstream.json').read_bytes()
+aws_materials = (fallback_dir / 'aws-lc-supplemental.json').read_bytes()
+aws_supplemental = json.loads(aws_materials)
 fallbacks = {}
 for group in json.loads(fallback_manifest):
     for crate, provenance in group['crates'].items():
@@ -168,6 +170,21 @@ for name, version in sorted(selected):
                 raise SystemExit(f'Upstream notice checksum mismatch for {crate}: {member}')
             packaged[relative] = data
 
+    if crate in aws_supplemental:
+        supplement = aws_supplemental[crate]
+        vcs = json.loads(vcs_bytes or "{}")
+        if vcs.get('git') != {'sha1': supplement['crate_revision']}:
+            raise SystemExit(f'AWS-LC supplemental notice revision mismatch for {crate}')
+        for name, reference in supplement['source'].items():
+            relative = PurePosixPath(name)
+            checksum = reference['sha256']
+            if relative.is_absolute() or '..' in relative.parts or relative in packaged or not sha256.fullmatch(checksum):
+                raise SystemExit(f'Invalid AWS-LC supplemental notice path for {crate}: {relative}')
+            data = (fallback_dir / 'texts' / checksum).read_bytes()
+            if hashlib.sha256(data).hexdigest() != checksum:
+                raise SystemExit(f'AWS-LC supplemental notice checksum mismatch for {crate}: {relative}')
+            packaged[relative] = data
+
     if not packaged:
         raise SystemExit(f'No notice files for {crate}')
     for relative, data in sorted(packaged.items()):
@@ -188,6 +205,9 @@ for name, version in sorted(selected):
         url = f'https://static.crates.io/crates/{name}/{crate}.crate'
         sources.append(f'| {name} | {version} | {license_name} | <{url}> | `{checksum}` |\n')
 
+if not aws_supplemental.keys() <= {f'{name}-{version}' for name, version in selected}:
+    raise SystemExit('Missing locked AWS-LC package for supplemental notices')
+(notices / 'AWS-LC-ORIGINS.json').write_bytes(aws_materials)
 (notices / 'INDEX.tsv').write_text('Crate\tDeclared license\tBundled notice files\n' + ''.join(rows))
 if sys.argv[5] == 'x86_64-unknown-linux-gnu':
     (notices / 'UPSTREAM.json').write_bytes(fallback_manifest)

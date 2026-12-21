@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import tomllib
 
@@ -19,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # rather than guessing if the release binary gains a new library dependency.
 SONAMES = {
     'ld-linux-x86-64.so.2': 'libc6',
+    'ld-linux-aarch64.so.1': 'libc6',
     'libc.so.6': 'libc6',
     'libdl.so.2': 'libc6',
     'libm.so.6': 'libc6',
@@ -40,8 +42,10 @@ def elf_dependencies(binary):
     elf = subprocess.check_output(
         ['readelf', '-WhdV', binary], text=True, env={**os.environ, 'LC_ALL': 'C'},
     )
-    if not re.search(r'^\s*Machine:\s+Advanced Micro Devices X86-64\s*$', elf, re.M):
-        raise SystemExit('Expected the amd64 GNU/Linux release executable')
+    machine = re.search(r'^\s*Machine:\s+([^\n]+?)\s*$', elf, re.M)
+    architecture = {'Advanced Micro Devices X86-64': 'amd64', 'AArch64': 'arm64'}.get(machine[1]) if machine else None
+    if architecture is None or not re.search(r'^\s*Class:\s+ELF64\s*$', elf, re.M):
+        raise SystemExit('Expected an amd64 or arm64 GNU/Linux release executable')
     needed = set(re.findall(r'\(NEEDED\).*?\[(.*?)\]', elf))
     if unknown := needed - SONAMES.keys():
         raise SystemExit('Unknown ELF dependencies: ' + ', '.join(sorted(unknown)))
@@ -54,7 +58,7 @@ def elf_dependencies(binary):
             floor = max(versions, key=lambda v: tuple(map(int, v.split('.'))))
             packages.remove(package)
             packages.add(f'{package} (>= {floor})')
-    return ', '.join(sorted(packages | {'ca-certificates'}))
+    return architecture, ', '.join(sorted(packages | {'ca-certificates'}))
 
 
 def regular(path):
@@ -70,7 +74,7 @@ def main():
     args = parser.parse_args()
     bundle = args.bundle
     binary = regular(bundle / BINARY)
-    depends = elf_dependencies(binary)
+    architecture, depends = elf_dependencies(binary)
     version = tomllib.loads((ROOT / 'Cargo.toml').read_text())['package']['version']
     # Cargo SemVer prereleases must sort before the final Debian version.
     upstream, plus, build = version.partition('+')
@@ -84,7 +88,7 @@ def main():
             raise SystemExit('Unexpected entry in the release dependency notices')
 
     args.output.mkdir(parents=True, exist_ok=True)
-    output = args.output.resolve() / f'{PACKAGE}_{version}_amd64.deb'
+    output = args.output.resolve() / f'{PACKAGE}_{version}_{architecture}.deb'
     with tempfile.TemporaryDirectory(dir=output.parent, prefix='.deb-build-') as temp:
         work = Path(temp)
         stage = work / 'pkg'
@@ -99,7 +103,7 @@ def main():
             shutil.copyfile(regular(bundle / name), docs / dest)
         shutil.copytree(notices, docs / notices.name, copy_function=shutil.copyfile)
         (control / 'control').write_text(
-            f'Package: {PACKAGE}\nVersion: {version}\nArchitecture: amd64\n'
+            f'Package: {PACKAGE}\nVersion: {version}\nArchitecture: {architecture}\n'
             f'Section: utils\nPriority: optional\nMaintainer: Soulsteads\n'
             f'Depends: {depends}\nHomepage: https://github.com/soulsteads/{PACKAGE}\n'
             f'Description: {DESCRIPTION}\n',
@@ -107,8 +111,14 @@ def main():
         for path in [stage, *stage.rglob('*')]:
             path.chmod(0o755 if path.is_dir() or path == bindir / BINARY else 0o644)
         candidate = work / output.name
-        subprocess.run(['dpkg-deb', '--root-owner-group', '-Zxz', '--build', stage, candidate], check=True)
-        candidate.replace(output)
+        subprocess.run(
+            ['dpkg-deb', '--root-owner-group', '-Zxz', '--build', stage, candidate],
+            check=True, stdout=sys.stderr,
+        )
+        try:
+            os.link(candidate, output)
+        except FileExistsError:
+            raise SystemExit(f'Refusing to replace existing package: {output}') from None
     print(output)
 
 
