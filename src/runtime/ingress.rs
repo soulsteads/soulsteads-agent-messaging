@@ -1,5 +1,6 @@
 //! Human connector admission before command or prompt dispatch.
 
+use super::human_turn::HumanInput;
 use super::{
     Bridge, Event, MatrixAdmissionGuard, MatrixTurn, RequestAdmissionGuard, Sink,
     controls::{matrix_control, matrix_query, matrix_session_change},
@@ -7,12 +8,26 @@ use super::{
 };
 use crate::config::{boolean, string, strings};
 use anyhow::{Result, bail};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
+
+pub(crate) struct ChatFileInput {
+    pub(crate) text: String,
+    pub(crate) images: Vec<Value>,
+}
+
+impl ChatFileInput {
+    fn text(text: String) -> Self {
+        Self {
+            text,
+            images: Vec::new(),
+        }
+    }
+}
 
 impl Bridge {
     pub async fn handle(&self, event: Event, sink: &dyn Sink) -> Result<()> {
@@ -30,7 +45,15 @@ impl Bridge {
         if event.platform != "matrix" {
             bail!("Matrix file ingress requires a Matrix event");
         }
-        self.handle_inner(event, sink, false, Some(loader)).await
+        self.handle_inner(
+            event,
+            sink,
+            false,
+            Some(Box::pin(
+                async move { loader.await.map(ChatFileInput::text) },
+            )),
+        )
+        .await
     }
 
     /// Resolve Slack attachment text only after normal trigger, replay, and rate checks.
@@ -42,6 +65,26 @@ impl Bridge {
     ) -> Result<()> {
         if event.platform != "slack" {
             bail!("Slack file ingress requires a Slack event");
+        }
+        self.handle_inner(
+            event,
+            sink,
+            false,
+            Some(Box::pin(
+                async move { loader.await.map(ChatFileInput::text) },
+            )),
+        )
+        .await
+    }
+
+    pub(crate) async fn handle_mattermost_files(
+        &self,
+        event: Event,
+        sink: &dyn Sink,
+        loader: futures_util::future::BoxFuture<'_, Result<ChatFileInput>>,
+    ) -> Result<()> {
+        if event.platform != "mattermost" {
+            bail!("Mattermost file ingress requires a Mattermost event");
         }
         self.handle_inner(event, sink, false, Some(loader)).await
     }
@@ -58,7 +101,7 @@ impl Bridge {
         mut event: Event,
         sink: &dyn Sink,
         source_web_commands: bool,
-        file_loader: Option<futures_util::future::BoxFuture<'_, Result<String>>>,
+        file_loader: Option<futures_util::future::BoxFuture<'_, Result<ChatFileInput>>>,
     ) -> Result<()> {
         let file_input = file_loader.is_some();
         if ![
@@ -191,7 +234,9 @@ impl Bridge {
             return Ok(());
         }
         // Files are ordinary queries, never slash controls, even when captioned /reset.
-        let slack_caption = (file_input && event.platform == "slack").then(|| query.clone());
+        let file_caption = (file_input
+            && matches!(event.platform.as_str(), "slack" | "mattermost"))
+        .then(|| query.clone());
         event.text = if file_input {
             "Chat attachment".into()
         } else {
@@ -318,12 +363,20 @@ impl Bridge {
             matrix_read(sink, &event.id).await;
         }
         if let Some(loader) = file_loader {
-            let loaded = loader.await.map(|text| {
-                if let Some(caption) = slack_caption {
-                    format!("Slack attachment request\n\nUser caption:\n{caption}{text}")
-                } else {
-                    text
+            let loaded = loader.await.map(|mut files| {
+                if let Some(caption) = file_caption {
+                    files.text = if event.platform == "slack" {
+                        format!(
+                            "Slack attachment request\n\nUser caption:\n{caption}{}",
+                            files.text
+                        )
+                    } else if caption.is_empty() && files.text.is_empty() {
+                        "The user sent Mattermost image attachments.".to_owned()
+                    } else {
+                        format!("{caption}{}", files.text)
+                    };
                 }
+                files
             });
             if turn
                 .as_ref()
@@ -333,8 +386,11 @@ impl Bridge {
                     .emit(json!({"type":"notice","text":"Request cancelled."}))
                     .await;
             }
-            event.text = match loaded {
-                Ok(text) if text.encode_utf16().count() <= 100_000 => text,
+            match loaded {
+                Ok(files) if files.text.encode_utf16().count() <= 100_000 => {
+                    event.text = files.text;
+                    event.images.extend(files.images);
+                },
                 Ok(_) => return sink.emit(json!({"type":"error","message":"Attachment text plus caption exceeds the message limit."})).await,
                 Err(error) => return sink.emit(json!({"type":"error","message":format!("Attachment rejected: {error}")})).await,
             };
@@ -368,7 +424,8 @@ impl Bridge {
                 turn = Some(admitted);
             }
         }
-        if event.platform == "matrix"
+        if !file_input
+            && event.platform == "matrix"
             && self
                 .questions
                 .decide(
@@ -395,15 +452,15 @@ impl Bridge {
             sink.emit(json!({"type":"notice", "text":if decided { "Approval decision recorded." } else { "No matching pending approval for this request." }})).await?;
             return Ok(());
         }
+        let source = if file_input {
+            HumanInput::Attachment
+        } else if source_web_commands {
+            HumanInput::WebCommands
+        } else {
+            HumanInput::Chat
+        };
         let result = self
-            .process(
-                &event,
-                &context,
-                &conversation,
-                turn,
-                sink,
-                source_web_commands,
-            )
+            .process(&event, &context, &conversation, turn, sink, source)
             .await;
         // Dispatch may end without finish_response (for example on ACP failure).
         sink.finish_typing().await;

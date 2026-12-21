@@ -13,6 +13,23 @@ use anyhow::{Context, Result, bail};
 use serde_json::json;
 use std::{sync::Arc, time::Instant};
 
+/// Carries admission provenance independently of the display or prompt text.
+#[derive(Clone, Copy)]
+pub(super) enum HumanInput {
+    Chat,
+    WebCommands,
+    Attachment,
+}
+
+impl HumanInput {
+    fn command_text(self, text: &str) -> &str {
+        match self {
+            Self::Chat | Self::WebCommands => text,
+            Self::Attachment => "",
+        }
+    }
+}
+
 impl Bridge {
     pub(super) async fn process(
         &self,
@@ -21,10 +38,10 @@ impl Bridge {
         conversation: &ConversationSlot,
         turn: Option<Arc<MatrixTurn>>,
         sink: &dyn Sink,
-        source_web_commands: bool,
+        source: HumanInput,
     ) -> Result<()> {
-        let mut command = event
-            .text
+        let command_text = source.command_text(&event.text);
+        let mut command = command_text
             .split_whitespace()
             .next()
             .unwrap_or("")
@@ -48,7 +65,7 @@ impl Bridge {
                 return Ok(());
             }
             if command == "/recover" {
-                if event.text.split_whitespace().count() != 1 {
+                if command_text.split_whitespace().count() != 1 {
                     return sink
                         .emit(
                             json!({"type":"notice","text":"Usage: /recover (without arguments)."}),
@@ -75,8 +92,7 @@ impl Bridge {
         if matches!(event.platform.as_str(), "matrix" | "cli") {
             state.last_activity = Instant::now();
         }
-        let argument = event
-            .text
+        let argument = command_text
             .split_once(char::is_whitespace)
             .map(|(_, tail)| tail.trim())
             .unwrap_or("");
@@ -84,8 +100,8 @@ impl Bridge {
             sink.emit(json!({"type":"response","text":"Mirror mode stopped."}))
                 .await?;
         }
-        if source_web_commands && event.text.starts_with('/') {
-            let normalized = event.text.to_lowercase();
+        if matches!(source, HumanInput::WebCommands) && command_text.starts_with('/') {
+            let normalized = command_text.to_lowercase();
             let name = normalized
                 .strip_prefix('/')
                 .unwrap_or("")
@@ -232,7 +248,7 @@ impl Bridge {
             return sink.emit(json!({"type":"response","text":text})).await;
         }
         if state.client.as_ref().is_some_and(Client::accepts_followups) {
-            if event.platform == "matrix" && !event.text.starts_with('/') {
+            if event.platform == "matrix" && !command_text.starts_with('/') {
                 if turn
                     .as_ref()
                     .is_some_and(|turn| turn.cancelled.load(std::sync::atomic::Ordering::SeqCst))
@@ -634,7 +650,7 @@ impl Bridge {
                 return finish_response(sink, "Request cancelled.", observation, delivery.uploaded)
                     .await;
             }
-            if event.text.split_whitespace().next() == Some("/compact") {
+            if command_text.split_whitespace().next() == Some("/compact") {
                 let transport = client.transport_name();
                 let text = if result.stop_reason.as_deref() == Some("end_turn") {
                     format!("Compaction completed for this {transport} session.")
@@ -782,5 +798,18 @@ impl Bridge {
         } else {
             finish_response(sink, &text, observation, successful_images).await
         }
+    }
+}
+
+#[cfg(test)]
+mod provenance_tests {
+    use super::HumanInput;
+
+    #[test]
+    fn attachment_data_never_supplies_bridge_command_text() {
+        let caption = "Please summarize the attached meeting notes.";
+        assert_eq!(HumanInput::Attachment.command_text(caption), "");
+        assert_eq!(HumanInput::Chat.command_text(caption), caption);
+        assert_eq!(HumanInput::WebCommands.command_text(caption), caption);
     }
 }
