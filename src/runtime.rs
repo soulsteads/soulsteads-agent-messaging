@@ -1791,9 +1791,7 @@ impl Bridge {
         event.room = context.clone();
         event.id = turn_id.to_string();
         event.images = images;
-        if !self.take_rate(&event, sink).await? {
-            bail!("Workspace rate limit");
-        }
+        // Workspace applies cooldown before saving the turn.
         let conversation = self.conversation(&event.platform, &context).await?;
         let _workspace = conversation.workspace_gate.lock().await;
         let recover_peer = {

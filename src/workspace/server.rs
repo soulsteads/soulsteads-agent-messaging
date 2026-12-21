@@ -263,6 +263,7 @@ struct Core {
     editor: Option<Arc<super::ConfigurationEditor>>,
     login: Option<Login>,
     agents: Arc<BTreeMap<String, Arc<Bridge>>>,
+    cooldowns: BTreeMap<String, Arc<Mutex<Option<Instant>>>>,
     disk: Arc<Mutex<Store>>,
     turns: Arc<RegistryLock<Workers>>,
     recovery_probe: tokio::sync::Semaphore,
@@ -595,6 +596,10 @@ impl Workspace {
                 config: Arc::new(config),
                 editor: None,
                 login,
+                cooldowns: agents
+                    .keys()
+                    .map(|agent| (agent.clone(), Arc::default()))
+                    .collect(),
                 agents: Arc::new(agents),
                 disk: Arc::new(Mutex::new(disk)),
                 turns: Arc::default(),
@@ -2046,12 +2051,55 @@ struct NewTurn {
     images: Value,
 }
 
+enum SendError {
+    Route(Error),
+    Cooldown(u64),
+}
+
+impl From<Error> for SendError {
+    fn from(error: Error) -> Self {
+        Self::Route(error)
+    }
+}
+
+impl IntoResponse for SendError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Route(error) => error.into_response(),
+            Self::Cooldown(seconds) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, seconds.to_string())],
+                Json(json!({"code": "workspace_cooldown"})),
+            )
+                .into_response(),
+        }
+    }
+}
+
+fn remaining_send_cooldown(last: Option<Instant>, config: &Value) -> Option<u64> {
+    // Preserve the existing limit's default and bound its effective window.
+    let seconds = config["rateLimitSeconds"]
+        .as_f64()
+        .unwrap_or(5.0)
+        .clamp(0.0, 600.0);
+    last.and_then(|last| {
+        let remaining = seconds - last.elapsed().as_secs_f64();
+        (remaining > 0.0).then(|| remaining.ceil() as u64)
+    })
+}
+
 async fn send(
     State(app): State<App>,
     Path(agent): Path<String>,
     Json(input): Json<NewTurn>,
-) -> Api<(StatusCode, Json<Turn>)> {
+) -> Result<(StatusCode, Json<Turn>), SendError> {
     let bridge = app.agents.get(&agent).ok_or(NOT_FOUND)?.clone();
+    let cooldown = app.cooldowns.get(&agent).ok_or(NOT_FOUND)?.clone();
+    // Give a known, definitely-unsent rejection priority over worker capacity.
+    // Recheck inside the owned worker before taking any journal action.
+    if let Some(seconds) = remaining_send_cooldown(*cooldown.lock().await, &bridge.config) {
+        return Err(SendError::Cooldown(seconds));
+    }
     let mut workers = app.workers.lock().await;
     while let Some(result) = workers.try_join_next() {
         if result.is_err() {
@@ -2062,12 +2110,18 @@ async fn send(
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             "Workspace is stopping or busy",
-        ));
+        )
+            .into());
     }
     let core = app.core.clone();
     let (ack, receipt) = tokio::sync::oneshot::channel();
     // The owned worker, not a cancellable HTTP future, handles admission and dispatch.
     workers.spawn(async move {
+        let mut last = cooldown.lock().await;
+        if let Some(seconds) = remaining_send_cooldown(*last, &bridge.config) {
+            let _ = ack.send(Err(SendError::Cooldown(seconds)));
+            return;
+        }
         let turn_id = Uuid::new_v4();
         let (cancel, receiver) = watch::channel(false);
         let sink = Arc::new(TurnSink {
@@ -2109,11 +2163,13 @@ async fn send(
         .await
         {
             Ok((turn, images, selection)) => {
+                *last = Some(Instant::now());
+                drop(last);
                 let _ = ack.send(Ok((StatusCode::ACCEPTED, Json(turn.clone()))));
                 run_turn(worker, turn, bridge, images, selection, &sink, receiver).await;
             }
             Err(error) => {
-                let _ = ack.send(Err(error));
+                let _ = ack.send(Err(error.into()));
             }
         }
     });

@@ -1,0 +1,14 @@
+[
+  {
+    "updates": [
+      {"update":{"sessionUpdate":"tool_call","toolCallId":"lookup-1","title":"fixture.lookup","kind":"other","status":"in_progress","rawInput":{"type":"mcpToolCall","server":"fixture","tool":"fixture.lookup"}}},
+      {"update":{"sessionUpdate":"tool_call","toolCallId":"lookup-2","title":"fixture.lookup","kind":"other","status":"in_progress","rawInput":{"type":"mcpToolCall","server":"fixture","tool":"fixture.lookup"}}},
+      {"update":{"sessionUpdate":"tool_call_update","toolCallId":"lookup-1","status":"completed"}},
+      {"update":{"sessionUpdate":"tool_call_update","toolCallId":"lookup-2","status":"completed"}},
+      {"update":{"sessionUpdate":"tool_call","toolCallId":"shell-1","title":"terminal","kind":"execute","status":"in_progress","rawInput":{"command":"cargo test --locked"}}},
+      {"update":{"sessionUpdate":"tool_call_update","toolCallId":"shell-1","status":"completed","rawOutput":{"output":"fixture stdout marker\nfixture stderr marker","exitCode":0}}}
+    ],
+    "text":"Threaded fixture result\n\n[Runbook](https://example.invalid/guide)\n\n```rust\nlet answer = 42;\n```",
+    "stopReason":"end_turn"
+  }
+]
