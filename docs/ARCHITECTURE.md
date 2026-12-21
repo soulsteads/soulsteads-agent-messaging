@@ -1,5 +1,7 @@
 # Architecture
 
+**[Agent Messaging](../README.md)**  /  [All guides](guide.md)
+
 Soulsteads Agent Messaging is a local bridge between chat connectors and an existing coding-agent backend. It accepts an admitted chat event, maps it to a conversation, runs or resumes an agent session, and presents activity and the final reply through the originating connector. The executable owns bridge policy and bindings; the native backend owns its own model execution, session implementation, and tool permissions.
 
 ```mermaid
@@ -45,16 +47,6 @@ sequenceDiagram
 Admission checks reject ignored users or rooms, bots, duplicates, oversized text, and unauthorized users before a prompt. Trigger, mention, direct-message, thread, and platform rules then decide whether the event is a request. A conversation key is connector plus room, optionally including a thread when `threadIsolation` is enabled. The handler serializes mutable state and does not turn peer data into human commands.
 
 For a prompt, the bridge opens the selected backend session or resumes its binding. It presents backend text and configured tool activity, and brokers supported approvals or questions only for an admitted human-root turn. On completion it uploads supported media, sanitizes reply text, emits the terminal response, and records an observation. Cancellation is a backend request, not a guarantee that every agent-started process has stopped.
-
-### Private Workspace turn admission
-
-The authenticated Workspace route hands the parsed submission to its
-[turn service](../src/workspace/turn_service.rs). That service owns the worker
-through admission, the backend attempt, and settlement; disconnecting an HTTP
-caller does not cancel or replay it. An accepted receipt means the turn was
-saved, not that the backend received it. A local cooldown rejects the
-submission before saving it and reports the remaining wait. The browser keeps
-the unsent text and attachments and never retries automatically.
 
 ## Sessions, state, and work
 

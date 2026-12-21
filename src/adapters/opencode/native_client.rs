@@ -1062,24 +1062,7 @@ impl Client {
                 tool["rawOutput"] = data["metadata"].clone();
             }
             "session.tool.success" | "session.tool.failed" => {
-                tool["status"] = if kind == "session.tool.success" {
-                    "completed"
-                } else {
-                    "failed"
-                }
-                .into();
-                let mut content = vec![];
-                for part in data["content"].as_array().into_iter().flatten() {
-                    if part["type"] == "text" {
-                        content.push(
-                            json!({"type":"content","content":{"type":"text","text":part["text"]}}),
-                        );
-                    }
-                }
-                if kind == "session.tool.failed" {
-                    content.push(json!({"type":"content","content":{"type":"text","text":"Native tool execution failed"}}));
-                }
-                tool["content"] = content.into();
+                crate::native_events::settle_tool_notice(tool, kind, data);
             }
             _ => return,
         }
@@ -1192,6 +1175,7 @@ impl Client {
                     self.tool("session.tool.called", &data).await;
                 }
                 data["metadata"] = tool["state"]["metadata"].clone();
+                data["structured"] = tool["state"]["structured"].clone();
                 data["content"] = tool["state"]["content"].clone();
                 match tool["state"]["status"].as_str() {
                     Some("completed") => self.tool("session.tool.success", &data).await,
@@ -1823,6 +1807,8 @@ fn model_name(model: &Value) -> String {
         _ => String::new(),
     }
 }
+pub(crate) const IMAGE_BASE64_MAX_BYTES: usize = 2 * 1024 * 1024;
+
 fn image_files(images: Vec<Value>) -> Result<Vec<Value>> {
     use base64::Engine;
     if images.len() > 4 {
@@ -1837,7 +1823,7 @@ fn image_files(images: Vec<Value>) -> Result<Vec<Value>> {
             let data = content["data"]
                 .as_str()
                 .context("Missing native image data")?;
-            if data.len() > 2 * 1024 * 1024 {
+            if data.len() > IMAGE_BASE64_MAX_BYTES {
                 bail!("Native image input exceeds limit");
             }
             let bytes = base64::engine::general_purpose::STANDARD

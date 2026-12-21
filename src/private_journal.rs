@@ -248,6 +248,10 @@ mod platform {
             Ok(())
         }
 
+        pub(crate) fn has_pending_publication(&self) -> bool {
+            self.pending_publication.load(Ordering::Relaxed)
+        }
+
         pub(crate) fn sync_directory(&self) -> Result<()> {
             self.rebind()?;
             #[cfg(test)]

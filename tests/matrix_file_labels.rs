@@ -114,9 +114,33 @@ fn nontelegram_platforms_keep_their_existing_argument_visibility() {
                 let config = options(mode, show_arguments);
                 let expected =
                     soulsteads_messaging::tools::Presenter::new(config.clone()).update(&update);
-                let actual = TurnPresenter::new(config, platform, json!({"mode":"auto"}))
+                let mut actual = TurnPresenter::new(config, platform, json!({"mode":"auto"}))
                     .with_matrix_full_paths(false)
                     .update(&update);
+                if platform == "slack" {
+                    for event in &mut actual {
+                        let presentation = event
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("toolPresentation")
+                            .unwrap();
+                        let entries = if presentation["kind"] == "tool_page" {
+                            presentation["entries"].as_array().unwrap().as_slice()
+                        } else {
+                            std::slice::from_ref(&presentation)
+                        };
+                        assert!(!entries.is_empty(), "slack/{mode}/{show_arguments}");
+                        if !show_arguments {
+                            for entry in entries {
+                                assert!(entry["arguments"].is_null(), "slack/{mode}: {entry}");
+                                assert!(
+                                    !entry.to_string().contains("config.rs"),
+                                    "slack/{mode}: {entry}"
+                                );
+                            }
+                        }
+                    }
+                }
                 assert_eq!(actual, expected, "{platform}/{mode}/{show_arguments}");
             }
         }

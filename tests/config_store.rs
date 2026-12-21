@@ -134,6 +134,12 @@ fn source_defaults_merge_and_environment_substitution() {
 }
 
 #[test]
+fn telegram_native_commands_accepts_explicit_opt_in() {
+    let value = config::load(r#"{"telegram":{"nativeCommands":true}}"#, &BTreeMap::new()).unwrap();
+    assert_eq!(value["telegram"]["nativeCommands"], json!(true));
+}
+
+#[test]
 fn migrates_v1_without_overriding_legacy_backend() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("sessions.json");
@@ -238,6 +244,13 @@ fn all_source_configuration_oracles_match_without_panics() {
                 Some(serde_json::json!(false))
             );
         }
+        if let Some(telegram) = actual["telegram"].as_object_mut() {
+            assert_eq!(
+                telegram.remove("nativeCommands"),
+                Some(json!(false)),
+                "Telegram native command menus must be opt-in"
+            );
+        }
         // Explicit connector access (`allowAllUsers`, default closed) is a
         // Rust-only extension absent from the legacy source oracle.
         for connector in [
@@ -257,6 +270,14 @@ fn all_source_configuration_oracles_match_without_panics() {
             }
         }
         let mut expected = case["expected"].clone();
+        // The legacy source showed bash output by default. Rust now requires
+        // explicit selection, but preserves supplied and migrated selectors.
+        if expected["toolMessages"]["showOutputFor"] == json!(["bash"])
+            && case["input"].pointer("/toolMessages/showOutputFor").is_none()
+            && !case["input"]["streamTools"].is_array()
+        {
+            expected["toolMessages"]["showOutputFor"] = json!([]);
+        }
         // The built-in Rust backend is an intentional migration extension.
         // Preserve explicit legacy overrides and compare all other fields.
         if let Some(backends) = expected

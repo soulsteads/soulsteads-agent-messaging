@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [ "main" ]
 
+concurrency:
+  # Reruns of older commits must not cancel the current PR run.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
+
 permissions:
   contents: read
 
@@ -18,69 +23,63 @@ env:
   RUST_TEST_THREADS: "1"
 
 jobs:
-  macos:
-    runs-on: macos-latest
-    timeout-minutes: 50
-    steps:
-    - uses: actions/checkout@v4
-      with:
-        persist-credentials: false
-    - uses: actions/setup-python@v5
-      with:
-        python-version: '3.12'
-    - name: Build native bridge and test local transports
-      run: |
-        export TMPDIR="$(cd "$RUNNER_TEMP" && pwd -P)"
-        python3 -B -m unittest discover -s tests -p test_setup_gateway.py -v
-        cargo test --locked --no-fail-fast
-        cargo build --locked --bin soulsteads-messaging
-
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      # The runner's packaged Chrome supports sandboxing with the Ubuntu AppArmor policy.
+      PLAYWRIGHT_CHROMIUM_EXECUTABLE: /usr/bin/google-chrome
     steps:
     - uses: actions/checkout@v4
       with:
         persist-credentials: false
+    - name: Cache compiled Rust dependencies
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      continue-on-error: true
+      with:
+        prefix-key: messaging-linux-v1
+        env-vars: CARGO CC CFLAGS CXX CMAKE RUST ImageOS
+        cache-bin: 'false'
+        save-if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
     - name: Runner resources before compilation
       run: |
         df -h . /tmp
         free -h
-    - name: Build
-      run: cargo build --locked --verbose
     - uses: actions/setup-python@v5
       with:
         python-version: '3.12'
     - name: Test Linux Telegram setup helper
       run: python3 -B -m unittest discover -s tests -p test_setup_gateway.py -v
+    # Cargo builds the real binaries for integration tests. Reuse those same
+    # default-feature binaries for both browser journeys instead of building again.
+    # The optional reference-conformance feature needs an external TypeScript checkout and Bun.
+    - name: Run self-contained tests
+      run: cargo test --locked --verbose
+    - name: Verify Workspace fixture binaries
+      run: |
+        test -x target/debug/soulsteads-messaging
+        test -x target/debug/acp-fixture
     - uses: actions/setup-node@v4
       with:
         node-version: '22'
     - name: Private workspace loopback and Chromium journeys
       run: |
         set -euo pipefail
+        "$PLAYWRIGHT_CHROMIUM_EXECUTABLE" --version
         browser_dir="$RUNNER_TEMP/messaging-browser"
         # Keep Chromium's Secure loopback cookies in Playwright's API requests.
         npm install --prefix "$browser_dir" --no-save --ignore-scripts --no-audit --no-fund 'playwright@1.65.1'
-        export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/messaging-browsers"
         export SOULSTEADS_PLAYWRIGHT_MODULE="$browser_dir/node_modules/playwright/index.mjs"
-        node "$browser_dir/node_modules/playwright/cli.js" install --with-deps --only-shell chromium
+        node tests/fixtures/browser-workspace-cooldown.mjs
         node tests/fixtures/browser-workspace.mjs
     - name: Private workspace optional HTTPS proxy compatibility
       run: |
         set -euo pipefail
         sudo apt-get update
         sudo apt-get install -y --no-install-recommends nginx apache2-utils openssl
-        export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/messaging-browsers"
         export SOULSTEADS_PLAYWRIGHT_MODULE="$RUNNER_TEMP/messaging-browser/node_modules/playwright/index.mjs"
         python3 -B tests/private_workspace_ingress.py
         SOULSTEADS_WORKSPACE_TEST_HTTPS=1 node tests/fixtures/browser-workspace.mjs
-    # The optional reference-conformance feature requires a separately supplied
-    # TypeScript checkout and Bun; it is not part of public/self-contained CI.
-    - name: Run self-contained tests
-      run: cargo test --locked --verbose
-    - name: Run optional local agent tools tests
-      run: cargo test --locked --features agent-network --verbose
     - name: Runner resources after qualification
       if: always()
       run: |

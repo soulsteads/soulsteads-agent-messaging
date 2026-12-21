@@ -1,11 +1,17 @@
-use crate::connectors::matrix_restart::{
-    MATRIX_RESTART_ACK, RestartDispatcher, SystemdUserRestart, has_restart_receipt,
-    record_restart_receipt, resolve_restart_command,
-};
+//! Bridge ownership and entry points; behavior lives in focused runtime modules.
+
+mod controls;
+mod human_turn;
+mod ingress;
+mod maintenance;
+mod sessions;
+mod turn;
+
+use crate::connectors::matrix_restart::{RestartDispatcher, SystemdUserRestart};
 #[cfg(feature = "agent-network")]
 use crate::delivery::{DirectAdmission, DirectRefusal, DirectRequest, DirectResult};
 use crate::{
-    backend::{Client, Options, PromptControl, Transport},
+    backend::{Client, PromptControl},
     config::{boolean, string, strings, validate_agent_tools},
     delivery::{
         AdmissionConfig, AdmittedOrigin, ConversationKey, LocalClient, OwnerRegistry, SourceClass,
@@ -27,6 +33,13 @@ use tokio::sync::Mutex;
 use tokio::sync::oneshot;
 #[cfg(feature = "agent-network")]
 use uuid::Uuid;
+
+pub(crate) const BRIDGE_CHAT_COMMANDS: &[(&str, &str)] = &[
+    ("help", "Show available commands"),
+    ("status", "Show current chat session info"),
+    ("backend", "Show or switch the backend"),
+    ("model", "Show or switch the model"),
+];
 
 /// Startup-only minutes policy for the seven platform connectors.
 /// Slack defaults to 30 minutes; the others disable expiry on invalid input.
@@ -210,6 +223,9 @@ struct PromptPresentation {
     platform: String,
     terminal_thread: Value,
     matrix_full_paths: bool,
+    workspace_teams: bool,
+    // Some(show_preview) selects the shared grouped presentation.
+    chat_tool_groups: Option<bool>,
 }
 
 /// The common execution input after a human route has resolved its owned session.
@@ -253,6 +269,8 @@ impl<'a> ResolvedPrompt<'a> {
             presentation.tool_messages = Value::Null;
             presentation.terminal_thread = Value::Null;
             presentation.matrix_full_paths = false;
+            presentation.workspace_teams = false;
+            presentation.chat_tool_groups = None;
             PromptInteraction {
                 permissions: false,
                 forms: false,
@@ -285,6 +303,17 @@ pub trait Sink: Send + Sync {
     async fn finish_typing(&self) {}
 
     async fn emit(&self, event: Value) -> Result<()>;
+
+    /// A browser may still show history tied to the current backend binding.
+    fn preserve_established_web_session(&self) -> bool {
+        false
+    }
+
+    /// Called for completed assistant text, not notices or partial responses.
+    async fn emit_final_answer(&self, text: &str) -> Result<()> {
+        self.emit(json!({"type":"response","text":text})).await
+    }
+
     /// Trusted in-process identity of the Mattermost server and authenticated bot.
     fn mattermost_receipt_identity(&self, _event: &Event) -> Option<String> {
         None
@@ -611,7 +640,6 @@ impl Drop for RequestAdmissionGuard<'_> {
 #[derive(Default)]
 struct MatrixTurn {
     cancelled: std::sync::atomic::AtomicBool,
-    forwarded: std::sync::atomic::AtomicBool,
     cancel_dispatch: Mutex<()>,
 }
 struct MatrixAdmissionGuard<'a>(&'a ConversationSlot, Option<Arc<MatrixTurn>>);
@@ -630,295 +658,6 @@ impl Drop for MatrixAdmissionGuard<'_> {
             admission.control_pending = false;
         }
     }
-}
-fn telegram_model_view(options: &[Value]) -> String {
-    fn short(text: &str) -> String {
-        text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(64).collect()
-    }
-
-    fn choices(option: &Value) -> &[Value] {
-        option["options"].as_array().map(Vec::as_slice).unwrap_or_default()
-    }
-
-    fn current(option: &Value) -> Option<String> {
-        let value = option["currentValue"].as_str()?;
-        let label = choices(option)
-            .iter()
-            .find(|choice| choice["value"].as_str() == Some(value))
-            .and_then(|choice| choice["name"].as_str())
-            .unwrap_or(value);
-        Some(short(label))
-    }
-
-    let find = |key: &str| {
-        options.iter().find(|option| {
-            option["category"].as_str() == Some(key) || option["id"].as_str() == Some(key)
-        })
-    };
-    let Some(model) = find("model") else {
-        return "This backend did not report any models.".into();
-    };
-    let mut lines = vec![format!("Current model: {}", current(model).unwrap_or_else(|| "Not reported".into()))];
-    if let Some(mode) = find("mode").and_then(current) {
-        lines.push(format!("Mode: {mode}"));
-    }
-    if let Some(effort) = find("thought_level").or_else(|| find("reasoning_effort")).and_then(current) {
-        lines.push(format!("Reasoning effort: {effort}"));
-    }
-    let available: Vec<_> = choices(model)
-        .iter()
-        .filter_map(|choice| {
-            let value = choice["value"].as_str()?;
-            if value.is_empty() || value.len() > 96 || value.chars().any(|c| c.is_whitespace() || c.is_control()) {
-                return None;
-            }
-            let name = short(choice["name"].as_str().unwrap_or(value));
-            let selected = if model["currentValue"].as_str() == Some(value) { " (current)" } else { "" };
-            Some(format!("• {name} — /model {value}{selected}"))
-        })
-        .collect();
-    if !available.is_empty() {
-        lines.push("\nAvailable models:".into());
-        lines.extend(available.iter().take(16).cloned());
-        if available.len() > 16 {
-            lines.push(format!("… and {} more.", available.len() - 16));
-        }
-    }
-    lines.join("\n")
-}
-
-#[cfg(test)]
-mod telegram_model_view_tests {
-    use super::*;
-
-    #[test]
-    fn shows_current_settings_and_model_commands_without_raw_json() {
-        let options = json!([
-            {"id":"model", "category":"model", "currentValue":"sol", "options":[
-                {"value":"sol", "name":"GPT Sol"}, {"value":"astra", "name":"GPT Astra"}
-            ]},
-            {"id":"mode", "category":"mode", "currentValue":"workspace-write", "options":[
-                {"value":"workspace-write", "name":"Workspace access"}
-            ]},
-            {"id":"reasoning_effort", "category":"thought_level", "currentValue":"xhigh"}
-        ]);
-        let text = telegram_model_view(options.as_array().unwrap());
-        assert!(text.contains("Current model: GPT Sol"));
-        assert!(text.contains("Mode: Workspace access"));
-        assert!(text.contains("Reasoning effort: xhigh"));
-        assert!(text.contains("GPT Astra — /model astra"));
-        assert!(!text.contains("currentValue"));
-    }
-
-    #[test]
-    fn reports_unavailable_models_for_an_empty_catalog() {
-        assert_eq!(telegram_model_view(&[]), "This backend did not report any models.");
-    }
-}
-
-fn matrix_control(command: &str) -> bool {
-    matches!(
-        command,
-        "/model"
-            | "/models"
-            | "/effort"
-            | "/mode"
-            | "/agent"
-            | "/commands"
-            | "/backend"
-            | "/config"
-    )
-}
-fn matrix_session_change(command: &str) -> bool {
-    matches!(
-        command,
-        "/clear"
-            | "/reset"
-            | "/p"
-            | "/projects"
-            | "/s"
-            | "/sessions"
-            | "/m"
-            | "/mirror"
-            | "/r"
-            | "/reload"
-            | "/d"
-            | "/detach"
-    )
-}
-fn matrix_query(command: &str) -> bool {
-    !matrix_control(command)
-        && !matrix_session_change(command)
-        && !matches!(command, "/status" | "/help" | "/h" | "/cancel" | "/restart")
-}
-const MATRIX_COMMAND_MENU: &str = "Matrix commands:
-- /backend [name] - Show or switch this thread’s backend; histories remain separate
-- /help - Show this quick reference
-- /status - Show bridge and session status
-- /model [provider/model] - Show or switch the session model
-- /models - List advertised models
-- /effort [status|list|value] - Show or select advertised reasoning effort
-- /mode [status|list|value] - Show or select advertised session mode
-- /cancel - Request cancellation in this thread
-- /compact - Compact the current backend conversation
-- /commands - Show this menu; add all [page] to browse backend commands
-- /clear - Reset this binding and request deletion of current session history
-- /reset - Alias of clear; starts a fresh session
-- /restart - Restart the configured service when idle (if enabled)";
-fn matrix_config_choices(options: &Value) -> Vec<&Value> {
-    fn collect<'a>(options: &'a Value, choices: &mut Vec<&'a Value>, depth: usize) {
-        if depth > 32 {
-            return;
-        }
-        if let Some(options) = options.as_array() {
-            for option in options {
-                if option["value"].is_string() {
-                    choices.push(option);
-                }
-                collect(&option["options"], choices, depth + 1);
-            }
-        }
-    }
-    let mut choices = vec![];
-    collect(options, &mut choices, 0);
-    choices
-}
-async fn matrix_session_control(client: &Client, command: &str, argument: &str) -> Result<String> {
-    let arguments: Vec<_> = argument.split_whitespace().collect();
-    if command == "/commands" {
-        if arguments.is_empty() {
-            return Ok(MATRIX_COMMAND_MENU.into());
-        }
-        let arguments = if arguments[0] == "all" {
-            &arguments[1..]
-        } else {
-            &arguments[..]
-        };
-        let page = if arguments.is_empty() {
-            1.0
-        } else {
-            arguments[0].parse::<f64>().unwrap_or(f64::NAN)
-        };
-        if arguments.len() > 1 || !page.is_finite() || page < 1.0 || page.fract() != 0.0 {
-            bail!("Usage: /commands [all [page-number] | page-number]");
-        }
-        let commands = client.commands().await;
-        let pages = commands.len().div_ceil(30).max(1);
-        if page > pages as f64 {
-            bail!("Unknown page. /commands has {pages} page(s).");
-        }
-        let page = page as usize;
-        let backend = commands
-            .iter()
-            .skip((page - 1) * 30)
-            .take(30)
-            .map(|command| {
-                let description = string(command, "description")
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                format!(
-                    "- /{} - {}",
-                    string(command, "name"),
-                    description.chars().take(120).collect::<String>()
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        let backend = if backend.is_empty() {
-            "(none received yet; ACP advertisement is asynchronous)"
-        } else {
-            &backend
-        };
-        let next = if page < pages {
-            format!("\nNext: /commands all {}", page + 1)
-        } else {
-            String::new()
-        };
-        return Ok(format!(
-            "Backend commands (page {page}/{pages}; {} advertised for this session):\n{backend}{next}",
-            commands.len()
-        ));
-    }
-    let options = client.config_options().await;
-    let key = match command {
-        "/effort" => "effort",
-        "/mode" | "/agent" => "mode",
-        _ => "model",
-    };
-    let option = options.iter().find(|option| {
-        option["id"] == key
-            || option["category"] == key
-            || (key == "effort" && option["category"] == "thought_level")
-    });
-    if command == "/models" {
-        if !arguments.is_empty() {
-            bail!("Usage: /models");
-        }
-        let choices = option
-            .map(|option| matrix_config_choices(&option["options"]))
-            .unwrap_or_default();
-        if choices.is_empty() {
-            bail!("This ACP session advertises no model choices");
-        }
-        return Ok(format!(
-            "Available models:\n{}",
-            choices
-                .iter()
-                .map(|choice| {
-                    let name = string(choice, "name");
-                    format!(
-                        "- {}{}",
-                        string(choice, "value"),
-                        if name.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" ({name})")
-                        }
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        ));
-    }
-    let option = option.with_context(|| format!("This ACP session does not advertise {key}"))?;
-    if arguments.is_empty()
-        || (arguments.len() == 1
-            && (arguments[0] == "status" || (key != "model" && arguments[0] == "list")))
-    {
-        let current = string(option, "currentValue");
-        let current = if current.is_empty() {
-            "unknown"
-        } else {
-            current
-        };
-        if key == "model" {
-            return Ok(format!("Current model: {current}"));
-        }
-        let choices = matrix_config_choices(&option["options"])
-            .iter()
-            .map(|choice| string(choice, "value"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Ok(format!(
-            "{key}: {current}; choices: {}",
-            if choices.is_empty() {
-                "none advertised"
-            } else {
-                &choices
-            }
-        ));
-    }
-    if arguments.len() != 1 || arguments[0] == "status" {
-        bail!("Usage: /{key} [status|list|value]");
-    }
-    let confirmed = client
-        .set_option(string(option, "id"), arguments[0])
-        .await?;
-    Ok(format!(
-        "ACP session {key} selected: {}",
-        string(&confirmed, "currentValue")
-    ))
 }
 impl std::ops::Deref for ConversationSlot {
     type Target = Mutex<Conversation>;
@@ -1046,6 +785,7 @@ pub(crate) fn normalize_agent_homes(
 pub struct Bridge {
     pub config: Value,
     pub env: BTreeMap<String, String>,
+    home_link: Option<crate::gateway::HomeLink>,
     inherit_opencode_env: bool,
     workspace: PathBuf,
     store: Store,
@@ -1064,6 +804,45 @@ pub struct Bridge {
     #[cfg(feature = "agent-network")]
     pub(crate) review_queue: Option<crate::delivery::reviews::Store>,
 }
+
+#[cfg(unix)]
+pub(crate) struct WorkspaceExecution {
+    pub backend: String,
+    pub transport: crate::backend::Transport,
+    pub configured_home: Option<PathBuf>,
+    pub binding: WorkspaceBinding,
+    pub home_link: Option<&'static str>,
+    pub home_link_active: Option<bool>,
+    pub native_execution: Option<&'static str>,
+    pub reviewed_native_model: Option<String>,
+}
+
+#[cfg(unix)]
+pub(crate) enum WorkspaceBinding {
+    None,
+    Saved,
+    Unverified,
+}
+
+#[cfg(unix)]
+pub(crate) struct WorkspaceHomeTurn<'a> {
+    pub selection: crate::home_link::WorkspaceHomeLink,
+    pub publish: Box<
+        dyn FnOnce(crate::home_link::HomeBinding) -> futures::future::BoxFuture<'a, Result<()>>
+            + Send
+            + 'a,
+    >,
+}
+
+#[cfg(unix)]
+pub(crate) enum WorkspaceHomeAttachment {
+    New,
+    Reconnect,
+    Linked,
+    ChangedApproval,
+    MissingBinding,
+}
+
 impl Bridge {
     fn permission_scope(
         &self,
@@ -1089,6 +868,14 @@ impl Bridge {
             .unwrap_or_else(|| session_dir(&self.workspace, &event.platform, &self.context(event)))
     }
     fn agent_home(&self, backend: &str) -> Result<Option<PathBuf>> {
+        let backend = if matches!(
+            backend,
+            crate::home_link::LINKED | crate::home_link::DETACHED
+        ) {
+            "codex"
+        } else {
+            backend
+        };
         if let Some(home) = self.config["acp"]["backends"][backend]
             .get("agentHome")
             .and_then(Value::as_str)
@@ -1113,6 +900,31 @@ impl Bridge {
             .agent_home(backend)?
             .is_none_or(|home| cwd == home.to_string_lossy()))
     }
+    pub(crate) fn conversation_allowed(&self, event: &Event) -> bool {
+        let config = &self.config[&event.platform];
+        match event.platform.as_str() {
+            "discord" => config.get("allowedChannels").is_none_or(|channels| {
+                !event.direct
+                    && crate::config::discord_channel_ids(channels).is_some_and(|ids| {
+                        ids.iter()
+                            .any(|id| id.as_str() == Some(event.room.as_str()))
+                    })
+            }),
+            "slack" if event.direct => config
+                .get("allowDirectMessages")
+                .is_none_or(|value| value == true),
+            "slack" => config.get("allowedChannels").is_none_or(|channels| {
+                // Omitted or empty preserves the existing channel behavior.
+                channels.as_array().is_some_and(|ids| {
+                    ids.iter()
+                        .all(|id| id.as_str().is_some_and(|id| !id.is_empty()))
+                        && (ids.is_empty() || ids.iter().any(|id| id == &event.room))
+                })
+            }),
+            _ => true,
+        }
+    }
+
     pub fn user_allowed(&self, event: &Event) -> bool {
         let config = &self.config[&event.platform];
         let allowed = self
@@ -1121,7 +933,8 @@ impl Bridge {
             .map(|value| csv(value))
             .filter(|values| !values.is_empty())
             .unwrap_or_else(|| strings(config, "allowedUsers"));
-        (allowed.is_empty() || allowed.contains(&event.user))
+        self.conversation_allowed(event)
+            && (allowed.is_empty() || allowed.contains(&event.user))
             && !strings(config, "ignoreUsers").contains(&event.user)
             && !["ignoreRooms", "ignoreChannels", "ignoreChats"]
                 .iter()
@@ -1149,7 +962,10 @@ impl Bridge {
             return true;
         }
         let rate = format!("{}\0{}", event.platform, event.user);
-        let seconds = crate::config::rate_limit_seconds(&self.config);
+        let seconds = self.config["rateLimitSeconds"]
+            .as_f64()
+            .unwrap_or(5.0)
+            .max(0.0);
         !self
             .rates
             .lock()
@@ -1165,9 +981,11 @@ impl Bridge {
         config: Value,
         env: BTreeMap<String, String>,
         workspace: PathBuf,
+        home_link: Option<crate::gateway::HomeLink>,
     ) -> Result<Self> {
         let mut bridge = Self::new(config, env, workspace)?;
         bridge.inherit_opencode_env = false;
+        bridge.home_link = home_link;
         Ok(bridge)
     }
     /// Pin the private agent state directory before admitting workspace traffic.
@@ -1199,10 +1017,7 @@ impl Bridge {
         crate::config::validate_connector_access(&config, &env)?;
         validate_agent_tools(&config)?;
         normalize_agent_homes(&mut config, &env)?;
-        if config["agentMessaging"]["tools"]["enabled"] == true {
-            #[cfg(not(feature = "agent-network"))]
-            bail!("agentMessaging.tools requires the agent-network build feature");
-        }
+        crate::config::validate_agent_network_support(&config)?;
         let owner_registry = AdmissionConfig::from_value(&config)?.map(|admission| {
             OwnerRegistry::new(
                 admission,
@@ -1230,6 +1045,7 @@ impl Bridge {
         Ok(Self {
             config,
             env,
+            home_link: None,
             inherit_opencode_env: true,
             workspace,
             store,
@@ -1267,15 +1083,309 @@ impl Bridge {
             event.room.clone()
         }
     }
-    pub fn selected(&self, platform: &str, context: &str) -> Result<String> {
-        self.store.selected(
-            platform,
-            context,
-            self.config["acp"]["defaultBackend"]
-                .as_str()
-                .unwrap_or("opencode"),
-        )
+    pub fn default_backend(&self) -> &str {
+        self.config["acp"]["defaultBackend"]
+            .as_str()
+            .unwrap_or("opencode")
     }
+
+    pub fn selected(&self, platform: &str, context: &str) -> Result<String> {
+        self.store
+            .selected(platform, context, self.default_backend())
+    }
+    #[cfg(unix)]
+    fn workspace_backend(
+        &self,
+        conversation: Option<uuid::Uuid>,
+        selection: Option<&crate::home_link::WorkspaceHomeLink>,
+    ) -> Result<String> {
+        use crate::home_link::{DETACHED, HomeState, LINKED};
+        if let Some(selection) = selection {
+            return Ok(if selection.state == HomeState::Active {
+                LINKED
+            } else {
+                DETACHED
+            }
+            .into());
+        }
+        if self.home_link.is_some() {
+            return Ok(DETACHED.into());
+        }
+        let backend = match conversation {
+            Some(id) => self.selected("workspace", &id.to_string())?,
+            None => self.default_backend().to_owned(),
+        };
+        // Legacy selectors carry no authority, including during an incomplete recovery.
+        if historical_home_selector(&backend) {
+            bail!(crate::home_link::LinkFailure::Binding);
+        }
+        Ok(backend)
+    }
+
+    #[cfg(unix)]
+    fn workspace_home_scope(&self, owner: &str) -> Result<(&crate::gateway::HomeLink, PathBuf)> {
+        use crate::home_link::LinkFailure;
+        let link = self
+            .home_link
+            .as_ref()
+            .filter(|link| link.owner == owner)
+            .context(LinkFailure::Unavailable)?;
+        let home = self
+            .agent_home("codex")?
+            .context(LinkFailure::Unavailable)?;
+        Ok((link, home))
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn workspace_home_preview(&self, owner: &str) -> Result<Value> {
+        let (link, home) = self.workspace_home_scope(owner)?;
+        Ok(link.preview(&home).await?.view)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn workspace_legacy_home(
+        &self,
+        conversation: uuid::Uuid,
+        has_turns: bool,
+    ) -> Result<Option<crate::home_link::WorkspaceHomeLink>> {
+        use crate::home_link::{
+            DETACHED, HomeBinding, HomeState, LINKED, WorkspaceHomeLink, valid_binding_identity,
+        };
+        let (selections, entries) = self.store.legacy_home_entries(&conversation.to_string())?;
+        if entries.is_empty()
+            && !selections
+                .iter()
+                .any(|backend| historical_home_selector(backend))
+        {
+            return Ok(None);
+        }
+
+        let mut selection = WorkspaceHomeLink {
+            approval: None,
+            state: HomeState::UpgradeReview,
+            binding: HomeBinding::Missing,
+        };
+        let [selected] = selections.as_slice() else {
+            return Ok(Some(selection));
+        };
+        let Some((mode, identity)) = selected.split_once(':') else {
+            return Ok(Some(selection));
+        };
+        if !matches!(mode, LINKED | DETACHED) {
+            return Ok(Some(selection));
+        }
+        let (identity, established) = identity
+            .strip_suffix(":established")
+            .map_or((identity, false), |identity| (identity, true));
+        if !valid_binding_identity(identity) {
+            return Ok(Some(selection));
+        }
+        selection.approval = Some(identity.into());
+        if mode == DETACHED {
+            selection.state = HomeState::Detached;
+        }
+        selection.binding = match entries.as_slice() {
+            [entry] if established && entry.backend_id == identity => {
+                match uuid::Uuid::parse_str(&entry.session_id) {
+                    Ok(thread) if !thread.is_nil() && Path::new(&entry.cwd).is_absolute() => {
+                        HomeBinding::Native {
+                            thread,
+                            workspace: PathBuf::from(&entry.cwd),
+                        }
+                    }
+                    _ => HomeBinding::Missing,
+                }
+            }
+            [] if !established && !has_turns => HomeBinding::Pending,
+            _ => HomeBinding::Missing,
+        };
+        if selection.validate().is_err() {
+            selection.binding = HomeBinding::Missing;
+        }
+        Ok(Some(selection))
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn workspace_home_attachment(
+        &self,
+        owner: &str,
+        selection: Option<&crate::home_link::WorkspaceHomeLink>,
+    ) -> Result<WorkspaceHomeAttachment> {
+        use crate::home_link::{HomeBinding, HomeState, LinkFailure};
+        use WorkspaceHomeAttachment::*;
+        let Some(selection) = selection else {
+            return Ok(New);
+        };
+        if selection.binding == HomeBinding::Missing {
+            return Ok(MissingBinding);
+        }
+        let (_, home) = match self.check_workspace_home_scope(owner, selection) {
+            Ok(scope) => scope,
+            Err(error) if error.is::<LinkFailure>() => return Ok(ChangedApproval),
+            Err(error) => return Err(error),
+        };
+        let exact_native = matches!(&selection.binding, HomeBinding::Native { workspace, .. } if *workspace == home);
+        if matches!(selection.binding, HomeBinding::Native { .. }) && !exact_native {
+            return Ok(MissingBinding);
+        }
+        Ok(if selection.state == HomeState::Active {
+            Linked
+        } else if exact_native {
+            Reconnect
+        } else {
+            New
+        })
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn workspace_admit_backend(
+        &self,
+        owner: &str,
+        conversation: Option<uuid::Uuid>,
+        selection: Option<&crate::home_link::WorkspaceHomeLink>,
+    ) -> Result<String> {
+        use crate::home_link::{DETACHED, HomeBinding, HomeState, LINKED, LinkFailure};
+        let backend = self.workspace_backend(conversation, selection)?;
+        if let Some(selection) = selection {
+            if selection.binding == HomeBinding::Missing {
+                bail!(LinkFailure::Binding);
+            }
+            if selection.state == HomeState::UpgradeReview {
+                bail!(LinkFailure::UpgradeReview);
+            }
+        }
+        match backend.as_str() {
+            DETACHED => bail!(LinkFailure::Detached),
+            LINKED => {
+                let selection = selection.context(LinkFailure::Binding)?;
+                let (_, home) = self.check_workspace_home_scope(owner, selection)?;
+                if matches!(&selection.binding, HomeBinding::Native { workspace, .. } if *workspace != home)
+                {
+                    bail!(LinkFailure::Binding);
+                }
+            }
+            _ => {}
+        }
+        Ok(backend)
+    }
+
+    #[cfg(unix)]
+    fn check_workspace_home_scope(
+        &self,
+        owner: &str,
+        saved: &crate::home_link::WorkspaceHomeLink,
+    ) -> Result<(&crate::gateway::HomeLink, PathBuf)> {
+        let (link, home) = self.workspace_home_scope(owner)?;
+        let identity = link.identity(&home)?;
+        if saved.approval.as_ref() != Some(&identity) {
+            bail!(crate::home_link::LinkFailure::Approval);
+        }
+        Ok((link, home))
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn workspace_transport(
+        &self,
+        conversation: Option<uuid::Uuid>,
+        selection: Option<&crate::home_link::WorkspaceHomeLink>,
+    ) -> Result<crate::backend::Transport> {
+        let backend = self.workspace_backend(conversation, selection)?;
+        self.workspace_backend_transport(&backend)
+    }
+
+    #[cfg(unix)]
+    fn workspace_backend_transport(&self, backend: &str) -> Result<crate::backend::Transport> {
+        if matches!(
+            backend,
+            crate::home_link::LINKED | crate::home_link::DETACHED
+        ) {
+            return Ok(crate::backend::Transport::Acp);
+        }
+        crate::backend::Transport::select(backend, self.backend_config(backend)?)
+    }
+
+    /// Describe the authorized chat snapshot without returning private binding data.
+    #[cfg(unix)]
+    pub(crate) fn workspace_execution(
+        &self,
+        conversation: Option<uuid::Uuid>,
+        selection: Option<&crate::home_link::WorkspaceHomeLink>,
+    ) -> Result<WorkspaceExecution> {
+        use crate::home_link::{DETACHED, HomeBinding, HomeState};
+        let backend = self.workspace_backend(conversation, selection)?;
+        let transport = self.workspace_backend_transport(&backend)?;
+        let configured_home = self.agent_home(&backend)?;
+        let owner = self
+            .home_link
+            .as_ref()
+            .map_or("", |link| link.owner.as_str());
+        let mut binding = WorkspaceBinding::None;
+        let home_link = if let Some(selection) = selection {
+            let scope_matches = self.check_workspace_home_scope(owner, selection).is_ok();
+            binding = match &selection.binding {
+                HomeBinding::Pending => WorkspaceBinding::None,
+                HomeBinding::Native { workspace, .. }
+                    if scope_matches && Some(workspace) == configured_home.as_ref() =>
+                {
+                    WorkspaceBinding::Saved
+                }
+                _ => WorkspaceBinding::Unverified,
+            };
+            Some(if self.home_link.is_none() {
+                "unavailable"
+            } else if !scope_matches || matches!(binding, WorkspaceBinding::Unverified) {
+                "review-needed"
+            } else {
+                match selection.state {
+                    HomeState::Active => "linked",
+                    HomeState::Detached => "unlinked",
+                    HomeState::UpgradeReview => "reconnect-required",
+                }
+            })
+        } else if backend == DETACHED {
+            Some("unlinked")
+        } else {
+            if let Some(id) = conversation {
+                let context = id.to_string();
+                if let Some(saved) = self.store.get("workspace", &context, &backend)? {
+                    let expected = configured_home
+                        .clone()
+                        .unwrap_or_else(|| session_dir(&self.workspace, "workspace", &context));
+                    binding = if !saved.session_id.trim().is_empty()
+                        && self
+                            .backend_identity(&backend)
+                            .is_ok_and(|identity| saved.backend_id == identity)
+                        && Path::new(&saved.cwd) == expected
+                    {
+                        WorkspaceBinding::Saved
+                    } else {
+                        WorkspaceBinding::Unverified
+                    };
+                }
+            }
+            None
+        };
+        let native_execution = (home_link == Some("linked")
+            && matches!(binding, WorkspaceBinding::Saved))
+        .then_some("Codex app-server (stdio)");
+        let reviewed_native_model = native_execution.and(self.home_link.as_ref())
+            .map(|link| link.model().to_owned());
+        Ok(WorkspaceExecution {
+            backend: if home_link.is_some() {
+                "codex".into()
+            } else {
+                backend
+            },
+            transport,
+            configured_home,
+            binding,
+            home_link,
+            home_link_active: selection.map(|selection| selection.state == HomeState::Active),
+            native_execution,
+            reviewed_native_model,
+        })
+    }
+
     pub fn has_persisted(&self, platform: &str, context: &str) -> Result<bool> {
         Ok(self
             .store
@@ -1551,6 +1661,8 @@ impl Bridge {
                 platform: String::new(),
                 terminal_thread: Value::Null,
                 matrix_full_paths: false,
+                workspace_teams: false,
+                chat_tool_groups: None,
             },
         );
         let (response, _, _, _, _) = self
@@ -1587,44 +1699,6 @@ impl Bridge {
             .or_insert_with(|| Arc::new(ConversationSlot::default()))
             .clone())
     }
-    pub async fn handle(&self, event: Event, sink: &dyn Sink) -> Result<()> {
-        self.handle_inner(event, sink, false, None).await
-    }
-
-    /// Resolve file contents only after the normal Matrix admission reservation.
-    #[cfg(feature = "platform-sdks")]
-    pub(crate) async fn handle_matrix_file(
-        &self,
-        event: Event,
-        sink: &dyn Sink,
-        loader: futures_util::future::BoxFuture<'_, Result<String>>,
-    ) -> Result<()> {
-        if event.platform != "matrix" {
-            bail!("Matrix file ingress requires a Matrix event");
-        }
-        self.handle_inner(event, sink, false, Some(loader)).await
-    }
-
-    /// Resolve Slack attachment text only after normal trigger, replay, and rate checks.
-    pub(crate) async fn handle_slack_file(
-        &self,
-        event: Event,
-        sink: &dyn Sink,
-        loader: futures_util::future::BoxFuture<'_, Result<String>>,
-    ) -> Result<()> {
-        if event.platform != "slack" {
-            bail!("Slack file ingress requires a Slack event");
-        }
-        self.handle_inner(event, sink, false, Some(loader)).await
-    }
-
-    pub async fn handle_web(&self, event: Event, sink: &dyn Sink) -> Result<()> {
-        if event.platform != "web" {
-            bail!("Web ingress requires a Web event");
-        }
-        self.handle_inner(event, sink, true, None).await
-    }
-
     /// Trusted private-workspace ingress, reached only after owner, agent and
     /// conversation admission. It never interprets connector slash commands.
     #[cfg(unix)]
@@ -1635,6 +1709,9 @@ impl Bridge {
         turn_id: uuid::Uuid,
         text: &str,
         images: Vec<Value>,
+        home: Option<WorkspaceHomeTurn<'_>>,
+        goal_status: Option<crate::goal_status::Status>,
+        recovery_opted_in: bool,
         control: (
             &dyn Sink,
             tokio::sync::watch::Receiver<bool>,
@@ -1652,28 +1729,106 @@ impl Bridge {
         event.room = context.clone();
         event.id = turn_id.to_string();
         event.images = images;
+        // Workspace applies cooldown before saving the turn.
         let conversation = self.conversation(&event.platform, &context).await?;
         let _workspace = conversation.workspace_gate.lock().await;
         conversation.matrix_admission.lock().unwrap().requests += 1;
         let _admitted = RequestAdmissionGuard(&conversation);
-        let backend = self.selected(&event.platform, &context)?;
-        let client = {
+        let backend = self.workspace_admit_backend(
+            owner,
+            Some(conversation_id),
+            home.as_ref().map(|turn| &turn.selection),
+        )?;
+        let linked = home.is_some();
+        let workspace_teams = !linked && backend == "soulsteads";
+        let goal_status = goal_status.filter(|_| workspace_teams);
+        let goal_enabled = goal_status.is_some();
+        let recovery = if goal_enabled && recovery_opted_in {
+            crate::workspace::recovery::LocalHarness::from_backend(self.backend_config(&backend)?)
+        } else {
+            None
+        };
+        let (client, binding) = {
             let mut state = conversation.lock().await;
             conversation.retire_workspace_client(&mut state).await?;
-            self.open(&event.platform, &context, &backend, &mut state)
-                .await?
+            if *cancel.borrow() {
+                return Err(crate::backend::PromptNotDispatched.into());
+            }
+            if let Some(home) = &home {
+                let (client, binding) = self.open_workspace_home(owner, &home.selection).await?;
+                state.backend = backend;
+                state.client = Some(client.clone());
+                conversation
+                    .workspace_needs_retirement
+                    .store(true, Ordering::Release);
+                (client, binding)
+            } else if goal_enabled {
+                // A connection belongs to one observed prompt. A delayed
+                // notification from an earlier run cannot reach the next one.
+                let stored = self.store.get(&event.platform, &context, &backend)?;
+                let client = self
+                    .open_session_scoped(
+                        &event.platform,
+                        &context,
+                        &backend,
+                        &mut state,
+                        SessionOpen::Ensure(stored),
+                        true,
+                    )
+                    .await?;
+                conversation
+                    .workspace_needs_retirement
+                    .store(true, Ordering::Release);
+                (client, None)
+            } else {
+                (
+                    self.open(&event.platform, &context, &backend, &mut state)
+                        .await?,
+                    None,
+                )
+            }
         };
+        let attempt = async {
         self.check_workspace_state()?;
+        if let Some(home) = home
+            && let Some(binding) = binding
+        {
+            (home.publish)(binding).await?;
+        }
         if *cancel.borrow() {
             return Err(crate::backend::PromptNotDispatched.into());
         }
-        let tool_approvals = approval_sink.is_some();
+        let approval_sink = if linked { None } else { approval_sink };
         let submission = tokio::select! {
             biased;
             Ok(_) = cancel.wait_for(|requested| *requested) => return Err(crate::backend::PromptNotDispatched.into()),
-            result = self.resolve_workspace_prompt(&client, &event, tool_approvals) => result?,
+            result = self.resolve_workspace_prompt(&client, &event, approval_sink.is_some(), workspace_teams) => result?,
         };
-        let (control, mut dispatched) = PromptControl::new(cancel.clone(), collected);
+        let (mut control, mut dispatched) = PromptControl::new(cancel.clone(), collected);
+        if let Some(status) = goal_status {
+            let entry = self
+                .store
+                .get(&event.platform, &context, "soulsteads")?
+                .context("Workspace goal session has no binding")?;
+            anyhow::ensure!(
+                entry.backend_id == self.backend_identity("soulsteads")?
+                    && client.session_id().await.as_deref() == Some(entry.session_id.as_str()),
+                "Workspace goal session differs from the authorized binding"
+            );
+            if let Some(harness) = recovery
+                && harness.matches_cwd(&entry.cwd)
+                && self.workspace_recovery_entry(conversation_id).ok().flatten().as_ref() == Some(&entry)
+            {
+                status.bind_recovery(crate::workspace::recovery::Binding {
+                    entry: entry.clone(),
+                    harness,
+                });
+            }
+            control.goal = Some(crate::goal_status::Active {
+                session: entry.session_id,
+                status,
+            });
+        }
         // Arm before polling the adapter, including its admission setup. If
         // this future is dropped, the conversation still owns the old client.
         conversation
@@ -1710,9 +1865,11 @@ impl Bridge {
             },
             () = &mut cancellation => attempt.await,
         };
-        if cancellation_started.load(Ordering::Relaxed)
-            || (control.was_dispatched() && result.is_err())
-        {
+        let retire = cancellation_started.load(Ordering::Relaxed) || (control.was_dispatched() && result.is_err());
+        Ok::<_, anyhow::Error>((result.map(|_| ()), retire))
+        }.await;
+        let (result, retire) = attempt.unwrap_or_else(|error| (Err(error), false));
+        if linked || retire || goal_enabled {
             let mut state = conversation.lock().await;
             conversation.retire_workspace_client(&mut state).await?;
         } else {
@@ -1720,364 +1877,19 @@ impl Bridge {
                 .workspace_needs_retirement
                 .store(false, Ordering::Release);
         }
-        result.map(|_| ())
-    }
-
-    async fn handle_inner(
-        &self,
-        mut event: Event,
-        sink: &dyn Sink,
-        source_web_commands: bool,
-        file_loader: Option<futures_util::future::BoxFuture<'_, Result<String>>>,
-    ) -> Result<()> {
-        let file_input = file_loader.is_some();
-        if ![
-            "matrix",
-            "mattermost",
-            "discord",
-            "slack",
-            "telegram",
-            "whatsapp",
-            "web",
-            "cli",
-        ]
-        .contains(&event.platform.as_str())
-        {
-            bail!("Unknown connector");
-        }
-        if event.bot
-            || event.user.len() > 256
-            || event.room.len() > 1024
-            || event.thread.len() > 1024
-        {
-            return Ok(());
-        }
-        if event.text.encode_utf16().count() > 100_000 {
-            return sink
-                .emit(json!({"type":"error","message":"Message text is too long."}))
-                .await;
-        }
-        let config = &self.config[&event.platform];
-        let allow_env = self
-            .env
-            .get(&format!("{}_ALLOWED_USERS", event.platform.to_uppercase()));
-        let allowed = allow_env
-            .map(|value| csv(value))
-            .filter(|list| !list.is_empty())
-            .unwrap_or_else(|| strings(config, "allowedUsers"));
-        if !allowed.is_empty() && !allowed.contains(&event.user) {
-            return Ok(());
-        }
-        if strings(config, "ignoreUsers").contains(&event.user)
-            || ["ignoreRooms", "ignoreChannels", "ignoreChats"]
-                .iter()
-                .any(|key| strings(config, key).contains(&event.room))
-        {
-            return Ok(());
-        }
-        if event.platform == "matrix" {
-            let rooms = strings(config, "allowedRooms");
-            if (boolean(config, "strictAllowedRooms") || !rooms.is_empty())
-                && !rooms.contains(&event.room)
-            {
-                return Ok(());
-            }
-        }
-        let context = self.context(&event);
-        let trigger = self
-            .env
-            .get(&format!("{}_TRIGGER", event.platform.to_uppercase()))
-            .map(String::as_str)
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| string(&self.config, "trigger"));
-        let trimmed = event.text.trim();
-        let matrix_user_id = sink
-            .matrix_user_id()
-            .unwrap_or_else(|| string(config, "userId").to_owned());
-        // Question controls preserve JSON literally and still require scoped broker admission.
-        let question_control = !file_input
-            && event.platform == "matrix"
-            && trimmed.split_whitespace().next().is_some_and(|word| {
-                matches!(word.to_ascii_lowercase().as_str(), "/answer" | "/dismiss")
-            });
-        let query = if question_control || telegram_approval_control(&event) {
-            Some(trimmed.to_owned())
-        } else if !trigger.is_empty() && trimmed.starts_with(trigger) {
-            Some(trimmed[trigger.len()..].trim().to_owned())
-        } else if event.platform == "matrix"
-            && !matrix_user_id.is_empty()
-            && trimmed.contains(&matrix_user_id)
-        {
-            Some(trimmed.replacen(&matrix_user_id, "", 1).trim().to_owned())
-        } else if event.platform == "matrix"
-            && let Some(query) = crate::core::name_query(trimmed, string(&self.config, "botName"))
-        {
-            Some(query)
-        } else if event.mentioned
-            || (event.direct && event.platform != "discord")
-            || event.platform == "web"
-            || event.platform == "cli"
-            || (matches!(event.platform.as_str(), "matrix" | "mattermost" | "slack")
-                && boolean(config, "respondToAllMessages"))
-            || (!event.thread.is_empty()
-                && (!matches!(event.platform.as_str(), "matrix" | "slack")
-                    || boolean(config, "threadIsolation"))
-                && (event.platform != "slack" || event.reply_to.is_some())
-                && (event.platform != "matrix"
-                    || (!trimmed.is_empty()
-                        && !trimmed.to_lowercase().starts_with(&trigger.to_lowercase())
-                        && !trimmed.contains(&matrix_user_id)))
-                && self.has_persisted(&event.platform, &context)?
-                && (boolean(config, "respondToThreadReplies")
-                    || (event.platform != "matrix"
-                        && boolean(config, "respondToImplicitTopicReplies"))))
-        {
-            Some(trimmed.to_owned())
-        } else {
-            None
-        };
-        let Some(query) = query else {
-            return Ok(());
-        };
-        let query = if event.platform == "matrix" {
-            query
-                .trim_start_matches(|character: char| character == ':' || character.is_whitespace())
-                .trim()
-                .to_owned()
-        } else {
-            query
-        };
-        if query.is_empty() && event.images.is_empty() && !file_input {
-            return Ok(());
-        }
-        // Files are ordinary queries, never slash controls, even when captioned /reset.
-        let slack_caption = (file_input && event.platform == "slack").then(|| query.clone());
-        event.text = if file_input {
-            "Chat attachment".into()
-        } else {
-            query
-        };
-        if event.platform == "matrix"
-            && self
-                .restart_pending
-                .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            return sink.emit(json!({"type":"notice","text":"A restart is being dispatched. Please continue after the service returns."})).await;
-        }
-        if !event.id.is_empty() {
-            let mut dedup = self.dedup.lock().await;
-            dedup.retain(|_, time| time.elapsed() < Duration::from_secs(600));
-            let key = format!("{}\0{}", event.platform, event.id);
-            if dedup.contains_key(&key) {
-                return Ok(());
-            }
-            if dedup.len() >= 8192 {
-                bail!("Event capacity reached");
-            }
-            dedup.insert(key, Instant::now());
-        }
-        if event.platform == "matrix"
-            && event
-                .text
-                .split_whitespace()
-                .next()
-                .is_some_and(|command| command.eq_ignore_ascii_case("/restart"))
-        {
-            return self.restart_matrix(&event, &context, sink).await;
-        }
-        let _matrix_work = if event.platform == "matrix" {
-            let work = self.matrix_work.clone().read_owned().await;
-            if self
-                .restart_pending
-                .load(std::sync::atomic::Ordering::SeqCst)
-            {
-                return sink.emit(json!({"type":"notice","text":"A restart is being dispatched. Please continue after the service returns."})).await;
-            }
-            Some(work)
-        } else {
-            None
-        };
-        if event.platform != "matrix" && !self.take_rate(&event, sink).await? {
-            return Ok(());
-        }
-        let conversation = self.conversation(&event.platform, &context).await?;
-        let _request_guard = {
-            conversation.matrix_admission.lock().unwrap().requests += 1;
-            RequestAdmissionGuard(&conversation)
-        };
-        if conversation.matrix_admission.lock().unwrap().direct_owner {
-            return sink
-                .emit(json!({"type":"notice","text":"An agent request is already running. Please wait."}))
-                .await;
-        }
-        let command = event
-            .text
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let (mut turn, mut _admission_guard, refusal) = if event.platform == "matrix" {
-            let mut admission = conversation.matrix_admission.lock().unwrap();
-            if (matrix_control(&command) || matrix_session_change(&command))
-                && (admission.turn.is_some() || admission.control_pending)
-            {
-                (
-                    None,
-                    None,
-                    Some(
-                        "A request is already running. Please wait before using ACP session controls.",
-                    ),
-                )
-            } else if matrix_query(&command) && admission.control_pending {
-                (
-                    None,
-                    None,
-                    Some(
-                        "Session controls are being updated. Please wait for that change to finish.",
-                    ),
-                )
-            } else if matrix_control(&command) {
-                admission.control_pending = true;
-                (None, Some(MatrixAdmissionGuard(&conversation, None)), None)
-            } else if matrix_query(&command) && admission.turn.is_none() {
-                let turn = Arc::new(MatrixTurn::default());
-                admission.turn = Some(turn.clone());
-                (
-                    Some(turn.clone()),
-                    Some(MatrixAdmissionGuard(&conversation, Some(turn))),
-                    None,
-                )
-            } else {
-                (admission.turn.clone(), None, None)
-            }
-        } else {
-            (None, None, None)
-        };
-        if let Some(text) = refusal {
-            return sink.emit(json!({"type":"notice","text":text})).await;
-        }
-        if event.platform == "matrix" && !self.take_rate(&event, sink).await? {
-            return Ok(());
-        }
-        if event.platform == "matrix" && !event.id.is_empty() {
-            matrix_read(sink, &event.id).await;
-        }
-        if let Some(loader) = file_loader {
-            let loaded = loader.await.map(|text| {
-                if let Some(caption) = slack_caption {
-                    format!("Slack attachment request\n\nUser caption:\n{caption}{text}")
-                } else {
-                    text
-                }
-            });
-            if turn
-                .as_ref()
-                .is_some_and(|turn| turn.cancelled.load(std::sync::atomic::Ordering::SeqCst))
-            {
-                return sink
-                    .emit(json!({"type":"notice","text":"Request cancelled."}))
-                    .await;
-            }
-            event.text = match loaded {
-                Ok(text) if text.encode_utf16().count() <= 100_000 => text,
-                Ok(_) => return sink.emit(json!({"type":"error","message":"Attachment text plus caption exceeds the message limit."})).await,
-                Err(error) => return sink.emit(json!({"type":"error","message":format!("Attachment rejected: {error}")})).await,
-            };
-            if event.platform == "matrix" {
-                // An inherited prompt can finish while media is being read. Renew
-                // ownership before starting a new turn, or join the current owner.
-                let (admitted, own_turn) = {
-                    let mut admission = conversation.matrix_admission.lock().unwrap();
-                    if admission.control_pending {
-                        (None, false)
-                    } else if let Some(active) = &admission.turn {
-                        (Some(active.clone()), false)
-                    } else {
-                        let active = Arc::new(MatrixTurn::default());
-                        admission.turn = Some(active.clone());
-                        (Some(active), true)
-                    }
-                };
-                let Some(admitted) = admitted else {
-                    return sink.emit(json!({"type":"notice","text":"Session controls are being updated. Please wait for that change to finish."})).await;
-                };
-                if own_turn {
-                    _admission_guard =
-                        Some(MatrixAdmissionGuard(&conversation, Some(admitted.clone())));
-                } else if !turn
-                    .as_ref()
-                    .is_some_and(|previous| Arc::ptr_eq(previous, &admitted))
-                {
-                    _admission_guard = None;
-                }
-                turn = Some(admitted);
-            }
-        }
-        if event.platform == "matrix"
-            && self
-                .questions
-                .decide(
-                    &self.permission_scope(&event, sink, Path::new("")),
-                    &event.text,
-                    sink,
-                )
-                .await?
-        {
-            return Ok(());
-        }
-        if matches!(event.platform.as_str(), "matrix" | "telegram")
-            && matches!(command.as_str(), "/approve" | "/deny")
-        {
-            let words: Vec<_> = event.text.split_whitespace().collect();
-            let decided = words.len() == 2
-                && self.permissions.decide(
-                    &self.permission_scope(&event, sink, Path::new("")),
-                    words[1],
-                    command == "/approve",
-                    &event.id,
-                );
-            sink.emit(json!({"type":"notice", "text":if decided { "Approval decision recorded." } else { "No matching pending approval for this request." }})).await?;
-            return Ok(());
-        }
-        let result = self
-            .process(
-                &event,
-                &context,
-                &conversation,
-                turn,
-                sink,
-                source_web_commands,
-            )
-            .await;
-        // Dispatch may end without finish_response (for example on ACP failure).
-        sink.finish_typing().await;
-        if let Err(error) = &result
-            && !error.is::<crate::mattermost_receipts::ReplyDeliveryError>()
-        {
-            if event.platform == "matrix" && matrix_control(&command) {
-                let prefix = if command == "/backend" {
-                    "Backend switch failed; previous selection and histories were preserved. Check backend configuration/authentication."
-                } else {
-                    "ACP control failed:"
-                };
-                sink.emit(json!({"type":"notice","text":format!("{prefix} {error}")}))
-                    .await?;
-            } else {
-                let message = error
-                    .downcast_ref::<crate::native_client::PromptFailure>()
-                    .map_or(
-                        "Sorry, something went wrong processing your request.",
-                        |failure| failure.message.as_str(),
-                    );
-                let message = error
-                    .downcast_ref::<crate::acp::PromptRateLimited>()
-                    .map_or_else(|| message.to_string(), ToString::to_string);
-                sink.emit(json!({"type":"error","message":message})).await?;
-            }
-        }
-        sink.emit(json!({"type":"done"})).await?;
         result
     }
+
+    #[cfg(unix)]
+    pub(crate) fn workspace_recovery_entry(&self, id: uuid::Uuid) -> Result<Option<Entry>> {
+        let entry = self.store.workspace_recovery_entry(&id.to_string(), self.default_backend())?;
+        Ok(entry.filter(|entry| {
+            self.home_link.is_none()
+                && self.backend_identity("soulsteads").is_ok_and(|identity| identity == entry.backend_id)
+                && self.configured_cwd_allows("soulsteads", &entry.cwd).unwrap_or(false)
+        }))
+    }
+
     async fn take_rate(&self, event: &Event, sink: &dyn Sink) -> Result<bool> {
         if telegram_approval_control(event) {
             return Ok(true);
@@ -2085,7 +1897,10 @@ impl Bridge {
         let mut rates = self.rates.lock().await;
         rates.retain(|_, time| time.elapsed() < Duration::from_secs(600));
         let rate_key = format!("{}\0{}", event.platform, event.user);
-        let seconds = crate::config::rate_limit_seconds(&self.config);
+        let seconds = self.config["rateLimitSeconds"]
+            .as_f64()
+            .unwrap_or(5.0)
+            .max(0.0);
         if rates
             .get(&rate_key)
             .is_some_and(|last| last.elapsed().as_secs_f64() < seconds)
@@ -2102,2058 +1917,12 @@ impl Bridge {
         rates.insert(rate_key, Instant::now());
         Ok(true)
     }
-    async fn restart_matrix(&self, event: &Event, context: &str, sink: &dyn Sink) -> Result<()> {
-        if event.text.split_whitespace().count() != 1 {
-            return sink
-                .emit(json!({"type":"notice","text":"Usage: /restart"}))
-                .await;
-        }
-        if event.id.is_empty() {
-            return Ok(());
-        }
-        let receipt = PathBuf::from(format!("{}.restarts.json", self.store.0.display()));
-        match has_restart_receipt(&receipt, &event.id) {
-            Ok(true) => return Ok(()),
-            Ok(false) => {},
-            Err(_) => return sink.emit(json!({"type":"notice","text":"Restart unavailable: cannot verify the durable restart receipt."})).await,
-        }
-        let Some(command) = self
-            .env
-            .get("SOULSTEADS_MESSAGING_SYSTEMD_UNIT")
-            .and_then(|unit| resolve_restart_command(unit))
-        else {
-            return sink.emit(json!({"type":"notice","text":"/restart is unavailable: SOULSTEADS_MESSAGING_SYSTEMD_UNIT must name an allowed .service unit."})).await;
-        };
-        let existing = self
-            .sessions
-            .lock()
-            .await
-            .get(&format!("matrix\0{context}"))
-            .cloned();
-        if let Some(existing) = existing
-            && let Ok(mut state) = existing.try_lock()
-            && state.mirror.take().is_some()
-        {
-            drop(state);
-            sink.emit(json!({"type":"notice","text":"Mirror mode stopped."}))
-                .await?;
-        }
-        if self
-            .restart_pending
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            return sink.emit(json!({"type":"notice","text":"A restart is being dispatched. Please continue after the service returns."})).await;
-        }
-        let Ok(_idle) = self.matrix_work.try_write() else {
-            return sink.emit(json!({"type":"notice","text":"Cannot restart while a prompt, model command, or session initialization is active."})).await;
-        };
-        if !self.take_rate(event, sink).await? {
-            return Ok(());
-        }
-        let Some(owned_sink) = sink.owned() else {
-            return sink.emit(json!({"type":"notice","text":"Restart unavailable: this transport cannot retain its acknowledgement context."})).await;
-        };
-        self.restart_pending
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        let ack = sink
-            .emit(json!({"type":"notice","text":MATRIX_RESTART_ACK}))
-            .await;
-        if ack.is_err() || record_restart_receipt(&receipt, &event.id).is_err() {
-            self.restart_pending
-                .store(false, std::sync::atomic::Ordering::SeqCst);
-            return sink.emit(json!({"type":"notice","text":"Restart was not dispatched: acknowledgement or durable receipt failed."})).await;
-        }
-        matrix_read(sink, &event.id).await;
-        let dispatcher = self.restart_dispatcher.clone();
-        let pending = self.restart_pending.clone();
-        tokio::spawn(async move {
-            if let Err(error) = dispatcher.dispatch(command).await {
-                pending.store(false, std::sync::atomic::Ordering::SeqCst);
-                let _ = owned_sink.emit(json!({"type":"notice","text":format!("Restart dispatch failed: {error}. The service was not confirmed restarted.")})).await;
-            }
-        });
-        Ok(())
-    }
-    async fn open(
-        &self,
-        platform: &str,
-        context: &str,
-        backend: &str,
-        state: &mut Conversation,
-    ) -> Result<Client> {
-        if state.backend == backend
-            && let Some(client) = &state.client
-        {
-            return Ok(client.clone());
-        }
-        let stored = self.store.get(platform, context, backend)?;
-        self.open_session(
-            platform,
-            context,
-            backend,
-            state,
-            SessionOpen::Ensure(stored),
-        )
-        .await
-    }
+}
 
-    async fn open_session(
-        &self,
-        platform: &str,
-        context: &str,
-        backend: &str,
-        state: &mut Conversation,
-        operation: SessionOpen,
-    ) -> Result<Client> {
-        let (stored, resume_only, allow_missing_pi) = match operation {
-            SessionOpen::Ensure(stored) => (stored, false, false),
-            SessionOpen::Select(stored) => (stored, false, backend == "pi"),
-            SessionOpen::Resume(stored) => (Some(stored), true, false),
-        };
-        let configured_home = self.agent_home(backend)?;
-        let directory = configured_home.clone().unwrap_or_else(|| {
-            stored
-                .as_ref()
-                .map(|entry| PathBuf::from(&entry.cwd))
-                .unwrap_or_else(|| session_dir(&self.workspace, platform, context))
-        });
-        let identity = self.backend_identity(backend)?;
-        if let Some(stored) = &stored
-            && (resume_only
-                || configured_home.is_some()
-                || stored.backend_id.contains(";agent-home:"))
-            && (stored.cwd != directory.to_string_lossy() || stored.backend_id != identity)
-        {
-            bail!("Stored backend identity or workspace differs; history preserved");
-        }
-        let profile = if configured_home.is_none() && backend == "opencode" {
-            self.backend_config(backend)?["profileDir"]
-                .as_str()
-                .filter(|profile| !profile.is_empty())
-        } else {
-            None
-        };
-        let applied = profile
-            .map(|profile| crate::profile::apply(profile, &directory))
-            .transpose()?;
-        let directory = if let Some(applied) = &applied {
-            applied.verify()?;
-            applied.directory.clone()
-        } else if configured_home.is_some() {
-            directory
-        } else {
-            std::fs::create_dir_all(&directory)?;
-            std::fs::canonicalize(directory)?
-        };
-        #[cfg(feature = "agent-network")]
-        let tool_session = if self.agent_tool_owner(platform, context, backend) {
-            let bridge = self.agent_tools.get().context(
-                "agentMessaging.tools is enabled but Bridge::prepare_agent_tools was not called",
-            )?;
-            Some(crate::delivery::agent_tools::AgentToolSession::start(bridge.clone()).await?)
-        } else {
-            None
-        };
-        #[cfg(feature = "agent-network")]
-        let (client, identity) = if let Some(session) = &tool_session {
-            let config = self.backend_config(backend)?;
-            let servers = config["mcpServers"].as_array().cloned().unwrap_or_default();
-            if servers
-                .iter()
-                .any(|server| server["name"] == "soulsteads_agents")
-            {
-                bail!("Backend already declares reserved MCP server soulsteads_agents");
-            }
-            self.launch_with_extra(backend, &directory, Some(session.registration()))
-                .await?
-        } else {
-            self.launch(backend, &directory).await?
-        };
-        #[cfg(not(feature = "agent-network"))]
-        let (client, identity) = self.launch(backend, &directory).await?;
-        let publication = async {
-            if let Some(applied) = &applied {
-                applied.verify()?;
-            }
-            let session = if let Some(stored) = stored {
-                if stored.cwd != directory.to_string_lossy() || stored.backend_id != identity {
-                    bail!("Stored backend identity or workspace differs; history preserved");
-                }
-                match client.load_session(&stored.session_id, true).await {
-                    Ok(_) => stored.session_id,
-                    // Pi may return a session ID before writing a history file.
-                    // Only an explicit switch may replace an unresolvable link.
-                    Err(error)
-                        if allow_missing_pi && error.is::<crate::adapters::PiSessionMissing>() =>
-                    {
-                        client.new_session().await?
-                    }
-                    Err(error) => return Err(error),
-                }
-            } else {
-                client.new_session().await?
-            };
-            if let Some(applied) = &applied {
-                applied.verify()?;
-            }
-            if !resume_only {
-                self.store.set(
-                    Entry {
-                        connector: platform.into(),
-                        thread_id: context.into(),
-                        session_id: session,
-                        cwd: directory.to_string_lossy().into(),
-                        backend_id: identity,
-                        updated_at: chrono::Utc::now().to_rfc3339(),
-                        backend: backend.into(),
-                    },
-                    true,
-                )?;
-            }
-            Result::<()>::Ok(())
-        }
-        .await;
-        if let Err(error) = publication {
-            let _ = client.shutdown().await;
-            return Err(error);
-        }
-        #[cfg(feature = "agent-network")]
-        if let Some(old_tools) = state.agent_tools.take() {
-            old_tools.close();
-        }
-        if let Some(old) = state.client.replace(client.clone()) {
-            let _ = old.shutdown().await;
-        }
-        #[cfg(feature = "agent-network")]
-        {
-            state.agent_tools = tool_session;
-        }
-        if state.backend != backend {
-            state.projects.clear();
-            state.picker.clear();
-            state.selected_cwd = None;
-            state.mirror = None;
-        }
-        state.backend = backend.into();
-        state.created_at = Instant::now();
-        if !matches!(platform, "matrix" | "cli") {
-            state.last_activity = state.created_at;
-            state.message_count = 0;
-            state.input_chars = 0;
-            state.output_chars = 0;
-        }
-        Ok(client)
-    }
-
-    fn picker_enabled(&self, platform: &str) -> bool {
-        let picker = &self.config["sessionPicker"];
-        let connectors = strings(picker, "connectors");
-        boolean(picker, "enabled")
-            && (connectors.is_empty() || connectors.iter().any(|name| name == platform))
-    }
-
-    async fn shared_help(&self, event: &Event, state: &Conversation) -> String {
-        let trigger = self
-            .env
-            .get(&format!("{}_TRIGGER", event.platform.to_uppercase()))
-            .map(String::as_str)
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| string(&self.config, "trigger"));
-        let mut text = format!(
-            "{} - Soulsteads Agent Messaging\n\nBridge commands:\n- /h or /help - Show this help\n- /status - Show current chat session info\n",
-            string(&self.config, "botName")
-        );
-        if self.picker_enabled(&event.platform) {
-            let seconds = self.config["sessionPicker"]["mirrorIntervalSeconds"]
-                .as_f64()
-                .filter(|value| *value != 0.0)
-                .unwrap_or(60.0)
-                .max(10.0);
-            text.push_str(&format!("- /p - List saved projects/workdirs from the ACP backend\n- /p <n> - Select a project/workdir\n- /s - List saved sessions in the selected project\n- /s <n> - Switch to a saved session and show recent history\n- /m <n> - Mirror a saved session read-only, checking every {seconds}s\n- /m - Stop mirror mode\n- /r - Reload current session and show recent history\n- /d - Detach from the current session without deleting it\n"));
-        }
-        if event.platform == "mattermost" && boolean(&self.config["mattermost"], "threadIsolation")
-        {
-            text.push_str(
-                "- /resume - Reopen this thread's saved conversation without sending a prompt\n",
-            );
-        }
-        if event.platform == "mattermost" {
-            text.push_str(
-                "- /cancel - Request cancellation of the active prompt in this conversation\n",
-            );
-            if self.mattermost_receipts.is_some() {
-                text.push_str(
-                    "- /recover - Send your oldest saved, unsent text reply in this thread\n",
-                );
-            }
-        }
-        text.push_str("- /clear or /reset - Reset this binding and request deletion of current session history\n");
-        if matches!(event.platform.as_str(), "web" | "telegram" | "mattermost")
-            && let Some(client) = &state.client
-        {
-            let commands = client.commands().await;
-            if !commands.is_empty() {
-                text.push_str("\nOpenCode commands:\n");
-                for command in commands {
-                    text.push_str(&format!(
-                        "- /{} - {}\n",
-                        command["name"].as_str().unwrap_or("undefined"),
-                        command["description"].as_str().unwrap_or("undefined")
-                    ));
-                }
-            }
-        }
-        text.push_str(&format!("\nUsage: {trigger} <your question>"));
-        text
-    }
-    fn backend_identity(&self, backend: &str) -> Result<String> {
-        let config = self.backend_config(backend)?;
-        if !string(config, "backendId").is_empty() {
-            if let Some(home) = self.agent_home(backend)? {
-                return Ok(format!(
-                    "{};agent-home:{}",
-                    string(config, "backendId"),
-                    home.display()
-                ));
-            }
-            return Ok(string(config, "backendId").to_owned());
-        }
-        let identity = std::iter::once(string(config, "command").to_owned())
-            .chain(strings(config, "args"))
-            .collect::<Vec<_>>();
-        let base = format!(
-            "command-sha256:{:x}",
-            Sha256::digest(serde_json::to_vec(&identity)?)
-        );
-        Ok(self
-            .agent_home(backend)?
-            .map(|home| format!("{base};agent-home:{}", home.display()))
-            .unwrap_or(base))
-    }
-    async fn clear_stored(&self, platform: &str, context: &str, backend: &str) -> Result<bool> {
-        let Some(entry) = self.store.get(platform, context, backend)? else {
-            return Ok(false);
-        };
-        // Never delete a session through a changed backend or a picked/foreign cwd.
-        let directory = self.expected_directory(platform, context, backend)?;
-        if entry.cwd != directory.to_string_lossy()
-            || entry.backend_id != self.backend_identity(backend)?
-        {
-            return Ok(false);
-        }
-        let config = self.backend_config(backend)?;
-        let profile = if self.agent_home(backend)?.is_none() && backend == "opencode" {
-            config["profileDir"]
-                .as_str()
-                .filter(|value| !value.is_empty())
-        } else {
-            None
-        };
-        let applied = match profile
-            .map(|profile| crate::profile::apply(profile, &directory))
-            .transpose()
-        {
-            Ok(applied) => applied,
-            // Unsafe or unavailable profile preparation must not authorize an
-            // ACP launch, but must not prevent forgetting the local binding.
-            Err(_) => return Ok(false),
-        };
-        if let Some(applied) = &applied
-            && applied.verify().is_err()
-        {
-            return Ok(false);
-        }
-        if let Ok((client, _)) = self.launch(backend, &directory).await {
-            let deleted = if client.load_session(&entry.session_id, true).await.is_ok() {
-                client.delete_session().await.is_ok()
-            } else {
-                false
-            };
-            let _ = client.shutdown().await;
-            return Ok(deleted);
-        }
-        Ok(false)
-    }
-    async fn launch(&self, backend: &str, directory: &Path) -> Result<(Client, String)> {
-        self.launch_with_extra(backend, directory, None).await
-    }
-
-    #[cfg(feature = "agent-network")]
-    fn agent_tool_owner(&self, platform: &str, context: &str, backend: &str) -> bool {
-        self.config["agentMessaging"]["tools"]["enabled"] == true
-            && self.config["agentMessaging"]["tools"]["harness"] == backend
-            && self.config["agentMessaging"]["agents"]
-                .as_array()
-                .is_some_and(|agents| {
-                    agents.iter().any(|agent| {
-                        agent["target"]["platform"] == platform
-                            && agent["target"]["context"] == context
-                            && agent["target"]["backend"] == backend
-                    })
-                })
-    }
-
-    async fn launch_with_extra(
-        &self,
-        backend: &str,
-        directory: &Path,
-        extra_server: Option<Value>,
-    ) -> Result<(Client, String)> {
-        if let Some(home) = self.agent_home(backend)? {
-            let actual = std::fs::canonicalize(directory).with_context(|| {
-                format!(
-                    "Configured agent home is unavailable: {}",
-                    directory.display()
-                )
-            })?;
-            if actual != home || !actual.is_dir() {
-                bail!("Configured agent home rejects a foreign or unavailable workspace");
-            }
-        }
-        let config = self.backend_config(backend)?;
-        let command = string(config, "command");
-        if command.is_empty() {
-            bail!("Backend executable not configured");
-        }
-        let (command, args) = crate::adapters::launch::resolve(
-            backend,
-            command,
-            strings(config, "args"),
-            self.env
-                .get("OPENCODE_PATH")
-                .filter(|path| Path::new(path).is_file())
-                .map(String::as_str),
-            Transport::select(backend, config)?,
-        )?;
-        let identity = self.backend_identity(backend)?;
-        let mut env: BTreeMap<String, String> = if backend == "opencode" {
-            self.env.clone()
-        } else {
-            BTreeMap::new()
-        };
-        env.extend(
-            config["env"]
-                .as_object()
-                .into_iter()
-                .flatten()
-                .filter_map(|(key, value)| value.as_str().map(|value| (key.clone(), value.into()))),
-        );
-        const LOCAL_TOOLS_GRANT: &str = "SOULSTEADS_LOCAL_AGENT_TOOLS_GRANT";
-        const REVIEW_TOOLS_GRANT: &str = "SOULSTEADS_LOCAL_AGENT_REVIEW_GRANT";
-        env.remove(LOCAL_TOOLS_GRANT);
-        env.remove(REVIEW_TOOLS_GRANT);
-        #[cfg(feature = "agent-network")]
-        if backend == "codex"
-            && let Some(server) = extra_server.as_ref()
-            && let Some(fingerprint) =
-                crate::delivery::agent_tools::runtime_grant_fingerprint(server)
-        {
-            if self.review_queue.is_some() {
-                env.insert(REVIEW_TOOLS_GRANT.into(), fingerprint.clone());
-            }
-            env.insert(LOCAL_TOOLS_GRANT.into(), fingerprint);
-        }
-        let mut servers = config["mcpServers"].as_array().cloned().unwrap_or_default();
-        if let Some(server) = extra_server {
-            servers.push(server);
-        }
-        let client = Client::connect(
-            Transport::select(backend, config)?,
-            Options {
-                command,
-                args,
-                cwd: directory.to_owned(),
-                env,
-                inherit_env: backend == "opencode" && self.inherit_opencode_env,
-                timeout: Duration::from_secs(300),
-            },
-            servers,
-        )
-        .await?;
-        if backend == "soulsteads" {
-            client.enable_serial_followups();
-        }
-        Ok((client, identity))
-    }
-    async fn picker(
-        &self,
-        event: &Event,
-        context: &str,
-        command: &str,
-        argument: &str,
-        state: &mut Conversation,
-        sink: &dyn Sink,
-    ) -> Result<()> {
-        if !boolean(&self.config["sessionPicker"], "enabled")
-            || (!strings(&self.config["sessionPicker"], "connectors").is_empty()
-                && !strings(&self.config["sessionPicker"], "connectors").contains(&event.platform))
-        {
-            return sink.emit(json!({"type":"response","text":format!("Unknown command: {}. Try /help",event.text)})).await;
-        }
-        let backend = self.selected(&event.platform, context)?;
-        if matches!(command, "/m" | "/mirror") {
-            if argument.is_empty() {
-                let text = if state.mirror.take().is_some() {
-                    "Mirror mode stopped."
-                } else {
-                    "Mirror mode is not running."
-                };
-                return sink.emit(json!({"type":"response","text":text})).await;
-            }
-            let Some(session) = picker_index(argument)
-                .and_then(|index| state.picker.get(index))
-                .cloned()
-            else {
-                return sink
-                    .emit(json!({"type":"response","text":"Unknown session number. Run /s again."}))
-                    .await;
-            };
-            let Some(owned) = sink.owned() else {
-                bail!("Connector does not support persistent mirror output");
-            };
-            let history = self.mirror_snapshot(&backend, &session).await?;
-            let text = format!(
-                "Mirror mode on: {}\nProject: {}\nSession: {}\n\nChecking every {}s. Any message here stops mirroring.\n\n{}",
-                session["title"].as_str().unwrap_or("(untitled session)"),
-                session["cwd"].as_str().unwrap_or(""),
-                session["sessionId"].as_str().unwrap_or(""),
-                self.mirror_interval().as_secs(),
-                history_message(&history, false).replacen("Recent history:", "Current tail:", 1)
-            );
-            state.mirror = Some(Mirror {
-                generation: uuid::Uuid::new_v4(),
-                session,
-                backend,
-                fingerprint: history_fingerprint(&history),
-                next_poll: Instant::now() + self.mirror_interval(),
-                sink: owned,
-            });
-            return sink.emit(json!({"type":"response","text":text})).await;
-        }
-        if matches!(command, "/r" | "/reload") {
-            let Some(entry) = self.store.get(&event.platform, context, &backend)? else {
-                return sink.emit(json!({"type":"response","text":"No saved session is bound to this thread. Use /p and /s <number> first."})).await;
-            };
-            let session =
-                json!({"sessionId":entry.session_id,"cwd":entry.cwd,"title":"current session"});
-            return self
-                .attach(
-                    event,
-                    context,
-                    Attachment {
-                        backend: &backend,
-                        session: &session,
-                        expected_identity: Some(&entry.backend_id),
-                        reload: true,
-                    },
-                    state,
-                    sink,
-                )
-                .await;
-        }
-        if matches!(command, "/p" | "/projects") && argument.is_empty() {
-            let directory = self.expected_directory(&event.platform, context, &backend)?;
-            let (client, _) = self.launch(&backend, &directory).await?;
-            let sessions = client.list_sessions().await;
-            client.shutdown().await?;
-            let mut counts = HashMap::<String, usize>::new();
-            for session in sessions? {
-                if let Some(cwd) = session["cwd"].as_str().filter(|cwd| !cwd.is_empty())
-                    && self.configured_cwd_allows(&backend, cwd)?
-                {
-                    *counts.entry(cwd.into()).or_default() += 1;
-                }
-            }
-            let mut projects: Vec<_> = counts.into_iter().collect();
-            projects.sort_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(&right.0)));
-            projects.truncate(20);
-            state.projects = projects.iter().map(|(cwd, _)| cwd.clone()).collect();
-            let text = if projects.is_empty() {
-                "No saved ACP sessions found.".into()
-            } else {
-                format!(
-                    "Projects:\n{}\nUse /p <number> to choose a project.",
-                    projects
-                        .iter()
-                        .enumerate()
-                        .map(|(index, (cwd, count))| format!(
-                            "{}. {}\n   {cwd}\n   {count} session{}",
-                            index + 1,
-                            project_name(cwd),
-                            if *count == 1 { "" } else { "s" }
-                        ))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                )
-            };
-            return sink.emit(json!({"type":"response","text":text})).await;
-        }
-        if matches!(command, "/p" | "/projects") {
-            let Some(cwd) = picker_index(argument)
-                .and_then(|index| state.projects.get(index))
-                .cloned()
-            else {
-                return sink
-                    .emit(json!({"type":"response","text":"Unknown project number. Run /p again."}))
-                    .await;
-            };
-            state.selected_cwd = Some(cwd);
-            state.picker.clear();
-        }
-        let Some(cwd) = state.selected_cwd.clone() else {
-            return sink.emit(json!({"type":"response","text":"No project selected. Run /p first, then /p <number>."})).await;
-        };
-        if matches!(command, "/s" | "/sessions") && !argument.is_empty() {
-            let Some(session) = picker_index(argument)
-                .and_then(|index| state.picker.get(index))
-                .cloned()
-            else {
-                return sink
-                    .emit(json!({"type":"response","text":"Unknown session number. Run /s again."}))
-                    .await;
-            };
-            return self
-                .attach(
-                    event,
-                    context,
-                    Attachment {
-                        backend: &backend,
-                        session: &session,
-                        expected_identity: None,
-                        reload: false,
-                    },
-                    state,
-                    sink,
-                )
-                .await;
-        }
-        let (client, _) = self.launch(&backend, Path::new(&cwd)).await?;
-        let sessions = client.list_sessions().await;
-        client.shutdown().await?;
-        state.picker = sessions?
-            .into_iter()
-            .filter(|session| session["cwd"] == cwd)
-            .take(20)
-            .collect();
-        let text = if state.picker.is_empty() {
-            "No saved sessions found for this project.".into()
-        } else {
-            format!(
-                "Sessions in {}:\n{}\nUse /s <number> to switch interactively.\nUse /m <number> to mirror read-only.",
-                project_name(&cwd),
-                state
-                    .picker
-                    .iter()
-                    .enumerate()
-                    .map(|(index, session)| format!(
-                        "{}. {}\n   {}",
-                        index + 1,
-                        session["title"]
-                            .as_str()
-                            .filter(|title| !title.is_empty())
-                            .unwrap_or("(untitled session)"),
-                        session["sessionId"]
-                            .as_str()
-                            .unwrap_or("")
-                            .chars()
-                            .take(8)
-                            .collect::<String>()
-                    ))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            )
-        };
-        let text = if matches!(command, "/p" | "/projects") {
-            format!("Selected project: {}\n{cwd}\n\n{text}", project_name(&cwd))
-        } else {
-            text
-        };
-        sink.emit(json!({"type":"response","text":text})).await
-    }
-    async fn attach(
-        &self,
-        event: &Event,
-        context: &str,
-        attachment: Attachment<'_>,
-        state: &mut Conversation,
-        sink: &dyn Sink,
-    ) -> Result<()> {
-        let Attachment {
-            backend,
-            session,
-            expected_identity,
-            reload,
-        } = attachment;
-        let cwd = session["cwd"].as_str().context("Invalid project path")?;
-        let session_id = session["sessionId"]
-            .as_str()
-            .context("Invalid saved session")?;
-        if !self.configured_cwd_allows(backend, cwd)? {
-            bail!("Configured agent home rejects a foreign session workspace");
-        }
-        let identity = self.backend_identity(backend)?;
-        if expected_identity.is_some_and(|expected| expected != identity) {
-            bail!("Stored backend identity differs");
-        }
-        self.revoke_local_client(&event.platform, context);
-        #[cfg(feature = "agent-network")]
-        let tool_session = if self.agent_tool_owner(&event.platform, context, backend) {
-            let bridge = self.agent_tools.get().context(
-                "agentMessaging.tools is enabled but Bridge::prepare_agent_tools was not called",
-            )?;
-            Some(crate::delivery::agent_tools::AgentToolSession::start(bridge.clone()).await?)
-        } else {
-            None
-        };
-        #[cfg(feature = "agent-network")]
-        let launch = if let Some(session) = &tool_session {
-            self.launch_with_extra(backend, Path::new(cwd), Some(session.registration()))
-                .await
-        } else {
-            self.launch(backend, Path::new(cwd)).await
-        };
-        #[cfg(not(feature = "agent-network"))]
-        let launch = self.launch(backend, Path::new(cwd)).await;
-        let (client, identity) = match launch {
-            Ok(launch) => launch,
-            Err(error) => {
-                #[cfg(feature = "agent-network")]
-                if let Some(session) = &tool_session {
-                    session.close();
-                }
-                return Err(error);
-            }
-        };
-        let publication = async {
-            let mut unavailable = false;
-            let history = match client.load_session(session_id, false).await {
-                Ok(history) => history,
-                Err(_) => {
-                    unavailable = true;
-                    client.load_session(session_id, true).await?;
-                    vec![]
-                }
-            };
-            self.store.set(
-                Entry {
-                    connector: event.platform.clone(),
-                    thread_id: context.into(),
-                    session_id: session_id.into(),
-                    cwd: cwd.into(),
-                    backend_id: identity,
-                    updated_at: chrono::Utc::now().to_rfc3339(),
-                    backend: backend.into(),
-                },
-                false,
-            )?;
-            Ok::<_, anyhow::Error>((history, unavailable))
-        }
-        .await;
-        let (history, unavailable) = match publication {
-            Ok(published) => published,
-            Err(error) => {
-                let _ = client.shutdown().await;
-                #[cfg(feature = "agent-network")]
-                if let Some(session) = &tool_session {
-                    session.close();
-                }
-                return Err(error);
-            }
-        };
-        #[cfg(feature = "agent-network")]
-        if let Some(previous) = state.agent_tools.take() {
-            previous.close();
-        }
-        if let Some(previous) = state.client.replace(client) {
-            let _ = previous.close_session().await;
-            let _ = previous.shutdown().await;
-        }
-        #[cfg(feature = "agent-network")]
-        {
-            state.agent_tools = tool_session;
-        }
-        state.backend = backend.into();
-        state.selected_cwd = Some(cwd.into());
-        let header = if reload {
-            "Reloaded session"
-        } else {
-            "Attached to session"
-        };
-        let text = format!(
-            "{header}: {}\nProject: {cwd}\nSession: {session_id}\n\n{}",
-            session["title"]
-                .as_str()
-                .filter(|title| !title.is_empty())
-                .unwrap_or("(untitled session)"),
-            history_message(&history, unavailable)
-        );
-        sink.emit(json!({"type":"response","text":text})).await
-    }
-    fn backend_config(&self, backend: &str) -> Result<&Value> {
-        if !["opencode", "codex", "claude", "pi", "copilot", "soulsteads"].contains(&backend) {
-            bail!("Unknown or unconfigured backend");
-        }
-        if self.config["acp"]["backends"][backend].is_object() {
-            return Ok(&self.config["acp"]["backends"][backend]);
-        }
-        if backend == "opencode" {
-            return Ok(&self.config["acp"]);
-        }
-        bail!("Unknown or unconfigured backend")
-    }
-    async fn process(
-        &self,
-        event: &Event,
-        context: &str,
-        conversation: &ConversationSlot,
-        turn: Option<Arc<MatrixTurn>>,
-        sink: &dyn Sink,
-        source_web_commands: bool,
-    ) -> Result<()> {
-        let mut command = event
-            .text
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let receipt = if event.platform == "mattermost" {
-            self.mattermost_receipts
-                .as_ref()
-                .map(|store| {
-                    Ok::<_, anyhow::Error>((
-                        store,
-                        crate::mattermost_receipts::Scope::new(event, sink)?,
-                    ))
-                })
-                .transpose()?
-        } else {
-            None
-        };
-        if let Some((store, scope)) = &receipt {
-            if store.seen(scope)? {
-                // WebSocket replay is not permission to execute a turn again.
-                return Ok(());
-            }
-            if command == "/recover" {
-                if event.text.split_whitespace().count() != 1 {
-                    return sink
-                        .emit(
-                            json!({"type":"notice","text":"Usage: /recover (without arguments)."}),
-                        )
-                        .await;
-                }
-                return store.recover(scope, sink).await;
-            }
-        } else if event.platform == "mattermost" && command == "/recover" {
-            return sink
-                .emit(json!({"type":"notice","text":"Mattermost reply recovery is not enabled."}))
-                .await;
-        }
-        let cancel_dispatch = if command == "/cancel" {
-            if let Some(turn) = &turn {
-                Some(turn.cancel_dispatch.lock().await)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let mut state = conversation.lock().await;
-        if matches!(event.platform.as_str(), "matrix" | "cli") {
-            state.last_activity = Instant::now();
-        }
-        let argument = event
-            .text
-            .split_once(char::is_whitespace)
-            .map(|(_, tail)| tail.trim())
-            .unwrap_or("");
-        if !matches!(command.as_str(), "/m" | "/mirror") && state.mirror.take().is_some() {
-            sink.emit(json!({"type":"response","text":"Mirror mode stopped."}))
-                .await?;
-        }
-        if source_web_commands && event.text.starts_with('/') {
-            let normalized = event.text.to_lowercase();
-            let name = normalized
-                .strip_prefix('/')
-                .unwrap_or("")
-                .split(' ')
-                .next()
-                .unwrap_or("");
-            if matches!(
-                name,
-                "p" | "projects"
-                    | "s"
-                    | "sessions"
-                    | "m"
-                    | "mirror"
-                    | "r"
-                    | "reload"
-                    | "d"
-                    | "detach"
-            ) {
-                if !self.picker_enabled(&event.platform) {
-                    return sink.emit(json!({"type":"response","text":format!("Unknown command: {}. Try /help",event.text)})).await;
-                }
-                command = format!("/{name}");
-            } else if !matches!(
-                normalized.as_str(),
-                "/status" | "/help" | "/h" | "/clear" | "/reset" | "/cancel"
-            ) {
-                let commands = if let Some(client) = &state.client {
-                    client.commands().await
-                } else {
-                    vec![]
-                };
-                if commands.iter().any(|command| command["name"] == name) {
-                    command.clear();
-                } else {
-                    return sink.emit(json!({"type":"response","text":format!("Unknown command: {}. Try /help",event.text)})).await;
-                }
-            }
-        }
-        if command == "/cancel" {
-            if event.platform == "mattermost" {
-                if !argument.is_empty() {
-                    return sink
-                        .emit(
-                            json!({"type":"response","text":"Usage: /cancel (without arguments)."}),
-                        )
-                        .await;
-                }
-                if state.client.is_none() {
-                    let text = if boolean(&self.config["mattermost"], "threadIsolation") {
-                        "No open session in this thread."
-                    } else {
-                        "No open session in this channel."
-                    };
-                    return sink.emit(json!({"type":"response","text":text})).await;
-                }
-            }
-            if event.platform == "matrix" {
-                let Some(turn) = &turn else {
-                    return sink
-                        .emit(json!({"type":"notice","text":"No active prompt in this thread."}))
-                        .await;
-                };
-                if !conversation
-                    .matrix_admission
-                    .lock()
-                    .unwrap()
-                    .turn
-                    .as_ref()
-                    .is_some_and(|active| Arc::ptr_eq(active, turn))
-                {
-                    return sink
-                        .emit(json!({"type":"notice","text":"No active prompt in this thread."}))
-                        .await;
-                }
-                if turn.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
-                    return sink.emit(json!({"type":"notice","text":"Cancellation is already pending for this thread."})).await;
-                }
-            }
-            if let Some(client) = &state.client
-                && let Err(error) = client.cancel().await
-            {
-                if event.platform != "matrix" {
-                    return Err(error);
-                }
-                return sink.emit(json!({"type":"notice","text":"Cancellation failed; the active prompt remains running."})).await;
-            }
-            if let Some(turn) = &turn {
-                turn.cancelled
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-            drop(cancel_dispatch);
-            return sink
-                .emit(json!({"type":"response","text":"Cancellation requested."}))
-                .await;
-        }
-        if command == "/status" {
-            let mut text = if matches!(event.platform.as_str(), "matrix" | "cli") {
-                format!(
-                    "Backend: {}\nMessages: {}\nInput/output chars: {}/{}",
-                    self.selected(&event.platform, context)?,
-                    state.message_count,
-                    state.input_chars,
-                    state.output_chars
-                )
-            } else if state.client.is_none() {
-                if event.platform == "mattermost"
-                    && boolean(&self.config["mattermost"], "threadIsolation")
-                    && !event.thread.is_empty()
-                    && self.has_persisted(&event.platform, context)?
-                {
-                    "This thread has a saved session. Address the bot with /resume to reopen it without starting a prompt.".to_owned()
-                } else {
-                    "No active session.".to_owned()
-                }
-            } else {
-                crate::core::session_status(
-                    state.message_count,
-                    state.input_chars,
-                    state.output_chars,
-                    state.created_at.elapsed(),
-                    state.last_activity.elapsed(),
-                )
-            };
-            if let Some((store, scope)) = &receipt {
-                text.push_str("\n\n");
-                text.push_str(store.status(scope)?);
-            }
-            return sink.emit(json!({"type":"response","text":text})).await;
-        }
-        if event.platform == "matrix" && matches!(command.as_str(), "/help" | "/h") {
-            return sink
-                .emit(json!({"type":"notice","text":MATRIX_COMMAND_MENU}))
-                .await;
-        }
-        if event.platform != "matrix"
-            && matches!(command.as_str(), "/help" | "/h" | "/commands")
-            && argument.is_empty()
-        {
-            let text = if event.platform == "cli" {
-                "Commands: /help /status /backend /model /models /effort /mode /cancel /compact /commands /clear /reset /restart; picker: /p /s /r /d /m".to_owned()
-            } else {
-                self.shared_help(event, &state).await
-            };
-            return sink.emit(json!({"type":"response","text":text})).await;
-        }
-        if state.client.as_ref().is_some_and(Client::accepts_followups) {
-            if event.platform == "matrix" && !event.text.starts_with('/') {
-                if turn
-                    .as_ref()
-                    .is_some_and(|turn| turn.cancelled.load(std::sync::atomic::Ordering::SeqCst))
-                {
-                    return sink.emit(json!({"type":"response","text":"Sorry, the backend did not accept your additional message."})).await;
-                }
-                if let Some(turn) = &turn {
-                    turn.forwarded
-                        .store(true, std::sync::atomic::Ordering::SeqCst);
-                }
-                state.message_count += 1;
-                state.input_chars += event.text.encode_utf16().count();
-                let client = state.client.clone().unwrap();
-                drop(state);
-                if client
-                    .forward_content(&event.text, event.images.clone())
-                    .await
-                    .is_err()
-                {
-                    sink.emit(json!({"type":"response","text":"Sorry, the backend did not accept your additional message."})).await?;
-                } else if client.queues_followups() {
-                    sink.emit(json!({"type":"notice","text":"Additional message queued for this session after the current request. Unsubmitted queued messages are discarded on cancellation, non-successful completion or disconnect."})).await?;
-                }
-                return Ok(());
-            }
-            return sink.emit(json!({"type":"response","text":"A request is already running in this thread."})).await;
-        }
-        if event.platform == "mattermost" && command == "/resume" {
-            let text = if !boolean(&self.config["mattermost"], "threadIsolation")
-                || event.thread.is_empty()
-            {
-                "Resume requires an isolated Mattermost thread."
-            } else if !argument.is_empty() {
-                "Usage: /resume (without a session ID)."
-            } else {
-                let backend = self.selected(&event.platform, context)?;
-                let Some(saved) = self.store.get(&event.platform, context, &backend)? else {
-                    return sink.emit(json!({"type":"response","text":"No saved session is bound to this thread."})).await;
-                };
-                if let Some(client) = state
-                    .client
-                    .as_ref()
-                    .filter(|client| !client.acp_transport_closed())
-                {
-                    if state.backend != backend
-                        || client.session_id().await.as_deref() != Some(saved.session_id.as_str())
-                    {
-                        bail!("Active session does not match the saved thread binding");
-                    }
-                    "This thread's saved session is already active."
-                } else {
-                    self.open_session(
-                        &event.platform,
-                        context,
-                        &backend,
-                        &mut state,
-                        SessionOpen::Resume(saved),
-                    )
-                    .await?;
-                    "Saved session resumed."
-                }
-            };
-            return sink.emit(json!({"type":"response","text":text})).await;
-        }
-        if matches!(command.as_str(), "/clear" | "/reset" | "/d" | "/detach") {
-            let backend = self.selected(&event.platform, context)?;
-            let had_session = matches!(event.platform.as_str(), "matrix" | "cli")
-                || state.client.is_some()
-                || self
-                    .store
-                    .get(&event.platform, context, &backend)?
-                    .is_some();
-            self.revoke_local_client(&event.platform, context);
-            let mut backend_delete_confirmed = false;
-            if let Some(client) = state.client.take() {
-                let deletion = async {
-                    if matches!(command.as_str(), "/clear" | "/reset") {
-                        client.delete_session().await?;
-                        backend_delete_confirmed = true;
-                    } else {
-                        client.close_session().await?;
-                    }
-                    Result::<()>::Ok(())
-                }
-                .await;
-                let _ = client.shutdown().await;
-                // Source clear/reset discards the local binding even if backend
-                // deletion fails. Detach retains its existing error behavior.
-                if !matches!(command.as_str(), "/clear" | "/reset") {
-                    deletion?;
-                }
-            } else if matches!(command.as_str(), "/clear" | "/reset") {
-                backend_delete_confirmed = self
-                    .clear_stored(&event.platform, context, &backend)
-                    .await?;
-            }
-            self.store
-                .remove(&event.platform, context, Some(&backend))?;
-            if !matches!(event.platform.as_str(), "matrix" | "cli") {
-                state.message_count = 0;
-                state.input_chars = 0;
-                state.output_chars = 0;
-            }
-            let text = if event.platform != "matrix" && !had_session {
-                "No active session."
-            } else if !backend_delete_confirmed
-                && (event.platform == "telegram"
-                    || (event.platform == "mattermost"
-                        && matches!(command.as_str(), "/clear" | "/reset")))
-            {
-                "Local session reset. The backend did not confirm deletion of previous history, which may remain; the next message will start a fresh session."
-            } else {
-                "Session cleared. Next message will start a fresh session."
-            };
-            if matches!(event.platform.as_str(), "matrix" | "cli") {
-                sink.emit(json!({"type":"session_state","state":"cleared"}))
-                    .await?;
-                return sink.emit(json!({"type":"response","text":text})).await;
-            }
-            sink.emit(json!({"type":"response","text":text})).await?;
-            sink.emit(json!({"type":"session_state","state":"cleared"}))
-                .await?;
-            return Ok(());
-        }
-        if event.platform == "matrix" && command == "/backend" {
-            let arguments: Vec<_> = argument.split_whitespace().collect();
-            if arguments.is_empty()
-                || (arguments.len() == 1 && matches!(arguments[0], "status" | "list"))
-            {
-                let mut names = vec!["opencode".to_owned()];
-                if let Some(backends) = self.config["acp"]["backends"].as_object() {
-                    names.extend(
-                        backends
-                            .keys()
-                            .filter(|name| name.as_str() != "opencode")
-                            .cloned(),
-                    );
-                }
-                return sink.emit(json!({"type":"notice","text":format!("Backend: {}; configured: {}", self.selected(&event.platform, context)?, names.join(", "))})).await;
-            }
-            if arguments.len() != 1 {
-                bail!("Usage: /backend [name|status|list]");
-            }
-        }
-        if command == "/backend" && argument.is_empty() {
-            return sink.emit(json!({"type":"response","text":format!("Backend: {}",self.selected(&event.platform,context)?)})).await;
-        }
-        let backend = if command == "/backend" {
-            argument.to_owned()
-        } else {
-            self.selected(&event.platform, context)?
-        };
-        if [
-            "/p",
-            "/projects",
-            "/s",
-            "/sessions",
-            "/r",
-            "/reload",
-            "/m",
-            "/mirror",
-        ]
-        .contains(&command.as_str())
-        {
-            return self
-                .picker(event, context, &command, argument, &mut state, sink)
-                .await;
-        }
-        if event.platform == "matrix"
-            && ![
-                "/backend", "/model", "/models", "/effort", "/mode", "/agent", "/config",
-                "/restart",
-            ]
-            .contains(&command.as_str())
-        {
-            let _ = sink.emit(json!({"type":"thinking"})).await;
-        }
-        if state.backend != backend {
-            self.revoke_local_client(&event.platform, context);
-        }
-        let mut client = if command == "/backend"
-            && backend == "pi"
-            && (state.backend != backend || state.client.is_none())
-        {
-            let stored = self.store.get(&event.platform, context, &backend)?;
-            self.open_session(
-                &event.platform,
-                context,
-                &backend,
-                &mut state,
-                SessionOpen::Select(stored),
-            )
-            .await?
-        } else {
-            self.open(&event.platform, context, &backend, &mut state)
-                .await?
-        };
-        if event.platform == "matrix"
-            && matches!(
-                command.as_str(),
-                "/model" | "/models" | "/effort" | "/mode" | "/agent" | "/commands"
-            )
-        {
-            let text = matrix_session_control(&client, &command, argument).await?;
-            return sink.emit(json!({"type":"notice","text":text})).await;
-        }
-        if command == "/backend" {
-            return sink
-                .emit(json!({"type":"response","text":format!("Backend selected: {backend}")}))
-                .await;
-        }
-        if ["/model", "/models", "/effort", "/mode", "/agent", "/config"]
-            .contains(&command.as_str())
-        {
-            let options = client.config_options().await;
-            let kind = if command == "/effort" {
-                "thought_level"
-            } else {
-                "model"
-            };
-            if matches!(command.as_str(), "/mode" | "/agent") {
-                if !argument.is_empty() && !["list", "status"].contains(&argument) {
-                    client.set_mode(argument).await?;
-                }
-                return sink
-                    .emit(json!({"type":"response","text":client.modes().await.to_string()}))
-                    .await;
-            }
-            if command == "/config" {
-                let mut args = argument.split_whitespace();
-                if let (Some(id), Some(value)) = (args.next(), args.next()) {
-                    client.set_option(id, value).await?;
-                }
-            } else if !argument.is_empty() && !["list", "status"].contains(&argument) {
-                let option = options
-                    .iter()
-                    .find(|item| {
-                        item["id"] == kind
-                            || item["category"] == kind
-                            || (kind == "thought_level" && item["id"] == "effort")
-                    })
-                    .context("ACP does not advertise this option")?;
-                client
-                    .set_option(option["id"].as_str().unwrap_or(kind), argument)
-                    .await?;
-            }
-            let options = client.config_options().await;
-            let text = if event.platform == "telegram" && command == "/model" {
-                telegram_model_view(&options)
-            } else {
-                serde_json::to_string(&options)?
-            };
-            return sink.emit(json!({"type":"response","text":text})).await;
-        }
-        if command == "/restart" {
-            return sink
-                .emit(json!({"type":"response","text":"Restart is not enabled."}))
-                .await;
-        }
-        state.input_chars += event.text.encode_utf16().count();
-        if event.platform != "matrix" {
-            sink.emit(json!({"type":"thinking"})).await?;
-        }
-        let durable_turn = receipt
-            .as_ref()
-            .map(|(store, scope)| store.begin(scope))
-            .transpose()?;
-        drop(state);
-        let local_client = self
-            .issue_local_client(event, context, &backend, &client, sink)
-            .await;
-        #[cfg(not(feature = "agent-network"))]
-        let _ = local_client;
-        #[cfg(feature = "agent-network")]
-        let human_root_ask_budget = crate::delivery::agent_tools::HumanRootAskBudget::new();
-        #[cfg(feature = "agent-network")]
-        let mut tool_scope = self
-            .activate_human_tool_scope(conversation, local_client, &human_root_ask_budget)
-            .await;
-        let mut retried = false;
-        let mut completion_guard = None;
-        let (result, tool_results, observation, delivery) = loop {
-            if let Some(turn) = &turn {
-                let dispatch = turn.cancel_dispatch.lock().await;
-                if turn.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
-                    return sink.emit(json!({"type":"response","text":if retried { "Request cancelled before retrying." } else { "Request cancelled before prompting." }})).await;
-                }
-                drop(dispatch);
-            }
-            let submission = self.resolve_human_prompt(&client, event, sink).await?;
-            let (result, tool_results, had_activity, observation, delivery) = self
-                .prompt_attempt(&client, &submission, sink, None, None)
-                .await?;
-            if event.platform == "web" {
-                let empty = crate::core::sanitize(&crate::core::media(&result.text, false).1)
-                    .trim()
-                    .is_empty();
-                let normal = result.stop_reason.as_deref() == Some("end_turn");
-                let has_markers = [false, true].into_iter().any(|document| {
-                    !crate::core::media(&result.text, document).0.is_empty()
-                        || !crate::core::media(&tool_results, document).0.is_empty()
-                });
-                if empty
-                    && !has_markers
-                    && normal
-                    && !had_activity
-                    && !result.output.had_server_request
-                    && !result.output.output_lost
-                    && result.output.raw_chars == 0
-                    && result.output.chunks == 0
-                    && result.output.tool_calls == 0
-                    && event.images.is_empty()
-                    && delivery.uploaded == 0
-                    && delivery.processed == 0
-                {
-                    if retried {
-                        let mut state = conversation.lock().await;
-                        self.revoke_local_client(&event.platform, context);
-                        self.store
-                            .remove(&event.platform, context, Some(&backend))?;
-                        if let Some(previous) = state.client.take() {
-                            let _ = previous.shutdown().await;
-                        }
-                        *state = Conversation::default();
-                        drop(state);
-                        sink.emit(json!({"type":"session_state","state":"stale-invalidated"}))
-                            .await?;
-                        let delivered = sink.emit(json!({"type":"error","message":"The AI service completed without returning a usable response. Please try again."})).await;
-                        let mut observation = observation;
-                        observation["failed"] = true.into();
-                        observation["usableOutput"] = false.into();
-                        observation["deliveredChars"] = 0.into();
-                        observation["uploadedImages"] = 0.into();
-                        observation["deliveryFailed"] = delivered.is_err().into();
-                        crate::debug_log::observation(&observation);
-                        let _ = sink.emit(observation).await;
-                        return delivered;
-                    }
-                    let mut observation = observation;
-                    observation["retry"] = true.into();
-                    observation["deliveredChars"] = 0.into();
-                    observation["uploadedImages"] = 0.into();
-                    crate::debug_log::observation(&observation);
-                    let _ = sink.emit(observation).await;
-                    let mut state = conversation.lock().await;
-                    self.revoke_local_client(&event.platform, context);
-                    self.store
-                        .remove(&event.platform, context, Some(&backend))?;
-                    if let Some(previous) = state.client.take() {
-                        let _ = previous.shutdown().await;
-                    }
-                    *state = Conversation::default();
-                    client = self
-                        .open(&event.platform, context, &backend, &mut state)
-                        .await?;
-                    state.input_chars += event.text.encode_utf16().count();
-                    drop(state);
-                    let local = self
-                        .issue_local_client(event, context, &backend, &client, sink)
-                        .await;
-                    #[cfg(feature = "agent-network")]
-                    {
-                        drop(tool_scope.take());
-                        tool_scope = self
-                            .activate_human_tool_scope(conversation, local, &human_root_ask_budget)
-                            .await;
-                    }
-                    #[cfg(not(feature = "agent-network"))]
-                    let _ = local;
-                    retried = true;
-                    continue;
-                }
-                break (result, tool_results, observation, delivery);
-            }
-            if event.platform != "matrix" {
-                break (result, tool_results, observation, delivery);
-            }
-            completion_guard = if let Some(turn) = &turn {
-                Some(turn.cancel_dispatch.lock().await)
-            } else {
-                None
-            };
-            if turn
-                .as_ref()
-                .is_some_and(|turn| turn.cancelled.load(std::sync::atomic::Ordering::SeqCst))
-                || result.stop_reason.as_deref() == Some("cancelled")
-            {
-                return finish_response(sink, "Request cancelled.", observation, delivery.uploaded)
-                    .await;
-            }
-            if event.text.split_whitespace().next() == Some("/compact") {
-                let transport = client.transport_name();
-                let text = if result.stop_reason.as_deref() == Some("end_turn") {
-                    format!("Compaction completed for this {transport} session.")
-                } else {
-                    format!(
-                        "Compaction was not confirmed by {transport} (stop reason: {}).",
-                        result
-                            .stop_reason
-                            .as_deref()
-                            .filter(|reason| !reason.is_empty())
-                            .unwrap_or("unknown")
-                    )
-                };
-                return finish_response(sink, &text, observation, delivery.uploaded).await;
-            }
-            if let Some(reason) = result
-                .stop_reason
-                .as_deref()
-                .filter(|reason| !reason.is_empty())
-                && reason != "end_turn"
-            {
-                return finish_response(
-                    sink,
-                    &format!(
-                        "{} stopped without normal completion ({reason}).",
-                        client.transport_name()
-                    ),
-                    observation,
-                    delivery.uploaded,
-                )
-                .await;
-            }
-            let clean = crate::core::sanitize(&crate::core::media(&result.text, false).1);
-            let has_markers = [false, true].into_iter().any(|document| {
-                !crate::core::media(&result.text, document).0.is_empty()
-                    || !crate::core::media(&result.output.tool_results, document)
-                        .0
-                        .is_empty()
-            });
-            if !clean.is_empty() || has_markers || result.output.image_count > 0 {
-                break (result, tool_results, observation, delivery);
-            }
-            if retried
-                || had_activity
-                || turn
-                    .as_ref()
-                    .is_some_and(|turn| turn.forwarded.load(std::sync::atomic::Ordering::SeqCst))
-            {
-                return finish_response(sink, "Sorry, the ACP backend completed without returning a usable response. Please try again.", observation, delivery.uploaded).await;
-            }
-            let mut observation = observation;
-            observation["retry"] = true.into();
-            observation["deliveredChars"] = 0.into();
-            observation["uploadedImages"] = 0.into();
-            crate::debug_log::observation(&observation);
-            let _ = sink.emit(observation).await;
-            drop(completion_guard.take());
-            let mut state = conversation.lock().await;
-            self.revoke_local_client(&event.platform, context);
-            self.store
-                .remove(&event.platform, context, Some(&backend))?;
-            if let Some(previous) = state.client.take() {
-                let _ = previous.shutdown().await;
-            }
-            *state = Conversation::default();
-            client = self
-                .open(&event.platform, context, &backend, &mut state)
-                .await?;
-            state.input_chars += event.text.encode_utf16().count();
-            drop(state);
-            let local = self
-                .issue_local_client(event, context, &backend, &client, sink)
-                .await;
-            #[cfg(feature = "agent-network")]
-            {
-                drop(tool_scope.take());
-                tool_scope = self
-                    .activate_human_tool_scope(conversation, local, &human_root_ask_budget)
-                    .await;
-            }
-            #[cfg(not(feature = "agent-network"))]
-            let _ = local;
-            retried = true;
-        };
-        let _completion_guard = completion_guard;
-        let mut state = conversation.lock().await;
-        state.message_count += 1;
-        if matches!(event.platform.as_str(), "matrix" | "cli") {
-            state.output_chars += result.text.encode_utf16().count();
-        }
-        state.last_activity = Instant::now();
-        let mut clean = result.text.clone();
-        let mut uploaded = delivery.attempted;
-        let mut successful_uploads = delivery.uploaded;
-        let mut successful_images = delivery.uploaded;
-        let mut failed_uploads = delivery.failed;
-        let cwd = client.working_directory();
-        for document in [false, true] {
-            let (paths, remaining) = crate::core::media(&clean, document);
-            clean = remaining;
-            let (tool_paths, _) = crate::core::media(&tool_results, document);
-            for path in tool_paths.into_iter().chain(paths) {
-                if uploaded.len() >= 16 {
-                    break;
-                }
-                if !uploaded.insert(path.clone()) {
-                    continue;
-                }
-                if let Ok(media) = crate::media::read_supported(
-                    cwd,
-                    &std::env::temp_dir().join("doclibrary_cache"),
-                    &path,
-                    20 * 1024 * 1024,
-                ) {
-                    let is_image = media.mime.starts_with("image/");
-                    if sink
-                        .upload(&media.name, &media.mime, media.bytes)
-                        .await
-                        .is_ok()
-                    {
-                        successful_uploads += 1;
-                        successful_images += usize::from(is_image);
-                    } else {
-                        failed_uploads += 1;
-                    }
-                } else {
-                    failed_uploads += 1;
-                }
-            }
-        }
-        let clean = crate::core::sanitize(&clean);
-        if !matches!(event.platform.as_str(), "matrix" | "cli") {
-            state.output_chars += clean.encode_utf16().count();
-        }
-        let text = if (event.platform == "matrix" && clean.is_empty())
-            || (event.platform != "matrix" && clean.trim().is_empty())
-        {
-            (if result.stop_reason.as_deref() == Some("cancelled") {
-                "Request cancelled."
-            } else if successful_uploads > 0 {
-                ""
-            } else if !uploaded.is_empty()
-                || result.output.image_count > 0
-                || result.output.had_tool_activity
-            {
-                "Sorry, the ACP backend completed without returning a usable response. Please try again."
-            } else {
-                "The AI returned no text response."
-            })
-            .to_owned()
-        } else if matches!(event.platform.as_str(), "telegram" | "mattermost")
-            && result.stop_reason.as_deref() == Some("cancelled")
-        {
-            format!("Partial response (cancelled): {clean}\nRequest cancelled.")
-        } else {
-            clean
-        };
-        let mut observation = observation;
-        observation["uploadedMedia"] = successful_uploads.into();
-        observation["uploadFailures"] = failed_uploads.into();
-        if let Some(turn) = durable_turn {
-            drop(state);
-            let outcome = match result.stop_reason.as_deref() {
-                Some("cancelled") => crate::mattermost_receipts::Outcome::Cancelled,
-                Some("end_turn") => crate::mattermost_receipts::Outcome::Completed,
-                _ => crate::mattermost_receipts::Outcome::Stopped,
-            };
-            let result = turn.finish(outcome, &text, sink).await;
-            return observe_response(sink, &text, observation, successful_images, result).await;
-        }
-        finish_response(sink, &text, observation, successful_images).await
-    }
-    async fn resolve_human_prompt<'a>(
-        &'a self,
-        client: &'a Client,
-        event: &'a Event,
-        sink: &dyn Sink,
-    ) -> Result<ResolvedPrompt<'a>> {
-        let session = client.session_id().await;
-        let permissions = matches!(event.platform.as_str(), "matrix" | "telegram")
-            && self.config[&event.platform]["interactivePermissions"] == true
-            && !event.id.is_empty()
-            && !event.user.is_empty()
-            && !event.room.is_empty()
-            && session
-                .as_deref()
-                .is_some_and(|session| !session.is_empty());
-        let forms = event.platform == "matrix"
-            && self.config["matrix"]["interactiveQuestions"] != false
-            && !event.id.is_empty()
-            && !event.user.is_empty()
-            && !event.room.is_empty();
-        let interaction = PromptInteraction {
-            permissions,
-            forms,
-            scope: (permissions || forms)
-                .then(|| self.permission_scope(event, sink, client.working_directory())),
-        };
-        let presentation = PromptPresentation {
-            live_updates: true,
-            tool_messages: self.config["toolMessages"].clone(),
-            platform: event.platform.clone(),
-            terminal_thread: self.config["matrix"]["terminalThread"].clone(),
-            matrix_full_paths: self.config["matrix"]["showFullPaths"] == true,
-        };
-        Ok(ResolvedPrompt::human(
-            &event.text,
-            &event.images,
-            interaction,
-            presentation,
-        ))
-    }
-    async fn resolve_workspace_prompt<'a>(
-        &'a self,
-        _client: &'a Client,
-        event: &'a Event,
-        tool_approvals: bool,
-    ) -> Result<ResolvedPrompt<'a>> {
-        let permissions = tool_approvals;
-        Ok(ResolvedPrompt::human(
-            &event.text,
-            &event.images,
-            PromptInteraction {
-                permissions,
-                forms: false,
-                scope: None,
-            },
-            PromptPresentation {
-                live_updates: true,
-                tool_messages: self.config["toolMessages"].clone(),
-                platform: "workspace".into(),
-                terminal_thread: Value::Null,
-                matrix_full_paths: false,
-            },
-        ))
-    }
-    async fn prompt_attempt(
-        &self,
-        client: &Client,
-        submission: &ResolvedPrompt<'_>,
-        sink: &dyn Sink,
-        control: Option<&PromptControl>,
-        workspace_approvals: Option<&dyn WorkspaceToolApprovals>,
-    ) -> Result<(crate::acp::Response, String, bool, Value, InlineDelivery)> {
-        use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
-        if !submission.source.admits_human_brokers()
-            && (submission.interaction.permissions
-                || submission.interaction.forms
-                || submission.interaction.scope.is_some()
-                || submission.presentation.live_updates
-                || !submission.presentation.tool_messages.is_null()
-                || !submission.presentation.terminal_thread.is_null()
-                || submission.presentation.matrix_full_paths)
-        {
-            bail!("non-human prompt retained human interaction or presentation authority");
-        }
-        let (mut permission_requests, _permission_guard) = if submission.interaction.permissions {
-            let (requests, guard) = client.permission_handler();
-            (Some(requests), Some(guard))
-        } else {
-            (None, None)
-        };
-        let (mut form_requests, _form_guard) = if submission.interaction.forms {
-            client
-                .form_handler()
-                .map(|(guard, receiver)| (Some(receiver), Some(guard)))
-                .unwrap_or((None, None))
-        } else {
-            (None, None)
-        };
-        let mut questions = FuturesUnordered::new();
-        let mut approvals = FuturesUnordered::<BoxFuture<'_, ()>>::new();
-        let scope = submission.interaction.scope.clone();
-        let mut receiver = client.subscribe();
-        let prompt = client.prompt_controlled(submission.text, submission.images.to_vec(), control);
-        tokio::pin!(prompt);
-        let mut captured = String::new();
-        let mut presentation_lost = false;
-        let mut delivery = InlineDelivery::default();
-        let mut presenter = crate::tools::TurnPresenter::new(
-            submission.presentation.tool_messages.clone(),
-            &submission.presentation.platform,
-            submission.presentation.terminal_thread.clone(),
-        )
-        .with_matrix_full_paths(submission.presentation.matrix_full_paths);
-        let result = {
-            let (finish_presentation, mut prompt_finished) = tokio::sync::oneshot::channel();
-            // Progress and broker notices can contend for the same connector send lock.
-            // Poll this ordered presentation lane alongside the brokers, not inside
-            // a select branch that would stop polling the current lock holder.
-            let present = async {
-                loop {
-                    let update = tokio::select! {
-                        biased;
-                        _ = &mut prompt_finished => break,
-                        update = receiver.recv() => update,
-                    };
-                    match update {
-                        Ok(update) => {
-                            if submission.presentation.live_updates {
-                                deliver_inline(
-                                    client,
-                                    sink,
-                                    &mut delivery,
-                                    update["collectorImageCount"].as_u64().unwrap_or(0) as usize,
-                                )
-                                .await;
-                                present_update(sink, &update, &mut captured, &mut presenter).await;
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            let first_overflow = !presentation_lost;
-                            presentation_lost = true;
-                            if first_overflow && submission.presentation.live_updates {
-                                let _ = sink.emit(json!({"type":"error","message":"Activity stream overflow; final response remains intact."})).await;
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-            };
-            tokio::pin!(present);
-            let (result, prompt_settled) = loop {
-                tokio::select! {
-                    result = &mut prompt => break (result, true),
-                    // Before finish_presentation is sent, only channel closure can end this lane.
-                    () = &mut present => break (Err(anyhow::anyhow!("ACP update channel closed")), false),
-                    request = async { match form_requests.as_mut() { Some(requests) => requests.recv().await, None => std::future::pending().await } } => {
-                        if let (Some(request), Some(scope)) = (request, scope.as_ref()) {
-                            questions.push(self.questions.request(scope.clone(), request.form, request.current, request.reply, sink));
-                        } else { form_requests = None; }
-                    }
-                    Some(()) = questions.next(), if !questions.is_empty() => {}
-                    request = async { match permission_requests.as_mut() { Some(requests) => requests.recv().await, None => std::future::pending().await } } => {
-                        if let Some(request) = request {
-                            if let Some(workspace) = workspace_approvals {
-                                approvals.push(workspace.request(request, client.working_directory().to_owned()));
-                            } else if let Some(scope) = scope.as_ref() {
-                                approvals.push(Box::pin(self.permissions.request(scope.clone(), request, sink)));
-                            } else {
-                                permission_requests = None;
-                            }
-                        } else { permission_requests = None; }
-                    }
-                    _ = approvals.next(), if !approvals.is_empty() => {},
-                }
-            };
-            // Invalidate pending controls and release their send locks before
-            // finishing any in-flight presentation and draining buffered updates.
-            drop(approvals);
-            drop(_permission_guard);
-            drop(questions);
-            drop(_form_guard);
-            if prompt_settled {
-                let _ = finish_presentation.send(());
-                present.await;
-            }
-            result
-        };
-        loop {
-            match receiver.try_recv() {
-                Ok(update) => {
-                    if submission.presentation.live_updates {
-                        deliver_inline(
-                            client,
-                            sink,
-                            &mut delivery,
-                            update["collectorImageCount"].as_u64().unwrap_or(0) as usize,
-                        )
-                        .await;
-                        present_update(sink, &update, &mut captured, &mut presenter).await;
-                    }
-                }
-                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
-                    presentation_lost = true
-                }
-                Err(_) => break,
-            }
-        }
-        if submission.presentation.live_updates {
-            deliver_inline(client, sink, &mut delivery, usize::MAX).await;
-        }
-        let (output, stop_reason, model) = client.prompt_observation().await;
-        let partial = result
-            .as_ref()
-            .err()
-            .and_then(|error| error.downcast_ref::<crate::native_client::PromptFailure>());
-        let clean = result
-            .as_ref()
-            .map(|response| response.text.as_str())
-            .ok()
-            .or_else(|| partial.map(|failure| failure.text.as_str()))
-            .map(|text| {
-                crate::core::sanitize(
-                    &crate::core::media(&crate::core::media(text, false).1, true).1,
-                )
-            })
-            .unwrap_or_default();
-        let captured_chars = captured.encode_utf16().count();
-        let diagnostic = crate::core::diagnostic_counts(
-            output.raw_chars,
-            captured_chars,
-            clean.encode_utf16().count(),
-        );
-        let observation = json!({"type":"prompt_end","rawChars":output.raw_chars,"capturedChars":captured_chars,"cleanChars":clean.encode_utf16().count(),"chunks":output.chunks,"toolCalls":output.tool_calls,"hadToolActivity":output.had_tool_activity,"hasImages":output.image_count>0,"imageCount":output.image_count,"outputLost":output.output_lost,"presentationLost":presentation_lost,"captureRecovered":captured_chars<output.raw_chars && !clean.is_empty(),"collectorClosed":output.collector_closed,"stopReason":stop_reason,"model":model,"diagnostic":diagnostic,"failed":result.is_err()});
-        if result.is_err() {
-            let mut observation = observation.clone();
-            let delivered = if partial.is_some() && !clean.trim().is_empty() {
-                sink.emit(json!({"type":"response","text":clean,"partial":true,"failed":true}))
-                    .await
-                    .is_ok()
-            } else {
-                false
-            };
-            observation["deliveredChars"] = if delivered {
-                clean.encode_utf16().count()
-            } else {
-                0
-            }
-            .into();
-            observation["deliveryFailed"] =
-                (partial.is_some() && !clean.trim().is_empty() && !delivered).into();
-            observation["uploadedImages"] = delivery.uploaded.into();
-            observation["uploadedMedia"] = delivery.uploaded.into();
-            observation["uploadFailures"] = delivery.failed.into();
-            crate::debug_log::observation(&observation);
-            let _ = sink.emit(observation).await;
-        }
-        let result = result?;
-        let had_activity = output.had_tool_activity || output.image_count > 0 || output.output_lost;
-        let mut observation = observation;
-        observation["uploadFailures"] = delivery.failed.into();
-        Ok((
-            result,
-            output.tool_results,
-            had_activity,
-            observation,
-            delivery,
-        ))
-    }
-    fn mirror_interval(&self) -> Duration {
-        Duration::from_secs(
-            self.config["sessionPicker"]["mirrorIntervalSeconds"]
-                .as_u64()
-                .unwrap_or(60)
-                .max(10),
-        )
-    }
-    async fn mirror_snapshot(&self, backend: &str, session: &Value) -> Result<Vec<Value>> {
-        let cwd = session["cwd"].as_str().context("Invalid mirror project")?;
-        if !self.configured_cwd_allows(backend, cwd)? {
-            bail!("Configured agent home rejects a foreign session workspace");
-        }
-        let (client, _) = self.launch(backend, Path::new(cwd)).await?;
-        let snapshot = client
-            .load_session(
-                session["sessionId"]
-                    .as_str()
-                    .context("Invalid mirror session")?,
-                false,
-            )
-            .await;
-        let _ = client.close_session().await;
-        client.shutdown().await?;
-        snapshot
-    }
-    pub async fn poll_mirrors(&self) -> Result<usize> {
-        let conversations: Vec<_> = self.sessions.lock().await.values().cloned().collect();
-        let mut updated = 0;
-        for conversation in conversations {
-            let snapshot = {
-                let Ok(mut state) = conversation.try_lock() else {
-                    continue;
-                };
-                let Some(mirror) = state.mirror.as_mut() else {
-                    continue;
-                };
-                if mirror.next_poll > Instant::now() {
-                    continue;
-                }
-                mirror.next_poll = Instant::now() + self.mirror_interval();
-                mirror.clone()
-            };
-            let history = self
-                .mirror_snapshot(&snapshot.backend, &snapshot.session)
-                .await;
-            let mut state = conversation.lock().await;
-            let Some(mirror) = state
-                .mirror
-                .as_mut()
-                .filter(|mirror| mirror.generation == snapshot.generation)
-            else {
-                continue;
-            };
-            match history {
-                Ok(history) => {
-                    let fingerprint = history_fingerprint(&history);
-                    if mirror.fingerprint != fingerprint {
-                        mirror.fingerprint = fingerprint;
-                        snapshot.sink.emit(json!({"type":"response","text":history_message(&history,false).replacen("Recent history:","Mirror update:",1)})).await?;
-                        updated += 1;
-                    }
-                }
-                Err(_) => {
-                    state.mirror = None;
-                    snapshot.sink.emit(json!({"type":"response","text":"Mirror mode stopped: session history could not be loaded."})).await?;
-                }
-            }
-        }
-        Ok(updated)
-    }
-    /// Counts live-client invalidations committed after exact-backend store removal
-    /// succeeds, including absent mappings and pending ACP cleanup. Cleanup retries
-    /// do not increment the count. Zero disables the sweep.
-    pub async fn expire(&self, retention: Duration) -> Result<usize> {
-        if retention.is_zero() {
-            return Ok(0);
-        }
-        self.expire_sessions(Instant::now(), |_, elapsed| elapsed >= retention)
-            .await
-    }
-
-    /// Sweep the explicit startup policy using one monotonic time snapshot.
-    /// Production supplies `Instant::now()`; deterministic callers can supply a
-    /// synthetic snapshot without changing clocks, environment, or persisted state.
-    /// Disabled platforms still retry retained owned cleanup, without invalidation.
-    pub async fn expire_with_policy(
-        &self,
-        policy: &SessionRetentionPolicy,
-        sweep_time: Instant,
-    ) -> Result<usize> {
-        self.expire_sessions(sweep_time, |platform, elapsed| {
-            policy
-                .minutes(platform)
-                .is_some_and(|minutes| elapsed.as_secs_f64() / 60.0 >= minutes)
-        })
-        .await
-    }
-
-    async fn expire_sessions(
-        &self,
-        sweep_time: Instant,
-        is_stale: impl Fn(&str, Duration) -> bool,
-    ) -> Result<usize> {
-        let sessions = self
-            .sessions
-            .lock()
-            .await
-            .iter()
-            .map(|(key, slot)| (key.clone(), slot.clone()))
-            .collect::<Vec<_>>();
-        let mut expired = 0;
-        for (key, session) in sessions {
-            let Some((platform, context)) = key.split_once('\0') else {
-                continue;
-            };
-            if platform == "workspace" {
-                continue;
-            }
-            let Ok(mut state) = session.try_lock() else {
-                continue;
-            };
-            let Ok(mut cleanup) = session.expiry_cleanup.try_lock() else {
-                continue;
-            };
-            if !cleanup_expired_client(&mut cleanup).await
-                || !is_stale(
-                    platform,
-                    sweep_time
-                        .checked_duration_since(state.last_activity)
-                        .unwrap_or_default(),
-                )
-                || state.client.as_ref().is_none_or(Client::accepts_followups)
-            {
-                continue;
-            }
-            {
-                let Ok(admission) = session.matrix_admission.try_lock() else {
-                    continue;
-                };
-                if admission.direct_owner
-                    || admission.turn.is_some()
-                    || admission.control_pending
-                    || admission.requests != 0
-                {
-                    continue;
-                }
-                self.revoke_local_client(platform, context);
-                if let Err(error) = self.store.remove(platform, context, Some(&state.backend)) {
-                    eprintln!("Session expiry mapping removal failed: {error}");
-                    continue;
-                }
-                *cleanup = state.client.take();
-                #[cfg(feature = "agent-network")]
-                if let Some(tools) = state.agent_tools.take() {
-                    tools.close();
-                }
-                state.mirror = None;
-                state.message_count = 0;
-                state.input_chars = 0;
-                state.output_chars = 0;
-            }
-            expired += 1;
-            cleanup_expired_client(&mut cleanup).await;
-        }
-        Ok(expired)
-    }
-    pub async fn shutdown(&self) -> Result<()> {
-        if let Some(registry) = &self.owner_registry {
-            registry.revoke_all();
-        }
-        let sessions = self
-            .sessions
-            .lock()
-            .await
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut failure = None;
-        for session in sessions {
-            #[cfg(unix)]
-            let _workspace = session.workspace_gate.lock().await;
-            let mut state = session.lock().await;
-            #[cfg(feature = "agent-network")]
-            if let Some(tools) = state.agent_tools.take() {
-                tools.close();
-            }
-            let mut cleanup = session.expiry_cleanup.lock().await;
-            cleanup_expired_client(&mut cleanup).await;
-            state.mirror = None;
-            #[cfg(unix)]
-            if let Err(error) = session.retire_workspace_client(&mut state).await {
-                failure.get_or_insert(error);
-                continue;
-            }
-            if let Some(client) = state.client.take() {
-                if let Err(error) = client.shutdown().await {
-                    failure.get_or_insert(error);
-                }
-            }
-        }
-        failure.map_or(Ok(()), Err)
-    }
+#[cfg(unix)]
+fn historical_home_selector(backend: &str) -> bool {
+    let mode = backend.split_once(':').map_or(backend, |(mode, _)| mode);
+    matches!(mode, crate::home_link::LINKED | crate::home_link::DETACHED)
 }
 
 pub fn csv(value: &str) -> Vec<String> {
@@ -4237,6 +2006,8 @@ mod resolved_prompt_tests {
                 platform: "matrix".into(),
                 terminal_thread: json!(true),
                 matrix_full_paths: true,
+                workspace_teams: false,
+                chat_tool_groups: Some(true),
             },
         );
 
@@ -4277,6 +2048,8 @@ mod resolved_prompt_tests {
                 platform: "matrix".into(),
                 terminal_thread: json!(true),
                 matrix_full_paths: true,
+                workspace_teams: false,
+                chat_tool_groups: Some(true),
             },
         );
 
@@ -4288,5 +2061,6 @@ mod resolved_prompt_tests {
         assert_eq!(submission.presentation.tool_messages, Value::Null);
         assert_eq!(submission.presentation.terminal_thread, Value::Null);
         assert!(!submission.presentation.matrix_full_paths);
+        assert!(submission.presentation.chat_tool_groups.is_none());
     }
 }

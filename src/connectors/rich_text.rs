@@ -1,5 +1,5 @@
 //! A small, safe CommonMark subset for outbound chat replies.
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::fmt::Write;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -32,13 +32,19 @@ fn telegram_table_preserves_inline_markup_in_wrapping_rows() {
     let source = "| PR | Title | Status |\n|---|---|---|\n| [#103](https://example.com/103) | Store `SQLite` & notes | Open |";
     assert_eq!(
         render(source, Dialect::Telegram).as_deref(),
-        Some("<b>PR · Title · Status</b>\n• <a href=\"https://example.com/103\">#103</a> · Store <code>SQLite</code> &amp; notes · Open")
+        Some(
+            "<b>PR · Title · Status</b>\n• <a href=\"https://example.com/103\">#103</a> · Store <code>SQLite</code> &amp; notes · Open"
+        )
     );
     let fenced = format!("```\n{source}\n```");
     let rendered = render(&fenced, Dialect::Telegram).unwrap();
     assert!(rendered.contains("|---|---|---|"));
     assert!(!rendered.contains("• "));
-    assert!(render(source, Dialect::Slack).unwrap().contains("|---|---|---|"));
+    assert!(
+        render(source, Dialect::Slack)
+            .unwrap()
+            .contains("|---|---|---|")
+    );
 }
 
 pub(crate) fn render(source: &str, dialect: Dialect) -> Option<String> {
@@ -48,6 +54,8 @@ pub(crate) fn render(source: &str, dialect: Dialect) -> Option<String> {
     let mut code_block = false;
     let mut link = false;
     let mut list: Vec<Option<u64>> = Vec::new();
+    let mut quote_depth = 0;
+    let mut quote_start = 0;
     let mut options = Options::ENABLE_STRIKETHROUGH;
     if html {
         options.insert(Options::ENABLE_TABLES);
@@ -76,8 +84,30 @@ pub(crate) fn render(source: &str, dialect: Dialect) -> Option<String> {
                 changed = true;
                 out.push_str(if html { "<b>" } else { "*" });
             }
-            Event::End(TagEnd::Strong | TagEnd::Heading(_)) => {
-                out.push_str(if html { "</b>" } else { "*" })
+            Event::End(TagEnd::Strong) => out.push_str(if html { "</b>" } else { "*" }),
+            Event::End(TagEnd::Heading(_)) => {
+                out.push_str(if html { "</b>\n\n" } else { "*\n\n" });
+            }
+            // Telegram has a blockquote tag; don't rewrite Slack's rendered
+            // lines with quote markers that would become literal inside fences.
+            Event::Start(Tag::BlockQuote(_)) if html => {
+                changed = true;
+                if quote_depth == 0 {
+                    if !out.is_empty() && !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    out.push_str("<blockquote>");
+                    quote_start = out.len();
+                }
+                quote_depth += 1;
+            }
+            Event::End(TagEnd::BlockQuote(_)) if html => {
+                quote_depth -= 1;
+                if quote_depth == 0 {
+                    let end = quote_start + out[quote_start..].trim_end_matches('\n').len();
+                    out.truncate(end);
+                    out.push_str("</blockquote>\n\n");
+                }
             }
             Event::Start(Tag::Emphasis) => {
                 changed = true;
@@ -97,10 +127,30 @@ pub(crate) fn render(source: &str, dialect: Dialect) -> Option<String> {
                     let _ = write!(out, "`{}`", escape(&text).replace('`', "′"));
                 }
             }
-            Event::Start(Tag::CodeBlock(_)) => {
+            Event::Start(Tag::CodeBlock(kind)) => {
                 changed = true;
                 code_block = true;
-                out.push_str(if html { "<pre><code>" } else { "```\n" });
+                if html {
+                    let language = match &kind {
+                        CodeBlockKind::Fenced(info) => info.split_ascii_whitespace().next(),
+                        CodeBlockKind::Indented => None,
+                    };
+                    // Only pass a short language token to Telegram, never the
+                    // rest of the fence info string or HTML attribute syntax.
+                    if let Some(language) = language.filter(|language| {
+                        language.len() <= 64
+                            && language.bytes().all(|b| {
+                                b.is_ascii_alphanumeric()
+                                    || matches!(b, b'_' | b'-' | b'+' | b'#' | b'.')
+                            })
+                    }) {
+                        let _ = write!(out, "<pre><code class=\"language-{language}\">");
+                    } else {
+                        out.push_str("<pre><code>");
+                    }
+                } else {
+                    out.push_str("```\n");
+                }
             }
             Event::End(TagEnd::CodeBlock) => {
                 code_block = false;
@@ -147,7 +197,7 @@ pub(crate) fn render(source: &str, dialect: Dialect) -> Option<String> {
                     out.push('\n');
                 }
             }
-            Event::End(TagEnd::Paragraph | TagEnd::Heading(_)) => out.push_str("\n\n"),
+            Event::End(TagEnd::Paragraph) => out.push_str("\n\n"),
             Event::SoftBreak | Event::HardBreak => out.push('\n'),
             Event::Rule => out.push_str("\n───\n"),
             Event::Text(text) | Event::Html(text) | Event::InlineHtml(text) => {
@@ -170,6 +220,16 @@ pub(crate) fn render(source: &str, dialect: Dialect) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slack_fenced_code_inside_a_markdown_quote_stays_literal() {
+        let source =
+            "> Example:\n>\n> ```rust\n>     let n = 1;\n>\n>     let m = 2;\n> ```\n\nFooter";
+        assert_eq!(
+            render(source, Dialect::Slack).as_deref(),
+            Some("Example:\n\n```\n    let n = 1;\n\n    let m = 2;\n\n```\n\nFooter")
+        );
+    }
 
     #[test]
     fn same_reply_uses_native_markup_and_blocks_raw_html() {

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
-  <title>Messaging · Soulsteads</title>
+  <title>Private workspace · Agent Messaging · Soulsteads</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="stylesheet" href="/workspace.css">
   <script type="module" src="/workspace.js"></script>
@@ -11,8 +11,8 @@
 <body>
   <header class="topbar">
     <div class="wrap">
-      <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H5l1.9-3.1A7.5 7.5 0 1 1 20 11.5Z"/><path d="M9 10h7m-7 4h4"/></svg></span>
-      <div class="brand"><span>Soulsteads</span><h1>Messaging</h1></div>
+      <img class="brand-mark" src="/favicon.svg" width="36" height="36" alt="">
+      <div class="brand"><span class="suite-label">Soulsteads</span><h1>Agent Messaging</h1></div>
       <span class="badge">Private workspace</span>
       <!-- workspace-sign-out -->
     </div>
@@ -21,18 +21,26 @@
     <p id="status" class="workspace-status" role="status">Loading your workspace…</p>
     <div class="layout" id="workspace" hidden>
       <div class="panel sidebar-shell">
-        <button id="toggle-conversations" type="button" aria-label="Agents" aria-controls="conversation-sidebar" aria-expanded="true" title="Hide agents">
+        <button id="toggle-conversations" type="button" aria-label="Agents" aria-controls="conversation-sidebar" aria-describedby="attention-announcement" aria-expanded="true" title="Hide agents">
           <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="M9 5v14m-3-10h.1M6 12h.1m-.1 3h.1"/></svg>
-          <span>Agents</span>
+          <span class="toggle-label">Agents</span>
+          <span id="attention-badge" aria-hidden="true" hidden></span>
         </button>
+        <p id="attention-announcement" class="sr-only" role="status"></p>
         <aside id="conversation-sidebar" class="sidebar" aria-labelledby="conversations-heading">
           <h2 id="conversations-heading" class="sr-only">Agents</h2>
           <div class="conversation-search">
-            <label class="sr-only" for="conversation-search">Find agents</label>
+            <label class="sr-only" for="conversation-search">Find chats or agents</label>
             <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 4 4"/></svg>
-            <input id="conversation-search" type="search" placeholder="Find agents" autocomplete="off" spellcheck="false" aria-controls="agents">
+            <input id="conversation-search" type="search" placeholder="Find chats" autocomplete="off" spellcheck="false" aria-controls="agents conversations" aria-keyshortcuts="Control+K Meta+K">
+            <kbd id="search-shortcut" aria-hidden="true">Ctrl K</kbd>
           </div>
           <p id="conversation-results" role="status"></p>
+          <p id="attention-unavailable" hidden>Approval status unavailable.</p>
+          <section id="attention" aria-labelledby="attention-heading" hidden>
+            <h3 id="attention-heading">Needs attention</h3>
+            <ul id="attention-chats" class="chat-list"></ul>
+          </section>
           <ul id="agents" class="chat-list" aria-label="Direct chats"></ul>
           <details id="history" hidden>
             <summary>Earlier chats</summary>
@@ -51,7 +59,7 @@
             </form>
             <p>These preferences apply to this workspace. Connector permissions, credentials, and agent profiles are managed on the host.</p>
           </details>
-          <a class="sidebar-docs" href="https://github.com/soulsteads/soulsteads-agent-messaging/blob/main/docs/PRIVATE-WORKSPACE.md" rel="noreferrer" referrerpolicy="no-referrer">Workspace help <span aria-hidden="true">↗</span></a>
+          <a class="sidebar-docs" href="/help" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" aria-label="Workspace help (opens in a new tab)">Workspace help <span aria-hidden="true">↗</span></a>
         </aside>
       </div>
       <section class="panel thread" aria-labelledby="detail-heading">
@@ -70,6 +78,117 @@
             <button id="reload" type="button">Refresh chat</button>
           </details>
         </header>
+        <dialog id="launch-preview" aria-labelledby="launch-heading">
+          <div class="home-preview-header">
+            <h3 id="launch-heading">Choose how to work</h3>
+            <button id="launch-close" type="button" autofocus>Close</button>
+          </div>
+          <label for="launch-mode">Launch mode</label>
+          <select id="launch-mode">
+            <option value="direct">Direct chat</option>
+            <option value="native">Native terminal</option>
+            <option value="home">Home-managed profile</option>
+          </select>
+          <section id="launch-direct">
+            <dl id="launch-direct-facts"></dl>
+            <p id="launch-direct-session"></p>
+            <button id="launch-direct-use" type="button" class="primary">Continue in direct chat</button>
+            <button id="launch-direct-agent" type="button" hidden>Choose a direct agent</button>
+          </section>
+          <section id="launch-native" hidden>
+            <label for="launch-native-client">Native client</label>
+            <select id="launch-native-client">
+              <option value="pi">Pi</option>
+              <option value="opencode">OpenCode</option>
+              <option value="codex">Codex</option>
+            </select>
+            <p>Open a terminal on the machine where the client and your account are configured. Change to your project directory and run the installed client.</p>
+            <code id="launch-native-command"></code>
+            <p>If Agent Home is installed, the equivalent uses the same terminal configuration:</p>
+            <code id="launch-native-home-command"></code>
+            <p>Open or resume history through the native client. This Workspace chat keeps its own session.</p>
+          </section>
+          <section id="launch-home" hidden>
+            <p id="launch-home-session"></p>
+            <button id="launch-home-review" type="button" class="primary">Review Home-managed profile</button>
+            <a id="launch-home-help" href="/help#link-home-profile" target="_blank" rel="noopener noreferrer">Set up a linked profile (opens in a new tab)</a>
+          </section>
+        </dialog>
+        <section id="home-link" aria-label="Linked Home profile" hidden>
+          <p id="home-state" role="status"></p>
+          <div class="actions">
+            <button id="home-review" type="button">Review linked profile</button>
+            <button id="home-unlink" type="button" hidden>Unlink profile</button>
+            <button id="home-refresh" type="button" hidden>Refresh chat to check link</button>
+            <a id="home-history-help" href="/help#recover-home-thread" target="_blank" rel="noopener noreferrer" hidden>Recover saved thread (opens in a new tab)</a>
+          </div>
+        </section>
+        <dialog id="home-preview" aria-labelledby="home-preview-heading">
+          <div class="home-preview-header">
+            <h3 id="home-preview-heading">Review Home profile</h3>
+            <button id="home-close" type="button" autofocus>Close</button>
+          </div>
+          <p id="home-preview-status" role="status"></p>
+          <button id="home-preview-refresh" type="button" hidden>Refresh chat to check link</button>
+          <a id="home-setup-help" href="/help#link-home-profile" target="_blank" rel="noopener noreferrer" hidden>Linked profile setup and recovery (opens in a new tab)</a>
+          <ul id="home-blockers" hidden></ul>
+          <dl id="home-findings"></dl>
+          <details id="home-settings" hidden>
+            <summary>More reviewed settings</summary>
+            <dl id="home-settings-findings"></dl>
+          </details>
+          <div class="actions">
+            <button id="home-attach" type="button" class="primary" hidden>Link profile</button>
+          </div>
+        </dialog>
+        <div class="execution-controls">
+          <button id="launch-choices" type="button" hidden>Launch choices</button>
+          <details id="execution-details" hidden>
+            <summary>Execution details</summary>
+            <div class="execution-body">
+              <dl>
+                <dt>Selected backend</dt><dd id="execution-backend"></dd>
+                <dt>Configured transport</dt><dd id="execution-transport"></dd>
+                <dt id="execution-native-label" hidden>Native execution</dt><dd id="execution-native" hidden></dd>
+                <dt id="execution-model-label" hidden>Reviewed native model</dt><dd id="execution-model" hidden></dd>
+                <dt>Session binding</dt><dd id="execution-binding"></dd>
+                <dt>Workspace</dt><dd id="execution-workspace"></dd>
+                <dt>Repository</dt><dd id="execution-repository"></dd>
+                <dt>Branch</dt><dd id="execution-branch"></dd>
+              </dl>
+              <p>Repository and branch show the latest workspace snapshot. Earlier turns have no recorded execution details.</p>
+            </div>
+          </details>
+        </div>
+        <section id="goal-status" aria-labelledby="goal-heading" hidden>
+          <div class="goal-header">
+            <h3 id="goal-heading">Goal status <span id="goal-issue-key" hidden></span></h3>
+            <a id="goal-workboard" target="_blank" rel="noopener noreferrer" hidden><span id="goal-link-label"></span> <span aria-hidden="true">↗</span></a>
+          </div>
+          <div id="goal-announcement" role="status" aria-atomic="true">
+            <p id="goal-disposition"></p>
+            <p id="goal-next"></p>
+          </div>
+          <p id="goal-evidence"></p>
+          <details id="goal-details" hidden>
+            <summary>Goal details</summary>
+            <div id="goal-facts-popup">
+              <div id="goal-dismiss" hidden>
+                <button id="goal-close-details" type="button">Close goal details</button>
+              </div>
+              <div id="goal-facts-panel" role="region" aria-label="Goal evidence and budget" tabindex="0">
+                <dl id="goal-facts"></dl>
+              </div>
+            </div>
+          </details>
+          <div id="goal-recovery" hidden>
+            <button id="check-goal-recovery" type="button">Check Harness recovery</button>
+            <div id="goal-recovery-announcement" role="status" aria-atomic="true">
+              <p id="goal-recovery-result"></p>
+              <p id="goal-recovery-evidence"></p>
+            </div>
+          </div>
+        </section>
         <div id="conversation" hidden>
           <div class="transcript-scroll" role="region" aria-label="Conversation history" tabindex="0">
             <button id="load-older" class="load-older" type="button" hidden>Load older messages</button>
@@ -109,6 +228,7 @@
             <div class="turn-tools">
               <span id="turn-activity" aria-hidden="true" hidden><span>.</span><span>.</span><span>.</span></span>
               <p id="turn-state" role="status"></p>
+              <button id="review-turn-activity" type="button" aria-controls="activity-drawer" hidden>Review tool activity</button>
               <button id="cancel-turn" type="button" aria-label="Stop generation" hidden><span aria-hidden="true">■</span> Stop</button>
             </div>
             <form id="prompt">
@@ -119,7 +239,6 @@
                 <p id="draft-conflict-message" role="status">Chat changed on another device. Refresh before sending.</p>
                 <button id="draft-refresh" type="button">Refresh chat before sending</button>
               </div>
-              <p id="send-feedback" class="send-feedback sr-only" role="status"></p>
               <div class="compose-row">
                 <div id="workspace-commands" class="command-palette" role="group" aria-label="Workspace commands" hidden>
                   <div class="command-heading"><strong>Workspace commands</strong><span>↑ ↓ to browse · Esc to close</span></div>
@@ -128,7 +247,7 @@
                 <label id="attachments" class="attachment-button" hidden>
                   <span class="sr-only">Attach images</span>
                   <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m20 11-7.7 7.7a4 4 0 0 1-5.7-5.7l8.4-8.4a2.8 2.8 0 0 1 4 4l-8.5 8.5a1.4 1.4 0 0 1-2-2l7.2-7.2"/></svg>
-                  <input id="images" type="file" multiple aria-describedby="image-limits">
+                  <input id="images" type="file" multiple aria-describedby="image-limits image-error">
                 </label>
                 <label class="sr-only" for="message">Message</label>
                 <textarea id="message" rows="2" maxlength="24576" placeholder="Message your agent…" aria-describedby="composer-help recipient" aria-controls="workspace-commands"></textarea>
@@ -138,6 +257,8 @@
                 <p id="image-names" role="status"></p>
                 <button id="clear-images" type="button">Clear attachments</button>
               </div>
+              <p id="send-feedback" class="draft-conflict" role="status" hidden></p>
+              <p id="image-error" class="draft-conflict" role="status" hidden></p>
               <div class="composer-notes">
                 <p id="composer-help">Type <kbd>/</kbd> for commands · Shift+Enter for a new line</p>
                 <p id="image-limits" hidden></p>

@@ -173,7 +173,14 @@ async fn copilot_acp_tools_reach_native_telegram_with_independent_privacy_gates(
 
     const ARGUMENT: &str = "copilot-argument 😀 ``` <b>literal</b>";
     const OUTPUT: &str = "copilot-output 😀 `@here` <b>literal</b>";
-    for mode in ["events", "trace", "status", "hermes"] {
+    for (mode, command_preview) in [
+        ("events", None),
+        ("events", Some(false)),
+        ("events", Some(true)),
+        ("trace", None),
+        ("status", None),
+        ("hermes", None),
+    ] {
         for show_calls in [false, true] {
             for show_arguments in [false, true] {
                 for show_output in [false, true] {
@@ -187,7 +194,7 @@ async fn copilot_acp_tools_reach_native_telegram_with_independent_privacy_gates(
                         ],
                         "text":"copilot-final-answer", "stopReason":"end_turn"
                     }]).to_string()).unwrap();
-                    let configuration = config::load(&json!({
+                    let mut settings = json!({
                         "rateLimitSeconds":0,
                         "sessionStorePath":root.path().join("store.json"),
                         "toolMessages":{
@@ -206,7 +213,12 @@ async fn copilot_acp_tools_reach_native_telegram_with_independent_privacy_gates(
                                 }
                             }}
                         }
-                    }).to_string(), &BTreeMap::new()).unwrap();
+                    });
+                    if let Some(visible) = command_preview {
+                        settings["toolMessages"]["showCommandPreview"] = json!(visible);
+                    }
+                    let configuration =
+                        config::load(&settings.to_string(), &BTreeMap::new()).unwrap();
                     let bridge =
                         Bridge::new(configuration, BTreeMap::new(), root.path().join("sessions"))
                             .unwrap();
@@ -292,12 +304,19 @@ async fn copilot_acp_tools_reach_native_telegram_with_independent_privacy_gates(
                             "{mode}: {requests:?}"
                         );
                     }
+                    // Grouped events use their own command-preview gate. Other modes
+                    // retain the general argument visibility rule.
+                    let command_visible = if mode == "events" {
+                        command_preview.unwrap_or(true)
+                    } else {
+                        show_arguments
+                    };
                     assert_eq!(
                         bodies
                             .iter()
                             .any(|body| body["text"].as_str().unwrap().contains(ARGUMENT)),
-                        show_calls && show_arguments,
-                        "{mode}: {requests:?}"
+                        show_calls && command_visible,
+                        "{mode}, preview={command_preview:?}, calls={show_calls}, arguments={show_arguments}, output={show_output}: {requests:?}"
                     );
                     let outputs: Vec<_> = bodies
                         .iter()
@@ -894,6 +913,44 @@ async fn telegram_edit_and_delete_lost_responses_converge_on_retry() {
             .values()
             .all(|body| body["text"].as_str().unwrap().contains("completed"))
     );
+    server.abort();
+}
+
+#[tokio::test]
+async fn telegram_formats_each_chunk_after_rendering() {
+    let (platform, event, requests, server) = fixture().await;
+    let sink = PlatformSink::new(platform, event);
+    let non_ascii = format!("**{}**", "é".repeat(2100));
+    sink.emit(json!({"type":"response","text":non_ascii}))
+        .await
+        .unwrap();
+    let long = format!(
+        "**{}**\n\n```text\n{}\n```",
+        "😀".repeat(2400),
+        "<&>".repeat(1600)
+    );
+    sink.emit(json!({"type":"response","text":long}))
+        .await
+        .unwrap();
+    let sent = requests.lock().await;
+    let messages: Vec<_> = sent
+        .iter()
+        .filter(|(method, _)| method.ends_with("sendMessage"))
+        .map(|(_, body)| body)
+        .collect();
+    assert!(messages.len() >= 4);
+    assert_eq!(messages[0]["text"], format!("<b>{}</b>", "é".repeat(2100)));
+    for chunk in messages {
+        assert_eq!(chunk["parse_mode"], "HTML");
+        let html = chunk["text"].as_str().unwrap();
+        assert_eq!(html.matches("<b>").count(), html.matches("</b>").count());
+        assert_eq!(
+            html.matches("<pre>").count(),
+            html.matches("</pre>").count()
+        );
+        assert!(!html.contains("```"));
+    }
+    drop(sent);
     server.abort();
 }
 

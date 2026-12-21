@@ -4,6 +4,7 @@ use crate::{
 };
 use anyhow::{Error, Result};
 use serde_json::{Value, json};
+use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TelegramApiRejectionKind {
@@ -112,11 +113,41 @@ struct ToolChunk {
 }
 
 pub(crate) async fn send(platform: &Platform, event: &Event, text: &str) -> Result<String> {
+    send_reply(platform, event, text, &mut None).await
+}
+
+pub(crate) async fn send_final_answer(
+    platform: &Platform,
+    event: &Event,
+    text: &str,
+) -> Result<()> {
+    let mut confirmed = None;
+    let result = send_reply(platform, event, text, &mut confirmed).await;
+    super::observe_reply(match &result {
+        Ok(_) if confirmed == Some(true) => "reply_accepted",
+        Ok(_) => "reply_unconfirmed",
+        Err(_) => "reply_send_failed",
+    });
+    result.map(|_| ())
+}
+
+async fn send_reply(
+    platform: &Platform,
+    event: &Event,
+    text: &str,
+    confirmed: &mut Option<bool>,
+) -> Result<String> {
     let mut last = String::new();
-    let rich = (text.len() <= 4096)
-        .then(|| crate::connectors::rich_text::render(text, crate::connectors::rich_text::Dialect::Telegram))
-        .flatten();
-    for (index, text) in split_lines(text, 4096).into_iter().enumerate() {
+    let chunks =
+        crate::connectors::rich_text::render(text, crate::connectors::rich_text::Dialect::Telegram)
+            .and_then(|html| split_rendered_html(&html))
+            .unwrap_or_else(|| {
+                split_lines(text, TELEGRAM_VISIBLE_LIMIT)
+                    .into_iter()
+                    .map(|text| (text, None))
+                    .collect()
+            });
+    for (index, (text, rich)) in chunks.into_iter().enumerate() {
         let mut body = json!({"chat_id":event.room,"text":text});
         body["link_preview_options"] = json!({"is_disabled":true});
         if let Ok(thread) = event.thread.parse::<i64>() {
@@ -130,20 +161,31 @@ pub(crate) async fn send(platform: &Platform, event: &Event, text: &str) -> Resu
         {
             body["reply_to_message_id"] = parent.into();
         }
-        let first = if let Some(html) = rich.as_ref().filter(|_| index == 0) {
+        let first = if let Some(html) = rich.as_ref() {
             let mut formatted = body.clone();
             formatted["text"] = json!(html);
             formatted["parse_mode"] = json!("HTML");
-            match platform.api("POST", "sendMessage", formatted).await {
-                Err(error) if error.downcast_ref::<TelegramApiRejection>().is_some_and(|r| r.kind == TelegramApiRejectionKind::InvalidFormatting) => {
-                    platform.api("POST", "sendMessage", body.clone()).await
+            match platform
+                .api_with_telegram_ack("POST", "sendMessage", formatted)
+                .await
+            {
+                Err(error)
+                    if error
+                        .downcast_ref::<TelegramApiRejection>()
+                        .is_some_and(|r| r.kind == TelegramApiRejectionKind::InvalidFormatting) =>
+                {
+                    platform
+                        .api_with_telegram_ack("POST", "sendMessage", body.clone())
+                        .await
                 }
                 result => result,
             }
         } else {
-            platform.api("POST", "sendMessage", body.clone()).await
+            platform
+                .api_with_telegram_ack("POST", "sendMessage", body.clone())
+                .await
         };
-        let response = match first {
+        let (response, acknowledged) = match first {
             Err(error)
                 if body.get("reply_to_message_id").is_some()
                     && error
@@ -154,11 +196,17 @@ pub(crate) async fn send(platform: &Platform, event: &Event, text: &str) -> Resu
             {
                 let mut retry = body;
                 retry.as_object_mut().unwrap().remove("reply_to_message_id");
-                platform.api("POST", "sendMessage", retry).await?
+                platform
+                    .api_with_telegram_ack("POST", "sendMessage", retry)
+                    .await?
             }
             result => result?,
         };
-        last = scalar(&response["message_id"]);
+        let id = &response["message_id"];
+        // Only an explicit success with a positive integer ID confirms this chunk.
+        *confirmed =
+            Some(confirmed.unwrap_or(true) && acknowledged && id.as_i64().is_some_and(|id| id > 0));
+        last = scalar(id);
     }
     Ok(last)
 }
@@ -414,6 +462,56 @@ fn rendered_tool_literal(header: String, literal: Option<&str>) -> Rendered {
     Rendered { text, entities }
 }
 
+fn rendered_chat_tool_group(presentation: &Value) -> Option<Rendered> {
+    use crate::tools::chat_activity::{DisplayRow, display_rows};
+    let mut rendered = Rendered { text: String::new(), entities: vec![] };
+    for row in display_rows(presentation)? {
+        let next = match row {
+            DisplayRow::Terminal { status, command } =>
+                rendered_tool_literal(format!("💻 terminal · {status}"), command),
+            DisplayRow::Notice { text, emphasized: true } =>
+                rendered_tool_literal(text.replace('@', "＠"), None),
+            DisplayRow::Notice { text, emphasized: false } => Rendered {
+                text: text.replace('@', "＠"), entities: vec![],
+            }
+        };
+        if !rendered.text.is_empty() { rendered.text.push_str("\n\n"); }
+        let offset = rendered.text.len();
+        rendered.text.push_str(&next.text);
+        rendered.entities.extend(next.entities.into_iter().map(|mut entity| {
+            entity.start += offset;
+            entity.end += offset;
+            entity
+        }));
+    }
+    (!rendered.text.is_empty()).then_some(rendered)
+}
+
+pub(crate) async fn sync_chat_tool_group(
+    platform: &Platform,
+    event: &Event,
+    presentation: &Value,
+    replace: Option<&str>,
+) -> Result<String> {
+    let rendered = rendered_chat_tool_group(presentation)
+        .ok_or_else(|| anyhow::anyhow!("Invalid Telegram activity group"))?;
+    if let Some(id) = replace {
+        if let Err(error) = edit_tool_chunk(platform, event, id, &rendered).await
+            && !error.downcast_ref::<TelegramApiRejection>().is_some_and(|rejection| {
+                rejection.kind == TelegramApiRejectionKind::Unchanged
+            })
+        {
+            return Err(error);
+        }
+        return Ok(id.to_owned());
+    }
+    let id = send_tool_chunk(platform, event, &rendered).await?;
+    if !id.parse::<i64>().is_ok_and(|id| id > 0) {
+        return Err(anyhow::anyhow!("Telegram did not acknowledge the activity group"));
+    }
+    Ok(id)
+}
+
 pub(crate) async fn sync_tool_activity(
     platform: &Platform,
     event: &Event,
@@ -521,7 +619,7 @@ pub(crate) async fn upload(
 ) -> Result<()> {
     let client = platform.client()?;
     platform
-        .upload_multipart(&client, "sendDocument", name, bytes, |part| {
+        .upload_multipart(&client, "sendDocument", name, None, bytes, |part| {
             let form = reqwest::multipart::Form::new()
                 .text("chat_id", event.room.clone())
                 .part("document", part);
@@ -533,6 +631,275 @@ pub(crate) async fn upload(
         })
         .await?;
     Ok(())
+}
+
+const TELEGRAM_VISIBLE_LIMIT: usize = 4096;
+// The Bot API checks the UTF-8 length of `text` before it parses HTML.
+const TELEGRAM_RAW_TEXT_LIMIT: usize = 32_768;
+
+struct ReplyTag<'a> {
+    name: &'a str,
+    opening: &'a str,
+    parent: Option<usize>,
+    open_bytes: usize,
+    close_bytes: usize,
+}
+
+#[derive(Clone, Copy)]
+struct ReplyScalar {
+    start: usize,
+    end: usize,
+    tag: Option<usize>,
+}
+
+struct RenderedReply<'a> {
+    html: &'a str,
+    text: String,
+    scalars: Vec<ReplyScalar>,
+    tags: Vec<ReplyTag<'a>>,
+}
+
+impl<'a> RenderedReply<'a> {
+    // Parse only the escaped HTML emitted by rich_text::render. Index each decoded
+    // scalar back to its full encoding and the active formatting at that point.
+    fn parse(html: &'a str) -> Option<Self> {
+        let mut reply = Self {
+            html,
+            text: String::new(),
+            scalars: Vec::new(),
+            tags: Vec::new(),
+        };
+        let mut pos = 0;
+        let mut active: Option<usize> = None;
+        while pos < html.len() {
+            let input = &html[pos..];
+            if input.starts_with('<') {
+                let end = input.find('>')? + 1;
+                let opening = &input[..end];
+                let syntax = &opening[1..end - 1];
+                if let Some(name) = syntax.strip_prefix('/') {
+                    let tag = &reply.tags[active?];
+                    if tag.name != name {
+                        return None;
+                    }
+                    active = tag.parent;
+                } else {
+                    let name = syntax.split_ascii_whitespace().next()?;
+                    if !matches!(
+                        name,
+                        "a" | "b" | "blockquote" | "code" | "i" | "pre" | "s" | "u"
+                    ) {
+                        return None;
+                    }
+                    let parent = active.map(|index| &reply.tags[index]);
+                    let tag = ReplyTag {
+                        name,
+                        opening,
+                        parent: active,
+                        open_bytes: opening.len() + parent.map_or(0, |tag| tag.open_bytes),
+                        close_bytes: name.len() + 3 + parent.map_or(0, |tag| tag.close_bytes),
+                    };
+                    active = Some(reply.tags.len());
+                    reply.tags.push(tag);
+                }
+                pos += end;
+                continue;
+            }
+            let (character, bytes) = if input.starts_with('&') {
+                let entity = &input[..input.find(';')? + 1];
+                let decoded = match entity {
+                    "&amp;" => '&',
+                    "&lt;" => '<',
+                    "&gt;" => '>',
+                    "&quot;" => '"',
+                    _ => return None,
+                };
+                (decoded, entity.len())
+            } else {
+                let character = input.chars().next()?;
+                (character, character.len_utf8())
+            };
+            reply.text.push(character);
+            reply.scalars.push(ReplyScalar {
+                start: pos,
+                end: pos + bytes,
+                tag: active,
+            });
+            pos += bytes;
+        }
+        (active.is_none() && !reply.text.is_empty()).then_some(reply)
+    }
+
+    fn html_bytes(&self, first: ReplyScalar, last: ReplyScalar) -> usize {
+        first.tag.map_or(0, |index| self.tags[index].open_bytes) + last.end - first.start
+            + last.tag.map_or(0, |index| self.tags[index].close_bytes)
+    }
+
+    fn tag_stack(&self, head: Option<usize>) -> impl Iterator<Item = &ReplyTag<'_>> {
+        std::iter::successors(head, |&index| self.tags[index].parent).map(|index| &self.tags[index])
+    }
+
+    fn html_chunk(&self, first: ReplyScalar, last: ReplyScalar) -> String {
+        let mut html = String::with_capacity(self.html_bytes(first, last));
+        let openings: Vec<_> = self.tag_stack(first.tag).map(|tag| tag.opening).collect();
+        for opening in openings.into_iter().rev() {
+            html.push_str(opening);
+        }
+        html.push_str(&self.html[first.start..last.end]);
+        for tag in self.tag_stack(last.tag) {
+            html.push_str("</");
+            html.push_str(tag.name);
+            html.push('>');
+        }
+        html
+    }
+}
+
+#[derive(Default)]
+struct ReplyChunk {
+    scalars: std::ops::Range<usize>,
+    decoded: std::ops::Range<usize>,
+    units: usize,
+    formatted: bool,
+}
+
+impl ReplyChunk {
+    fn fits(&self, reply: &RenderedReply<'_>, start: usize, end: usize, units: usize) -> bool {
+        units <= TELEGRAM_VISIBLE_LIMIT
+            && (!self.formatted
+                || reply.html_bytes(reply.scalars[start], reply.scalars[end - 1])
+                    <= TELEGRAM_RAW_TEXT_LIMIT)
+    }
+
+    fn include_blank(&mut self, reply: &RenderedReply<'_>, blank: &Self) -> bool {
+        // A discarded blank can leave a gap; an HTML slice must not span it.
+        if self.scalars.end != blank.scalars.start && blank.scalars.end != self.scalars.start {
+            return false;
+        }
+        let start = self.scalars.start.min(blank.scalars.start);
+        let end = self.scalars.end.max(blank.scalars.end);
+        let units = self.units + blank.units;
+        if !self.fits(reply, start, end, units) {
+            return false;
+        }
+        self.scalars = start..end;
+        self.decoded =
+            self.decoded.start.min(blank.decoded.start)..self.decoded.end.max(blank.decoded.end);
+        self.units = units;
+        true
+    }
+}
+
+fn split_rendered_html(html: &str) -> Option<Vec<(String, Option<String>)>> {
+    let reply = RenderedReply::parse(html)?;
+    let chunks =
+        pack_rendered_reply(&reply, true).or_else(|| pack_rendered_reply(&reply, false))?;
+    Some(
+        chunks
+            .into_iter()
+            .map(|chunk| {
+                let rich = chunk.formatted.then(|| {
+                    reply.html_chunk(
+                        reply.scalars[chunk.scalars.start],
+                        reply.scalars[chunk.scalars.end - 1],
+                    )
+                });
+                (reply.text[chunk.decoded].to_owned(), rich)
+            })
+            .collect(),
+    )
+}
+
+fn pack_rendered_reply(
+    reply: &RenderedReply<'_>,
+    prefer_code_lines: bool,
+) -> Option<Vec<ReplyChunk>> {
+    let mut chunks = Vec::new();
+    let mut chunk = ReplyChunk::default();
+    let mut append = |text: &str, width: usize| {
+        let end = chunk.scalars.end;
+        let next_end = end + text.chars().count();
+        let fits_html = reply.html_bytes(reply.scalars[end], reply.scalars[next_end - 1])
+            <= TELEGRAM_RAW_TEXT_LIMIT;
+        if chunk.units != 0
+            && (chunk.formatted != fits_html
+                || !chunk.fits(reply, chunk.scalars.start, next_end, chunk.units + width))
+        {
+            let decoded_end = chunk.decoded.end;
+            chunks.push(std::mem::take(&mut chunk));
+            chunk.scalars = end..end;
+            chunk.decoded = decoded_end..decoded_end;
+        }
+        // A span with more markup than can fit even by itself travels as plain
+        // decoded text. Continue with HTML after leaving the over-budget span.
+        chunk.formatted = fits_html;
+        chunk.scalars.end = next_end;
+        chunk.decoded.end += text.len();
+        chunk.units += width;
+    };
+    let mut scalar_start = 0;
+    for line in reply.text.split_inclusive('\n') {
+        let scalar_end = scalar_start + line.chars().count();
+        let first = reply.scalars[scalar_start];
+        let last = reply.scalars[scalar_end - 1];
+        let width = line.encode_utf16().count();
+        // Pack whole rendered code lines when they fit an empty message.
+        // Keep the original grapheme/HTML budgeting for oversized lines and prose.
+        if prefer_code_lines
+            && first.tag == last.tag
+            && width <= TELEGRAM_VISIBLE_LIMIT
+            && reply.tag_stack(first.tag).any(|tag| tag.name == "pre")
+            && reply.html_bytes(first, last) <= TELEGRAM_RAW_TEXT_LIMIT
+        {
+            append(line, width);
+        } else {
+            for cluster in line.graphemes(true) {
+                let width = cluster.encode_utf16().count();
+                if width > TELEGRAM_VISIBLE_LIMIT {
+                    // Only split inside a grapheme when it cannot fit even as plain text.
+                    for character in cluster.chars() {
+                        let mut bytes = [0; 4];
+                        append(character.encode_utf8(&mut bytes), character.len_utf16());
+                    }
+                } else {
+                    append(cluster, width);
+                }
+            }
+        }
+        scalar_start = scalar_end;
+    }
+    chunks.push(chunk);
+
+    // Telegram rejects whitespace-only messages. Preserve separators on either
+    // side when they fit, without changing a nonblank chunk's formatting mode.
+    let mut nonblank: Vec<ReplyChunk> = Vec::new();
+    let mut chunks = chunks.into_iter().peekable();
+    while let Some(chunk) = chunks.next() {
+        if !reply.text[chunk.decoded.clone()].trim().is_empty() {
+            nonblank.push(chunk);
+            continue;
+        }
+        if nonblank
+            .last_mut()
+            .is_some_and(|last| last.include_blank(reply, &chunk))
+            || chunks.peek_mut().is_some_and(|next| {
+                !reply.text[next.decoded.clone()].trim().is_empty()
+                    && next.include_blank(reply, &chunk)
+            })
+        {
+            continue;
+        }
+        // Whole-line packing can strand code whitespace between full messages.
+        // Retry the original grapheme packing before dropping that whitespace.
+        if prefer_code_lines
+            && reply.scalars[chunk.scalars]
+                .iter()
+                .any(|scalar| reply.tag_stack(scalar.tag).any(|tag| tag.name == "pre"))
+        {
+            return None;
+        }
+    }
+    Some(nonblank)
 }
 
 fn split_lines(text: &str, limit: usize) -> Vec<String> {

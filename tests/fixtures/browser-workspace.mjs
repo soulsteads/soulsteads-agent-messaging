@@ -80,13 +80,138 @@ async function signIn(page, secret = accessKey) {
   return await response;
 }
 
+async function assertHomePreview(origin) {
+  const context = await browser.newContext({baseURL: origin, ignoreHTTPSErrors: proxyMode,
+    viewport: {width: 320, height: 540}});
+  try {
+    const page = await context.newPage();
+    // Keep the installed UI and owner session. Supply a synthetic Home
+    // projection so this presentation regression needs no native account.
+    await page.route('**/api/agents/research/chat', async route => {
+      const response = await route.fetch();
+      if (!response.ok()) return route.fulfill({response});
+      const row = await response.json();
+      await route.fulfill({response, json: {...row, executionContext: {
+        ...row.executionContext, homeLink: 'unlinked', workspace: 'sample',
+      }}});
+    });
+    let preview = {
+      label: 'Release reviewer', sourceRevision: '0123456789ab', model: 'synthetic-codex',
+      accountLabel: 'Test account', workspaceAccess: 'read', restriction: 'high',
+      policy: 'soulsteads-linked-high', additionalWriteRoot: false, readDenials: 4,
+      instructions: ['SOUL.md'], projectInstructions: true, skillCount: 1, skills: ['release-check'],
+      mcp: false, memory: false, blockers: [], action: 'link', token: 'preview-only',
+    };
+    await page.route('**/api/agents/research/home', async route => {
+      assert.equal(route.request().method(), 'GET', 'Reviewing must never change the link');
+      await route.fulfill({json: preview});
+    });
+    await page.goto('/');
+    assert.equal((await signIn(page)).status(), 303);
+    await page.getByRole('textbox', {name: 'Message', exact: true}).waitFor();
+    const review = page.getByRole('button', {name: 'Review linked profile'});
+    if (!(await review.isVisible())) {
+      const research = page.getByRole('button', {name: 'research', exact: true});
+      if (!(await research.isVisible())) await page.getByRole('button', {name: 'Agents', exact: true}).click();
+      await research.click();
+    }
+    await says(page, '#detail-hint', 'Home profile chat');
+    // Hold the first review response and dismiss while the dialog is loading.
+    let markRequested, releasePreview, markDelivered;
+    const requested = new Promise(resolve => { markRequested = resolve; });
+    const held = new Promise(resolve => { releasePreview = resolve; });
+    const delivered = new Promise(resolve => { markDelivered = resolve; });
+    await page.route('**/api/agents/research/home', async route => {
+      assert.equal(route.request().method(), 'GET');
+      markRequested();
+      await held;
+      try { await route.fulfill({json: preview}); }
+      finally { markDelivered(); }
+    }, {times: 1});
+    await review.press('Enter');
+    await requested;
+    try {
+      await says(page, '#home-preview-status', 'Checking the approved Home profile…');
+      await page.keyboard.press('Escape');
+      assert.equal(await review.evaluate(element => document.activeElement === element), true);
+      const composer = page.getByRole('textbox', {name: 'Message', exact: true});
+      await composer.focus();
+      await composer.fill('Draft while the dismissed preview is still waiting');
+      releasePreview();
+      await delivered;
+      assert.equal(await composer.evaluate(element => document.activeElement === element), true);
+      assert.equal(await page.locator('#home-findings dt').count(), 0);
+    } finally {
+      releasePreview();
+    }
+    const enlargedPageOverflow = await page.locator('html').evaluate(element => {
+      element.style.fontSize = '200%';
+      const overflow = element.scrollWidth - element.clientWidth;
+      element.style.removeProperty('font-size');
+      return overflow;
+    });
+    await review.press('Enter');
+    const dialog = page.getByRole('dialog', {name: 'Review Home profile'});
+    await says(page, '#home-preview-status', 'Your first message starts a new Codex thread.');
+    assert.match(await dialog.innerText(), /Selection revision\s+0123456789ab/);
+    assert.match(await dialog.innerText(), /MCP tools\s+Not enabled in this preview/);
+    const settings = dialog.locator('summary');
+    await settings.press('Enter');
+    await says(page, '#home-settings-findings', 'Selected for launch · SOUL.md');
+    assert.equal(await dialog.locator('#home-settings').evaluate(element => element.open), true);
+    await page.locator('html').evaluate(element => { element.style.fontSize = '200%'; });
+    assert.deepEqual(await dialog.evaluate(element => {
+      const label = element.querySelector('dt').getBoundingClientRect();
+      const value = element.querySelector('dd').getBoundingClientRect();
+      return {
+        stacked: Math.abs(label.left - value.left) < 1 && label.bottom <= value.top,
+        previewOverflow: element.scrollWidth > element.clientWidth,
+        pageOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      };
+    }), {stacked: true, previewOverflow: false, pageOverflow: enlargedPageOverflow},
+    'The enlarged narrow preview stacks labels and values without adding horizontal overflow');
+    await page.locator('html').evaluate(element => { element.style.removeProperty('font-size'); });
+    await dialog.getByRole('button', {name: 'Link profile'}).focus();
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({state: 'hidden'});
+
+    preview = {...preview, action: 'reconnect', mcp: true};
+    await review.press('Enter');
+    await says(page, '#home-preview-status', 'Your next message uses the exact saved Codex thread.');
+    assert.match(await dialog.innerText(), /MCP tools\s+Explicitly approved/);
+    assert.equal(await dialog.getByRole('button', {name: 'Reconnect saved conversation'}).isVisible(), true);
+    await page.keyboard.press('Escape');
+
+    preview = {...preview, action: null, token: null, mcp: false,
+      message: 'Home reports blocked capabilities.', remedy: 'review-approval',
+      blockers: [{label: 'MCP tools', remedy: 'Review the supported local MCP policy in Home.'}],
+    };
+    await review.press('Enter');
+    await says(page, '#home-blockers', 'Review the supported local MCP policy in Home.');
+    assert.match(await dialog.innerText(), /MCP tools\s+Blocked/);
+    assert.equal(await dialog.locator('#home-attach').isVisible(), false);
+    assert.equal(await dialog.locator('#home-setup-help').getAttribute('href'), '/help#link-home-profile');
+    assert.equal(await dialog.evaluate(element => {
+      const dialogBox = element.getBoundingClientRect();
+      const visible = selector => {
+        const box = element.querySelector(selector).getBoundingClientRect();
+        return box.top >= dialogBox.top && box.bottom <= dialogBox.bottom;
+      };
+      return element.scrollTop === 0 && element.scrollWidth === element.clientWidth
+        && visible('h3') && visible('#home-setup-help') && visible('#home-blockers');
+    }), true, 'The heading, remedy and help are in view when the blocked preview opens');
+    assert.equal(await dialog.getByRole('button', {name: 'Close'}).evaluate(el => el === document.activeElement), true);
+  } finally {
+    await context.close();
+  }
+}
+
 try {
-  for (const dir of ['work', 'agents', 'agents/research', 'agents/build', 'agents/operations', 'agents/history', 'agents/cooldown']) {
+  for (const dir of ['work', 'agents', 'agents/research', 'agents/build', 'agents/operations', 'agents/history']) {
     await mkdir(join(root, dir), {mode: 0o700});
   }
   await chmod(root, 0o700);
   const origin = `${proxyMode ? 'https' : 'http'}://${host}:${await port()}`;
-  const promptLog = join(root, 'cooldown-prompts.jsonl');
   const agent = {rateLimitSeconds: 0, acp: {command: backend, args: ['--echo-prompt']}};
   await writeFile(manifest, JSON.stringify({
     stateDir: join(root, 'agents'),
@@ -94,14 +219,11 @@ try {
       {id: 'research', config: {...agent, web: {attachments: {enabled: true, allowedMimeTypes: ['image/png']}}}},
       {id: 'build', config: agent},
       {id: 'history', config: agent},
-      {id: 'cooldown', config: {rateLimitSeconds: 10, acp: {command: backend, args: ['--echo-prompt', '--echo-log', promptLog]},
-        web: {attachments: {enabled: true, allowedMimeTypes: ['image/png']}}}},
       {id: 'operations', config: {rateLimitSeconds: 0, acp: {command: backend, args: []},
         toolMessages: {mode: 'events', showArguments: true, showOutputFor: ['bash']}}},
     ],
-    privateWorkspace: {directory: join(root, 'work'), owner, origin, browserLogin: true, agents: ['research', 'build', 'operations', 'history', 'cooldown'], toolApprovals: true},
+    privateWorkspace: {directory: join(root, 'work'), owner, origin, browserLogin: true, agents: ['research', 'build', 'operations', 'history'], toolApprovals: true},
   }), {mode: 0o600});
-  run(binary, ['--check-config', '--config', manifest], {env: {}});
   const archiveId = randomUUID();
   const longChatId = randomUUID();
   const deterministicId = index => {
@@ -111,10 +233,38 @@ try {
     const hex = bytes.toString('hex');
     return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
   };
+  const identifiers = [
+    'MESSAGING_WORKSPACE_OK', 'one__two__three', 'café_déjà_vu', '𝒜_name_𝒵', 'src/my_module/file_name.rs',
+  ];
+  const underscoreSample = [
+    identifiers.join(' · '),
+    '(_intentional_) __strong__ ___both___ *asterisk* **bold**',
+    '_See `prefix_` and [docs_name](https://example.com/foo_)_',
+    '_(https://example.com)_',
+    '_(See https://example.com/docs)_',
+    '_See https://example.com/docs_',
+    '_See https://example.com/docs_.',
+    '_[See https://example.com/a_]_',
+    '_Read https://example.com/a_b_.',
+    '__Read https://example.com/guide__!',
+    '_Outer __See https://example.com/path_ and finish__._',
+    'https://example.com/standalone_.',
+    'No opener: https://example.com/path_; _separate phrase_',
+    'Opaque: _`https://example.com/code_` and <x_> source_',
+    '_See (https://example.com/path_) for details_',
+    '_Read https://example.com/path_ for details_',
+    '_See https://example.com/docs_ and _another_',
+    '_See https://example.com/docs_ and _read https://example.com/guide_',
+    '__[https://example.com/a_b(c)]__',
+    'https://example.com/a_b(c)_ and https://example.com/path_',
+    String.raw`\_literal\_ and _ not emphasis _; \__word_; \___bold__.`,
+  ].join('\n\n');
   const archivedTurns = Array.from({length: 61}, (_, index) => ({
     id: deterministicId(index), conversation: archiveId, state: 'completed',
     text: `Legacy message ${String(index + 1).padStart(2, '0')}`, attachments: 0,
-    reply: `Legacy reply ${String(index + 1).padStart(2, '0')}`, reply_truncated: false,
+    reply: `Legacy reply ${String(index + 1).padStart(2, '0')} ` +
+      'The delivery notes describe what changed, what was checked and what still needs follow-up. '.repeat(1 + index % 4),
+    reply_truncated: false,
   }));
   await writeFile(join(root, 'work', 'workspace.json'), JSON.stringify({
     version: 1, owner, settings: {revision: 1, defaultAgent: 'research', showLiveProgress: true},
@@ -122,17 +272,23 @@ try {
       {id: archiveId, agent: 'research', title: 'Previous project', archived: true, revision: 2},
       {id: longChatId, agent: 'history', title: 'History fixture', archived: false, revision: 62},
     ],
-    turns: [...archivedTurns, ...archivedTurns.map((turn, index) => ({
+    turns: [...archivedTurns.map((turn, index) => {
+      if (index === 59) return {...turn, reply: ' '.repeat(64 * 1024), reply_truncated: true};
+      if (index === 60) return {...turn, reply: `${turn.reply}\n\n${underscoreSample}`};
+      return turn;
+    }), ...archivedTurns.map((turn, index) => ({
       ...turn, id: deterministicId(index + archivedTurns.length), conversation: longChatId,
+      reply: turn.reply + (index === 37 ? '\n\n```file history-notes.txt\nFirst-page attachment.\n```' : ''),
     }))],
   }), {mode: 0o600});
   const issueArgs = ['workspace', 'issue-key', '--directory', join(root, 'work')];
   accessKey = run(binary, issueArgs, {env: {}}).toString().trim();
   assert.ok(accessKey.startsWith('swk_') && accessKey.length === 47, 'Issuer must return a workspace key');
+  run(binary, ['--check-config', '--config', manifest], {env: {}});
   let gateway = start(binary, ['--serve', '--config', manifest], {});
   const proxy = proxyMode ? await startHttpsProxy(origin) : null;
   const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE;
-  browser = await chromium.launch(executablePath ? {executablePath} : {});
+  browser = await chromium.launch({executablePath, chromiumSandbox: true});
   const context = await browser.newContext({baseURL: origin, ignoreHTTPSErrors: proxyMode,
     viewport: {width: 1280, height: 800}});
   context.setDefaultTimeout(7500);
@@ -142,6 +298,41 @@ try {
     await assert.rejects(readFile(join(root, 'work', 'workspace.sock')), {code: 'ENOENT'});
     assert.equal((await context.request.get('/login', {headers: {Host: 'untrusted.example.org'}})).status(), 403);
   }
+  // Keep the real authenticated workspace and first-party asset at phone widths.
+  const executionPhone = await browser.newContext({
+    baseURL: origin, ignoreHTTPSErrors: proxyMode, viewport: {width: 320, height: 720},
+  });
+  try {
+    const page = await executionPhone.newPage();
+    await page.goto('/');
+    assert.equal((await signIn(page)).status(), 303);
+    const execution = page.locator('#execution-details');
+    const choices = page.getByRole('button', {name: 'Launch choices', exact: true});
+    const summary = execution.locator('summary');
+    await choices.waitFor();
+    await choices.focus();
+    await page.keyboard.press('Tab');
+    assert.equal(await summary.evaluate(el => el === document.activeElement), true);
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => document.getElementById('execution-details').open);
+    const facts = await execution.locator('.execution-body dd:not([hidden])').evaluateAll(values =>
+      values.map(node => ({
+        value: node.textContent,
+        width: node.clientWidth,
+        scrollWidth: node.scrollWidth,
+        fontSize: parseFloat(getComputedStyle(node).fontSize),
+      })),
+    );
+    assert.ok(facts.some(fact => fact.value === 'ACP (stdio)'));
+    assert.ok(facts.every(fact => fact.value && fact.width >= 2.5 * fact.fontSize &&
+      fact.scrollWidth <= fact.width + 1), 'Execution values need enough inline space on a phone');
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+    await page.keyboard.press('Space');
+    await page.waitForFunction(() => !document.getElementById('execution-details').open);
+    assert.equal(await summary.evaluate(el => el === document.activeElement), true);
+  } finally {
+    await executionPhone.close();
+  }
   const guest = await browser.newContext({baseURL: origin, ignoreHTTPSErrors: proxyMode});
   const guestPage = await guest.newPage();
   const loginResponse = await guestPage.goto('/');
@@ -150,6 +341,7 @@ try {
   assert.equal(loginResponse.headers()['www-authenticate'], undefined);
   assert.equal(await guestPage.getByRole('heading', {name: 'Sign in'}).isVisible(), true);
   assert.equal((await guest.request.get('/workspace.js')).status(), 401);
+  assert.equal((await guest.request.get('/help')).status(), 401);
   assert.equal((await guest.request.get('/api/settings', {headers: {'X-Workspace-User': owner}})).status(), 401);
   assert.equal(await guestPage.getByLabel('Workspace access key').count(), 1);
   assert.equal(await guestPage.getByLabel('Username').count(), 0);
@@ -179,6 +371,53 @@ try {
     const denied = await context.request.get('/api/workspace', {headers: {Host: 'untrusted.example.org'}});
     assert.equal(denied.status(), 403, 'A valid session cannot authorize a different Host');
   }
+  // Help must leave the active chat and its unsent draft in the original tab.
+  for (const viewport of [{width: 1280, height: 800}, {width: 390, height: 844}]) {
+    const helpContext = await browser.newContext({baseURL: origin, ignoreHTTPSErrors: proxyMode, viewport});
+    try {
+      const chatPage = await helpContext.newPage();
+      await chatPage.goto('/');
+      assert.equal((await signIn(chatPage)).status(), 303);
+      const composer = chatPage.getByRole('textbox', {name: 'Message', exact: true});
+      await composer.fill('Unsent Workspace help draft');
+      const agents = chatPage.getByRole('button', {name: 'Agents', exact: true});
+      if (await agents.getAttribute('aria-expanded') !== 'true') await agents.click();
+      const help = chatPage.getByRole('link', {name: /Workspace help/});
+      const helpPath = await help.getAttribute('href');
+      assert.equal(helpPath, '/help');
+      let externalHelpRequests = 0;
+      await helpContext.route('**/*', route => {
+        if (new URL(route.request().url()).origin === origin) return route.continue();
+        externalHelpRequests++;
+        return route.abort();
+      });
+      const chatUrl = chatPage.url();
+      let turnPosts = 0;
+      chatPage.on('request', request => {
+        if (request.method() === 'POST' && new URL(request.url()).pathname.endsWith('/turns')) turnPosts++;
+      });
+      const [helpPage] = await Promise.all([
+        chatPage.waitForEvent('popup'),
+        help.click(),
+      ]);
+      await helpPage.waitForURL(new URL(helpPath, origin).href);
+      assert.equal(await helpPage.getByRole('heading', {name: 'Private Messaging workspace'}).count(), 1);
+      assert.equal(await helpPage.getByRole('heading', {name: 'Data and recovery'}).count(), 1);
+      assert.match(await helpPage.locator('main').innerText(), /embedded SQLite database[\s\S]*workspace-v1\.json/);
+      assert.equal(await helpPage.locator('#browser-sign-in').textContent(), 'Browser sign-in');
+      assert.match(await helpPage.getByRole('link', {name: "service guide's session notes"}).getAttribute('href'),
+        /^https:\/\/github\.com\/.+\/MANUAL-SERVICE\.md#/);
+      assert.equal(await helpPage.locator('script').count(), 0);
+      assert.equal(externalHelpRequests, 0);
+      assert.equal(await helpPage.evaluate(() => window.opener), null);
+      await helpPage.close();
+      assert.equal(chatPage.url(), chatUrl);
+      assert.equal(await composer.inputValue(), 'Unsent Workspace help draft');
+      assert.equal(turnPosts, 0);
+    } finally {
+      await helpContext.close();
+    }
+  }
   // Keep the navigation and primary action aligned with the Gateway console.
   assert.equal(await page.locator('.sidebar-shell').evaluate(el => getComputedStyle(el).backgroundColor), 'rgb(19, 33, 49)');
   await page.waitForFunction(() => !document.querySelector('#prompt').hidden && !document.querySelector('#conversation').hidden);
@@ -201,8 +440,22 @@ try {
 
   assert.equal(await page.getByRole('textbox', {name: 'Message', exact: true}).isVisible(), true,
     'A fresh workspace must have a message composer before any conversation exists');
-  assert.equal((await (await context.request.get('/api/agents/research/chat')).json()).id, null);
-  assert.equal(await page.getByRole('list', {name: 'Direct chats'}).getByRole('button').count(), 5);
+  const firstChatUrl = '/api/agents/research/chat';
+  const emptyChat = await context.request.get(firstChatUrl);
+  assert.equal((await emptyChat.json()).id, null);
+  const emptyTag = emptyChat.headers().etag;
+  assert.match(emptyTag, /^"[a-f0-9]{64}"$/);
+  const unchanged = await context.request.get(firstChatUrl, {headers: {'If-None-Match': emptyTag}});
+  assert.equal(unchanged.status(), 304);
+  assert.equal(unchanged.headers()['cache-control'], 'no-store');
+  assert.equal((await unchanged.body()).length, 0);
+  const unauthorized = await guest.request.get(firstChatUrl, {headers: {'If-None-Match': emptyTag}});
+  assert.equal(unauthorized.status(), 401, 'A known validator cannot bypass authentication');
+  assert.equal(unauthorized.headers().etag, undefined);
+  const idlePoll = await page.waitForResponse(response =>
+    new URL(response.url()).pathname === firstChatUrl && response.status() === 304);
+  assert.equal(idlePoll.request().headers()['if-none-match'], emptyTag, 'Idle polling reuses the initial authenticated validator');
+  assert.equal(await page.getByRole('list', {name: 'Direct chats'}).getByRole('button').count(), 4);
   assert.equal(await page.getByRole('button', {name: 'New chat', exact: true}).count(), 0);
   const desktopToggle = page.getByRole('button', {name: 'Agents', exact: true});
   assert.equal(await desktopToggle.isVisible(), true, 'Desktop must have a sidebar toggle');
@@ -212,7 +465,30 @@ try {
   await page.keyboard.press('Tab');
   assert.equal(await desktopToggle.evaluate(el => el === document.activeElement && getComputedStyle(el).outlineStyle !== 'none'), true);
   await page.keyboard.press('Tab');
-  assert.equal(await page.getByRole('searchbox', {name: 'Find agents'}).evaluate(el => el === document.activeElement && getComputedStyle(el).outlineStyle !== 'none'), true);
+  assert.equal(await page.getByRole('searchbox', {name: 'Find chats or agents'}).evaluate(el => el === document.activeElement && getComputedStyle(el).outlineStyle !== 'none'), true);
+
+  const launchDraft = page.getByRole('textbox', {name: 'Message', exact: true});
+  await launchDraft.fill('Unsent launch choice draft');
+  await page.getByRole('button', {name: 'Launch choices', exact: true}).press('Enter');
+  const launchDialog = page.getByRole('dialog', {name: 'Choose how to work'});
+  const launchMode = launchDialog.getByLabel('Launch mode', {exact: true});
+  assert.equal(await launchMode.inputValue(), 'direct');
+  await launchDialog.getByText('ACP (stdio)', {exact: true}).waitFor();
+  await launchMode.selectOption('native');
+  for (const client of ['pi', 'opencode', 'codex']) {
+    await launchDialog.getByLabel('Native client', {exact: true}).selectOption(client);
+    assert.equal(await launchDialog.locator('#launch-native-command').innerText(), client);
+    assert.equal(await launchDialog.locator('#launch-native-home-command').innerText(), `soulsteads run-native ${client}`);
+  }
+  await launchMode.selectOption('home');
+  await launchDialog.getByRole('link', {name: 'Set up a linked profile (opens in a new tab)'}).waitFor();
+  assert.equal(await launchDialog.getByRole('button', {name: 'Review Home-managed profile'}).count(), 0);
+  await launchMode.selectOption('direct');
+  await launchDialog.getByRole('button', {name: 'Continue in direct chat'}).click();
+  assert.equal(await launchDraft.inputValue(), 'Unsent launch choice draft');
+  assert.equal(await launchDraft.evaluate(el => el === document.activeElement), true);
+  await launchDraft.fill('');
+  assert.equal((await (await context.request.get(firstChatUrl)).json()).id, null);
 
   const options = page.locator('#thread-options > summary');
   const refresh = page.getByRole('button', {name: 'Refresh chat', exact: true});
@@ -255,7 +531,7 @@ try {
   assert.equal(await commands.isVisible(), true);
   assert.equal(await message.inputValue(), '/');
   await commands.getByRole('button', {name: /\/search/}).click();
-  assert.equal(await page.getByRole('searchbox', {name: 'Find agents'}).evaluate(el => el === document.activeElement), true);
+  assert.equal(await page.getByRole('searchbox', {name: 'Find chats or agents'}).evaluate(el => el === document.activeElement), true);
   assert.equal(await message.inputValue(), '');
   await page.getByRole('button', {name: 'Create a file'}).click();
   assert.match(await message.inputValue(), /```file notes\.md/);
@@ -298,7 +574,7 @@ try {
     await route.abort('failed');
   }, {times: 1});
   await send.click();
-  await says(page, '#status', 'Connection interrupted');
+  await says(page, '#draft-conflict-message', 'Could not confirm the send.');
   assert.equal(await message.inputValue(), firstMessage);
   assert.equal(await send.isDisabled(), true);
   const first = await waitFor(readChat, row => row.turns[0]?.state === 'completed', gateway);
@@ -306,10 +582,12 @@ try {
   const recovery = page.getByRole('button', {name: 'Refresh chat before sending'});
   assert.equal(await recovery.isVisible(), true, 'An unconfirmed send must show the composer recovery action');
   assert.match(await page.locator('#draft-conflict-message').textContent(), /could not confirm/i);
-  assert.equal(await page.locator('#draft-conflict').evaluate(el => {
+  const recoveryPlacement = await page.locator('#draft-conflict').evaluate(el => {
     const box = el.getBoundingClientRect();
-    return box.top >= 0 && box.bottom <= innerHeight;
-  }), true, 'Recovery must be in view without scrolling to the top status');
+    return {top: box.top, bottom: box.bottom, height: innerHeight, focus: document.activeElement.id};
+  });
+  assert.ok(recoveryPlacement.top >= -1 && recoveryPlacement.bottom <= recoveryPlacement.height + 1,
+    `Recovery must be in view: ${JSON.stringify(recoveryPlacement)}`);
   await recovery.click();
   await says(page, '#status', 'Check the transcript before resending.');
   assert.equal(await recovery.isVisible(), false);
@@ -325,9 +603,36 @@ try {
   await assertTurnStatusExposed(page, 'after the first turn');
   assert.equal((await readChat()).id, first.id);
   const controls = `/api/conversations/${first.id}`;
-  await page.getByText('Earlier chats', {exact: true}).click();
-  await page.getByRole('button', {name: 'Previous project · research (archived)', exact: true}).click();
+  await message.fill('Keep the draft across chat navigation');
+  await page.keyboard.press('Control+k');
+  const chatSearch = page.getByRole('searchbox', {name: 'Find chats or agents'});
+  assert.equal(await chatSearch.evaluate(el => el === document.activeElement), true);
+  await chatSearch.fill('project previous');
+  await says(page, '#conversation-results', '0 direct, 1 earlier');
+  await chatSearch.press('Enter');
   await says(page, '#detail-hint', 'Read-only history');
+  assert.equal(new URL(page.url()).hash, `#chat-${archiveId}`);
+  await page.goBack();
+  await says(page, '#detail-heading', title);
+  assert.equal(await message.inputValue(), 'Keep the draft across chat navigation');
+  await says(page, '#image-selection', 'pixel.png');
+  assert.equal(new URL(page.url()).hash, `#chat-${first.id}`);
+  await message.fill('');
+  await page.goForward();
+  await says(page, '#detail-hint', 'Read-only history');
+  await chatSearch.fill('');
+  const bookmarked = await browser.newContext({baseURL: origin, ignoreHTTPSErrors: proxyMode});
+  try {
+    const bookmarkPage = await bookmarked.newPage();
+    await bookmarkPage.goto(`/#chat-${archiveId}`);
+    assert.equal((await bookmarked.request.get(`/api/conversations/${archiveId}`)).status(), 401);
+    assert.equal((await signIn(bookmarkPage)).status(), 303);
+    await says(bookmarkPage, '#detail-hint', 'Read-only history');
+    assert.equal(new URL(bookmarkPage.url()).hash, `#chat-${archiveId}`);
+    assert.equal(await bookmarkPage.getByLabel('Message', {exact: true}).isVisible(), false);
+  } finally {
+    await bookmarked.close();
+  }
   const archivedApi = `/api/conversations/${archiveId}`;
   const latestArchive = await (await context.request.get(archivedApi)).json();
   assert.deepEqual(latestArchive.turns.map(turn => turn.text),
@@ -340,6 +645,52 @@ try {
     'Opaque cursor pages are older-only and remain chronologically ascending');
   assert.equal(firstOlderPage.before, deterministicId(13));
   await says(page, '#transcript', 'Legacy reply 61');
+  const clippedReply = page.locator(`#transcript [data-turn-id="${deterministicId(59)}"]`);
+  assert.equal(await clippedReply.locator('.chat-status .message').textContent(),
+    'Turn completed. Saved reply truncated. No reply text was retained.');
+  assert.equal(await clippedReply.locator('.chat-agent').count(), 0);
+  const archivedReply = page.locator(`#transcript [data-turn-id="${deterministicId(60)}"] .chat-agent .message`);
+  const renderedUnderscores = await archivedReply.evaluate(node => ({
+    literal: node.querySelectorAll('p')[1].textContent,
+    emphasis: [...node.querySelectorAll('em')].map(el => el.textContent),
+    strong: [...node.querySelectorAll('strong')].map(el => el.textContent),
+    code: [...node.querySelectorAll('code')].map(el => el.textContent),
+    links: [...node.querySelectorAll('a')].map(el => [el.textContent, el.getAttribute('href')]),
+    escaped: node.querySelector('p:last-child')?.textContent,
+  }));
+  assert.deepEqual(renderedUnderscores, {
+    literal: identifiers.join(' · '),
+    emphasis: ['intentional', 'both', 'asterisk', 'See prefix_ and docs_name', '(https://example.com)', '(See https://example.com/docs)',
+      'See https://example.com/docs', 'See https://example.com/docs', '[See https://example.com/a_]', 'Read https://example.com/a_b', 'Outer See https://example.com/path_ and finish.',
+      'separate phrase', 'https://example.com/code_ and <x_> source',
+      'See (https://example.com/path_) for details', 'Read https://example.com/path_ for details',
+      'See https://example.com/docs', 'another', 'See https://example.com/docs', 'read https://example.com/guide', 'word'],
+    strong: ['strong', 'both', 'bold', 'Read https://example.com/guide', 'See https://example.com/path_ and finish', '[https://example.com/a_b(c)]', 'bold'],
+    code: ['prefix_', 'https://example.com/code_'],
+    links: [
+      ['docs_name', 'https://example.com/foo_'],
+      ['https://example.com', 'https://example.com'],
+      ['https://example.com/docs', 'https://example.com/docs'],
+      ['https://example.com/docs', 'https://example.com/docs'],
+      ['https://example.com/docs', 'https://example.com/docs'],
+      ['https://example.com/a_', 'https://example.com/a_'],
+      ['https://example.com/a_b', 'https://example.com/a_b'],
+      ['https://example.com/guide', 'https://example.com/guide'],
+      ['https://example.com/path_', 'https://example.com/path_'],
+      ['https://example.com/standalone_', 'https://example.com/standalone_'],
+      ['https://example.com/path_', 'https://example.com/path_'],
+      ['https://example.com/path_', 'https://example.com/path_'],
+      ['https://example.com/path_', 'https://example.com/path_'],
+      ['https://example.com/docs', 'https://example.com/docs'],
+      ['https://example.com/docs', 'https://example.com/docs'],
+      ['https://example.com/guide', 'https://example.com/guide'],
+      ['https://example.com/a_b(c)', 'https://example.com/a_b(c)'],
+      ['https://example.com/a_b(c)_', 'https://example.com/a_b(c)_'],
+      ['https://example.com/path_', 'https://example.com/path_'],
+    ],
+    escaped: '_literal_ and _ not emphasis _; _word; _bold.',
+  }, 'Read-only replies preserve underscores in identifiers without stripping real Markdown emphasis');
+
   assert.equal(await page.getByRole('button', {name: 'Load older messages', exact: true}).isVisible(), true);
   assert.equal(await page.getByLabel('Message', {exact: true}).isVisible(), false);
   const older = page.getByRole('button', {name: 'Load older messages', exact: true});
@@ -399,11 +750,53 @@ try {
   await message.waitFor({state: 'visible'});
   await older.click();
   await says(page, '#transcript', 'Legacy reply 14');
+  // Playwright may finish setting the viewport before Workspace restores its
+  // reading position in a resize frame. Settle that frame before scrolling
+  // deliberately or reading an anchor for a different journey.
+  const settleHistoryLayout = () =>
+    page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const resizeHistory = async viewport => {
+    await page.setViewportSize(viewport);
+    await settleHistoryLayout();
+  };
+  await resizeHistory({width: 411, height: 814});
+  await message.fill('Unsent draft while resizing');
+  await message.evaluate(element => element.setSelectionRange(2, 7));
+  await page.getByText('Legacy message 24', {exact: true}).evaluate(text => {
+    const row = text.closest('li[data-turn-id]');
+    const port = row.closest('.transcript-scroll');
+    port.scrollTop += row.getBoundingClientRect().top - port.getBoundingClientRect().top + 3;
+  });
+  // Flush the scroll event at the original width before starting the reflow.
+  await settleHistoryLayout();
+  const anchorBeforeResize = await readAnchor();
+  assert.equal(anchorBeforeResize.id, deterministicId(23 + archivedTurns.length));
+  for (const viewport of [{width: 749, height: 654}, {width: 411, height: 814}]) {
+    await resizeHistory(viewport);
+    const anchor = await readAnchor();
+    assert.equal(anchor.id, anchorBeforeResize.id, 'Responsive reflow keeps the visible history row');
+    assert.ok(Math.abs(anchor.top - anchorBeforeResize.top) < 1);
+    assert.equal(await message.inputValue(), 'Unsent draft while resizing');
+    assert.deepEqual(await message.evaluate(element =>
+      [element === document.activeElement, element.selectionStart, element.selectionEnd]), [true, 2, 7]);
+    assert.equal(await page.locator('#transcript > li').count(), 48, 'Responsive reflow keeps the loaded history');
+  }
+  await page.locator('.transcript-scroll').evaluate(element => { element.scrollTop = element.scrollHeight; });
+  await settleHistoryLayout();
+  await resizeHistory({width: 749, height: 654});
+  await page.waitForFunction(() => {
+    const port = document.querySelector('.transcript-scroll');
+    return port.scrollHeight - port.scrollTop - port.clientHeight < 2;
+  });
+  await resizeHistory({width: 1280, height: 800});
   const historyPath = '/api/agents/history/chat';
   const draft = 'Keep this draft while refreshing history';
   await message.fill(draft);
   await scrollToTurn(16);
+  await settleHistoryLayout();
   const beforeRefresh = await readAnchor();
+  assert.equal(beforeRefresh.id, deterministicId(15 + archivedTurns.length),
+    'The refresh journey starts on the intended older row after desktop layout settles');
   await page.locator('summary[aria-label="Chat options"]').click();
   const refreshResponse = page.waitForResponse(`${origin}${historyPath}`);
   await page.getByRole('button', {name: 'Refresh chat', exact: true}).click();
@@ -415,6 +808,36 @@ try {
   assert.ok(Math.abs(afterRefresh.top - beforeRefresh.top) < 1, 'Refreshing keeps the row at the same offset');
   assert.equal(await message.inputValue(), draft, 'Refreshing retains the unsent draft');
   await message.fill('');
+  // Three fresh readers have not loaded an older page. Keep the first turn's
+  // focused attachment on both layouts, without pinning a follower at the end.
+  const pagingReaders = await Promise.all([
+    {width: 1280, height: 800}, {width: 390, height: 844}, {width: 1280, height: 800},
+  ].map(async (viewport, index) => {
+    const context = await browser.newContext({baseURL: origin, ignoreHTTPSErrors: proxyMode, viewport});
+    context.setDefaultTimeout(7500);
+    const reader = await context.newPage();
+    await reader.goto('/');
+    assert.equal((await signIn(reader)).status(), 303);
+    const history = reader.getByRole('button', {name: 'history', exact: true});
+    await reader.getByLabel('Message', {exact: true}).waitFor();
+    if (!(await history.isVisible())) await reader.getByRole('button', {name: 'Agents', exact: true}).click();
+    await history.click();
+    await says(reader, '#transcript', 'Legacy reply 61');
+    assert.equal(await reader.locator('#transcript > li').count(), 24);
+    const button = reader.getByRole('button', {name: 'Download history-notes.txt', exact: true});
+    const offset = () => button.evaluate(node => node.getBoundingClientRect().top
+      - node.closest('.transcript-scroll').getBoundingClientRect().top);
+    if (index < 2) {
+      await button.focus();
+      await button.scrollIntoViewIfNeeded();
+      assert.equal(await button.evaluate(node => node === document.activeElement), true);
+    }
+    let posts = 0;
+    reader.on('request', request => {
+      if (request.method() === 'POST' && new URL(request.url()).pathname.startsWith('/api/')) posts++;
+    });
+    return {context, reader, button, offset, before: index < 2 ? await offset() : null, posts: () => posts};
+  }));
   const appendedText = 'A new turn while reading older messages';
   const queued = await context.request.post(`${historyPath}/turns`, {
     headers: {Origin: origin}, data: {revision: 62, text: appendedText},
@@ -427,11 +850,31 @@ try {
   await says(page, '#transcript', 'Legacy reply 01');
   assert.equal(await page.locator('#transcript > li').count(), 62,
     'After live polling, the older cursor still continues from the oldest loaded turn');
+  for (const {context, reader, button, offset, before, posts} of pagingReaders) {
+    await says(reader, '#transcript', appendedText);
+    if (before === null) {
+      assert.equal(await reader.locator('#transcript > li').count(), 24,
+        'A reader following the latest turns retains a bounded transcript');
+      assert.equal(await button.count(), 0);
+    } else {
+      assert.equal(await reader.locator('#transcript > li').count(), 25);
+      assert.equal(await button.evaluate(node => node === document.activeElement), true,
+        'Live polling cannot evict the focused action when the first page rolls over');
+      assert.ok(Math.abs(await offset() - before) < 1, 'The focused attachment stays at the same reading offset');
+      const downloadStarted = reader.waitForEvent('download');
+      await button.click();
+      const file = await downloadStarted;
+      assert.equal(file.suggestedFilename(), 'history-notes.txt');
+      assert.equal(await readFile(await file.path(), 'utf8'), 'First-page attachment.\n');
+    }
+    assert.equal(posts(), 0, 'Observing an update and downloading the attachment do not POST a turn');
+    await context.close();
+  }
   await page.getByRole('button', {name: 'research', exact: true}).click();
   await says(page, '#transcript', first.turns[0].reply);
   assert.equal((await guest.request.get(path)).status(), 401);
   await message.fill('Keep the draft when collapsing the sidebar');
-  const desktopSearch = page.getByRole('searchbox', {name: 'Find agents'});
+  const desktopSearch = page.getByRole('searchbox', {name: 'Find chats or agents'});
   await desktopSearch.fill('research');
   assert.equal(await desktopToggle.getAttribute('aria-expanded'), 'true', 'Desktop stays open after selecting a chat');
   const expandedWidth = (await message.boundingBox()).width;
@@ -452,6 +895,8 @@ try {
   assert.equal(await desktopSearch.inputValue(), 'research');
   assert.equal(await page.getByRole('button', {name: title, exact: true}).getAttribute('aria-current'), 'true');
   await message.fill('');
+  await says(page, '#image-selection', 'pixel.png');
+  await page.getByRole('button', {name: 'Clear attachments', exact: true}).click();
   assert.equal(await page.locator('#image-selection').isVisible(), false);
   const transcript = await (await context.request.get(path)).json();
   assert.equal(transcript.turns.length, 1);
@@ -515,6 +960,35 @@ try {
     assert.ok(draft.y + draft.height <= viewport.height && send.y + send.height <= viewport.height,
       `The complete composer must be in view at ${viewport.width}px`);
   }
+  await mobile.setViewportSize({width: 320, height: 540});
+  const enlargedDraft = 'Check that enlarged text leaves room for this unsent draft. '.repeat(8);
+  const enlargedMessage = mobile.getByRole('textbox', {name: 'Message', exact: true});
+  const enlargedSend = mobile.getByRole('button', {name: 'Send message'});
+  await enlargedMessage.fill(enlargedDraft);
+  await mobile.locator('html').evaluate(element => { element.style.fontSize = '200%'; });
+  assert.deepEqual(await mobile.evaluate(() => {
+    const bounds = selector => document.querySelector(selector).getBoundingClientRect();
+    return {
+      overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      stacked: bounds('#send').top >= bounds('#message').bottom,
+      history: bounds('.transcript-scroll').height >= 96,
+      header: bounds('#detail-heading').width > bounds('.thread-options').width,
+      imageHint: bounds('#image-limits').right <= innerWidth,
+    };
+  }), {overflow: 0, stacked: true, history: true, header: true, imageHint: true});
+  await mobile.getByLabel('Attach images').focus();
+  await mobile.keyboard.press('Tab');
+  assert.equal(await enlargedMessage.evaluate(element => document.activeElement === element), true);
+  await mobile.keyboard.press('Tab');
+  assert.equal(await enlargedSend.evaluate(element => {
+    const {top, bottom, left, right} = element.getBoundingClientRect();
+    return document.activeElement === element && element.matches(':focus-visible')
+      && top >= 0 && bottom <= innerHeight && left >= 0 && right <= innerWidth;
+  }), true, 'Tab reaches the visible Send button below the enlarged composer');
+  assert.equal(await enlargedMessage.inputValue(), enlargedDraft);
+  await enlargedMessage.fill('');
+  await mobile.locator('html').evaluate(element => { element.style.removeProperty('font-size'); });
+  await mobile.setViewportSize({width: 375, height: 812});
   await conversationsButton.click();
   assert.equal(await conversationsButton.getAttribute('aria-expanded'), 'true');
   await mobile.getByText('Settings', {exact: true}).click();
@@ -524,14 +998,19 @@ try {
   await says(mobile, '#status', 'Settings saved.');
   await mobile.getByLabel('Message', {exact: true}).fill('Hold for cancellation');
   await mobile.getByRole('button', {name: 'Send message'}).click();
-  const running = await waitFor(async () => (await narrow.request.get(path)).json(), row => Boolean(row.progress?.text), gateway);
+  const runningResponse = await waitFor(async () => {
+    const response = await narrow.request.get(path);
+    const row = await response.json();
+    return {row, tag: response.headers().etag};
+  }, response => Boolean(response.row.progress?.text), gateway);
+  const running = runningResponse.row;
   assert.equal(await mobile.locator('#progress').isVisible(), false);
-  await says(mobile, '#turn-state', 'Turn in progress');
+  await says(mobile, '#turn-state', 'Agent is working');
   const activity = mobile.locator('#turn-activity');
   assert.equal(await activity.isVisible(), true);
   assert.equal(await activity.textContent(), '...');
   assert.equal(await activity.getAttribute('aria-hidden'), 'true');
-  assert.equal(await mobile.getByText('Turn in progress…').isVisible(), true);
+  assert.equal(await mobile.getByText('Agent is working…').isVisible(), true);
   await mobile.emulateMedia({reducedMotion: 'no-preference'});
   await mobile.waitForFunction(() => document.getElementById('turn-activity').getAnimations({subtree: true}).length === 3);
   await mobile.emulateMedia({reducedMotion: 'reduce'});
@@ -541,10 +1020,17 @@ try {
   const mobileMessage = mobile.getByLabel('Message', {exact: true});
   await mobileMessage.fill('/status');
   await mobileMessage.press('Enter');
-  await says(mobile, '#status', 'Turn in progress');
+  await says(mobile, '#status', 'Agent is working');
   await mobileMessage.fill('/cancel');
   await mobileMessage.press('Enter');
   await says(mobile, '#turn-state', 'Turn cancelled.');
+  assert.equal(await mobile.locator('#status').textContent(), '', 'The cancelled turn clears its pending Stop notice');
+  const settledResponse = await narrow.request.get(path, {headers: {'If-None-Match': runningResponse.tag}});
+  assert.equal(settledResponse.status(), 200, 'A terminal turn invalidates its running representation');
+  const settled = await settledResponse.json();
+  assert.equal(settled.revision, running.revision, 'Settlement must be observed without an admission revision bump');
+  assert.equal(settled.turns.at(-1).id, running.turns.at(-1).id);
+  assert.equal(settled.turns.at(-1).state, 'cancelled');
   assert.equal(await activity.isVisible(), false);
   assert.equal(await mobile.locator('#turn-state').evaluate(el => getComputedStyle(el).clipPath), 'none');
   assert.equal(await conversationsButton.getAttribute('aria-expanded'), 'true');
@@ -561,23 +1047,23 @@ try {
   assert.equal(await mobile.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
 
   await conversationsButton.click();
-  const search = mobile.getByRole('searchbox', {name: 'Find agents'});
+  const search = mobile.getByRole('searchbox', {name: 'Find chats or agents'});
   const saved = mobile.getByRole('list', {name: 'Direct chats'});
   await mobile.getByLabel('Message', {exact: true}).fill('Keep this unsent draft');
   await search.fill('  RESEARCH  ');
   assert.equal(await saved.getByRole('button').count(), 1);
   assert.equal(await saved.getByRole('button', {name: 'research', exact: true}).count(), 1);
-  await says(mobile, '#conversation-results', '1 of 5 agents');
+  await says(mobile, '#conversation-results', '1 direct, 1 earlier');
   assert.equal(await mobile.getByLabel('Message', {exact: true}).inputValue(), 'Keep this unsent draft');
   await says(mobile, '#detail-heading', 'build');
   await search.fill('BUILD');
   assert.equal(await saved.getByRole('button').count(), 1);
   assert.equal(await saved.getByRole('button', {name: 'build', exact: true}).count(), 1);
   await search.fill('missing');
-  await says(mobile, '#conversation-results', 'No agents match your search.');
+  await says(mobile, '#conversation-results', 'No chats or agents match your search.');
   assert.equal(await saved.getByRole('button').count(), 0);
   await search.fill('');
-  assert.equal(await saved.getByRole('button').count(), 5);
+  assert.equal(await saved.getByRole('button').count(), 4);
 
   await stop(gateway);
   assert.equal(gateway.exitCode, 0, gateway.diagnostic);
@@ -596,8 +1082,12 @@ try {
   await mobile.getByRole('button', {name: 'research', exact: true}).click();
   await says(mobile, '#transcript', 'Turn cancelled.');
   await mobileMessage.fill('/fixture-native resumed browser message');
-  await mobile.getByRole('button', {name: 'Send message'}).click();
+  await mobileMessage.press('Enter');
   await says(mobile, '#turn-state', 'Turn completed.');
+  assert.equal(await mobileMessage.evaluate(el => el === document.activeElement), true,
+    'Keyboard submission must leave the composer focused');
+  await mobile.keyboard.type('Unsent follow-up');
+  assert.equal(await mobileMessage.inputValue(), 'Unsent follow-up');
   const resumed = await (await context.request.get(path)).json();
   assert.deepEqual(resumed.turns.map(t => t.state), ['completed', 'cancelled', 'completed']);
   assert.equal(resumed.turns[2].text, '/fixture-native resumed browser message');
@@ -646,12 +1136,22 @@ try {
     'A transcript refresh must preserve focus on the same available download');
 
   // A retained draft stays guarded, with an in-view explanation and recovery action.
-  await page.setViewportSize({width: 390, height: 430});
+  await resizeHistory({width: 390, height: 430});
   const guardedDraft = page.getByLabel('Message', {exact: true});
+  await guardedDraft.fill('Short draft');
+  await guardedDraft.evaluate(field => {
+    // Start with a visible single-line draft near the bottom, before typing wraps it.
+    window.scrollBy(0, Math.ceil(field.getBoundingClientRect().bottom - innerHeight) + 2);
+  });
+  const compactComposer = await guardedDraft.boundingBox();
   await guardedDraft.fill('Keep this draft until I refresh');
   const beforeGuardComposer = await guardedDraft.boundingBox();
-  assert.ok(beforeGuardComposer.y >= 0 && beforeGuardComposer.y + beforeGuardComposer.height <= 430,
-    'After several turns, the composer remains in view with a keyboard-sized viewport');
+  const keyboardSizedSend = await send.boundingBox();
+  assert.ok(beforeGuardComposer.height > compactComposer.height, 'The draft wraps and grows the composer');
+  for (const control of [beforeGuardComposer, keyboardSizedSend]) {
+    assert.ok(control.y >= 0 && control.y + control.height <= 430,
+      'After several turns, the composer and Send remain in view with a keyboard-sized viewport');
+  }
   assert.equal(await page.locator('.transcript-scroll').evaluate(el => el.scrollHeight > el.clientHeight), true,
     'The long chat now scrolls within its own history');
   await mobile.getByLabel('Message', {exact: true}).fill('Competing device update for draft guard');
@@ -672,15 +1172,25 @@ try {
     'Do not add a second visible banner for the prompt’s existing recovery guidance');
   const refreshDraft = page.getByRole('button', {name: 'Refresh chat before sending'});
   assert.equal(await refreshDraft.isVisible(), true);
-  await refreshDraft.click();
+  await guardedDraft.press('End');
+  await guardedDraft.press('Shift+ArrowLeft');
+  await guardedDraft.press('Shift+ArrowLeft');
+  const draftSelection = await guardedDraft.evaluate(el => [el.selectionStart, el.selectionEnd]);
+  await refreshDraft.focus();
+  await page.keyboard.press('Enter');
   await says(page, '#status', 'Chat refreshed. Check the transcript before resending.');
   assert.equal(await guardedDraft.inputValue(), 'Keep this draft until I refresh');
+  assert.equal(await guardedDraft.evaluate(el => el === document.activeElement), true,
+    'Inline recovery must return keyboard focus to the retained draft');
+  assert.deepEqual(await guardedDraft.evaluate(el => [el.selectionStart, el.selectionEnd]), draftSelection);
   assert.equal(await page.getByRole('button', {name: 'Send message'}).isDisabled(), false);
   assert.equal((await narrow.request.get(path).then(response => response.json())).turns.at(-1).text,
     guardUpdate.turns.at(-1).text, 'Refresh must not send or duplicate the retained draft');
 
   // Exercise the gateway's actual stale-revision refusal through the submit handler.
   const conflictDraft = 'Keep this draft after a rejected send';
+  await page.setViewportSize({width: 320, height: 540});
+  await page.evaluate(() => { document.documentElement.style.fontSize = '200%'; });
   await guardedDraft.fill(conflictDraft);
   const requestsBeforeConflict = sendRequests;
   page.on('request', countSend);
@@ -691,18 +1201,27 @@ try {
     assert.equal(response.status(), 409);
     await route.fulfill({response});
   }, {times: 1});
-  await send.click();
-  await says(page, '#status', 'The workspace changed or a limit was reached.');
+  await send.press('Enter');
+  await says(page, '#draft-conflict-message', 'Send rejected.');
   assert.equal(await send.isDisabled(), true);
-  assert.match(await page.locator('#draft-conflict-message').textContent(), /could not confirm/i);
   assert.equal(await refreshDraft.isVisible(), true);
-  await refreshDraft.click();
+  await page.waitForFunction(() => document.activeElement === document.getElementById('draft-refresh'));
+  assert.equal(await refreshDraft.evaluate(el => {
+    const viewport = window.visualViewport;
+    const group = el.closest('#draft-conflict').getBoundingClientRect();
+    const action = el.getBoundingClientRect();
+    return group.top >= -1 && group.bottom <= viewport.height + 1
+      && el.matches(':focus-visible') && el.contains(document.elementFromPoint(
+        action.left + action.width / 2, action.top + action.height / 2));
+  }), true, 'Keyboard recovery must be visible and reachable at 320px with enlarged text');
+  await refreshDraft.press('Enter');
   await says(page, '#status', 'Chat refreshed. Check the transcript before resending.');
   assert.equal(await guardedDraft.inputValue(), conflictDraft);
-  assert.equal(await send.isEnabled(), true);
+  await page.waitForFunction(() => !document.getElementById('send').disabled);
   assert.equal(sendRequests - requestsBeforeConflict, 1);
   assert.deepEqual((await readChat()).turns.map(turn => turn.id), guardUpdate.turns.map(turn => turn.id));
   page.off('request', countSend);
+  await page.evaluate(() => { document.documentElement.style.removeProperty('font-size'); });
 
   await conversationsButton.click();
   await mobile.getByRole('button', {name: 'operations', exact: true}).click();
@@ -756,7 +1275,11 @@ try {
       decisions.push([request.url(), request.postDataJSON().decision]);
     }
   });
-  const firstApproval = approvalUrl(await getApprovalDetail());
+  const pendingApproval = await narrow.request.get(approvalDetail);
+  const approvalTag = pendingApproval.headers().etag;
+  const approvalSnapshot = await pendingApproval.json();
+  const firstApproval = approvalUrl(approvalSnapshot);
+  assert.equal((await narrow.request.get(approvalDetail, {headers: {'If-None-Match': approvalTag}})).status(), 304);
   let heldRead;
   // Hold detail reads after a failed response so stale state cannot unlock the buttons.
   await mobile.route(approvalDetail, async route => {
@@ -792,7 +1315,13 @@ try {
   await approve.click();
   await says(mobile, '#turn-state', 'Turn completed.');
   await says(mobile, '#transcript', 'approved once');
+  assert.equal(await mobile.locator('#status').textContent(), '', 'A completed approval has no submission notice');
   assert.equal(await mobile.locator('#approval-panel').isVisible(), false);
+  const consumed = await narrow.request.get(approvalDetail, {headers: {'If-None-Match': approvalTag}});
+  assert.equal(consumed.status(), 200, 'A pending approval validator cannot hide its removal');
+  const consumedSnapshot = await consumed.json();
+  assert.equal(consumedSnapshot.revision, approvalSnapshot.revision);
+  assert.equal(consumedSnapshot.progress?.approvals.length ?? 0, 0);
   await mobile.getByLabel('Message', {exact: true}).fill('workspace-denial');
   await mobile.getByRole('button', {name: 'Send message'}).click();
   await says(mobile, '#turn-state', 'Waiting for your decision.');
@@ -858,10 +1387,19 @@ try {
   assert.equal(await activityPanel.getByText(/Loading skill/).count(), 1);
   await assertSharedActivityLabels();
   assert.equal(await activityPanel.getByText("printf 'workspace demo'", {exact: true}).count(), 1);
+  await activityPanel.getByText('Show command', {exact: true}).click();
+  await narrow.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await activityPanel.getByRole('button', {name: 'Copy command', exact: true}).click();
+  await activityPanel.getByText('Copied', {exact: true}).waitFor();
+  assert.equal(await mobile.evaluate(() => navigator.clipboard.readText()), "printf 'workspace demo'");
   await activityPanel.getByText('Show output', {exact: true}).click();
   assert.equal(await activityPanel.locator('pre').filter({hasText: 'workspace demo'}).last().textContent(),
     '**literal** <b data-demo>output</b>\nworkspace demo');
   assert.equal(await activityPanel.locator('[data-demo]').count(), 0);
+  await activityPanel.getByRole('button', {name: 'Copy output', exact: true}).click();
+  await activityPanel.getByText('Copied', {exact: true}).nth(1).waitFor();
+  assert.equal(await mobile.evaluate(() => navigator.clipboard.readText()),
+    '**literal** <b data-demo>output</b>\nworkspace demo');
   assert.equal(await activityPanel.getByText('unselected skill output').count(), 0);
   assert.equal((await getApprovalDetail()).turns.at(-1).reply, 'Activity demo done.');
   await mobile.reload();
@@ -870,76 +1408,122 @@ try {
   await summary.focus();
   await mobile.keyboard.press('Enter');
   await assertSharedActivityLabels();
+  assert.equal(await activityPanel.getByText('Show command', {exact: true}).isVisible(), true);
+  await activityPanel.getByText('Show output', {exact: true}).click();
+  assert.equal(await activityPanel.getByRole('button', {name: 'Copy output', exact: true}).isVisible(), true);
   assert.equal(await mobile.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   assert.equal((await (await narrow.request.get(path)).json()).recentActivity, undefined,
     'Activity must not cross into a different agent’s conversation');
   assert.equal((await readFile(join(root, 'work', 'workspace.json'), 'utf8')).includes('release-checklist'), false,
     'Tool activity must not be written to the chat journal');
-  {
-    // A known local cooldown is a rejection, not a saved or interrupted turn.
-    await conversationsButton.click();
-    await mobile.getByRole('button', {name: 'cooldown', exact: true}).click();
-    const cooldownPath = '/api/agents/cooldown/chat';
-    const turnPath = cooldownPath + '/turns';
-    const draft = mobile.getByLabel('Message', {exact: true});
-    const cooldownSend = mobile.getByRole('button', {name: 'Send message', exact: true});
-    const readCooldown = async () => (await narrow.request.get(cooldownPath)).json();
-    const logged = async () => (await readFile(promptLog, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
-    const invalid = await narrow.request.post(turnPath, {
-      headers: {Origin: origin}, data: {revision: 0, text: ''},
-    });
-    assert.equal(invalid.status(), 422);
-    assert.equal((await readCooldown()).revision, 0, 'Invalid input must not start a cooldown');
-    const posted = [];
-    mobile.on('request', request => {
-      if (request.method() === 'POST' && new URL(request.url()).pathname === turnPath) {
-        posted.push(request.postDataJSON().text);
-      }
-    });
-    const submitCooldown = async () => {
-      const response = mobile.waitForResponse(res => res.request().method() === 'POST' &&
-        new URL(res.url()).pathname === turnPath);
-      await cooldownSend.click();
-      return response;
-    };
-    const firstText = 'First cooldown fixture prompt';
-    const retained = 'Keep this draft during the cooldown';
-    await draft.fill(firstText);
-    assert.equal((await submitCooldown()).status(), 202);
-    await says(mobile, '#status', 'Message saved. Waiting for the agent.');
-    await says(mobile, '#turn-state', 'Turn completed.');
-    const initialLog = await logged();
-    assert.deepEqual(initialLog.map(row => row.text), [firstText]);
-    await draft.fill(retained);
-    const input = mobile.getByLabel('Attach images');
-    await input.setInputFiles(attachment);
-    const throttled = await submitCooldown();
-    assert.equal(throttled.status(), 429);
-    assert.deepEqual(await throttled.json(), {code: 'workspace_cooldown'});
-    const wait = Number(throttled.headers()['retry-after']);
-    assert.ok(wait >= 1 && wait <= 10);
-    await says(mobile, '#send-feedback', 'Not sent. This agent is on cooldown.');
-    assert.equal(await draft.inputValue(), retained);
-    assert.equal(await input.evaluate(node => node.files[0]?.name), attachment.name);
-    assert.equal(await mobile.locator('#draft-conflict').isVisible(), false);
-    const afterThrottle = await readCooldown();
-    assert.equal(afterThrottle.revision, 1);
-    assert.equal(afterThrottle.turns.length, 1);
-    assert.deepEqual(await logged(), initialLog, 'Cooldown must not dispatch to ACP');
-
-    // Allow for the rounded Retry-After. The turn may be sent only by an explicit click.
-    await new Promise(resolve => setTimeout(resolve, wait * 1000 + 50));
-    assert.deepEqual(posted, [firstText, retained], 'There is no automatic retry');
-    assert.equal((await submitCooldown()).status(), 202);
-    const recovered = await waitFor(readCooldown, row => row.turns.at(-1)?.text === retained &&
-      row.turns.at(-1)?.state === 'completed', gateway);
-    assert.equal(recovered.revision, 2);
-    assert.equal(recovered.turns.at(-1).attachments, 1);
-    assert.deepEqual(await logged(), [initialLog[0], {text: retained, session: initialLog[0].session}]);
-    assert.deepEqual(posted, [firstText, retained, retained]);
-    assert.equal(await draft.inputValue(), '');
-    assert.equal(await mobile.locator('#send-feedback').textContent(), '');
+  // A second prompt must not replace the first turn's selected activity.
+  const toolChat = await getApprovalDetail();
+  const toolTurn = toolChat.turns.at(-1);
+  assert.equal(toolTurn.activityAvailable, true);
+  const priorTool = mobile.locator(`#transcript [data-turn-id="${toolTurn.id}"]`);
+  const replay = `/api/conversations/${toolChat.id}/turns/${toolTurn.id}/activity`;
+  let historicalReads = 0;
+  mobile.on('request', request => { if (new URL(request.url()).pathname === replay) historicalReads++; });
+  await mobile.getByLabel('Message', {exact: true}).fill('follow-up after tools');
+  await mobile.getByRole('button', {name: 'Send message'}).click();
+  const historySummary = priorTool.locator('.turn-tool-history > summary');
+  await historySummary.waitFor();
+  assert.equal(historicalReads, 0, 'Historical excerpts are fetched only on disclosure');
+  assert.equal(await priorTool.getByText('Activity demo done.', {exact:true}).count(), 1);
+  await historySummary.click();
+  await priorTool.getByText('Loading skill release-checklist', {exact:true}).waitFor();
+  assert.equal(historicalReads, 1);
+  await priorTool.getByText('Show command', {exact:true}).click();
+  assert.equal(await priorTool.locator('pre:visible').filter({hasText: /printf 'workspace demo'/}).textContent(), "printf 'workspace demo'");
+  await mobile.reload();
+  await historySummary.waitFor();
+  assert.equal(await priorTool.locator('.turn-tool-history').evaluate(el => el.open), false);
+  await historySummary.click();
+  await priorTool.getByText('Loading skill release-checklist', {exact:true}).waitFor();
+  const storedActivity = await narrow.request.get(replay);
+  assert.equal(storedActivity.status(), 200);
+  assert.match(storedActivity.headers()['cache-control'], /no-store/);
+  assert.equal((await guest.request.get(replay)).status(), 401);
+  const otherChat = await (await narrow.request.get(path)).json();
+  if (otherChat.id && otherChat.id !== toolChat.id) {
+    assert.equal((await narrow.request.get(`/api/conversations/${otherChat.id}/turns/${toolTurn.id}/activity`)).status(), 404);
   }
+  // Move this turn beyond the latest page while leaving its log retained.
+  // Only tool-bearing turns count against the process's eight-log cache.
+  async function appendFixtureTurn(text) {
+    const {revision} = await getApprovalDetail();
+    const response = await narrow.request.post(`${approvalDetail}/turns`, {
+      headers: {Origin: origin}, data: {revision, text},
+    });
+    assert.equal(response.status(), 202);
+    return waitFor(getApprovalDetail,
+      detail => detail.turns.at(-1)?.text === text && detail.turns.at(-1)?.state === 'completed',
+      gateway);
+  }
+  for (let i = 1; i <= 24; i++) await appendFixtureTurn(`Retention fixture filler ${i}`);
+  await mobile.reload();
+  await says(mobile, '#transcript', 'Retention fixture filler 24');
+  assert.equal(await priorTool.count(), 0, 'Original tool turn is now outside the latest page');
+  await mobile.getByRole('button', {name: 'Load older messages', exact: true}).click();
+  await historySummary.waitFor();
+  await historySummary.click();
+  await priorTool.getByText('Loading skill release-checklist', {exact: true}).waitFor();
+  const originalCommand = priorTool.getByText('Show command', {exact: true});
+  await originalCommand.click();
+  assert.equal(await priorTool.locator('pre:visible').filter({hasText: /printf 'workspace demo'/}).count(), 1);
+
+  for (let i = 1; i <= 8; i++) await appendFixtureTurn('workspace-tool-presentation');
+  assert.equal((await narrow.request.get(replay)).status(), 404, 'Server evicted the original log');
+  await historySummary.waitFor({state: 'detached'});
+  assert.equal(await priorTool.count(), 1, 'Eviction leaves its older transcript turn intact');
+  assert.equal(await priorTool.getByText('Activity demo done.', {exact: true}).count(), 1);
+  assert.equal(await priorTool.locator('pre').count(), 0, 'Evicted command and output are removed from the DOM');
+  const retainedDetail = await getApprovalDetail();
+  const retained = retainedDetail.activityTurnIds;
+  assert.equal(retained.length, 8, 'Only the eight retained tool logs are advertised');
+  assert.equal(retained.includes(toolTurn.id), false);
+  assert.equal((await narrow.request.get(`${approvalControls}/turns/${retained[0]}/activity`)).status(), 200,
+    'Newer retained activity is still available');
+  const availability = await narrow.request.get(`${approvalControls}`);
+  assert.equal(availability.status(), 200);
+  assert.match(availability.headers()['cache-control'], /no-store/);
+  assert.deepEqual((await availability.json()).activityTurnIds, retained);
+  assert.equal((await guest.request.get(`${approvalControls}`)).status(), 401);
+  const otherAvailability = await (await narrow.request.get(`/api/conversations/${otherChat.id}`)).json();
+  assert.equal(otherAvailability.activityTurnIds.some(id => retained.includes(id)), false,
+    'Availability does not disclose another conversation’s retained IDs');
+
+  // A backend may complete instead of cancelling after acknowledging Stop.
+  if (await conversationsButton.getAttribute('aria-expanded') === 'false') await conversationsButton.click();
+  await mobile.getByRole('button', {name: 'build', exact: true}).click();
+  const buildPath = '/api/agents/build/chat';
+  const readBuild = async () => (await narrow.request.get(buildPath)).json();
+  const completionPrompt = 'Finish despite cancellation';
+  const turnWrites = [];
+  const trackTurnWrite = request => {
+    const path = new URL(request.url()).pathname;
+    if (request.method() === 'POST' && path.includes('/turns')) turnWrites.push(path);
+  };
+  mobile.on('request', trackTurnWrite);
+  await mobile.getByLabel('Message', {exact: true}).fill(completionPrompt);
+  await mobile.getByRole('button', {name: 'Send message'}).click();
+  const pendingBuild = await waitFor(readBuild, row =>
+    row.turns.at(-1)?.state === 'running' && row.progress?.text?.includes(completionPrompt), gateway);
+  const pendingTurn = pendingBuild.turns.at(-1);
+  const cancelPath = `/api/conversations/${pendingBuild.id}/turns/${pendingTurn.id}/cancel`;
+  const stopAck = mobile.waitForResponse(response => new URL(response.url()).pathname === cancelPath
+    && response.request().method() === 'POST');
+  await mobile.getByRole('button', {name: 'Stop generation'}).click();
+  assert.equal((await stopAck).status(), 202);
+  await mobile.locator('#transcript .chat-agent').getByText(new RegExp(completionPrompt)).waitFor();
+  await says(mobile, '#turn-state', 'Turn completed.');
+  assert.equal(await mobile.locator('#status').textContent(), '', 'Completion winning the race also clears the pending Stop notice');
+  const finishedBuild = await readBuild();
+  assert.equal(finishedBuild.turns.at(-1).id, pendingTurn.id);
+  assert.equal(finishedBuild.turns.at(-1).state, 'completed');
+  assert.equal(finishedBuild.revision, pendingBuild.revision);
+  assert.deepEqual(turnWrites, [`${buildPath}/turns`, cancelPath], 'No turn is replayed during cancellation settlement');
+  mobile.off('request', trackTurnWrite);
   const [mobileSession] = await narrow.cookies();
   assert.equal((await narrow.request.post('/logout', {headers: {Origin: 'https://other.example'}})).status(), 403);
   assert.equal((await narrow.request.get('/api/workspace')).status(), 200);
@@ -948,6 +1532,36 @@ try {
   assert.equal((await narrow.request.get('/api/workspace')).status(), 401);
   assert.equal((await guest.request.get('/api/workspace', {headers: {Cookie: `${mobileSession.name}=${mobileSession.value}`}})).status(), 401, 'Sign-out revokes the old token server-side');
   assert.equal((await context.request.get('/api/workspace')).status(), 200, 'Signing out does not revoke other devices');
+  const draftPage = await context.newPage();
+  let draftPosts = 0;
+  let unloadWarnings = 0;
+  draftPage.on('request', request => {
+    if (request.method() === 'POST' && new URL(request.url()).pathname.endsWith('/turns')) draftPosts++;
+  });
+  draftPage.on('dialog', dialog => {
+    assert.equal(dialog.type(), 'beforeunload');
+    unloadWarnings++;
+    void dialog.dismiss();
+  });
+  await draftPage.goto('/');
+  const reloadGuardDraft = draftPage.getByRole('textbox', {name: 'Message', exact: true});
+  await reloadGuardDraft.click();
+  await reloadGuardDraft.pressSequentially('Unsent private draft');
+  await assert.rejects(draftPage.reload({timeout: 3000}), /ERR_ABORTED|Timeout/);
+  assert.equal(unloadWarnings, 1);
+  assert.equal(await reloadGuardDraft.inputValue(), 'Unsent private draft');
+  await reloadGuardDraft.fill('');
+  await draftPage.reload();
+  assert.equal(unloadWarnings, 1, 'a clean composer must not warn');
+  await reloadGuardDraft.click();
+  await reloadGuardDraft.fill('Clear private draft on authorization loss');
+
+  // Let background approval polling observe access loss before the active chat poll can do so.
+  const chatPollPattern = '**/api/agents/*/chat';
+  const blockChatPoll = route => route.abort();
+  await draftPage.route(chatPollPattern, blockChatPoll);
+  const deniedAttention = draftPage.waitForResponse(response =>
+    new URL(response.url()).pathname === '/api/attention' && response.status() === 401, {timeout: 20000});
   // Rotation invalidates both the old key and the current browser session.
   await stop(gateway);
   accessKey = run(binary, [...issueArgs, '--rotate'], {env: {}}).toString().trim();
@@ -955,10 +1569,85 @@ try {
   await waitFor(async () => (await guest.request.get('/login', {timeout: 750})).status(), code => code === 200, gateway);
   assert.equal((await context.request.get('/api/workspace')).status(), 401);
   assert.equal((await guest.request.post('/login', {form, headers: {Origin: origin}})).status(), 401);
+  await draftPage.bringToFront();
+  await deniedAttention;
+  await says(draftPage, '#status', 'Reload this page to sign in again.');
+  await says(draftPage, '#status', 'Your unsent draft was cleared when access ended.');
+  assert.equal(await reloadGuardDraft.isVisible(), false);
+  assert.equal(await draftPage.locator('#message').inputValue(), '');
+  await draftPage.unroute(chatPollPattern, blockChatPoll);
+  await draftPage.reload();
+  assert.equal(new URL(draftPage.url()).pathname, '/login');
+  assert.equal((await signIn(draftPage)).status(), 303);
+  assert.equal(await reloadGuardDraft.inputValue(), '');
+  assert.equal(draftPosts, 0, 'draft recovery and access loss must never post a turn');
+  assert.equal(unloadWarnings, 1, 'revocation removed the draft warning');
+  await draftPage.close();
+
   assert.equal((await signIn(mobile)).status(), 303);
   assert.equal((await narrow.request.get('/api/workspace')).status(), 200);
   assert.deepEqual(errors, []);
-  console.log(`Private workspace ${proxyMode ? 'HTTPS proxy' : 'loopback HTTP'} Chromium passed: form sign-in, denied access, sign-out and revocation, agent-first direct chats, lost send acknowledgement, desktop and narrow UI, slash commands and native pass-through, image input, settings, cancellation, cooldown/draft recovery, read-only history, restart continuity, Markdown, file downloads, in-chat approvals and shared tool, skill and command presentation.`);
+  await assertHomePreview(origin);
+  // A distinct capacity fixture uses the owning service's real ceiling.
+  await stop(gateway);
+  const capacityState = join(root, 'capacity');
+  await mkdir(capacityState, {mode: 0o700});
+  const capacityOrigin = `http://127.0.0.1:${await port()}`;
+  const capacityConfig = JSON.parse(await readFile(manifest, 'utf8'));
+  capacityConfig.privateWorkspace.directory = capacityState;
+  capacityConfig.privateWorkspace.origin = capacityOrigin;
+  const capacityManifest = join(root, 'capacity.json');
+  await writeFile(capacityManifest, JSON.stringify(capacityConfig), {mode: 0o600});
+  await writeFile(join(capacityState, 'workspace.json'), JSON.stringify({
+    version: 1, owner, settings: {revision: 1, defaultAgent: 'research', showLiveProgress: true},
+    conversations: Array.from({length: 128}, (_, index) => ({
+      id: randomUUID(), agent: 'build', title: `Capacity fixture ${index}`, archived: true, revision: 1,
+    })),
+    turns: [],
+  }), {mode: 0o600});
+  const capacityKey = run(binary, ['workspace', 'issue-key', '--directory', capacityState], {env: {}}).toString().trim();
+  const capacityGateway = start(binary, ['--serve', '--config', capacityManifest], {});
+  const capacity = await browser.newContext({baseURL: capacityOrigin, viewport: {width: 320, height: 460}});
+  try {
+    await waitFor(async () => (await capacity.request.get('/login', {timeout: 750})).status(), code => code === 200, capacityGateway);
+    const phone = await capacity.newPage();
+    await phone.goto('/');
+    assert.equal((await signIn(phone, capacityKey)).status(), 303);
+    await phone.evaluate(() => { document.documentElement.style.fontSize = '200%'; });
+    const text = phone.getByRole('textbox', {name: 'Message', exact: true});
+    const sendAtCapacity = phone.getByRole('button', {name: 'Send message', exact: true});
+    const retained = 'Retained draft at the conversation limit';
+    await text.fill(retained);
+    await phone.getByLabel('Attach images').setInputFiles(attachment);
+    let posts = 0;
+    phone.on('request', request => { if (request.method() === 'POST' && request.url().endsWith('/turns')) posts++; });
+    const rejected = phone.waitForResponse(response => response.request().method() === 'POST' && response.url().endsWith('/turns'));
+    await sendAtCapacity.press('Enter');
+    assert.equal((await rejected).status(), 409);
+    const check = phone.getByRole('button', {name: 'Check chat', exact: true});
+    await says(phone, '#draft-conflict-message', 'Conversation limit reached.');
+    await phone.waitForFunction(() => document.activeElement === document.getElementById('draft-refresh'));
+    assert.equal(await check.evaluate(el => {
+      const bounds = el.closest('#draft-conflict').getBoundingClientRect();
+      const action = el.getBoundingClientRect();
+      return bounds.top >= -1 && bounds.bottom <= innerHeight + 1
+        && el.contains(document.elementFromPoint(action.left + action.width / 2, action.top + action.height / 2));
+    }), true);
+    await check.press('Enter');
+    await says(phone, '#draft-conflict-message', 'The conversation limit blocked this send.');
+    assert.equal(await sendAtCapacity.isDisabled(), true);
+    assert.equal(await text.inputValue(), retained);
+    await says(phone, '#image-selection', 'pixel.png');
+    const same = await (await capacity.request.get('/api/agents/research/chat')).json();
+    assert.equal(same.id, null);
+    assert.equal(same.revision, 0);
+    assert.deepEqual(same.turns, []);
+    assert.equal(posts, 1);
+  } finally {
+    await capacity.close();
+    await stop(capacityGateway);
+  }
+  console.log(`Private workspace ${proxyMode ? 'HTTPS proxy' : 'loopback HTTP'} Chromium passed: form sign-in, denied access, sign-out and revocation, agent-first direct chats, lost send acknowledgement, desktop and narrow UI, slash commands and native pass-through, image input, settings, cancellation, read-only history, restart continuity, Markdown, file downloads, in-chat approvals, shared tool, skill and command presentation, and Home preview.`);
 } finally {
   await browser?.close();
   for (const child of children.reverse()) await stop(child);
