@@ -478,7 +478,9 @@ the same namespace, share one notice per tool name with a count and status.
 It stays running while any call is active, then shows failed if any call
 failed, or completed if all succeeded. If the turn ends without every
 outcome, the notice says so and still shows any known failure. Distinct
-shell invocations always keep their own rows.
+shell invocations always keep their own rows. A read or search performed
+inside a shell command is still one terminal call unless the backend reports
+a separate tool call. Messaging does not infer tools from the command text.
 Correlated notices show the tool name, count, and status without the
 individual calls’ arguments, even with `toolMessages.showArguments` enabled.
 Argument visibility for other notices and separately selected tool output

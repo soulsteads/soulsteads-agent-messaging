@@ -168,6 +168,7 @@ async fn all_http_connectors_group_native_backend_outcomes_and_never_duplicate_o
             let final_post = &posts[1]["body"];
             let last = &edits.last().unwrap()["body"];
             let text = wire_text(platform, last);
+            assert!(!text.contains("\n\n"), "{platform}/{backend}: {text}");
             let answer = wire_text(platform, final_post);
             for command in ["cargo test --locked", "false"] {
                 assert_eq!(
@@ -194,6 +195,13 @@ async fn all_http_connectors_group_native_backend_outcomes_and_never_duplicate_o
             assert_eq!(
                 text.matches("outcome unavailable").count(),
                 1,
+                "{platform}/{backend}: {text}"
+            );
+            // Each native adapter fixture emits a real structured read call
+            // interleaved with shell events. Don't infer that call from Bash.
+            assert!(
+                text.lines()
+                    .any(|line| line.contains("📖 Reading") && line.contains("completed")),
                 "{platform}/{backend}: {text}"
             );
             let success = text.find("completed").unwrap();
@@ -271,11 +279,11 @@ async fn all_http_connectors_group_native_backend_outcomes_and_never_duplicate_o
                     );
                     assert!(edits.iter().all(|r| r["body"]["message_id"] == 9001));
                     let units: Vec<_> = text.encode_utf16().collect();
-                    let mut pre = last["entities"]
+                    let mut code = last["entities"]
                         .as_array()
                         .into_iter()
                         .flatten()
-                        .filter(|p| p["type"] == "pre")
+                        .filter(|p| p["type"] == "code")
                         .map(|p| {
                             let start = p["offset"].as_u64().unwrap() as usize;
                             let end = start + p["length"].as_u64().unwrap() as usize;
@@ -283,10 +291,10 @@ async fn all_http_connectors_group_native_backend_outcomes_and_never_duplicate_o
                         })
                         .collect::<Vec<_>>();
                     if preview {
-                        pre.sort_unstable();
-                        assert_eq!(pre, ["cargo test --locked", "false"]);
+                        code.sort_unstable();
+                        assert_eq!(code, ["cargo test --locked", "false"]);
                     } else {
-                        assert!(pre.is_empty(), "no hidden-command code entity: {pre:?}");
+                        assert!(code.is_empty(), "no hidden-command code entity: {code:?}");
                     }
                 }
                 _ => unreachable!(),
@@ -402,7 +410,7 @@ async fn ordinary_command_previews_are_literal_and_opt_out_keeps_status_on_real_
                     assert_eq!(
                         entities
                             .iter()
-                            .filter(|entity| entity["type"] == "pre")
+                            .filter(|entity| entity["type"] == "code")
                             .count(),
                         if enabled { 4 } else { 0 }
                     );

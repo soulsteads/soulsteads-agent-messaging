@@ -667,10 +667,22 @@ impl Presenter {
             .then(|| mcp_repeat_key(details))
             .flatten();
             let grouped_repeat = grouped_repeat_key.is_some();
-            let grouped_standard = self.grouped_tool_repeats
-                && entry["action"]
-                    .as_str()
-                    .is_some_and(|action| action != "skill");
+            // Some adapters report a tool before supplying arguments (or
+            // never supply them). A generic grouped row still tracks that
+            // operation, but must not display an arbitrary adapter title.
+            let grouped_generic = self.grouped_tool_repeats
+                && !grouped_repeat
+                && entry["action"].is_null()
+                && telegram_label.is_none()
+                && matches!(
+                    update["sessionUpdate"].as_str(),
+                    Some("tool_call" | "tool_call_update")
+                );
+            let grouped_standard = grouped_generic
+                || (self.grouped_tool_repeats
+                    && entry["action"]
+                        .as_str()
+                        .is_some_and(|action| action != "skill"));
             let structured = self.connector_presentation || grouped_repeat || grouped_standard;
             let terminal = matches!(entry["status"].as_str(), Some("completed" | "failed"));
             // Matrix emits one notice per call. Wait for the filename instead
@@ -692,7 +704,9 @@ impl Presenter {
             self.started.insert(id.clone());
             let text_details_visible =
                 text_details_visible(entry) && !compact_event && !telegram_shell && !grouped_repeat;
-            let message = if let Some(label) = &telegram_label {
+            let message = if grouped_generic {
+                "⚙️ Tool".into()
+            } else if let Some(label) = &telegram_label {
                 label.clone()
             } else if !entry["action"].is_null() {
                 hermes(entry, text_details_visible)
@@ -711,11 +725,18 @@ impl Presenter {
             self.last_event = message.clone();
             let mut event = json!({"type":"activity","activityId":id,"message":message});
             if structured {
-                let mut presentation = tool_activity_presentation(
-                    entry,
-                    arguments_visible && !compact_event && !telegram_shell && !grouped_repeat,
-                    self.workspace,
-                );
+                let mut presentation = if grouped_generic {
+                    json!({
+                        "kind":"tool_call", "tool":"Tool", "status":entry["status"],
+                        "arguments":null
+                    })
+                } else {
+                    tool_activity_presentation(
+                        entry,
+                        arguments_visible && !compact_event && !telegram_shell && !grouped_repeat,
+                        self.workspace,
+                    )
+                };
                 if let Some(label) = telegram_label {
                     presentation["tool"] = label.into();
                 }
@@ -1898,5 +1919,66 @@ mod terminal_presentation_tests {
         assert_eq!(split.output, "😀");
         assert_eq!(split.used_utf16, 2);
         assert!(split.write_all(b"x").is_err());
+    }
+}
+
+#[cfg(test)]
+mod grouped_generic_tool_tests {
+    use super::TurnPresenter;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn sparse_generic_tool_lifecycle_is_visible_without_raw_data() {
+        for platform in ["matrix", "mattermost", "telegram", "discord", "slack", "whatsapp"] {
+            for show_arguments in [false, true] {
+                let mut presenter = TurnPresenter::new(
+                    json!({"showArguments":show_arguments}),
+                    platform,
+                    Value::Null,
+                )
+                .with_chat_tool_groups(Some(false));
+                let start = json!({
+                    "sessionUpdate":"tool_call", "toolCallId":"initial", "kind":"other",
+                    "title":"Run /private/secret-token-xyz", "status":"in_progress"
+                });
+                let events = presenter.update(&start);
+                assert_eq!(events.len(), 1, "{platform}");
+                assert_eq!(
+                    events[0]["toolPresentation"]["rows"][0]["text"],
+                    "⚙️ Tool — running",
+                    "{platform}"
+                );
+                assert!(!events[0].to_string().contains("secret-token"));
+                assert!(presenter.update(&start).is_empty());
+                let settled = presenter.update(&json!({
+                    "sessionUpdate":"tool_call_update", "toolCallId":"initial",
+                    "status":"completed", "rawInput":{"path":"/private/secret-path"},
+                    "rawOutput":{"output":"secret-output"}
+                }));
+                assert_eq!(settled.len(), 1);
+                assert_eq!(settled[0]["activityId"], events[0]["activityId"]);
+                assert_eq!(
+                    settled[0]["toolPresentation"]["rows"][0]["text"],
+                    "⚙️ Tool — completed",
+                );
+                assert!(!settled[0].to_string().contains("secret-"));
+                let mut missing_outcome = start.clone();
+                missing_outcome["toolCallId"] = "interrupted".into();
+                assert_eq!(presenter.update(&missing_outcome).len(), 1);
+                let edits = presenter.finish();
+                assert_eq!(
+                    edits[0]["toolPresentation"]["rows"][1]["text"],
+                    "⚙️ Tool — outcome unavailable"
+                );
+            }
+        }
+        for options in [json!({"mode":"off"}), json!({"showCalls":false})] {
+            let mut hidden = TurnPresenter::new(options, "matrix", Value::Null)
+                .with_chat_tool_groups(Some(true));
+            assert!(hidden.update(&json!({
+                "sessionUpdate":"tool_call", "toolCallId":"hidden", "kind":"other",
+                "title":"sensitive", "status":"pending"
+            })).is_empty());
+        }
     }
 }
