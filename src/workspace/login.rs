@@ -89,6 +89,7 @@ pub fn issue_access_key(directory: &Path, rotate: bool) -> Result<String> {
 pub(super) struct Login {
     verifier: TokenDigest,
     sessions: Mutex<BTreeMap<TokenDigest, Instant>>,
+    tickets: Mutex<BTreeMap<TokenDigest, Instant>>,
 }
 
 pub(super) enum AttemptError {
@@ -101,6 +102,7 @@ impl Login {
         Ok(Self {
             verifier: read_verifier(disk)?.context(MISSING_VERIFIER)?,
             sessions: Mutex::default(),
+            tickets: Mutex::default(),
         })
     }
 
@@ -109,6 +111,11 @@ impl Login {
         access_key: &str,
         headers: &HeaderMap,
     ) -> std::result::Result<HeaderValue, AttemptError> {
+        self.verify_access_key(access_key)?;
+        self.start_session(headers)
+    }
+
+    fn verify_access_key(&self, access_key: &str) -> std::result::Result<(), AttemptError> {
         let key = access_key
             .strip_prefix(ACCESS_KEY_PREFIX)
             .and_then(decode)
@@ -118,7 +125,47 @@ impl Login {
             VERIFIER_CONTEXT,
             &self.verifier,
         )
-        .map_err(|_| AttemptError::Invalid)?;
+        .map_err(|_| AttemptError::Invalid)
+    }
+
+    pub(super) fn issue_manager_ticket(
+        &self,
+        access_key: &str,
+    ) -> std::result::Result<String, AttemptError> {
+        self.verify_access_key(access_key)?;
+        let mut token = [0_u8; 32];
+        SystemRandom::new()
+            .fill(&mut token)
+            .map_err(|_| AttemptError::Unavailable)?;
+        let now = Instant::now();
+        let mut tickets = self.tickets.lock().map_err(|_| AttemptError::Unavailable)?;
+        tickets.retain(|_, deadline| *deadline > now);
+        if tickets.len() >= 32 {
+            return Err(AttemptError::Unavailable);
+        }
+        tickets.insert(token_digest(&token), now + Duration::from_secs(20));
+        Ok(URL_SAFE_NO_PAD.encode(token))
+    }
+
+    pub(super) fn redeem_manager_ticket(
+        &self,
+        ticket: &str,
+        headers: &HeaderMap,
+    ) -> std::result::Result<HeaderValue, AttemptError> {
+        let token = decode(ticket).ok_or(AttemptError::Invalid)?;
+        let deadline = self
+            .tickets
+            .lock()
+            .map_err(|_| AttemptError::Unavailable)?
+            .remove(&token_digest(&token))
+            .ok_or(AttemptError::Invalid)?;
+        if deadline <= Instant::now() {
+            return Err(AttemptError::Invalid);
+        }
+        self.start_session(headers)
+    }
+
+    fn start_session(&self, headers: &HeaderMap) -> std::result::Result<HeaderValue, AttemptError> {
         let mut token = [0_u8; 32];
         SystemRandom::new()
             .fill(&mut token)
@@ -202,4 +249,56 @@ fn cookie(value: &str, max_age: u64) -> HeaderValue {
     .unwrap();
     value.set_sensitive(true);
     value
+}
+
+#[cfg(test)]
+mod manager_tests {
+    use super::*;
+
+    #[test]
+    fn manager_ticket_is_expiring_single_use_and_native_session() {
+        let bytes = [7_u8; 32];
+        let key = format!("swk_{}", URL_SAFE_NO_PAD.encode(bytes));
+        let verifier = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &bytes), VERIFIER_CONTEXT)
+            .as_ref()
+            .try_into()
+            .unwrap();
+        let login = Login {
+            verifier,
+            sessions: Mutex::default(),
+            tickets: Mutex::default(),
+        };
+        let headers = HeaderMap::new();
+        assert!(matches!(
+            login.issue_manager_ticket("bad"),
+            Err(AttemptError::Invalid)
+        ));
+        let ticket = login.issue_manager_ticket(&key).ok().unwrap();
+        assert_eq!(ticket.len(), 43);
+        let cookie = login.redeem_manager_ticket(&ticket, &headers).ok().unwrap();
+        let cookie = cookie.to_str().unwrap();
+        assert!(cookie.contains("Secure; HttpOnly; SameSite=Strict"));
+        let mut browser = HeaderMap::new();
+        browser.insert(
+            header::COOKIE,
+            HeaderValue::from_str(cookie.split(';').next().unwrap()).unwrap(),
+        );
+        assert!(login.admitted(&browser));
+        assert!(matches!(
+            login.redeem_manager_ticket(&ticket, &headers),
+            Err(AttemptError::Invalid)
+        ));
+        let expired = login.issue_manager_ticket(&key).ok().unwrap();
+        login
+            .tickets
+            .lock()
+            .unwrap()
+            .insert(token_digest(&decode(&expired).unwrap()), Instant::now());
+        assert!(matches!(
+            login.redeem_manager_ticket(&expired, &headers),
+            Err(AttemptError::Invalid)
+        ));
+        let _ = login.revoke(&browser);
+        assert!(!login.admitted(&browser));
+    }
 }
