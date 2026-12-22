@@ -153,6 +153,24 @@ are held in memory, not restored on restart. See the
 [service guide](MANUAL-SERVICE.md#operate-upgrade-and-remove) for backup and
 restart instructions.
 
+## Switch backends without losing the current session
+
+Use `/backend list` to see the current backend and the configured launchers.
+“Configured (not verified)” does not mean that the agent is installed or signed
+in. A failed switch leaves your previous selection and saved sessions in place.
+If confirmation delivery is uncertain, use `/backend status` to check the saved
+selection before trying again.
+
+- **Soulsteads:** Configure the ACP launcher in `acp.backends.soulsteads.command`
+  first. See [Soulsteads Native Harness](SETUP.md#soulsteads-native-harness-opt-in-acp).
+- **Pi:** Install Pi for the account that runs the gateway, make it available on
+  that service's PATH, or set `acp.backends.pi.env.PI_PATH` to the absolute
+  executable path. Check the gateway logs and Pi sign-in if it still fails.
+- **Saved workspace or backend changed:** Restore the previous workspace and
+  launcher configuration to reopen the saved session. To start fresh without
+  deleting it, use a new Matrix thread with thread isolation enabled, or a
+  separate allowed room.
+
 ## Display and conversation choices
 
 This example uses isolated threads. For a dedicated room with unthreaded replies,

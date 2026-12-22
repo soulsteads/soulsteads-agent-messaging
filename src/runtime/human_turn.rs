@@ -7,6 +7,7 @@ use super::{
         telegram_model_view,
     },
     finish_response, observe_response,
+    sessions::{BackendReplyDelivery, BackendSwitchIssue, CHAT_BACKENDS},
 };
 use crate::{backend::Client, config::boolean};
 use anyhow::{Context, Result, bail};
@@ -369,28 +370,44 @@ impl Bridge {
                 .await?;
             return Ok(());
         }
-        if event.platform == "matrix" && command == "/backend" {
+        if command == "/backend" {
             let arguments: Vec<_> = argument.split_whitespace().collect();
             if arguments.is_empty()
                 || (arguments.len() == 1 && matches!(arguments[0], "status" | "list"))
             {
-                let mut names = vec!["opencode".to_owned()];
-                if let Some(backends) = self.config["acp"]["backends"].as_object() {
-                    names.extend(
-                        backends
-                            .keys()
-                            .filter(|name| name.as_str() != "opencode")
-                            .cloned(),
-                    );
+                let mut configured = Vec::new();
+                let mut unavailable = Vec::new();
+                for name in CHAT_BACKENDS {
+                    match self.backend_switch_status(name) {
+                        Ok(()) => configured.push(name),
+                        Err(issue) => unavailable.push(format!("{name} ({})", issue.status())),
+                    }
                 }
-                return sink.emit(json!({"type":"notice","text":format!("Backend: {}; configured: {}", self.selected(&event.platform, context)?, names.join(", "))})).await;
+                let selected = self.selected(&event.platform, context)?;
+                let selected = if CHAT_BACKENDS.contains(&selected.as_str()) {
+                    selected.as_str()
+                } else {
+                    "unrecognized"
+                };
+                let describe = |names: &[&str]| {
+                    if names.is_empty() { "none".into() } else { names.join(", ") }
+                };
+                let unavailable_names: Vec<_> = unavailable.iter().map(String::as_str).collect();
+                let text = format!(
+                    "Backend: {selected}\nConfigured (not verified): {}\nUnavailable: {}",
+                    describe(&configured),
+                    describe(&unavailable_names)
+                );
+                let kind = if event.platform == "matrix" { "notice" } else { "response" };
+                return sink
+                    .emit(json!({"type":kind,"text":text}))
+                    .await
+                    .map_err(|error| error.context(BackendReplyDelivery::Status));
             }
             if arguments.len() != 1 {
-                bail!("Usage: /backend [name|status|list]");
+                return Err(BackendSwitchIssue::Usage.into());
             }
-        }
-        if command == "/backend" && argument.is_empty() {
-            return sink.emit(json!({"type":"response","text":format!("Backend: {}",self.selected(&event.platform,context)?)})).await;
+            self.backend_switch_status(arguments[0])?;
         }
         let backend = if command == "/backend" {
             argument.to_owned()
@@ -460,7 +477,8 @@ impl Bridge {
         if command == "/backend" {
             return sink
                 .emit(json!({"type":"response","text":format!("Backend selected: {backend}")}))
-                .await;
+                .await
+                .map_err(|error| error.context(BackendReplyDelivery::Selected));
         }
         if ["/model", "/models", "/effort", "/mode", "/agent", "/config"]
             .contains(&command.as_str())

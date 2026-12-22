@@ -554,3 +554,11 @@ Telegram's `telegram.interactivePermissions` option can ask you to approve
 supported shell commands. It is not an approval screen for every tool. Unsafe
 or unsupported command previews are denied; tools the agent already permits
 may run without another prompt.
+
+### Switching backends in chat
+
+In a supported chat connector, address the bot with `/backend list` to see the selected backend, configured launchers, and known unavailable choices. The list doesn't start an adapter or verify that it can sign in. To switch for that conversation, send `/backend <name>` using the connector's normal addressing rules.
+
+Pi must be available on the service's PATH or configured with the absolute executable path in `acp.backends.pi.env.PI_PATH`. The Soulsteads harness uses its own installed ACP launcher configured under `acp.backends.soulsteads`.
+
+If a saved session no longer matches the backend launcher or workspace, restore its original settings to reopen it. Otherwise, use a new isolated thread where thread isolation is enabled, or a separate allowed conversation. A failed switch doesn't select the requested backend or delete saved history.
