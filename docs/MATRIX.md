@@ -210,6 +210,10 @@ name, never the full path. If the name is missing or invalid, the notice says
 `Loading skill`.
 Recognized skill loads, reads, file searches and web searches use the same icons
 and action labels in messaging apps and web chat, including in `events` mode.
+In Matrix's default grouped notices, an execution is labeled `terminal`, an
+explicit file read, write or edit gets its own file action, and a named MCP
+call shows its tool name.
+A shell command that reads a file is still one terminal call.
 
 **File labels.** Read, edit and write notices show only the file name by default,
 for example `🔧 Editing config.rs`, even when `showArguments` is `false`. File
