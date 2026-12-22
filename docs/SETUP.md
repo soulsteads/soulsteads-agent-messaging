@@ -483,7 +483,7 @@ are unchanged.
 
 Command previews are on by default, including OpenCode on Telegram. They show
 the first line of the command and its status, not the tool's output. Long
-previews are shortened. **Command text is not redacted and may include
+previews are shortened. A simple literal shell wrapper such as `/bin/bash -lc "git status"` displays its inner command; complex or ambiguous invocations remain unchanged. In the private Workspace, a host that explicitly enables `toolMessages.showArguments: true` sees the compact command inline in expanded Tool activity, with the original reported command available through Show command. Commands stay hidden by default in the Workspace. **Command text is not redacted and may include
 credentials, private paths or URLs.** Set `toolMessages.showCommandPreview: false`
 for shared or sensitive rooms to hide commands while keeping status visible.
 To disable only Telegram OpenCode previews, set

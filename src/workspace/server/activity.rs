@@ -116,6 +116,9 @@ impl ActivityLog {
             if let Some(reason) = p.get("commandPreview") {
                 row["commandPreview"] = reason.clone();
             }
+            if let Some(display) = p.get("commandDisplay") {
+                row["commandDisplay"] = display.clone();
+            }
             rows.push(row);
         };
         for (_, p) in &self.notices {
