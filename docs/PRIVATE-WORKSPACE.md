@@ -409,6 +409,77 @@ Credentials, executable paths, unrestricted access policies, and listener
 addresses stay on the host. See [gateway bindings](SETUP.md#run-multiple-agents-in-one-gateway)
 for Slack/Discord token references and host-side WhatsApp pairing.
 
+### Native Harness endpoint and model presets (host enrollment)
+
+The native Harness reads its provider settings from its own operator configuration.
+A host operator may opt one **dedicated Workspace-only, non-linked** agent into
+provider preset selection. This does not grant arbitrary editing of endpoint URLs,
+credential bindings, executable paths or Harness TOML. Agent Network or chat
+connector agents are not eligible for this initial version.
+An enrolled agent cannot enable a chat connector, join an enabled Agent Network,
+or add a Home link while retaining that enrollment; configuration changes that
+violate this restriction are rejected before saving.
+
+Prepare a separate private Harness config (for example `/srv/agent/harness.toml`)
+with `provider.base_url_env = "HARNESS_BASE_URL"`, `provider.model`, and
+`acp.model_choices` listing the approved additional models. Keep the bearer key
+in the host environment and use `provider.api_key_env` only if needed. Review
+each endpoint for access and credential scope before enrollment: selecting an
+endpoint can direct **the existing configured provider credential and prompt
+data** there. A host must not enroll a destination that is not approved for
+those credentials and data. The browser receives only safe preset IDs and model
+IDs, not actual URLs, credential references, command arguments or file paths.
+HTTPS or literal loopback HTTP endpoints are supported; credential-bearing
+URLs, query strings and fragments are refused.
+
+Add this opt-in object to the existing explicit `acp.backends.soulsteads` launch
+profile in your private gateway manifest, preserving the reviewed launch and
+agent Home. `baseline` must identify that backend's original endpoint, so the
+existing native session binding remains valid when the baseline is selected.
+For a fresh agent, choose its initial endpoint as the baseline. Keep the
+`selected` preset, literal `env.HARNESS_BASE_URL`, and `sessionDefaults.model`
+in agreement:
+
+```json
+{
+  "command": "/srv/operator/bin/soulsteads-harness",
+  "args": ["--config", "/srv/agent/harness.toml", "--home", "/srv/agent/state", "acp"],
+  "agentHome": "/srv/agent/workspace",
+  "env": {"HARNESS_BASE_URL": "http://127.0.0.1:4011/v1",
+          "HARNESS_API_KEY": "{env:HARNESS_API_KEY}"},
+  "sessionDefaults": {"model": "local-chat"},
+  "workspaceHarnessProvider": {
+    "baseline": "local-router", "selected": "local-router",
+    "presets": [
+      {"id": "local-router", "baseUrl": "http://127.0.0.1:4011/v1", "model": "local-chat"},
+      {"id": "local-large", "baseUrl": "http://127.0.0.1:4011/v1", "model": "local-large"},
+      {"id": "approved-router", "baseUrl": "https://router.example.org/v1", "model": "reviewed-chat"}
+    ]
+  }
+}
+```
+
+Replace the illustrative URLs and model IDs with your approved private
+configuration. The host opt-in is a declaration that the reviewed Harness launch
+uses `HARNESS_BASE_URL` for its provider and advertises those models; the editor
+does not read or rewrite the Harness TOML. Validate the manifest and restart the
+service to load the enrollment. In **Configuration → Backend session defaults**,
+choose **Soulsteads Harness**, select **Endpoint and model preset**, and save.
+As with other configuration edits, the result is staged until a host restart.
+The UI does not start the backend or contact the provider. Model selection is
+applied only to newly created ACP sessions, and a non-advertised model fails
+before prompting. Keep host-specific roles/reviewer models in the Harness
+config; the preset changes only the main session model.
+
+An endpoint change must not silently resume a native session at another
+destination. Prior transcripts and bindings are retained; a mismatched binding
+is refused on restart. Return to its previous endpoint to continue using that
+binding, or configure a separate agent for a fresh session. Editing a preset
+does not select a different default backend or archive a chat. Host enrollment
+or credential/launch changes while the editor is running require another service
+restart. This is not unrestricted endpoint creation or provider connectivity
+validation.
+
 ## Connect Workspace agents to each other
 
 Build with `--features agent-network` to enable the **Agent Network** setup

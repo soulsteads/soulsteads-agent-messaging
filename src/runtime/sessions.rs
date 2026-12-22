@@ -294,15 +294,21 @@ impl Bridge {
 
     pub(super) fn backend_identity(&self, backend: &str) -> Result<String> {
         let config = self.backend_config(backend)?;
+        let provider_identity = if backend == "soulsteads" {
+            crate::backend::harness_provider::Catalog::identity_suffix(config)?
+        } else {
+            String::new()
+        };
         if !string(config, "backendId").is_empty() {
             if let Some(home) = self.agent_home(backend)? {
                 return Ok(format!(
-                    "{};agent-home:{}",
+                    "{};agent-home:{}{}",
                     string(config, "backendId"),
-                    home.display()
+                    home.display(),
+                    provider_identity
                 ));
             }
-            return Ok(string(config, "backendId").to_owned());
+            return Ok(format!("{}{provider_identity}", string(config, "backendId")));
         }
         let identity = std::iter::once(string(config, "command").to_owned())
             .chain(strings(config, "args"))
@@ -311,10 +317,10 @@ impl Bridge {
             "command-sha256:{:x}",
             Sha256::digest(serde_json::to_vec(&identity)?)
         );
-        Ok(self
+        Ok(format!("{}{provider_identity}", self
             .agent_home(backend)?
             .map(|home| format!("{base};agent-home:{}", home.display()))
-            .unwrap_or(base))
+            .unwrap_or(base)))
     }
     pub(super) async fn clear_stored(&self, platform: &str, context: &str, backend: &str) -> Result<bool> {
         let Some(entry) = self.store.get(platform, context, backend)? else {

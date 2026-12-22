@@ -90,6 +90,10 @@ fn echo_prompt() {
     }
 }
 fn main() {
+    if let Some(path) = std::env::var_os("ACP_FIXTURE_PROVIDER_AUDIT") {
+        let mut audit = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+        writeln!(audit, "{}", std::env::var("HARNESS_BASE_URL").unwrap_or_default()).unwrap();
+    }
     if std::env::args().nth(1).as_deref() == Some("--reviewed-codex-fixture") {
         return codex_app_server::run_reviewed();
     }

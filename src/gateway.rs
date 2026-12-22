@@ -201,6 +201,29 @@ impl Gateway {
         if let Some(workspace) = &private_workspace {
             workspace.validate(&state_dir, &result)?;
         }
+        // Provider enrollment is an invariant of the *resulting* manifest.
+        // Both startup and browser configuration saves use this validator:
+        // a dedicated enrolled agent must not acquire chat connector or Agent
+        // Network access while retaining its Workspace-only provider choices.
+        for agent in &result {
+            if agent.config["acp"]["backends"]["soulsteads"]
+                .get("workspaceHarnessProvider")
+                .is_some()
+            {
+                let workspace = private_workspace
+                    .as_ref()
+                    .filter(|workspace| workspace.includes(&agent.id))
+                    .context("Native Harness provider presets require a dedicated Workspace agent")?;
+                let network = workspace.agent_network();
+                ensure!(
+                    agent.home_link.is_none()
+                        && !PLATFORMS.iter().any(|platform| agent.config[*platform]["enabled"] == true)
+                        && agent.config["agentMessaging"]["tools"]["enabled"] != true
+                        && !(network.enabled && network.peers.iter().any(|peer| peer.agent == agent.id)),
+                    "Native Harness provider presets require a Workspace-only, non-linked agent"
+                );
+            }
+        }
         Ok(Self {
             state: state_dir,
             agents: result,

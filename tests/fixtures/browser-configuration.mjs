@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {execFileSync, spawn} from 'node:child_process';
 import {once} from 'node:events';
-import {chmod, mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile} from 'node:fs/promises';
+import {chmod, copyFile, mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile} from 'node:fs/promises';
 import {createServer} from 'node:net';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
@@ -70,13 +70,36 @@ async function openTelegram(view) {
   return view.panel.locator('fieldset').filter({has:view.page.getByLabel('Native slash commands',{exact:true})});
 }
 try {
-  for (const dir of ['agents','agents/research','agents/build','work']) await mkdir(join(root,dir), {mode:0o700});
+  for (const dir of ['agents','agents/research','agents/build','work','harness-cwd','harness-home']) await mkdir(join(root,dir), {mode:0o700});
+  const harnessFixture = join(root,'soulsteads-harness');
+  const harnessConfig = join(root,'harness.toml');
+  const providerAudit = join(root,'provider-audit');
+  const rpcAudit = join(root,'provider-rpc-audit');
+  const localUrl = 'http://127.0.0.1:18002/v1';
+  const reviewedUrl = 'https://reviewed-fixture.example.invalid/v1';
+  await copyFile(fixture,harnessFixture);
+  await chmod(harnessFixture,0o700);
+  await writeFile(harnessConfig,'# Test fixture; no real provider is contacted.\n',{mode:0o600});
   const source = {
     stateDir: join(root,'agents'),
     agents: [{id:'research',config:{
       acp:{command:fixture,args:['--echo-prompt'],backends:{copilot:{command:fixture,args:[]}}},
       telegram:{enabled:false,token:secretMarker},
-    }},{id:'build',config:{acp:{command:fixture,args:['--echo-prompt']}}}],
+    }},{id:'build',config:{telegram:{enabled:false,token:'12345:fixture-only',allowedUsers:['123']},acp:{
+      command:fixture,args:['--echo-prompt'],defaultBackend:'soulsteads',
+      backends:{soulsteads:{
+        command:harnessFixture,args:['--config',harnessConfig,'--home',join(root,'harness-home'),'acp'],
+        agentHome:join(root,'harness-cwd'),
+        env:{HARNESS_BASE_URL:localUrl,HARNESS_API_KEY:secretMarker,
+          ACP_FIXTURE_PROVIDER_AUDIT:providerAudit,ACP_FIXTURE_RPC_AUDIT:rpcAudit,
+          ACP_FIXTURE_CONFIG_OPTIONS:JSON.stringify([{id:'model',category:'model',currentValue:'one',options:[{value:'one'},{value:'two'}]}])},
+        sessionDefaults:{model:'one'},
+        workspaceHarnessProvider:{baseline:'local',selected:'local',presets:[
+          {id:'local',baseUrl:localUrl,model:'one'},
+          {id:'reviewed',baseUrl:reviewedUrl,model:'two'},
+        ]},
+      }},
+    }}}],
     privateWorkspace:{directory:join(root,'work'),owner:'fixture-owner',origin,browserLogin:true,agents:['research','build']},
   };
   await writeFile(manifest, JSON.stringify(source), {mode:0o600});
@@ -219,16 +242,170 @@ try {
   assert.equal(after.mattermost.respondToMentions,false);
   assert.equal(after.web.attachments.enabled,true);
   assert.deepEqual([...mobile.errors,...desktop.errors],[]);
+
+  // Native provider selection is independently scoped, not a backend switch.
+  // No browser-entered URL, env, config path, or credential is accepted.
+  await mobile.panel.getByRole('button',{name:'Reload configuration'}).click();
+  await mobile.panel.getByLabel('Agent',{exact:true}).selectOption('build');
+  await mobile.panel.getByLabel('Backend profile',{exact:true}).selectOption('soulsteads');
+  const presetField = mobile.page.getByLabel('Endpoint and model preset',{exact:true});
+  const pendingProvider = mobile.panel.locator(presetField);
+  assert.equal(await pendingProvider.inputValue(),'local');
+  await pendingProvider.selectOption('reviewed');
+  const liveProvider = await (await mobile.context.request.get(api)).json();
+  const providerText = JSON.stringify(liveProvider);
+  assert.ok(!providerText.includes(secretMarker) && !providerText.includes(reviewedUrl)
+    && !providerText.includes(localUrl) && !providerText.includes(harnessFixture) && !providerText.includes(harnessConfig));
+  const providerForm = {kind:'harnessProvider',agent:'build',preset:'reviewed',revision:liveProvider.revision};
+  assert.equal((await visitor.request.patch(api,{headers:{Origin:origin},data:providerForm})).status(),401);
+  assert.equal((await mobile.context.request.patch(api,{headers:{Origin:'https://other.example'},data:providerForm})).status(),403);
+  for (const data of [
+    {...providerForm,preset:'unreviewed'},
+    {...providerForm,baseUrl:'https://unreviewed.example/v1'},
+    {...providerForm,env:{HARNESS_API_KEY:'new-key'}},
+    {...providerForm,agent:'research'},
+    {kind:'backendProfile',agent:'build',backend:'soulsteads',revision:liveProvider.revision,values:{model:'unreviewed'}},
+  ]) {
+    const result = await mobile.context.request.patch(api,{headers:{Origin:origin},data});
+    assert.equal(result.status(),422);
+  }
+  const oldProvider = (await persisted()).agents[1].config.acp.backends.soulsteads;
+  assert.equal(oldProvider.env.HARNESS_BASE_URL,localUrl);
+  const savePreset = mobile.panel.locator('form').filter({has:presetField})
+    .getByRole('button',{name:'Save changes',exact:true});
+  assert.equal(await savePreset.count(),1,'Expected one Save button in the provider preset form');
+  const [presetSaved] = await Promise.all([
+    mobile.page.waitForResponse(r=>r.request().method()==='PATCH' && new URL(r.url()).pathname===api),
+    savePreset.click(),
+  ]);
+  assert.equal(presetSaved.status(),200);
+  assert.equal((await mobile.context.request.patch(api,{headers:{Origin:origin},data:providerForm})).status(),409);
+  const build = (await persisted()).agents[1].config.acp;
+  const nextProvider = build.backends.soulsteads;
+  assert.equal(build.defaultBackend,'soulsteads');
+  assert.equal(nextProvider.env.HARNESS_BASE_URL,reviewedUrl);
+  assert.equal(nextProvider.env.HARNESS_API_KEY,secretMarker);
+  assert.equal(nextProvider.sessionDefaults.model,'two');
+  assert.deepEqual(nextProvider.args,oldProvider.args);
+  await assert.rejects(stat(providerAudit),{code:'ENOENT'},'Saving must not launch the ACP fixture');
+
+  // The server validates the resulting manifest on every configuration save.
+  // A Workspace-only enrollment must remain dedicated; a rejected edit must
+  // not change persisted settings or the current revision.
+  const beforeIncompatible = await readFile(manifest);
+  const enrolledView = await (await mobile.context.request.get(api)).json();
+  const incompatible = await mobile.context.request.patch(api,{headers:{Origin:origin},data:{
+    kind:'connector',agent:'build',connector:'telegram',revision:enrolledView.revision,values:{enabled:true},
+  }});
+  assert.equal(incompatible.status(),422);
+  assert.deepEqual(await readFile(manifest),beforeIncompatible);
+  assert.equal((await (await mobile.context.request.get(api)).json()).revision,enrolledView.revision);
+  await assert.rejects(stat(providerAudit),{code:'ENOENT'});
+
+  // Host edits to the approved destinations require a new enrollment on restart.
+  const savedManifest = await readFile(manifest);
+  const editedManifest = JSON.parse(savedManifest);
+  editedManifest.agents[1].config.acp.backends.soulsteads.workspaceHarnessProvider.presets.push(
+    {id:'outside-approved',baseUrl:'https://outside.example.invalid/v1',model:'two'});
+  await writeFile(manifest,JSON.stringify(editedManifest));
+  const changedScope = await (await mobile.context.request.get(api)).json();
+  assert.equal(changedScope.agents.find(a=>a.id==='build').backends.find(b=>b.id==='soulsteads').harnessProvider,undefined);
+  assert.equal((await mobile.context.request.patch(api,{headers:{Origin:origin},data:{
+    kind:'harnessProvider',agent:'build',preset:'outside-approved',revision:changedScope.revision,
+  }})).status(),422);
+  await writeFile(manifest,savedManifest);
   await halt();
   await start(visitor.request);
   const resumed = await visit({width:1280,height:800},accessKey);
   assert.equal(await resumed.panel.getByLabel('Default backend').evaluate(el=>el.value),'copilot');
   assert.equal(await resumed.panel.getByLabel('Model ID',{exact:true}).inputValue(),'provider/model-two');
   assert.equal((await (await resumed.context.request.get(api)).json()).pendingRestart,false);
+
+  // The actual installed ACP adapter is exercised through an isolated fixture
+  // that records only the approved endpoint and model option. No provider host
+  // is contacted and this is not a qualification of a real external model.
+  await resumed.panel.getByLabel('Agent',{exact:true}).selectOption('build');
+  await resumed.panel.getByLabel('Backend profile',{exact:true}).selectOption('soulsteads');
+  assert.equal(await resumed.panel.getByLabel('Endpoint and model preset',{exact:true}).inputValue(),'reviewed');
+  const buildChat = '/api/agents/build/chat';
+  const firstChat = await (await resumed.context.request.get(buildChat)).json();
+  const firstTurn = await resumed.context.request.post(buildChat+'/turns',{headers:{Origin:origin},
+    data:{text:'native provider fixture',revision:firstChat.revision}});
+  assert.equal(firstTurn.status(),202);
+  let finished;
+  for (let i=0;i<80;i++) {
+    finished=await (await resumed.context.request.get(buildChat)).json();
+    if (finished.turns?.[0]?.state === 'completed') break;
+    await new Promise(ok=>setTimeout(ok,100));
+  }
+  assert.equal(finished.turns?.[0]?.state,'completed');
+  assert.equal((await readFile(providerAudit,'utf8')).trim(),reviewedUrl);
+  const rpc = (await readFile(rpcAudit,'utf8')).trim().split('\n').map(JSON.parse);
+  const setModel = rpc.findIndex(request=>request.method==='session/set_config_option'
+    && request.params.configId==='model' && request.params.value==='two');
+  const prompt = rpc.findIndex(request=>request.method==='session/prompt');
+  assert.ok(setModel >= 0 && prompt > setModel,'Expected saved model before first prompt');
+
+  // Reverting to another endpoint cannot silently rebind the newly saved chat.
+  const restore = await (await resumed.context.request.get(api)).json();
+  assert.equal((await resumed.context.request.patch(api,{headers:{Origin:origin},data:{
+    kind:'harnessProvider',agent:'build',preset:'local',revision:restore.revision,
+  }})).status(),200);
+  const launches = await readFile(providerAudit,'utf8');
+  await halt();
+  await start(visitor.request);
+  const restored = await visit({width:1280,height:800},accessKey);
+  const oldChat = await (await restored.context.request.get(buildChat)).json();
+  assert.equal(oldChat.turns?.[0]?.state,'completed','Previous transcript is retained');
+  const rejectedTurn = await restored.context.request.post(buildChat+'/turns',{headers:{Origin:origin},
+    data:{text:'must not resume on a different endpoint',revision:oldChat.revision}});
+  if (rejectedTurn.status() === 202) {
+    for (let i=0;i<80;i++) {
+      const check = await (await restored.context.request.get(buildChat)).json();
+      if (check.turns?.[1] && check.turns[1].state !== 'running') {
+        assert.notEqual(check.turns[1].state,'completed');
+        break;
+      }
+      await new Promise(ok=>setTimeout(ok,100));
+      assert.ok(i < 79,'Changed-endpoint turn did not settle');
+    }
+  } else {
+    assert.ok(rejectedTurn.status() >= 400);
+  }
+  assert.equal(await readFile(providerAudit,'utf8'),launches,
+    'Changed endpoint must not launch a backend to resume previous history');
+
+  // Restore the previously approved preset and resume the same retained chat,
+  // rather than silently creating a different conversation or native binding.
+  const restoreApproved = await (await restored.context.request.get(api)).json();
+  assert.equal((await restored.context.request.patch(api,{headers:{Origin:origin},data:{
+    kind:'harnessProvider',agent:'build',preset:'reviewed',revision:restoreApproved.revision,
+  }})).status(),200);
+  const beforeRecovery = (await readFile(rpcAudit,'utf8')).trim().split('\n').length;
+  await halt();
+  await start(visitor.request);
+  const recovered = await visit({width:1280,height:800},accessKey);
+  const retainedChat = await (await recovered.context.request.get(buildChat)).json();
+  assert.equal(retainedChat.turns[0].state,'completed');
+  const recoveryTurn = await recovered.context.request.post(buildChat+'/turns',{headers:{Origin:origin},
+    data:{text:'approved prior binding restored',revision:retainedChat.revision}});
+  assert.equal(recoveryTurn.status(),202);
+  for (let i=0;i<80;i++) {
+    const check = await (await recovered.context.request.get(buildChat)).json();
+    if (check.turns.length > retainedChat.turns.length && check.turns.at(-1).state === 'completed') break;
+    await new Promise(ok=>setTimeout(ok,100));
+    assert.ok(i < 79,'Restored preset did not resume the retained conversation');
+  }
+  const recoveryRpc = (await readFile(rpcAudit,'utf8')).trim().split('\n').map(JSON.parse).slice(beforeRecovery);
+  assert.ok(recoveryRpc.some(request=>['session/load','session/resume'].includes(request.method)));
+  assert.ok(!recoveryRpc.some(request=>request.method==='session/new'));
+
+  assert.equal((await restored.context.request.get(api)).status(),401,'Restart invalidates the previous login');
+  assert.equal((await recovered.context.request.get(api)).status(),200,'The current login can read configuration before opt-out');
   const draft = await persisted();
   draft.privateWorkspace.configurationEditor = false;
   await writeFile(manifest, JSON.stringify(draft));
-  assert.equal((await resumed.context.request.get(api)).status(),503, 'Host opt-out blocks access to the running editor');
+  assert.equal((await recovered.context.request.get(api)).status(),503,'Host opt-out blocks authenticated access to the running editor');
   await halt();
   await start(visitor.request);
   const optedOut = await signIn({width:1280,height:800},accessKey);

@@ -223,6 +223,33 @@
     });
     picker.append(label,selector);
     section.append(picker);
+    if (current.id === 'soulsteads') {
+      const provider = current.harnessProvider;
+      if (provider) {
+        section.append(node('h4','Native Harness provider'),
+          node('p','Choose a host-approved endpoint and model. Restart the service to apply. The provider is not contacted here. Changing the endpoint preserves old history but prevents resuming sessions bound to another endpoint; restore that preset or use a separately configured agent.'));
+        const select = node('select');
+        select.setAttribute('aria-label','Endpoint and model preset');
+        for (const preset of provider.presets) {
+          const option = node('option', preset.id + ' · ' + preset.model);
+          option.value = preset.id;
+          select.append(option);
+        }
+        select.value = provider.selected;
+        addForm(section, JSON.stringify([agent.id, 'harness-provider']), [{
+          key:'preset', label:'Endpoint and model preset', input:select, read:() => select.value,
+          write:value => { if ([...select.options].some(option => option.value === value)) select.value = value; },
+        }], ({preset}) => ({kind:'harnessProvider',agent:agent.id,preset}));
+        parent.append(section);
+        return;
+      }
+      if (current.harnessProviderEnrolled) {
+        section.append(node('p','Native Harness provider presets are managed on the host or require a service restart before editing.'));
+        parent.append(section);
+        return;
+      }
+      section.append(node('p','The native Harness endpoint is managed on the host. Ask the host administrator to enroll provider presets to configure it here.'));
+    }
     const fields = [['model','Model ID'],['reasoningEffort','Reasoning effort ID']].map(([key,label]) => {
       const field = control({kind:'text', key, value:current.sessionDefaults?.[key] ?? ''});
       field.input.maxLength = 128;
