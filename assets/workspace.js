@@ -3,7 +3,7 @@
 const $ = id => document.getElementById(id);
 const state = {
   rows: [], selected: null, settings: null, agents: [], agentOptions: {},
-  busy: false, locked: false, polling: false, follow: false,
+  busy: false, locked: false, polling: false, follow: false, chatUnavailable: false,
   accessNotice: '',
   selection: 0, writeUnconfirmed: false, draftAtCapacity: false,
   directChanged: false,
@@ -1577,6 +1577,8 @@ function show(row, {focus, preservePrompt = false, view} = {}) {
   state.draftAtCapacity = false;
   state.directChanged = false;
   $('draft-conflict').hidden = true;
+  state.chatUnavailable = false;
+  drawChatConnection();
   state.liveUnavailable = false;
   if (changedConversation) {
     state.submittedApprovals = view && view.approvalTurn === activeTurn()?.id ? view.approvals : new Map();
@@ -1693,7 +1695,27 @@ document.querySelector('.sign-out')?.addEventListener('submit', () => clearWorks
 
 function syncSend(active = Boolean(activeTurn())) {
   const local = $('message').value.trim() === '/' || Boolean(workspaceCommand($('message').value));
-  $('send').disabled = state.busy || !draftAgent() || (!local && (active || state.writeUnconfirmed || !homeReady()));
+  $('send').disabled = state.busy || !draftAgent() || (!local && (active || state.chatUnavailable || state.writeUnconfirmed || !homeReady()));
+}
+
+function chatConnectionFailed(error) {
+  return !error.httpStatus || error.httpStatus >= 500;
+}
+
+function drawChatConnection() {
+  const retry = $('retry-chat-connection');
+  const open = !state.locked && Boolean(draftAgent());
+  const unavailable = open && state.chatUnavailable;
+  const offerRetry = unavailable && !state.writeUnconfirmed;
+  const notice = $('chat-connection-status');
+  const text = unavailable ? 'Could not reach Workspace.' : open && notice.textContent ? 'Connection to Workspace restored.' : '';
+  if (notice.textContent !== text) notice.textContent = text;
+  $('chat-connection').classList.toggle('sr-only', !unavailable);
+  if (!offerRetry && open && document.activeElement === retry) {
+    (state.writeUnconfirmed ? $('draft-refresh') : $('message')).focus({preventScroll: true});
+  }
+  retry.hidden = !offerRetry;
+  retry.setAttribute('aria-disabled', String(state.busy || state.polling));
 }
 
 function syncControls() {
@@ -1701,12 +1723,13 @@ function syncControls() {
     // Temporarily block edits without evicting the keyboard from the composer.
     if (el === $('message')) el.readOnly = state.busy;
     // Inline recovery can keep its focus until the action hides it.
-    else if (el === $('draft-refresh')) el.setAttribute('aria-disabled', String(state.busy));
+    else if (el === $('draft-refresh') || el === $('retry-chat-connection')) el.setAttribute('aria-disabled', String(state.busy));
     else el.disabled = state.busy;
   });
   const active = Boolean(activeTurn());
   const homePending = state.homePending.has(draftAgent());
   syncSend(active);
+  drawChatConnection();
   $('home-review').disabled = state.busy || homePending;
   $('home-unlink').disabled = state.busy || active || state.writeUnconfirmed || homePending;
   $('home-attach').disabled = state.busy || active || state.writeUnconfirmed || homePending || !state.homePreview;
@@ -1770,6 +1793,7 @@ function guardDraft(message, {atCapacity = false} = {}) {
   $('draft-refresh').textContent = atCapacity ? 'Check chat' : 'Refresh chat before sending';
   $('draft-conflict-message').textContent = message;
   $('draft-conflict').hidden = false;
+  drawChatConnection();
   return reveal;
 }
 
@@ -2081,7 +2105,13 @@ function refreshChat() {
   if (!agent) return;
   if (state.homePending.has(agent)) return refreshHomeChange();
   void perform(async () => {
-    const row = await api(chatEndpoint(agent));
+    let row;
+    try { row = await api(chatEndpoint(agent)); }
+    catch (error) {
+      if (!state.locked && chatConnectionFailed(error)) state.chatUnavailable = true;
+      throw error;
+    }
+    state.chatUnavailable = false;
     if (!sameDirectChat(state.selected, row)) return;
     if (state.draftAtCapacity && !row.id) {
       $('draft-conflict-message').textContent = 'No chat is available here. The conversation limit blocked this send.';
@@ -2110,7 +2140,7 @@ $('prompt').addEventListener('submit', event => {
     }
     return;
   }
-  if (!draftAgent() || activeTurn() || state.writeUnconfirmed || !homeReady()) return;
+  if (!draftAgent() || activeTurn() || state.chatUnavailable || state.writeUnconfirmed || !homeReady()) return;
   if (!text.trim() && !state.draftFiles.length) { status('Enter a message or attach an image.'); return; }
   if (new TextEncoder().encode(text.trim()).length > 24 * 1024 || /\p{Cc}/u.test(text.replace(/[\r\n\t]/g, ''))) {
     status('Messages must be at most 24 KiB and contain no unsupported control characters.');
@@ -2256,20 +2286,22 @@ function sameActivityTurns(previous = [], next = []) {
 }
 
 let idleTicks = 0;
-setInterval(async () => {
+async function pollChat({retry = false} = {}) {
   const agent = draftAgent();
   if (state.locked || state.busy || state.polling || !agent || document.hidden) return;
-  if (!state.follow && ++idleTicks < 5) return;
+  if (!retry && !state.follow && ++idleTicks < 5) return;
   idleTicks = 0;
   const selection = state.selection;
   state.polling = true;
+  drawChatConnection();
   try {
     // A navigation or action changes selection, so never reuse a validator
     // for a representation that may no longer be the one shown in this tab.
-    const priorTag = state.pollValidator?.selection === selection ? state.pollValidator.tag : null;
+    const priorTag = !retry && state.pollValidator?.selection === selection ? state.pollValidator.tag : null;
     const {row, tag} = await api(chatEndpoint(agent), 'GET', undefined, priorTag);
     if (!state.busy && state.selection === selection) {
       const recovered = state.liveUnavailable;
+      state.chatUnavailable = false;
       if (recovered && $('status').textContent === 'Live updates unavailable. The turn may still be running.') status('Live updates restored.');
       state.liveUnavailable = false;
       if (row) updateTurn(row);
@@ -2278,14 +2310,25 @@ setInterval(async () => {
     }
   } catch (error) {
     if (state.locked) status(error.message);
-    else if (state.selection === selection && !state.busy && state.follow) {
-      const newlyUnavailable = !state.liveUnavailable;
-      state.liveUnavailable = true;
-      if (newlyUnavailable) drawProgress();
-      status('Live updates unavailable. The turn may still be running.');
+    else if (state.selection === selection && !state.busy) {
+      if (chatConnectionFailed(error)) state.chatUnavailable = true;
+      if (state.follow) {
+        const newlyUnavailable = !state.liveUnavailable;
+        state.liveUnavailable = true;
+        if (newlyUnavailable) drawProgress();
+        status('Live updates unavailable. The turn may still be running.');
+      }
     }
-  } finally { state.polling = false; }
-}, 850);
+  } finally {
+    state.polling = false;
+    drawChatConnection();
+    syncSend();
+  }
+}
+$('retry-chat-connection').addEventListener('click', () => {
+  if (state.chatUnavailable && !state.writeUnconfirmed) void pollChat({retry: true});
+});
+setInterval(pollChat, 850);
 
 // Clear private content before a browser restores a snapshot from history.
 window.addEventListener('pagehide', event => { if (event.persisted) clearWorkspace({clearRoute: false}); });

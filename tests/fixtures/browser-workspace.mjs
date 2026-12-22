@@ -511,6 +511,61 @@ try {
   await says(page, '#image-limits', '1 image');
   assert.equal(await page.locator('#turn-state').textContent(), '');
   await assertTurnStatusExposed(page, 'before the first send');
+
+  // Lose the chat read before any send. Recovery must be a read, not a POST.
+  let outagePosts = 0;
+  const countOutagePosts = request => {
+    if (request.method() === 'POST' && new URL(request.url()).pathname === `${path}/turns`) outagePosts++;
+  };
+  page.on('request', countOutagePosts);
+  const retry = page.getByRole('button', {name: 'Retry connection'});
+  const chatRead = `**${path}`;
+  let reachable = false;
+  let releaseRecovery;
+  const recoveryGate = new Promise(resolve => { releaseRecovery = resolve; });
+  const isManualRead = request => new URL(request.url()).pathname === path && !request.headers()['if-none-match'];
+  const dropChatReads = async route => {
+    if (reachable && isManualRead(route.request())) {
+      await recoveryGate;
+      await route.continue();
+    } else if (isManualRead(route.request())) {
+      await route.abort('connectionfailed');
+    } else {
+      await route.fulfill({status: 500});
+    }
+  };
+  await message.fill('Unsent while disconnected');
+  await page.route(chatRead, dropChatReads);
+  try {
+    await retry.waitFor({timeout: 10000});
+    await says(page, '#chat-connection-status', 'Could not reach Workspace.');
+    assert.equal(await send.isDisabled(), true);
+    await message.press('End');
+    await message.pressSequentially(' and still editing');
+    await message.press('Enter');
+    assert.equal(await message.inputValue(), 'Unsent while disconnected and still editing');
+    const failedRead = page.waitForEvent('requestfailed', {predicate: isManualRead});
+    await retry.click();
+    await failedRead;
+    assert.equal(await send.isDisabled(), true);
+    reachable = true;
+    const recoveryRead = page.waitForRequest(isManualRead);
+    await retry.click();
+    await recoveryRead;
+    assert.equal(await message.isEditable(), true);
+    assert.equal(await send.isDisabled(), true);
+    releaseRecovery();
+    await retry.waitFor({state: 'hidden'});
+    assert.equal(await message.inputValue(), 'Unsent while disconnected and still editing');
+    assert.equal(await send.isEnabled(), true);
+    assert.equal(outagePosts, 0);
+    assert.equal((await readChat()).id, null);
+  } finally {
+    releaseRecovery();
+    await page.unroute(chatRead, dropChatReads);
+    page.off('request', countOutagePosts);
+  }
+
   const commands = page.getByRole('group', {name: 'Workspace commands'});
   await message.fill('/');
   assert.equal(await commands.isVisible(), true, 'Typing / should reveal workspace commands');
@@ -581,6 +636,9 @@ try {
   const first = await waitFor(readChat, row => row.turns[0]?.state === 'completed', gateway);
   assert.equal(first.turns.length, 1);
   const recovery = page.getByRole('button', {name: 'Refresh chat before sending'});
+  await page.locator('#transcript .chat-agent').getByText(first.turns[0].reply, {exact: true}).waitFor();
+  assert.equal(await retry.isVisible(), false);
+  assert.equal(await send.isDisabled(), true, 'A successful background read must not unlock an unconfirmed send');
   assert.equal(await recovery.isVisible(), true, 'An unconfirmed send must show the composer recovery action');
   assert.match(await page.locator('#draft-conflict-message').textContent(), /could not confirm/i);
   const recoveryPlacement = await page.locator('#draft-conflict').evaluate(el => {
