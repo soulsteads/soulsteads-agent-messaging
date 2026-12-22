@@ -8,9 +8,13 @@ use std::collections::BTreeMap;
 use tokio::sync::Mutex;
 
 #[derive(Default)]
-struct Recorder(Mutex<Vec<Value>>);
+struct Recorder(Mutex<Vec<Value>>, bool);
 #[async_trait]
 impl Sink for Recorder {
+    fn preserve_established_web_session(&self) -> bool {
+        self.1
+    }
+
     async fn emit(&self, event: Value) -> anyhow::Result<()> {
         self.0.lock().await.push(event);
         Ok(())
@@ -91,9 +95,6 @@ async fn web_empty_response_retries_once_with_a_fresh_client_and_session() {
 
 #[tokio::test]
 async fn established_browser_chat_keeps_its_binding_after_an_empty_reply() -> anyhow::Result<()> {
-    use futures_util::{SinkExt, StreamExt};
-    use std::time::Duration;
-    use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
     let root = tempfile::tempdir()?;
     let audit = root.path().join("audit.jsonl");
     let script = root.path().join("script.json");
@@ -116,16 +117,7 @@ async fn established_browser_chat_keeps_its_binding_after_an_empty_reply() -> an
         BTreeMap::new(),
         root.path().join("sessions"),
     )?);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let address = listener.local_addr()?;
-    let origin = format!("http://{address}");
-    let router =
-        soulsteads_messaging::web::router(bridge.clone(), json!({"allowedOrigins":[origin]}));
-    let server = tokio::spawn(async move { axum::serve(listener, router).await });
-    let mut request =
-        format!("ws://{address}/ws?clientId=browser-context").into_client_request()?;
-    request.headers_mut().insert("Origin", origin.parse()?);
-    let (mut socket, _) = tokio_tungstenite::connect_async(request).await?;
+    let sink = Recorder(Mutex::default(), true);
     let expected = [
         ("Remember mango", "I remembered mango.", false),
         (
@@ -135,27 +127,11 @@ async fn established_browser_chat_keeps_its_binding_after_an_empty_reply() -> an
         ),
         ("Recall the original marker", "The marker is mango.", false),
     ];
-    for (text, visible, error) in expected {
-        socket
-            .send(Message::Text(
-                json!({"type":"message","text":text}).to_string().into(),
-            ))
-            .await?;
-        let events = tokio::time::timeout(Duration::from_secs(5), async {
-            let mut events: Vec<Value> = Vec::new();
-            while let Some(frame) = socket.next().await {
-                let frame = frame?;
-                if frame.is_text() {
-                    let event: Value = serde_json::from_str(frame.to_text()?)?;
-                    if event["type"] == "done" {
-                        return Ok::<_, anyhow::Error>(events);
-                    }
-                    events.push(event);
-                }
-            }
-            anyhow::bail!("no done frame")
-        })
-        .await??;
+    for (index, (text, visible, error)) in expected.into_iter().enumerate() {
+        let mut event = Event::web("browser-context", text);
+        event.id = format!("request-{index}");
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), bridge.handle_web(event, &sink)).await?;
+        let events = std::mem::take(&mut *sink.0.lock().await);
         let chunks = events
             .iter()
             .filter(|e| e["type"] == "chunk")
@@ -182,9 +158,7 @@ async fn established_browser_chat_keeps_its_binding_after_an_empty_reply() -> an
                 .any(|e| e["type"] == "session_state" && e["state"] == "stale-invalidated")
         );
     }
-    socket.close(None).await?;
     bridge.shutdown().await?;
-    server.abort();
     let records: Vec<Value> = std::fs::read_to_string(audit)?
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())

@@ -136,13 +136,29 @@ async fn profile_failed_backend_switch_preserves_selection_and_previous_active_s
         .handle(Event::web("switch", "/backend"), &sink)
         .await
         .unwrap();
-    assert!(
-        sink.0
-            .lock()
-            .await
-            .iter()
-            .any(|event| event["text"] == "Backend: codex")
-    );
+    {
+        let events = sink.0.lock().await;
+        let status = events.last().expect("backend status response");
+        assert_eq!(status["type"], "response");
+        let text = status["text"].as_str().expect("backend status text");
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some("Backend: codex"));
+        assert!(
+            lines
+                .next()
+                .is_some_and(|line| line.starts_with("Configured (not verified): ")),
+            "{text}"
+        );
+        assert!(
+            lines
+                .next()
+                .is_some_and(|line| line.starts_with("Unavailable: ")),
+            "{text}"
+        );
+        assert_eq!(lines.next(), None);
+    }
+    assert_eq!(std::fs::read(&store).unwrap(), before);
+    assert_eq!(std::fs::read(root.path().join("audit")).unwrap(), audit);
     bridge
         .handle(Event::web("switch", "/model"), &sink)
         .await

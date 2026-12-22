@@ -70,6 +70,12 @@ enum WorkspaceCommand {
         directory: Option<PathBuf>,
         #[arg(long, value_enum)]
         backend: Option<soulsteads_messaging::workspace::setup::Backend>,
+        /// Existing owner-reviewed Harness TOML (for --backend soulsteads).
+        #[arg(long)]
+        harness_config: Option<PathBuf>,
+        /// Existing private Harness state directory (for --backend soulsteads).
+        #[arg(long)]
+        harness_home: Option<PathBuf>,
         #[arg(long, default_value_t = 8787)]
         port: u16,
         #[arg(long, conflicts_with = "foreground")]
@@ -307,6 +313,11 @@ async fn start() -> Result<()> {
     }
     config::apply_runtime_overrides(&mut configuration, &environment)
         .startup(Phase::Configuration, "runtime-overrides")?;
+    if arguments.serve || arguments.check_config || arguments.check_startup {
+        config::reject_legacy_web(&configuration)
+            .inspect_err(|error| eprintln!("Configuration: {error}"))
+            .startup(Phase::Configuration, "legacy-web-retired")?;
+    }
     // Validate even for --check-config, before connecting any chat service.
     config::validate_connector_access(&configuration, &environment)
         .inspect_err(|error| {
@@ -550,9 +561,7 @@ async fn start_gateway(
     startup_only: bool,
     manifest_path: Option<&Path>,
 ) -> Result<()> {
-    use soulsteads_messaging::gateway::{
-        Gateway, WorkspaceLoopbackWebPortConflict, agent_environment,
-    };
+    use soulsteads_messaging::gateway::{Gateway, agent_environment};
     #[cfg(unix)]
     let initial = configuration
         .get("privateWorkspace")
@@ -563,7 +572,7 @@ async fn start_gateway(
         .inspect_err(|error| {
             if check_only {
                 eprintln!("Gateway configuration: {error}");
-            } else if let Some(hint) = error.downcast_ref::<WorkspaceLoopbackWebPortConflict>() {
+            } else if let Some(hint) = error.downcast_ref::<config::LegacyWebRetired>() {
                 eprintln!("Gateway configuration: {hint}");
             } else if error.to_string()
                 == "Workspace socket path is too long; use a shorter privateWorkspace.directory"
@@ -573,7 +582,14 @@ async fn start_gateway(
                 );
             }
         })
-        .startup(Phase::Configuration, "gateway-manifest")?;
+        .map_err(|error| {
+            let category = if error.is::<config::LegacyWebRetired>() {
+                "legacy-web-retired"
+            } else {
+                "gateway-manifest"
+            };
+            Failure::new(Phase::Configuration, category)
+        })?;
     // Do not read or open service stores concurrently with an active gateway.
     // Configuration-only validation retains its existing lock-free behavior.
     let _lock = if check_only {
@@ -756,8 +772,8 @@ async fn verify_local_startup(
     has_workspace: bool,
     credentials: Option<&GatewaySocketCredentials>,
 ) -> Result<()> {
-    let web_port = validate_service_configuration(bridge)?;
-    let mut has_connector = has_workspace || web_port.is_some();
+    validate_service_configuration(bridge)?;
+    let mut has_connector = has_workspace;
     for platform in HTTP_CONNECTORS {
         has_connector |=
             connector_settings(bridge, platform, credentials, &ProviderOrigins::default())?
@@ -808,10 +824,9 @@ impl ProviderOrigins {
 
 const HTTP_CONNECTORS: [&str; 4] = ["telegram", "mattermost", "slack", "discord"];
 
-fn validate_service_configuration(bridge: &Bridge) -> Result<Option<u16>> {
+fn validate_service_configuration(bridge: &Bridge) -> Result<()> {
     config::validate_platform_sdk_support(&bridge.config)
-        .startup(Phase::Configuration, "connector-unavailable-in-build")?;
-    config::enabled_web_port(&bridge.config).startup(Phase::Configuration, "web-port-invalid")
+        .startup(Phase::Configuration, "connector-unavailable-in-build")
 }
 
 // Resolve local prerequisites without creating an HTTP client or starting a consumer.
@@ -896,7 +911,7 @@ async fn prepare_agent_tasks(
 ) -> Result<Vec<ServiceTask>> {
     let bridge = &agent.bridge;
     let configuration = &bridge.config;
-    let web_port = validate_service_configuration(bridge)?;
+    validate_service_configuration(bridge)?;
     let mut tasks: Vec<ServiceTask> = Vec::new();
     for platform in HTTP_CONNECTORS {
         let phase = Phase::Connector(platform);
@@ -960,23 +975,6 @@ async fn prepare_agent_tasks(
                     .startup(phase, "consumer-failed")
             }));
         }
-    }
-    if let Some(port) = web_port {
-        let address = format!("{}:{port}", string(&configuration["web"], "host"));
-        let listener = tokio::net::TcpListener::bind(address)
-            .await
-            .startup(Phase::Connector("web"), "bind-failed")?;
-        let router =
-            soulsteads_messaging::web::router(bridge.clone(), configuration["web"].clone());
-        let mut receiver = receiver.clone();
-        tasks.push(Box::pin(async move {
-            axum::serve(listener, router)
-                .with_graceful_shutdown(async move {
-                    let _ = receiver.changed().await;
-                })
-                .await
-                .startup(Phase::Connector("web"), "consumer-failed")
-        }));
     }
     #[cfg(feature = "platform-sdks")]
     for platform in ["matrix", "whatsapp"] {
@@ -1231,6 +1229,8 @@ async fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
                 WorkspaceCommand::Setup {
                     directory,
                     backend,
+                    harness_config,
+                    harness_home,
                     port,
                     prepare,
                     foreground,
@@ -1251,6 +1251,8 @@ async fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
             setup::run(Request {
                 directory,
                 backend,
+                harness_config,
+                harness_home,
                 port,
                 mode,
             })

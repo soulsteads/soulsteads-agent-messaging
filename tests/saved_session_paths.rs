@@ -43,8 +43,9 @@ fn audit_legacy_and_manifest_stores_without_starting_or_mutating_anything() {
     let config = root.join("bridge.json");
     let store = root.join("store.json");
     let manifest_store = agent.join("sessions.json");
-    let web = json!({"enabled": true, "host": "127.0.0.1", "port": 8789,
-        "allowedOrigins": ["http://127.0.0.1:8789"]});
+    // The gateway validates the bot ID and token separator even in audit mode.
+    let telegram = json!({"enabled": true, "token": "123:fixture-only",
+        "allowedUsers": ["fixture-owner"]});
     let invoke = |flag| {
         Command::new(env!("CARGO_BIN_EXE_soulsteads-messaging"))
             .current_dir(&root)
@@ -56,9 +57,9 @@ fn audit_legacy_and_manifest_stores_without_starting_or_mutating_anything() {
     };
 
     for (config_body, store_path) in [
-        (json!({"sessionStorePath":store,"web":web}), &store),
+        (json!({"sessionStorePath":store,"telegram":telegram}), &store),
         (
-            json!({"stateDir":state,"agents":[{"id":"worker","config":{"web":web}}]}),
+            json!({"stateDir":state,"agents":[{"id":"worker","config":{"telegram":telegram}}]}),
             &manifest_store,
         ),
     ] {

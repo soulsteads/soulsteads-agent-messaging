@@ -51,18 +51,24 @@ before running it with Bash, or use this quickstart:
 (set -o pipefail; curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh | bash)
 ```
 
+If the installer prints an `export PATH` command, run it before using
+Messaging by name. It also prints the exact CLI path for future sessions.
+
 ## Check a gateway before starting
 
-Run `soulsteads-messaging --check-startup --config /path/to/gateway.json` as the same user and in the same image or environment used for `--serve`. It checks local prerequisites, including the gateway state lock, bridge session store, Workspace login verifier, connector settings, and default ACP executable. It does not spawn adapters, contact chat services, bind listeners, or check provider login or Matrix SDK database migrations. For a gateway that is already running on that state directory, use `--check-config` instead; that mode does not acquire the gateway state lock.
+On the published v0.7.0 release, run `soulsteads-messaging --check-config --config /path/to/gateway.json`. This checks configuration, not live startup readiness. It does not replace a startup or first-reply test.
 
-Startup errors report fixed phase and category labels, with a platform label for connector failures. For example, `phase=state category=gateway-in-use` means another process holds the state lock. Stop that process before retrying a cutover.
+For builds that list `--check-startup` in `soulsteads-messaging --help` (including current source builds), run `soulsteads-messaging --check-startup --config /path/to/gateway.json` as the same user and in the same image or environment used for `--serve`. It checks local prerequisites, including the gateway state lock, bridge session store, Workspace login verifier, connector settings, and default ACP executable. It does not spawn adapters, contact chat services, bind listeners, or check provider login or Matrix SDK database migrations. For a gateway that is already running on that state directory, use `--check-config` instead; that mode does not acquire the gateway state lock.
+
+Builds with startup diagnostics report fixed phase and category labels, with a platform label for connector failures. For example, `phase=state category=gateway-in-use` means another process holds the state lock. Stop that process before retrying a cutover.
 
 ## What works with it?
 
 | | Supported |
 |---|---|
 | Agent runtimes | Claude Code, Codex, OpenCode, Pi, and GitHub Copilot CLI |
-| Chat connectors | Telegram, Matrix, Mattermost, Slack, Discord, WhatsApp, and the built-in web interface |
+| Built-in web chat | [Private Workspace](#web-chat-private-workspace) |
+| Chat connectors | Telegram, Matrix, Mattermost, Slack, Discord, and WhatsApp |
 | Other runtimes | Compatible [Agent Client Protocol](https://agentclientprotocol.com) (ACP) servers via a custom command |
 
 Connectors are included, not preconfigured. Not every agent and connector
@@ -74,10 +80,17 @@ combination has been tested live. See [the setup guide](docs/SETUP.md) for
   <img src="assets/diagram.svg" alt="A chat app and a coding agent exchange messages through soulsteads-messaging, which runs on your machine" />
 </p>
 
-## Private Messaging web UI
+## Web chat: Private Workspace
 
-Open the [private browser workspace](docs/PRIVATE-WORKSPACE.md), choose an agent
-from the sidebar, and send a message. Each agent has one ongoing direct chat;
+Private Workspace is the built-in web chat. Open your configured Workspace URL,
+sign in, and choose an agent from the sidebar. Depending on your setup, either
+Messaging or your HTTPS proxy handles sign-in. No external chat account is needed.
+See [Private Workspace setup](docs/PRIVATE-WORKSPACE.md) to get started.
+
+The separate `/chat` page and website widget are the [retired web chat](docs/WEB.md),
+not Private Workspace.
+
+Each agent has one ongoing direct chat;
 Messaging creates or resumes the backend session for you. Read Markdown replies,
 download generated text files, and follow tool activity. Type `/` for chat
 shortcuts, use **Stop** to request cancellation, or respond to supported one-time

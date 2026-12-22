@@ -20,7 +20,6 @@ users, and keep tokens out of version control.
 | Slack | [Socket Mode setup](SLACK.md) | Bot and app tokens |
 | Discord | [Bot setup](DISCORD.md) | Bot token and Message Content intent |
 | WhatsApp | [Linked-device setup](WHATSAPP.md) | Default-feature build and QR pairing |
-| Web chat and widget | [Web interface setup](WEB.md) | No chat-platform bot account |
 | Private browser workspace | [Single-owner setup](PRIVATE-WORKSPACE.md) | Private browser access |
 
 For manual setup, [build the binary](#before-you-start), then
@@ -38,7 +37,7 @@ session on macOS.
 ```sh
 mkdir -p .build-tmp
 
-# Telegram, Mattermost, Slack, Discord and the web interface:
+# Telegram, Mattermost, Slack, Discord and Private Workspace:
 cargo build --release --locked --no-default-features --bin soulsteads-messaging
 
 # Everything, including Matrix and WhatsApp (downloads their SDKs):
@@ -97,10 +96,10 @@ The first build downloads dependencies and can take a while.
 
 ### Run multiple agents in one gateway
 
-On Unix, use a gateway manifest when different bots, accounts, or web listeners should
+On Unix, use a gateway manifest when different bots or accounts should
 reach different agents. Each connector belongs to the agent entry that enables
 it. One agent can enable several connector types; two agents can enable the same
-type with different bot accounts or, for Web, different ports. The gateway does
+type with different bot accounts. The gateway does
 not choose an agent from message text. A regular configuration without `agents`
 still runs one agent and keeps its existing state paths.
 
@@ -158,18 +157,14 @@ Use `--check-config`, not `--settings`, for a gateway manifest. CLI prompts and
 the interactive console still require a single-agent configuration.
 
 - **Bindings:** This mode supports Telegram, Matrix, Mattermost, Slack,
-  Discord, WhatsApp, and Web. Provide explicit Matrix access tokens. For Slack, set
+  Discord, and WhatsApp. For browser chat, configure [Private Workspace](PRIVATE-WORKSPACE.md). Provide explicit Matrix access tokens. For Slack, set
   `slack.botToken` and `slack.appToken`; for Discord, set `discord.botToken`.
   The gateway Slack bot also needs `users:read`: the service checks that the
   installed bot and Socket Mode connection belong to the same Slack app.
   Put `{env:NAME}` references in each agent entry; standalone token environment
   variables are not inherited across agents. Use distinct bot accounts and avoid
   overlapping room/trigger rules that would let two agents answer the same
-  message. Web defaults to loopback in this mode. Each enabled Web listener
-  needs a distinct, nonzero port and an explicit `web.allowedOrigins` list,
-  for example `["http://127.0.0.1:3420"]`. List the exact HTTP(S) origins
-  browsers use, without wildcards, paths, or trailing slashes. This is a
-  browser origin check, not authentication. Configure allowlists inside each
+  message. Configure allowlists inside each
   agent entry; legacy connector environment overrides are not applied.
   `{env:NAME}` still works in each agent's settings. Pass provider variables
   through the agent's `acp.env` or `acp.backends.<backend>.env` rather than
@@ -515,7 +510,7 @@ Pair the bridge as a linked device. See the [WhatsApp setup guide](WHATSAPP.md).
 
 ## Web interface
 
-Configure the built-in browser chat. See the [Web interface setup guide](WEB.md).
+Configure [Private Workspace](PRIVATE-WORKSPACE.md) for authenticated browser chat. Moving from an earlier installation? See [legacy web chat migration](WEB.md).
 
 ## Something went wrong?
 
