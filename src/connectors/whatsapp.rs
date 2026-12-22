@@ -347,9 +347,12 @@ mod tests {
         ]});
         assert_eq!(
             render_activity(&rows).as_deref(),
-            Some(
-                "💻 terminal · completed\n```cargo test --locked```\n                 💻 terminal · failed\n```another ˋcommandˋ```\n                 📖 Reading file_name — completed\n💻 terminal · running"
-            )
+            Some(concat!(
+                "💻 terminal · completed\n```cargo test --locked```\n",
+                "💻 terminal · failed\n```another ˋcommandˋ```\n",
+                "📖 Reading file_name — completed\n",
+                "💻 terminal · running"
+            ))
         );
         assert!(render_activity(&json!({"kind":"tool_output","text":"ignored"})).is_none());
     }
