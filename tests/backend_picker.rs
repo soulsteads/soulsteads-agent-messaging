@@ -53,9 +53,16 @@ async fn matrix_backend_picker_reports_known_unavailable_choices_without_switchi
     }).to_string(), &BTreeMap::new()).unwrap();
     let bridge = Bridge::new(cfg, BTreeMap::new(), root.join("workspace")).unwrap();
     let sink = Recorder::default();
+    bridge.handle(event("/bridge-config soulsteads"), &sink).await.unwrap();
+    assert!(!audit.exists(), "configuration status must not start an adapter");
+    let status = sink.0.lock().await[0]["text"].as_str().unwrap().to_owned();
+    assert!(status.contains("soulsteads: not configured"), "{status}");
+    assert!(status.contains("Private Workspace Configuration"), "{status}");
+    assert!(status.contains("read-only"), "{status}");
     bridge.handle(event("/backend list"), &sink).await.unwrap();
     assert!(!audit.exists(), "listing must not start the selected adapter");
-    let list = sink.0.lock().await[0]["text"].as_str().unwrap().to_owned();
+    let list = sink.0.lock().await.iter().rev().find(|event| event["type"] == "notice")
+        .unwrap()["text"].as_str().unwrap().to_owned();
     assert!(list.contains("Backend: codex"), "{list}");
     assert!(list.contains("Configured (not verified): opencode, codex"), "{list}");
     assert!(list.contains("pi (configured Pi executable unavailable)"), "{list}");
@@ -75,6 +82,7 @@ async fn matrix_backend_picker_reports_known_unavailable_choices_without_switchi
         let notice = events.iter().rev()
             .find(|event| event["type"] == "notice").unwrap()["text"].as_str().unwrap();
         assert!(notice.contains(hint) && notice.contains("previous selection"), "{notice}");
+        assert!(notice.contains("/bridge-config"), "{notice}");
         assert!(!notice.contains("fixture-private"), "{notice}");
     }
     assert_eq!(std::fs::read(&store_path).unwrap(), original);
@@ -115,13 +123,108 @@ async fn matrix_backend_picker_explains_saved_workspace_mismatch_without_rebindi
         let events = sink.0.lock().await;
         let notice = events.iter().rev()
             .find(|event| event["type"] == "notice").unwrap()["text"].as_str().unwrap();
-        assert!(notice.contains("Restore the original launcher settings and workspace"), "{notice}");
+        assert!(notice.contains("saved session's backend identity no longer matches"), "{notice}");
         assert!(notice.contains("separate allowed") && notice.contains("histories were preserved"), "{notice}");
+        assert!(notice.contains("Requested backend: opencode") && notice.contains("Current backend: codex"), "{notice}");
+        assert!(!notice.contains("workspace no longer matches"), "{notice}");
         assert_eq!(notice.contains("new isolated Matrix thread"), isolate, "{notice}");
         assert!(!notice.contains("fixture-private") && !notice.contains("/clear"), "{notice}");
         drop(events);
         bridge.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn backend_switch_distinguishes_identity_workspace_and_both_without_leaking_values() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let home = root.join("fixture-private-home");
+    let old_home = root.join("fixture-private-old-home");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::create_dir(&old_home).unwrap();
+    let store_path = root.join("store.json");
+    let audit = root.join("opencode-audit.jsonl");
+    let exe = env!("CARGO_BIN_EXE_acp-fixture");
+    let cfg = config::load(&json!({
+        "rateLimitSeconds":0, "sessionStorePath":store_path,
+        "acp":{"defaultBackend":"codex","command":exe,"args":[],
+            "backendId":"fixture-private-configured-id","agentHome":home,
+            "env":{"ACP_FIXTURE_RPC_AUDIT":audit},
+            "backends":{"codex":{"command":exe,"args":[],"agentHome":""}}}
+    }).to_string(), &BTreeMap::new()).unwrap();
+    let bridge = Bridge::new(cfg, BTreeMap::new(), root.join("workspace")).unwrap();
+    let sink = Recorder::default();
+    let input = event("/backend opencode");
+    let context = bridge.context(&input);
+    bridge.handle(input.clone(), &sink).await.unwrap();
+    bridge.handle(event("/backend codex"), &sink).await.unwrap();
+    let store = Store::new(&store_path);
+    let saved = store.get("matrix", &context, "opencode").unwrap().unwrap();
+    let before = rpc(&audit).len();
+
+    for (identity_differs, workspace_differs, expected) in [
+        (true, false, "saved session's backend identity no longer matches"),
+        (false, true, "saved session's workspace no longer matches"),
+        (true, true, "Both the saved backend identity and workspace no longer match"),
+    ] {
+        let mut entry = saved.clone();
+        if identity_differs {
+            entry.backend_id = "fixture-private-old-id".into();
+        }
+        if workspace_differs {
+            entry.cwd = old_home.to_string_lossy().into_owned();
+        }
+        store.set(entry, false).unwrap();
+        let persisted = std::fs::read(&store_path).unwrap();
+        assert!(bridge.handle(input.clone(), &sink).await.is_err());
+        let events = sink.0.lock().await;
+        let notice = events.iter().rev().find(|event| event["type"] == "notice")
+            .unwrap()["text"].as_str().unwrap();
+        assert!(notice.contains(expected), "{notice}");
+        assert!(notice.contains("Requested backend: opencode"), "{notice}");
+        assert!(notice.contains("Current backend: codex"), "{notice}");
+        assert!(notice.contains("histories were preserved"), "{notice}");
+        assert!(!notice.contains("fixture-private") && !notice.contains("/clear"), "{notice}");
+        drop(events);
+        assert_eq!(std::fs::read(&store_path).unwrap(), persisted);
+        assert_eq!(bridge.selected("matrix", &context).unwrap(), "codex");
+        assert_eq!(rpc(&audit).len(), before, "mismatched saved session must not start a backend");
+    }
+    bridge.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn selected_pi_request_failure_reports_prompt_stage_without_raw_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let store_path = root.join("store.json");
+    let script = root.join("script.json");
+    std::fs::write(&script, json!([{"error":true}]).to_string()).unwrap();
+    let exe = env!("CARGO_BIN_EXE_acp-fixture");
+    let cfg = config::load(&json!({
+        "rateLimitSeconds":0, "sessionStorePath":store_path,
+        "acp":{"defaultBackend":"codex","backends":{
+            "pi":{"command":exe,"args":[],"env":{
+                "ACP_FIXTURE_MATRIX_SCRIPT":script,
+                "ACP_FIXTURE_MATRIX_COUNTER":root.join("count")
+            }}
+        }}
+    }).to_string(), &BTreeMap::new()).unwrap();
+    let bridge = Bridge::new(cfg, BTreeMap::new(), root.join("workspace")).unwrap();
+    let sink = Recorder::default();
+    bridge.handle(event("/backend pi"), &sink).await.unwrap();
+    let original = std::fs::read(&store_path).unwrap();
+    assert!(bridge.handle(event("hello"), &sink).await.is_err());
+    let events = sink.0.lock().await;
+    let error = events.iter().rev().find(|event| event["type"] == "error")
+        .unwrap()["message"].as_str().unwrap();
+    assert!(error.contains("Backend: pi. Stage: Processing the request"), "{error}");
+    assert!(error.contains("authentication required (ACP -32000)"), "{error}");
+    assert!(error.contains("/bridge-config"), "{error}");
+    assert!(!error.contains("fixture failure"), "{error}");
+    drop(events);
+    assert_eq!(std::fs::read(&store_path).unwrap(), original);
+    bridge.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -155,6 +258,18 @@ async fn backend_switch_contract_is_shared_by_the_chat_connectors() {
             input
         };
         let sink = Recorder::default();
+        for command in ["/bridge-config", "/bridge_config pi", "/bridge-config fixture-private-argument"] {
+            bridge.handle(incoming(command), &sink).await.unwrap();
+        }
+        assert!(!audit.exists(), "{platform}: configuration status launched an adapter");
+        let responses = sink.0.lock().await;
+        assert!(responses.iter().any(|item| item["text"].as_str().is_some_and(|text|
+            text.contains("Messaging backend configuration") && text.contains("Private Workspace Configuration"))), "{platform}");
+        assert!(responses.iter().any(|item| item["text"].as_str().is_some_and(|text|
+            text.contains("Usage: /bridge-config"))), "{platform}");
+        assert!(!responses.iter().any(|item| item["text"].as_str().is_some_and(|text|
+            text.contains("fixture-private"))), "{platform}");
+        drop(responses);
         bridge.handle(incoming("/backend list"), &sink).await.unwrap();
         assert!(!audit.exists(), "{platform}: list launched an adapter");
         assert!(sink.0.lock().await.iter().any(|item| item["text"]
@@ -185,8 +300,12 @@ async fn backend_switch_contract_is_shared_by_the_chat_connectors() {
             let response = events.iter().rev()
                 .find(|event| event["type"] == "response").unwrap()["text"].as_str().unwrap();
             assert!(response.contains(hint) && response.contains("histories were preserved"), "{platform}: {response}");
+            assert!(response.contains("Current backend: codex"), "{platform}: {response}");
             assert!(!response.contains("fixture-private") && !response.contains("/clear"), "{platform}: {response}");
         }
+        let calls_before_config = rpc(&audit).len();
+        bridge.handle(incoming("/bridge-config opencode"), &sink).await.unwrap();
+        assert_eq!(rpc(&audit).len(), calls_before_config, "{platform}");
         assert_eq!(std::fs::read(&store_path).unwrap(), initial, "{platform}");
         assert_eq!(bridge.selected(platform, &context).unwrap(), "codex", "{platform}");
         assert!(!rpc(&audit).iter().any(|row| row["method"] == "session/prompt"), "{platform}");

@@ -166,7 +166,7 @@ fn run_with(
     {
         assert_eq!(
             output.stderr,
-            b"Sorry, something went wrong processing your request.\n"
+            b"Request failed. Backend: opencode. Stage: Processing the request. The backend reported authentication required (ACP -32000). Check the backend's own sign-in or provider configuration. Use /bridge-config (or /bridge_config) for Messaging setup guidance.\n"
         );
     } else {
         assert!(output.stderr.is_empty(), "CLI must not dump diagnostics");

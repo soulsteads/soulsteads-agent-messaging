@@ -306,10 +306,11 @@ pub(super) fn matrix_session_change(command: &str) -> bool {
 pub(super) fn matrix_query(command: &str) -> bool {
     !matrix_control(command)
         && !matrix_session_change(command)
-        && !matches!(command, "/status" | "/help" | "/h" | "/cancel" | "/restart")
+        && !matches!(command, "/status" | "/help" | "/h" | "/cancel" | "/restart" | "/bridge-config" | "/bridge_config")
 }
 pub(super) const MATRIX_COMMAND_MENU: &str = "Matrix commands:
 - /backend [name] - Show or switch this thread’s backend; histories remain separate
+- /bridge-config [backend] - Show Messaging configuration status and setup guidance
 - /help - Show this quick reference
 - /status - Show bridge and session status
 - /model [provider/model] - Show or switch the session model
@@ -509,7 +510,12 @@ impl Bridge {
             string(&self.config, "botName")
         );
         for &(command, description) in BRIDGE_CHAT_COMMANDS {
-            text.push_str(&format!("- /{command} - {description}\n"));
+            let name = if command == "bridge_config" && event.platform != "telegram" {
+                "bridge-config"
+            } else {
+                command
+            };
+            text.push_str(&format!("- /{name} - {description}\n"));
         }
         if self.picker_enabled(&event.platform) {
             let seconds = self.config["sessionPicker"]["mirrorIntervalSeconds"]

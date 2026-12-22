@@ -14,6 +14,27 @@ use anyhow::{Context, Result, bail};
 use serde_json::json;
 use std::{sync::Arc, time::Instant};
 
+/// Safe, structured context for user-visible request diagnostics. The underlying
+/// error remains available to the operator, but its arbitrary text is not sent to chat.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum RequestStage {
+    OpenSession,
+    PreparePrompt,
+    Prompt,
+    ConnectionClosed,
+}
+
+impl std::fmt::Display for RequestStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::OpenSession => "Opening the backend session",
+            Self::PreparePrompt => "Preparing the request",
+            Self::Prompt => "Processing the request",
+            Self::ConnectionClosed => "Backend connection closed during the request",
+        })
+    }
+}
+
 /// Carries admission provenance independently of the display or prompt text.
 #[derive(Clone, Copy)]
 pub(super) enum HumanInput {
@@ -79,6 +100,35 @@ impl Bridge {
             return sink
                 .emit(json!({"type":"notice","text":"Mattermost reply recovery is not enabled."}))
                 .await;
+        }
+        // This bridge-owned command is intercepted before backend discovery,
+        // session opening, and any mutable conversation state.
+        if matches!(command.as_str(), "/bridge-config" | "/bridge_config") {
+            let args: Vec<_> = command_text.split_whitespace().skip(1).collect();
+            let selected = self.selected(&event.platform, context)?;
+            let selected = if CHAT_BACKENDS.contains(&selected.as_str()) {
+                selected.as_str()
+            } else {
+                "unrecognized"
+            };
+            let targets: Vec<&str> = match args.as_slice() {
+                [] | ["status"] | ["list"] => CHAT_BACKENDS.to_vec(),
+                [name] if CHAT_BACKENDS.contains(name) => vec![*name],
+                _ => return sink.emit(json!({"type":"response","text":
+                    "Usage: /bridge-config [backend|status|list]. Do not send credentials in chat."
+                })).await,
+            };
+            let mut text = format!("Messaging backend configuration\nCurrent backend: {selected}\n");
+            for name in targets {
+                let status = match self.backend_switch_status(name) {
+                    Ok(()) => "Configured (not verified). Check the backend's own model and sign-in settings.".to_owned(),
+                    Err(issue) => format!("{}: {issue}", issue.status()),
+                };
+                text.push_str(&format!("\n{name}: {status}"));
+            }
+            text.push_str("\n\nThis is a read-only configuration check, not a connection test. To change a native Harness endpoint or model, open the authenticated Private Workspace Configuration and choose a host-enrolled preset, if available. Otherwise ask the Messaging operator to configure the backend on its host. Never paste API keys in chat. Changes must not overwrite saved sessions.");
+            let kind = if event.platform == "matrix" { "notice" } else { "response" };
+            return sink.emit(json!({"type":kind,"text":text})).await;
         }
         let cancel_dispatch = if command == "/cancel" {
             if let Some(turn) = &turn {
@@ -242,7 +292,7 @@ impl Bridge {
             && argument.is_empty()
         {
             let text = if event.platform == "cli" {
-                "Commands: /help /status /backend /model /models /effort /mode /cancel /compact /commands /clear /reset /restart; picker: /p /s /r /d /m".to_owned()
+                "Commands: /help /status /backend /bridge-config /model /models /effort /mode /cancel /compact /commands /clear /reset /restart; picker: /p /s /r /d /m".to_owned()
             } else {
                 self.shared_help(event, &state).await
             };
@@ -460,10 +510,12 @@ impl Bridge {
                 &mut state,
                 SessionOpen::Select(stored),
             )
-            .await?
+            .await
+            .context(RequestStage::OpenSession)?
         } else {
             self.open(&event.platform, context, &backend, &mut state)
-                .await?
+                .await
+                .context(RequestStage::OpenSession)?
         };
         if event.platform == "matrix"
             && matches!(
@@ -562,10 +614,15 @@ impl Bridge {
                 }
                 drop(dispatch);
             }
-            let submission = self.resolve_human_prompt(&client, event, sink, &backend).await?;
+            let submission = self.resolve_human_prompt(&client, event, sink, &backend)
+                .await.context(RequestStage::PreparePrompt)?;
             let (result, tool_results, had_activity, observation, delivery) = self
                 .prompt_attempt(&client, &submission, sink, None, None)
-                .await?;
+                .await.map_err(|error| error.context(if client.acp_transport_closed() {
+                    RequestStage::ConnectionClosed
+                } else {
+                    RequestStage::Prompt
+                }))?;
             if event.platform == "web" {
                 let empty = crate::core::sanitize(&crate::core::media(&result.text, false).1)
                     .trim()
@@ -632,7 +689,7 @@ impl Bridge {
                     *state = Conversation::default();
                     client = self
                         .open(&event.platform, context, &backend, &mut state)
-                        .await?;
+                        .await.context(RequestStage::OpenSession)?;
                     state.input_chars += event.text.encode_utf16().count();
                     drop(state);
                     let local = self

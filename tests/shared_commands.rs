@@ -100,14 +100,19 @@ fn source_cases(root: &Path, steps: &Value, picker: &Value) -> Vec<Value> {
     );
     let stdout = String::from_utf8(oracle.stdout).unwrap();
     let mut cases: Vec<Value> = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
-    // The product rename is intentional; normalize only the historical help
-    // header. All command content, state and ACP audit comparisons stay exact.
+    // The product rename and Messaging-owned diagnostic command intentionally
+    // extend historical help. Other command content, state and ACP audits stay exact.
     for case in &mut cases {
         for field in ["output", "libraryOutput"] {
             for value in case[field].as_array_mut().into_iter().flatten() {
                 if let Some(tail) = value.as_str().and_then(|text| {
                     text.strip_prefix("Command Bot - OpenCode Chat Bridge\n\nBridge commands:")
                 }) {
+                    let tail = tail.replacen(
+                        "- /backend - Show or switch the backend\n",
+                        "- /backend - Show or switch the backend\n- /bridge-config - Show Messaging backend setup guidance\n",
+                        1,
+                    );
                     *value = json!(format!(
                         "Command Bot - Soulsteads Agent Messaging\n\nBridge commands:{tail}"
                     ));
