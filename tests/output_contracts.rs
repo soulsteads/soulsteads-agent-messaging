@@ -341,6 +341,74 @@ async fn failed_image_upload_and_display_never_replay_side_effects() {
 }
 
 #[tokio::test]
+async fn failed_image_only_upload_is_counted_without_replaying_the_turn_or_upload() {
+    let root = tempfile::tempdir().unwrap();
+    let counter = root.path().join("counter");
+    let bridge = setup(
+        root.path(),
+        json!([
+            {"updates":[update(json!({"type":"image","mimeType":"image/png","data":STANDARD.encode(png())}))],"stopReason":"end_turn"},
+            {"text":"next answer","stopReason":"end_turn"}
+        ]),
+    );
+    let sink = Recorder {
+        fail_upload: true,
+        ..Default::default()
+    };
+    assert!(!counter.exists());
+    bridge
+        .handle(Event::web("client", "image only"), &sink)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&counter).unwrap(), "1");
+    {
+        let mut recorded = sink.events.lock().await;
+        let events = std::mem::take(&mut *recorded);
+        let observation = events
+            .iter()
+            .find(|item| item["type"] == "prompt_end")
+            .unwrap();
+        assert_eq!(observation["uploadFailures"], 1);
+        assert_eq!(observation["uploadedImages"], 0);
+        assert_eq!(observation["uploadedMedia"], 0);
+        assert_eq!(observation["usableOutput"], false);
+        assert_eq!(observation["deliveryFailed"], false);
+        assert_eq!(observation["imageCount"], 1);
+        assert_eq!(observation["stopReason"], "end_turn");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|item| item["type"] == "uploaded")
+                .count(),
+            1
+        );
+    }
+    bridge
+        .handle(Event::web("client", "followup"), &sink)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&counter).unwrap(), "2");
+    let events = sink.events.lock().await;
+    let observation = events
+        .iter()
+        .find(|item| item["type"] == "prompt_end")
+        .unwrap();
+    assert_eq!(observation["uploadFailures"], 0);
+    assert_eq!(observation["uploadedImages"], 0);
+    assert_eq!(observation["imageCount"], 0);
+    assert_eq!(observation["usableOutput"], true);
+    assert!(
+        events
+            .iter()
+            .any(|item| item["type"] == "chunk" && item["text"] == "next answer")
+    );
+    assert!(!events.iter().any(|item| item["type"] == "uploaded"));
+    drop(events);
+    assert!(sink.uploads.lock().await.is_empty());
+    bridge.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn annotation_only_owned_media_delivers_without_retry_and_reports_delivery_length() {
     let root = tempfile::tempdir().unwrap();
     let session = soulsteads_messaging::runtime::session_dir(

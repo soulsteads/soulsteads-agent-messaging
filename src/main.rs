@@ -307,9 +307,11 @@ async fn start() -> Result<()> {
     }
     config::apply_runtime_overrides(&mut configuration, &environment)
         .startup(Phase::Configuration, "runtime-overrides")?;
-    config::reject_legacy_web(&configuration)
-        .inspect_err(|error| eprintln!("Configuration: {error}"))
-        .startup(Phase::Configuration, "legacy-web-retired")?;
+    if arguments.serve || arguments.check_config || arguments.check_startup {
+        config::reject_legacy_web(&configuration)
+            .inspect_err(|error| eprintln!("Configuration: {error}"))
+            .startup(Phase::Configuration, "legacy-web-retired")?;
+    }
     // Validate even for --check-config, before connecting any chat service.
     config::validate_connector_access(&configuration, &environment)
         .inspect_err(|error| {

@@ -188,15 +188,71 @@ async fn opencode_queued_review_answers_after_restart() {
 
 #[cfg(unix)]
 async fn queued_review_answers_after_restart(harness: &str) {
-    use std::os::unix::fs::PermissionsExt;
+    use axum::{
+        Json, Router,
+        extract::ws::WebSocketUpgrade,
+        routing::{get, post},
+    };
+    use std::{future::IntoFuture, os::unix::fs::DirBuilderExt, process::Stdio};
+    use tokio::sync::mpsc;
+
+    const TOKEN: &str = "fixture-mattermost-token";
+    const HUMAN: &str = "fixture-human";
+    // Gateway manifests reject legacy agentMessaging settings. Use the real
+    // service's supported Mattermost connector against a loopback-only peer.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (ready, mut connections) = mpsc::channel(2);
+    let (outbound, mut replies) = mpsc::channel(16);
+    let router = Router::new()
+        .route("/api/v4/users/me", get(|| async {
+            Json(json!({"id":"fixture-bot","username":"bridge"}))
+        }))
+        .route("/api/v4/posts", post(move |Json(post): Json<Value>| {
+            let outbound = outbound.clone();
+            async move {
+                outbound.send(post.clone()).await.unwrap();
+                Json(json!({"id":"fixture-reply","channel_id":post["channel_id"],"message":post["message"]}))
+            }
+        }))
+        .route("/api/v4/websocket", get(move |upgrade: WebSocketUpgrade| {
+            let ready = ready.clone();
+            async move {
+                upgrade.on_upgrade(move |mut socket| async move {
+                    let challenge = socket.recv().await.unwrap().unwrap();
+                    let auth: Value = serde_json::from_str(challenge.to_text().unwrap()).unwrap();
+                    assert_eq!(auth["action"], "authentication_challenge");
+                    assert_eq!(auth["data"]["token"], TOKEN);
+                    let (input, mut events) = mpsc::channel(1);
+                    ready.send(input).await.unwrap();
+                    loop {
+                        tokio::select! {
+                            frame = socket.recv() => match frame {
+                                None | Some(Err(_)) | Some(Ok(axum::extract::ws::Message::Close(_))) => break,
+                                _ => {}
+                            },
+                            event = events.recv() => {
+                                let Some(event): Option<String> = event else { break };
+                                socket.send(axum::extract::ws::Message::Text(event.into())).await.unwrap();
+                            }
+                        }
+                    }
+                })
+            }
+        }));
+    let mut server = tokio::task::JoinSet::new();
+    server.spawn(axum::serve(listener, router).into_future());
 
     const REVISION: &str = "1234567890abcdef1234567890abcdef12345678";
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path();
+    let mut root = tempfile::tempdir().unwrap();
+    let path = &root.path().canonicalize().unwrap();
     let queue = path.join("review-queue");
-    std::fs::create_dir(&queue).unwrap();
-    std::fs::set_permissions(&queue, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&queue)
+        .unwrap();
     let audit = path.join("rpc.jsonl");
+    let prompt_audit = path.join("prompts.jsonl");
     let config = path.join("config.json");
     let script = path.join("script.json");
     let (reviewer_started, builder_started) =
@@ -208,6 +264,10 @@ async fn queued_review_answers_after_restart(harness: &str) {
         path.join("builder-reconnected"),
         path.join("release-sender"),
     );
+    let _release_on_drop = ReleaseMarkers {
+        root: &mut root,
+        paths: [&first_release, &review_release, &sender_release],
+    };
     std::fs::write(&script, json!([
         {"text":"human reviewer turn","startedFile":reviewer_started,"releaseFile":first_release,"stopReason":"end_turn"},
         {"text":"human builder turn","startedFile":builder_started,"releaseFile":first_release,"stopReason":"end_turn"},
@@ -217,53 +277,72 @@ async fn queued_review_answers_after_restart(harness: &str) {
     ]).to_string()).unwrap();
     let settings = json!({
         "rateLimitSeconds":0, "sessionStorePath":path.join("store.json"),
+        "toolMessages":{"mode":"off"},
         "acp":{"defaultBackend":harness,"backends":{(harness):{
             "command":env!("CARGO_BIN_EXE_acp-fixture"),"args":[],
             "env":{"ACP_FIXTURE_RPC_AUDIT":audit,"ACP_FIXTURE_MATRIX_SCRIPT":script,
-                   "ACP_FIXTURE_MATRIX_COUNTER":path.join("counter")}
+                   "ACP_FIXTURE_MATRIX_COUNTER":path.join("counter"),"ACP_FIXTURE_MATRIX_AUDIT":prompt_audit}
         }}},
         "agentMessaging":{"enabled":true,"tools":{"enabled":true,"harness":harness,
             "reviewQueueDir":queue},"agents":[
-            {"id":"builder","name":"Builder","target":{"platform":"web","context":"builder","backend":harness},"allowedSenders":[]},
-            {"id":"reviewer","name":"Reviewer","target":{"platform":"web","context":"reviewer","backend":harness},
+            {"id":"builder","name":"Builder","target":{"platform":"mattermost","context":"builder","backend":harness},"allowedSenders":[]},
+            {"id":"reviewer","name":"Reviewer","target":{"platform":"mattermost","context":"reviewer","backend":harness},
                 "allowedSenders":["builder"],"acceptQueuedReviews":true}
         ]},
-        "web":{"enabled":true},
-        "matrix":{"enabled":false},"telegram":{"enabled":false},"mattermost":{"enabled":false},
+        "web":{"enabled":false},
+        "mattermost":{"enabled":true,"url":origin,"token":TOKEN,"threadIsolation":false,
+                      "allowedChannels":["builder","reviewer"],"allowedUsers":[HUMAN]},
+        "matrix":{"enabled":false},"telegram":{"enabled":false},
         "discord":{"enabled":false},"slack":{"enabled":false},"whatsapp":{"enabled":false}
     });
     std::fs::write(&config, settings.to_string()).unwrap();
     std::fs::create_dir(path.join("home")).unwrap();
-    let http = reqwest::Client::new();
-    let start = |boot: &'static str| async move {
-        let control = path.join(boot);
-        std::fs::create_dir(&control).unwrap();
-        let mut child = Command::new(std::env::current_exe().unwrap())
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let start = |boot: &str| {
+        let log = path.join(boot);
+        let child = Command::new(env!("CARGO_BIN_EXE_soulsteads-messaging"))
             .current_dir(path)
-            .args(["--ignored", "--exact", "review_queue_bridge_fixture"])
+            .args(["--serve", "--config"])
+            .arg(&config)
             .env_clear()
-            .env("PATH", "/usr/bin:/bin")
             .env("HOME", path.join("home"))
-            .env("REVIEW_QUEUE_FIXTURE_CONTROL", &control)
-            .stdout(std::process::Stdio::null())
+            .env("SESSION_BASE_DIR", path.join("sessions"))
+            .env("TMPDIR", path)
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        timeout(Duration::from_secs(10), async {
-            while !control.join("ready").exists() {
-                assert!(child.try_wait().unwrap().is_none(), "fixture exited before ready");
-                sleep(Duration::from_millis(15)).await;
-            }
-        })
-        .await
-        .unwrap();
-        (child, control)
+        (child, log)
     };
-    let send_turn = |control: &std::path::Path, owner: &str, text: &str| {
-        // Publish the complete fixture prompt atomically.
-        let tmp = control.join(format!("{owner}.tmp"));
-        std::fs::write(&tmp, text).unwrap();
-        std::fs::rename(tmp, control.join(format!("{owner}.prompt"))).unwrap();
+    let send_turn = |input: &mpsc::Sender<String>, owner: &str, id: &str, text: &str| {
+        let input = input.clone();
+        let post =
+            json!({"id":id,"channel_id":owner,"user_id":HUMAN,"message":format!("!oc {text}")});
+        async move {
+            input
+                .send(
+                    json!({"event":"posted","data":{"post":post.to_string(),"channel_type":"O"}})
+                        .to_string(),
+                )
+                .await
+                .unwrap();
+        }
+    };
+    let review_prompts = || {
+        std::fs::read_to_string(&prompt_audit)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|entry| entry["method"] == "session/prompt")
+            .filter_map(|entry| serde_json::from_str::<Value>(entry["text"].as_str()?).ok())
+            .filter(|prompt| prompt["kind"] == "review")
+            .collect::<Vec<_>>()
     };
     let registration = |owner: &str| {
         std::fs::read_to_string(&audit)
@@ -287,17 +366,21 @@ async fn queued_review_answers_after_restart(harness: &str) {
     let call = |registration: Value, tool: &'static str, arguments: Value| {
         let http = http.clone();
         async move {
-            http.post(registration["url"].as_str().unwrap())
+            let url = reqwest::Url::parse(registration["url"].as_str().unwrap()).unwrap();
+            assert_eq!(url.scheme(), "http");
+            assert_eq!(url.host_str(), Some("127.0.0.1"));
+            http.post(url)
                 .header("Authorization", registration["headers"][0]["value"].as_str().unwrap())
                 .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool,"arguments":arguments}}))
                 .send().await.unwrap().json::<Value>().await.unwrap()
         }
     };
 
-    let (mut child, control) = start("first-boot").await;
-    send_turn(&control, "reviewer", "hold reviewer");
+    let (mut child, log) = start("first-boot.log");
+    let input = connector_ready(&mut child, &log, &mut connections).await;
+    send_turn(&input, "reviewer", "reviewer-first", "hold reviewer").await;
     await_marker(&reviewer_started).await;
-    send_turn(&control, "builder", "hold builder");
+    send_turn(&input, "builder", "builder-first", "hold builder").await;
     await_marker(&builder_started).await;
     let sender = registration("builder");
     let agents = call(sender.clone(), "list_agents", json!({})).await;
@@ -322,20 +405,21 @@ async fn queued_review_answers_after_restart(harness: &str) {
         call(sender.clone(), "send_agent", changed).await["error"]["code"],
         -32602
     );
-    let mut extra = request;
+    let mut extra = request.clone();
     extra["idempotencyKey"] = json!("another-review");
     assert_eq!(
         call(sender.clone(), "send_agent", extra).await["error"]["code"],
         -32001
     );
     let read = json!({"requestId":id});
+    let reviewer = registration("reviewer");
+    let visible = call(reviewer.clone(), "list_agents", json!({})).await;
+    assert!(
+        visible["result"]["structuredContent"]["agents"].is_array(),
+        "{visible}"
+    );
     assert_eq!(
-        call(
-            registration("reviewer"),
-            "agent_request_status",
-            read.clone()
-        )
-        .await["error"]["code"],
+        call(reviewer, "agent_request_status", read.clone()).await["error"]["code"],
         -32003
     );
     sleep(Duration::from_millis(1200)).await;
@@ -344,15 +428,22 @@ async fn queued_review_answers_after_restart(harness: &str) {
         still_queued["result"]["structuredContent"]["status"],
         "queued"
     );
+    assert!(
+        review_prompts().is_empty(),
+        "the busy reviewer must not dispatch before restart"
+    );
     child.kill().await.unwrap();
     assert_sigkill(&mut child).await;
+    drop(input);
     std::fs::write(&first_release, "").unwrap();
 
-    let (mut child, control) = start("second-boot").await;
-    send_turn(&control, "reviewer", "reattach reviewer");
-    await_marker(&control.join("reviewer.done")).await;
+    let (mut child, log) = start("second-boot.log");
+    let input = connector_ready(&mut child, &log, &mut connections).await;
+    send_turn(&input, "reviewer", "reviewer-second", "reattach reviewer").await;
+    await_reply(&mut replies, "reviewer", "reviewer reattached").await;
     await_marker(&review_started).await;
-    send_turn(&control, "builder", "retrieve review");
+    assert_eq!(review_prompts().len(), 1);
+    send_turn(&input, "builder", "builder-second", "retrieve review").await;
     await_marker(&sender_started).await;
     let sender = registration("builder");
     let running = call(sender.clone(), "agent_request_status", read.clone()).await;
@@ -376,26 +467,52 @@ async fn queued_review_answers_after_restart(harness: &str) {
     })
     .await
     .unwrap();
+    let replay = call(sender.clone(), "send_agent", request).await;
+    assert_eq!(
+        replay["result"]["structuredContent"]["requestId"], id,
+        "{replay}"
+    );
+    assert_eq!(
+        replay["result"]["structuredContent"]["status"], "answered",
+        "{replay}"
+    );
+    sleep(Duration::from_millis(1200)).await;
+    let retained = call(sender.clone(), "agent_request_status", read).await;
+    assert_eq!(
+        retained["result"]["structuredContent"]["status"], "answered",
+        "{retained}"
+    );
     std::fs::write(&sender_release, "").unwrap();
-    await_marker(&control.join("builder.done")).await;
-    let requests: Vec<Value> = std::fs::read_to_string(&audit)
-        .unwrap()
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect();
-    let prompts: Vec<Value> = requests
-        .iter()
-        .filter(|entry| entry["method"] == "session/prompt")
-        .flat_map(|entry| entry["params"]["prompt"].as_array().into_iter().flatten())
-        .filter_map(|segment| serde_json::from_str(segment["text"].as_str()?).ok())
-        .filter(|prompt: &Value| prompt["kind"] == "review")
-        .collect();
+    await_reply(&mut replies, "builder", "builder checks review").await;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            // The connector POST can arrive before the handler exits its scope.
+            if call(sender.clone(), "list_agents", json!({})).await["error"]["code"] == -32003 {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("completed builder turn must revoke its tool scope");
+    let prompts = review_prompts();
     assert_eq!(prompts.len(), 1);
     assert_eq!(prompts[0]["sender"], "builder");
     assert_eq!(prompts[0]["requestId"], id);
     assert_eq!(prompts[0]["revision"], REVISION);
-    child.kill().await.unwrap();
-    assert_sigkill(&mut child).await;
+    // SAFETY: this is the still-owned, unreaped second gateway child.
+    assert_eq!(
+        unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGTERM) },
+        0
+    );
+    let exit = timeout(Duration::from_secs(10), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        exit.success(),
+        "second --serve did not shut down cleanly: {exit}"
+    );
 }
 
 #[cfg(unix)]
@@ -415,47 +532,55 @@ async fn assert_sigkill(child: &mut tokio::process::Child) {
     assert_eq!(child.wait().await.unwrap().signal(), Some(9));
 }
 
-// The executable only exposes this fixture to the integration-test runner. The
-// file inbox drives synthetic chat events; the scoped MCP listener remains real.
 #[cfg(unix)]
-#[tokio::test]
-#[ignore = "subprocess fixture for the review queue crash/restart tests"]
-async fn review_queue_bridge_fixture() {
-    let Some(control) = std::env::var_os("REVIEW_QUEUE_FIXTURE_CONTROL") else {
-        return;
-    };
-    let control = std::path::PathBuf::from(control);
-    let root = std::env::current_dir().unwrap();
-    let environment = std::env::vars().collect();
-    let settings = std::fs::read_to_string(root.join("config.json")).unwrap();
-    let cfg = config::load(&settings, &environment).unwrap();
-    let bridge = Arc::new(Bridge::new(cfg, environment, root).unwrap());
-    bridge.prepare_agent_tools().await.unwrap();
+async fn connector_ready<T>(
+    child: &mut tokio::process::Child,
+    log: &std::path::Path,
+    connections: &mut tokio::sync::mpsc::Receiver<T>,
+) -> T {
+    tokio::select! {
+        exited = child.wait() => panic!("--serve exited before connector readiness: {:?}: {}", exited, std::fs::read_to_string(log).unwrap()),
+        connected = timeout(Duration::from_secs(10), connections.recv()) => connected
+            .unwrap_or_else(|_| panic!("--serve connector was not ready: {}", std::fs::read_to_string(log).unwrap()))
+            .unwrap(),
+    }
+}
 
-    let mut turns = tokio::task::JoinSet::new();
-    let review_bridge = bridge.clone();
-    turns.spawn(async move {
-        let mut poll = tokio::time::interval(Duration::from_secs(1));
-        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+#[cfg(unix)]
+async fn await_reply(replies: &mut tokio::sync::mpsc::Receiver<Value>, owner: &str, text: &str) {
+    timeout(Duration::from_secs(10), async {
         loop {
-            poll.tick().await;
-            review_bridge.poll_agent_reviews().await.unwrap();
+            let reply = replies.recv().await.unwrap();
+            if reply["channel_id"] == owner
+                && reply["message"]
+                    .as_str()
+                    .is_some_and(|body| body.contains(text))
+            {
+                break;
+            }
         }
-    });
-    for owner in ["reviewer", "builder"] {
-        let bridge = bridge.clone();
-        let control = control.clone();
-        turns.spawn(async move {
-            let prompt = control.join(format!("{owner}.prompt"));
-            await_marker(&prompt).await;
-            let text = std::fs::read_to_string(prompt).unwrap();
-            bridge.handle(Event::web(owner, &text), &FixtureSink).await.unwrap();
-            std::fs::write(control.join(format!("{owner}.done")), "").unwrap();
-        });
+    })
+    .await
+    .unwrap_or_else(|_| panic!("missing connector reply for {owner}: {text}"));
+}
+
+// The ACP children can be blocked on fixture files when their gateway is killed.
+#[cfg(unix)]
+struct ReleaseMarkers<'a> {
+    root: &'a mut tempfile::TempDir,
+    paths: [&'a std::path::Path; 3],
+}
+
+#[cfg(unix)]
+impl Drop for ReleaseMarkers<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            // Keep the release files available even after the test unwinds.
+            self.root.disable_cleanup(true);
+            for path in self.paths {
+                let _ = std::fs::write(path, "");
+            }
+            eprintln!("Retained gateway fixture at {}", self.root.path().display());
+        }
     }
-    std::fs::write(control.join("ready"), "").unwrap();
-    while let Some(turn) = turns.join_next().await {
-        turn.unwrap();
-    }
-    unreachable!("review worker stopped before the fixture was killed");
 }

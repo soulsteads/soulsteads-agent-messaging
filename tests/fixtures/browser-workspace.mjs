@@ -515,7 +515,7 @@ try {
   // Lose the chat read before any send. Recovery must be a read, not a POST.
   let outagePosts = 0;
   const countOutagePosts = request => {
-    if (request.method() === 'POST' && new URL(request.url()).pathname === `${path}/turns`) outagePosts++;
+    if (request.method() === 'POST' && new URL(request.url()).pathname.endsWith('/turns')) outagePosts++;
   };
   page.on('request', countOutagePosts);
   const retry = page.getByRole('button', {name: 'Retry connection'});
@@ -563,8 +563,141 @@ try {
   } finally {
     releaseRecovery();
     await page.unroute(chatRead, dropChatReads);
-    page.off('request', countOutagePosts);
   }
+
+  // Hold research's retry while build gets its own outage and recovery.
+  const buildChat = '/api/agents/build/chat';
+  let releaseResearch, releaseBuild;
+  const researchGate = new Promise(resolve => { releaseResearch = resolve; });
+  const buildGate = new Promise(resolve => { releaseBuild = resolve; });
+  let researchRetry, buildRetry;
+  let markResearchHeld, markBuildHeld;
+  const researchHeld = new Promise(resolve => { markResearchHeld = resolve; });
+  const buildHeld = new Promise(resolve => { markBuildHeld = resolve; });
+  async function waitForHeldRead(held, agent) {
+    let timer;
+    try {
+      const outcome = await Promise.race([held, new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`No held retry read for ${agent}`)), 8000);
+      })]);
+      if (outcome.error) throw outcome.error;
+      assert.equal(outcome.status, 200, `Held retry read for ${agent}`);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  async function holdChatRead(route, gate, markHeld, observeCompletion = false) {
+    try {
+      const response = await route.fetch({timeout: 5000});
+      markHeld({status: response.status()});
+      await gate;
+      await route.fulfill({response, ...(observeCompletion ? {
+        headers: {...response.headers(), 'x-fixture-held-retry': 'research'},
+      } : {})});
+    } catch (error) {
+      markHeld({error});
+      await route.abort().catch(() => {});
+      return {error};
+    }
+    return {};
+  }
+  let holdResearch = false;
+  let buildOffline = false;
+  let holdBuild = false;
+  const researchOutage = async route => {
+    if (!holdResearch) return route.fulfill({status: 503});
+    researchRetry = holdChatRead(route, researchGate, markResearchHeld, true);
+    await researchRetry;
+  };
+  const buildOutage = async route => {
+    if (buildOffline) return route.fulfill({status: 503});
+    if (!holdBuild) return route.continue();
+    buildRetry = holdChatRead(route, buildGate, markBuildHeld);
+    await buildRetry;
+  };
+  await page.route(chatRead, researchOutage);
+  await page.route(`**${buildChat}`, buildOutage);
+  let retryFailure;
+  try {
+    await retry.waitFor({timeout: 10000});
+    holdResearch = true;
+    await retry.click();
+    await waitForHeldRead(researchHeld, 'research');
+    await page.getByRole('button', {name: 'build', exact: true}).click();
+    await says(page, '#detail-heading', 'build');
+    buildOffline = true;
+    await options.click();
+    await refresh.click();
+    await retry.waitFor();
+    await page.waitForFunction(() => document.querySelector('#retry-chat-connection').getAttribute('aria-disabled') === 'false',
+      undefined, {timeout: 2500}).catch(() => assert.fail('Build must be able to retry while the research GET is held'));
+    await message.fill('Build draft while disconnected');
+    buildOffline = false;
+    await retry.click();
+    await retry.waitFor({state: 'hidden'});
+    assert.equal(await send.isEnabled(), true, 'Build must recover before the research response is released');
+    assert.doesNotMatch(await page.locator('#status').textContent(), /failed \(503\)|Connection interrupted/i,
+      'A successful retry leaves no stale routine-refresh failure');
+    buildOffline = true;
+    await options.click();
+    await refresh.click();
+    await retry.waitFor();
+    await message.fill('/stop');
+    await send.click();
+    await says(page, '#status', 'No active turn to stop in this chat.');
+    await message.fill('Build draft while disconnected');
+    holdBuild = true;
+    buildOffline = false;
+    await retry.click();
+    await waitForHeldRead(buildHeld, 'build');
+    assert.equal(await retry.getAttribute('aria-disabled'), 'true');
+    await page.evaluate(() => {
+      const readJson = Response.prototype.json;
+      Response.prototype.json = async function (...args) {
+        if (this.headers.get('x-fixture-held-retry') !== 'research') return readJson.apply(this, args);
+        Response.prototype.json = readJson;
+        try { return await readJson.apply(this, args); }
+        finally {
+          // The poll's promise continuations, including its finally, run before this task.
+          setTimeout(() => { document.documentElement.dataset.researchRetrySettled = 'true'; }, 0);
+        }
+      };
+    });
+    releaseResearch();
+    const researchResult = await researchRetry;
+    if (researchResult.error) throw researchResult.error;
+    await page.waitForFunction(() => document.documentElement.dataset.researchRetrySettled === 'true',
+      undefined, {timeout: 8000});
+    assert.equal(await retry.getAttribute('aria-disabled'), 'true', 'A late research result must not unlock the held build retry');
+    assert.equal(await send.isDisabled(), true);
+    assert.equal(await message.inputValue(), 'Build draft while disconnected');
+    releaseBuild();
+    const buildResult = await buildRetry;
+    if (buildResult.error) throw buildResult.error;
+    await retry.waitFor({state: 'hidden'});
+    assert.equal(await send.isEnabled(), true);
+    assert.equal(await page.locator('#status').textContent(), 'No active turn to stop in this chat.',
+      'The successful retry must preserve unrelated notices');
+    await message.fill('');
+  } catch (error) {
+    retryFailure = error;
+  } finally {
+    releaseResearch();
+    releaseBuild();
+    const reads = await Promise.allSettled([researchRetry, buildRetry]);
+    const cleanup = await Promise.allSettled([
+      page.unroute(chatRead, researchOutage), page.unroute(`**${buildChat}`, buildOutage),
+    ]);
+    const errors = [...new Set([retryFailure, ...[...reads, ...cleanup].map(result =>
+      result.status === 'rejected' ? result.reason : result.value?.error)].filter(Boolean))];
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) throw new AggregateError(errors, 'Held Workspace retry fixture failed');
+  }
+  await page.getByRole('button', {name: 'research', exact: true}).click();
+  await says(page, '#detail-heading', 'research');
+  assert.equal(await message.inputValue(), 'Unsent while disconnected and still editing');
+  assert.equal(outagePosts, 0, 'Changing selections and retrying reads must not POST either draft');
+  page.off('request', countOutagePosts);
 
   const commands = page.getByRole('group', {name: 'Workspace commands'});
   await message.fill('/');
@@ -1647,6 +1780,66 @@ try {
   assert.equal((await narrow.request.get('/api/workspace')).status(), 200);
   assert.deepEqual(errors, []);
   await assertHomePreview(origin);
+  // Keep a stale open tab across a real gateway restart that removes its agent.
+  const removedContext = await browser.newContext({baseURL: origin, ignoreHTTPSErrors: proxyMode});
+  removedContext.setDefaultTimeout(7500);
+  const stale = await removedContext.newPage();
+  const removedPath = '/api/agents/operations/chat';
+  const removedRetry = stale.getByRole('button', {name: 'Retry connection'});
+  const staleDraft = stale.getByRole('textbox', {name: 'Message', exact: true});
+  let stalePosts = 0;
+  stale.on('request', request => {
+    if (request.method() === 'POST' && new URL(request.url()).pathname.endsWith('/turns')) stalePosts++;
+  });
+  try {
+    await stale.goto('/');
+    assert.equal((await signIn(stale)).status(), 303);
+    await stale.getByRole('button', {name: 'operations', exact: true}).click();
+    await staleDraft.fill('Keep this draft for the removed agent');
+    // Hide the restart from this tab only, until a second tab replaces the
+    // restart-revoked cookie through the genuine sign-in flow.
+    await stale.route('**/api/**', route => route.fulfill({status: 503}));
+    await removedRetry.waitFor({timeout: 10000});
+    await stop(gateway);
+    const removedConfig = JSON.parse(await readFile(manifest, 'utf8'));
+    removedConfig.agents = removedConfig.agents.filter(agent => agent.id !== 'operations');
+    removedConfig.privateWorkspace.agents = removedConfig.privateWorkspace.agents.filter(agent => agent !== 'operations');
+    const removedManifest = join(root, 'removed-agent.json');
+    await writeFile(removedManifest, JSON.stringify(removedConfig), {mode: 0o600});
+    gateway = start(binary, ['--serve', '--config', removedManifest], {});
+    await waitFor(async () => (await guest.request.get('/login', {timeout: 750})).status(), code => code === 200, gateway);
+    const fresh = await removedContext.newPage();
+    await fresh.goto('/login');
+    assert.equal((await signIn(fresh)).status(), 303);
+    assert.equal((await removedContext.request.get(removedPath)).status(), 404);
+    await fresh.close();
+    await stale.bringToFront();
+    // Keep background reads on 503 until the explicit Retry gets the real 404.
+    await stale.route(`**${removedPath}`, route => route.request().headers()['if-none-match']
+      ? route.fulfill({status: 503}) : route.continue());
+    const missing = stale.waitForResponse(response => new URL(response.url()).pathname === removedPath && response.status() === 404);
+    await removedRetry.click();
+    await missing;
+    await stale.waitForFunction(() => document.querySelector('#chat-connection-status').textContent.includes('Choose another agent'),
+      undefined, {timeout: 2500}).catch(() => assert.fail('A real 404 must replace the outage with removed-agent guidance'));
+    assert.match(await stale.locator('#chat-connection-status').textContent(), /reload/i);
+    assert.equal(await removedRetry.isVisible(), false);
+    assert.equal(await staleDraft.inputValue(), 'Keep this draft for the removed agent');
+    assert.equal(await stale.getByRole('button', {name: 'Send message'}).isDisabled(), true);
+    await staleDraft.press('Enter');
+    assert.equal(stalePosts, 0, 'A removed chat must neither admit nor replay the draft');
+    assert.equal(await stale.getByRole('button', {name: 'Sign out', exact: true}).isVisible(), true);
+    await stale.unrouteAll({behavior: 'wait'});
+    await stale.getByRole('button', {name: 'build', exact: true}).click();
+    await says(stale, '#detail-heading', 'build');
+    assert.equal(await staleDraft.inputValue(), '', 'The removed-agent draft must not leak into the next chat');
+    assert.equal(await stale.getByRole('button', {name: 'Send message'}).isEnabled(), true);
+    await stale.getByRole('button', {name: 'Sign out', exact: true}).click();
+    await stale.waitForURL('**/login');
+    assert.equal((await removedContext.request.get('/api/workspace')).status(), 401);
+  } finally {
+    await removedContext.close();
+  }
   // A distinct capacity fixture uses the owning service's real ceiling.
   await stop(gateway);
   const capacityState = join(root, 'capacity');
