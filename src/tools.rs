@@ -518,8 +518,22 @@ impl Presenter {
         {
             entry["tool"] = name.into();
         }
+        let mut arguments = if let Some(text) = update["rawInput"].as_str() {
+            serde_json::from_str(text).unwrap_or_else(|_| json!({"raw":text}))
+        } else {
+            update["rawInput"].clone()
+        };
+        if let Some(name) = native_tool_name(&arguments) {
+            // Preserve the app-server's explicit identity, even when the
+            // name overlaps a shell alias or a later update omits input.
+            entry["native_tool"] = bounded_presentation_text(name).into();
+            if self.workspace {
+                entry["tool"] = bounded_presentation_text(name).into();
+            }
+        }
         if self.workspace
             && self.options["showArguments"] != true
+            && !entry["native_tool"].is_string()
             && is_console_tool(&entry["operation"], string(entry, "tool"))
         {
             // Some adapters use the command itself as the tool title. Replace
@@ -556,11 +570,6 @@ impl Presenter {
                 entry["tool"] = kind.to_owned().into();
             }
         }
-        let mut arguments = if let Some(text) = update["rawInput"].as_str() {
-            serde_json::from_str(text).unwrap_or_else(|_| json!({"raw":text}))
-        } else {
-            update["rawInput"].clone()
-        };
         if self.matrix_file_paths.is_some()
             && entry["tool"] == "exec"
             && let Some(args) = arguments.as_object_mut()
@@ -1372,6 +1381,13 @@ fn action_text(entry: &Value, arguments: bool) -> Option<String> {
     Some(text)
 }
 
+fn native_tool_name(details: &Value) -> Option<&str> {
+    if !matches!(details["type"].as_str(), Some("mcpToolCall" | "dynamicToolCall")) {
+        return None;
+    }
+    details["tool"].as_str().filter(|tool| !tool.trim().is_empty())
+}
+
 fn mcp_repeat_key(details: &Value) -> Option<String> {
     let kind = details["type"].as_str()?;
     let scope = match kind {
@@ -1379,9 +1395,7 @@ fn mcp_repeat_key(details: &Value) -> Option<String> {
         "dynamicToolCall" => &details["namespace"],
         _ => return None,
     };
-    let tool = details["tool"]
-        .as_str()
-        .filter(|tool| !tool.trim().is_empty())?;
+    let tool = native_tool_name(details)?;
     Some(json!([kind, scope, tool]).to_string())
 }
 
@@ -1553,12 +1567,19 @@ fn tool_activity_presentation(entry: &Value, arguments_visible: bool, workspace:
         "status":bounded_presentation_text(entry["status"].as_str().unwrap_or("pending")),
         "arguments":arguments_visible.then(|| literal_arguments(details))
     });
-    if let Some((icon, label)) = entry["action"].as_str().and_then(action_label) {
+    // Workspace renders the action label ahead of the tool title. Don't let
+    // a familiar alias mask a named native tool, except for established
+    // skill notices whose label intentionally avoids disclosure.
+    if let Some(action) = entry["action"].as_str()
+        && (!workspace || !entry["native_tool"].is_string() || action == "skill")
+        && let Some((icon, label)) = action_label(action)
+    {
         presentation["icon"] = icon.into();
         presentation["label"] = label.into();
     }
     if workspace {
-        let terminal = is_console_tool(&entry["operation"], &tool);
+        let terminal = !entry["native_tool"].is_string()
+            && is_console_tool(&entry["operation"], &tool);
         let skill = entry["action"] == "skill";
         let preview = |keys: &[&str]| {
             keys.iter()
@@ -1575,10 +1596,25 @@ fn tool_activity_presentation(entry: &Value, arguments_visible: bool, workspace:
             "tool"
         }
         .into();
+        if terminal {
+            // Keep the reason for an absent preview explicit through live and
+            // retained Workspace activity. This metadata is not an opt-in
+            // and never changes which arguments or output may be shown.
+            if arguments_visible {
+                let command = preview(&["command", "cmd", "code"]);
+                presentation["commandPreview"] = if command.is_some() {
+                    "available"
+                } else {
+                    "unreported"
+                }
+                .into();
+                presentation["command"] = json!(command);
+            } else {
+                presentation["commandPreview"] = "hidden".into();
+            }
+        }
         if arguments_visible {
-            if terminal {
-                presentation["command"] = json!(preview(&["command", "cmd", "code"]));
-            } else if skill {
+            if skill && !terminal {
                 presentation["skill"] = json!(preview(&["name", "id"]));
             }
             if details.as_object().is_some_and(|args| args.is_empty()) {

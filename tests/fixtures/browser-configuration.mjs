@@ -85,7 +85,7 @@ try {
     agents: [{id:'research',config:{
       acp:{command:fixture,args:['--echo-prompt'],backends:{copilot:{command:fixture,args:[]}}},
       telegram:{enabled:false,token:secretMarker},
-    }},{id:'build',config:{acp:{
+    }},{id:'build',config:{telegram:{enabled:false,token:'12345:fixture-only',allowedUsers:['123']},acp:{
       command:fixture,args:['--echo-prompt'],defaultBackend:'soulsteads',
       backends:{soulsteads:{
         command:harnessFixture,args:['--config',harnessConfig,'--home',join(root,'harness-home'),'acp'],
@@ -285,6 +285,19 @@ try {
   assert.deepEqual(nextProvider.args,oldProvider.args);
   await assert.rejects(stat(providerAudit),{code:'ENOENT'},'Saving must not launch the ACP fixture');
 
+  // The server validates the resulting manifest on every configuration save.
+  // A Workspace-only enrollment must remain dedicated; a rejected edit must
+  // not change persisted settings or the current revision.
+  const beforeIncompatible = await readFile(manifest);
+  const enrolledView = await (await mobile.context.request.get(api)).json();
+  const incompatible = await mobile.context.request.patch(api,{headers:{Origin:origin},data:{
+    kind:'connector',agent:'build',connector:'telegram',revision:enrolledView.revision,values:{enabled:true},
+  }});
+  assert.equal(incompatible.status(),422);
+  assert.deepEqual(await readFile(manifest),beforeIncompatible);
+  assert.equal((await (await mobile.context.request.get(api)).json()).revision,enrolledView.revision);
+  await assert.rejects(stat(providerAudit),{code:'ENOENT'});
+
   // Host edits to the approved destinations require a new enrollment on restart.
   const savedManifest = await readFile(manifest);
   const editedManifest = JSON.parse(savedManifest);
@@ -357,6 +370,31 @@ try {
   }
   assert.equal(await readFile(providerAudit,'utf8'),launches,
     'Changed endpoint must not launch a backend to resume previous history');
+
+  // Restore the previously approved preset and resume the same retained chat,
+  // rather than silently creating a different conversation or native binding.
+  const restoreApproved = await (await restored.context.request.get(api)).json();
+  assert.equal((await restored.context.request.patch(api,{headers:{Origin:origin},data:{
+    kind:'harnessProvider',agent:'build',preset:'reviewed',revision:restoreApproved.revision,
+  }})).status(),200);
+  const beforeRecovery = (await readFile(rpcAudit,'utf8')).trim().split('\n').length;
+  await halt();
+  await start(visitor.request);
+  const recovered = await visit({width:1280,height:800},accessKey);
+  const retainedChat = await (await recovered.context.request.get(buildChat)).json();
+  assert.equal(retainedChat.turns[0].state,'completed');
+  const recoveryTurn = await recovered.context.request.post(buildChat+'/turns',{headers:{Origin:origin},
+    data:{text:'approved prior binding restored',revision:retainedChat.revision}});
+  assert.equal(recoveryTurn.status(),202);
+  for (let i=0;i<80;i++) {
+    const check = await (await recovered.context.request.get(buildChat)).json();
+    if (check.turns.length > retainedChat.turns.length && check.turns.at(-1).state === 'completed') break;
+    await new Promise(ok=>setTimeout(ok,100));
+    assert.ok(i < 79,'Restored preset did not resume the retained conversation');
+  }
+  const recoveryRpc = (await readFile(rpcAudit,'utf8')).trim().split('\n').map(JSON.parse).slice(beforeRecovery);
+  assert.ok(recoveryRpc.some(request=>['session/load','session/resume'].includes(request.method)));
+  assert.ok(!recoveryRpc.some(request=>request.method==='session/new'));
 
   const draft = await persisted();
   draft.privateWorkspace.configurationEditor = false;

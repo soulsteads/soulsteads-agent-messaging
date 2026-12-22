@@ -6,9 +6,9 @@ use std::{collections::BTreeMap, process::Command};
 fn project_dotenv_precedence_config_cache_and_connector_overrides() {
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(directory.path().join(".env"),"WEB_HOST=127.0.0.1\nWEB_PORT=4000\nTELEGRAM_BOT_TOKEN=fixture-token\nexport BOT_LABEL=\"from fixture\"\n").unwrap();
-    let ambient = BTreeMap::from([("WEB_PORT".into(), "4001".into())]);
+    let ambient = BTreeMap::from([("TELEGRAM_BOT_TOKEN".into(), "ambient-fixture-token".into())]);
     let env = config::project_environment(directory.path(), ambient).unwrap();
-    assert_eq!(env["WEB_PORT"], "4001");
+    assert_eq!(env["WEB_PORT"], "4000");
     assert_eq!(env["BOT_LABEL"], "from fixture");
     let path = directory.path().join("soulsteads-messaging.json");
     std::fs::write(
@@ -21,9 +21,8 @@ fn project_dotenv_precedence_config_cache_and_connector_overrides() {
     std::fs::write(&path, "{}").unwrap();
     assert_eq!(loader.load(directory.path(), None, &env).unwrap(), loaded);
     config::apply_runtime_overrides(&mut loaded, &env).unwrap();
-    assert_eq!(loaded["telegram"]["token"], "fixture-token");
-    assert_eq!(loaded["web"]["port"], 4001);
-    assert_eq!(loaded["web"]["host"], "127.0.0.1");
+    assert_eq!(loaded["telegram"]["token"], "ambient-fixture-token");
+    assert_ne!(loaded["web"]["port"], 4000);
     loader.clear();
     assert_eq!(
         loader.load(directory.path(), None, &env).unwrap()["botName"],
@@ -268,7 +267,7 @@ fn live_and_offline_report_the_same_local_connector_configuration_errors() {
         ),
         (
             json!({"web":{"enabled":true,"port":99999}}),
-            "phase=configuration category=web-port-invalid",
+            "phase=configuration category=legacy-web-retired",
         ),
         (
             json!({"slack":{"enabled":true,"allowedUsers":["fixture"]}}),

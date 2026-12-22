@@ -44,7 +44,8 @@ To run the exact copy you review, download it first, review it, then run
 The script uses a compatible Messaging binary on `PATH`, or downloads and
 checks the latest stable Linux release. Then it sets up private browser chat
 on `127.0.0.1:8787` using your installed agent, without configuring a chat bot.
-See the [Private Workspace guide](../docs/PRIVATE-WORKSPACE.md#quickstart-private-browser-no-chat-bot)
+The installer prints the exact CLI path; follow the printed `export PATH`
+command when needed. It does not edit shell startup files. See the [Private Workspace guide](../docs/PRIVATE-WORKSPACE.md#quickstart-private-browser-no-chat-bot)
 for sign-in and setup without systemd.
 
 ## More documentation

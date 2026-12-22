@@ -1,5 +1,6 @@
 """Test the installer with the newly built Messaging binary on PATH."""
 import errno
+import hashlib
 import fcntl
 import http.cookiejar
 import json
@@ -7,6 +8,9 @@ import os
 from pathlib import Path
 import pty
 import signal
+import shutil
+import sys
+import tarfile
 import socket
 import subprocess
 import tempfile
@@ -246,5 +250,70 @@ def smoke():
                 os.kill(int(pid.read_text()), signal.SIGTERM)
 
 
+# Exercise the clean-account download path without contacting GitHub.
+# The archive contains the real built candidate; the curl shim accepts only
+# the three official installer requests and returns disposable release bytes.
+def download_path():
+    binary = Path(shutil.which("soulsteads-messaging")).resolve()
+    with tempfile.TemporaryDirectory(prefix="messaging-download-") as scratch:
+        scratch = Path(scratch)
+        tools = scratch / "tools"
+        tools.mkdir()
+        for name in ("bash", "uname", "getconf", "tar", "gzip", "sha256sum", "awk",
+                     "mktemp", "mkdir", "chmod", "cat", "ln", "rm", "cmp"):
+            (tools / name).symlink_to(Path(shutil.which(name)).resolve())
+        fake = tools / "codex"
+        fake.write_bytes(FIXTURE.read_bytes())
+        fake.chmod(0o700)
+        asset = "soulsteads-agent-messaging-v99.0.0-linux-x86_64.tar.gz"
+        archive = scratch / asset
+        with tarfile.open(archive, "w:gz") as bundle:
+            bundle.add(binary,
+                       arcname="soulsteads-agent-messaging-linux-x86_64/soulsteads-messaging")
+        (scratch / "SHA256SUMS").write_text(
+            hashlib.sha256(archive.read_bytes()).hexdigest() + "  " + asset + "\n")
+        base = "https://github.com/soulsteads/soulsteads-agent-messaging"
+        curl = tools / "curl"
+        curl.write_text(
+            f"#!{sys.executable}\n"
+            "from pathlib import Path\nimport shutil,sys\n"
+            f"base={base!r}\nroot=Path({str(scratch)!r})\nasset={asset!r}\n"
+            "args=sys.argv[1:]\n"
+            "# The installer places the URL before -o for package downloads.\n"
+            "urls=[arg for arg in args if arg.startswith('https://')]\n"
+            "assert len(urls)==1\nurl=urls[0]\n"
+            "if url==base+'/releases/latest': print(base+'/releases/tag/v99.0.0',end='')\n"
+            "elif url in [base+'/releases/download/v99.0.0/'+name for name in ('SHA256SUMS',asset)]:\n"
+            "    shutil.copyfile(root/url.rsplit('/',1)[1],args[args.index('-o')+1])\n"
+            "else: raise SystemExit('Unexpected download')\n")
+        curl.chmod(0o700)
+        data = scratch / "data with spaces"
+        env = {**os.environ, "PATH": str(tools), "XDG_DATA_HOME": str(data)}
+        trial = scratch / "workspace"
+        args = ["bash", str(SCRIPT), "--prepare", "--backend", "codex",
+                "--directory", str(trial)]
+        first = subprocess.run(args, env=env, check=True, capture_output=True,
+                               text=True, timeout=60)
+        installed = data / "soulsteads-agent-messaging/v99.0.0/soulsteads-messaging"
+        assert installed.read_bytes() == binary.read_bytes()
+        key = (trial / "login-key").read_bytes()
+        manifest = (trial / "workspace.json").read_bytes()
+        prefix = "To use Messaging by name in this shell: "
+        followup, = [line.removeprefix(prefix) for line in first.stdout.splitlines()
+                     if line.startswith(prefix)]
+        assert followup.startswith("export PATH=")
+        replay = subprocess.run(
+            ["bash", "-c", followup + '; exec soulsteads-messaging "$@"',
+             "path-check", "workspace", "setup", "--prepare",
+             "--backend", "codex", "--directory", str(trial)],
+            env=env, check=True, capture_output=True, text=True, timeout=30)
+        assert "Prepared " in replay.stdout
+        assert key == (trial / "login-key").read_bytes()
+        assert manifest == (trial / "workspace.json").read_bytes()
+        assert key.strip() not in first.stdout.encode() + replay.stdout.encode()
+        print("Downloaded candidate CLI is usable from a new shell; Workspace state is unchanged.")
+
+
 if __name__ == "__main__":
+    download_path()
     smoke()

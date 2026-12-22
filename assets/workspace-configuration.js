@@ -229,6 +229,7 @@
         section.append(node('h4','Native Harness provider'),
           node('p','Choose a host-approved endpoint and model. Restart the service to apply. The provider is not contacted here. Changing the endpoint preserves old history but prevents resuming sessions bound to another endpoint; restore that preset or use a separately configured agent.'));
         const select = node('select');
+        select.setAttribute('aria-label','Endpoint and model preset');
         for (const preset of provider.presets) {
           const option = node('option', preset.id + ' · ' + preset.model);
           option.value = preset.id;

@@ -234,7 +234,7 @@ async fn matrix_source_controller_menu_options_aliases_and_command_pages() {
     }
     for (command, expected) in [
         ("/backend status", "Backend: opencode"),
-        ("/backend list", "configured: opencode"),
+        ("/backend list", "Configured (not verified): opencode"),
         ("/model status", "Current model: one"),
         ("/models", "two (Second)"),
         ("/effort list", "choices: low, high"),

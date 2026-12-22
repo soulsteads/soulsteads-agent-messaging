@@ -4,7 +4,9 @@ use super::human_turn::HumanInput;
 use super::{
     Bridge, Event, MatrixAdmissionGuard, MatrixTurn, RequestAdmissionGuard, Sink,
     controls::{matrix_control, matrix_query, matrix_session_change},
-    csv, matrix_read, telegram_approval_control,
+    csv, matrix_read,
+    sessions::{BackendReplyDelivery, BackendSwitchIssue, StoredBackendMismatch},
+    telegram_approval_control,
 };
 use crate::config::{boolean, string, strings};
 use anyhow::{Result, bail};
@@ -467,14 +469,45 @@ impl Bridge {
         if let Err(error) = &result
             && !error.is::<crate::mattermost_receipts::ReplyDeliveryError>()
         {
-            if event.platform == "matrix" && matrix_control(&command) {
-                let prefix = if command == "/backend" {
-                    "Backend switch failed; previous selection and histories were preserved. Check backend configuration/authentication."
-                } else {
-                    "ACP control failed:"
+            if let Some(delivery) = error.downcast_ref::<BackendReplyDelivery>() {
+                let text = match delivery {
+                    BackendReplyDelivery::Status =>
+                        "Backend status could not be delivered. Use /backend status to check again.",
+                    BackendReplyDelivery::Selected =>
+                        "Backend selection was saved, but delivery of its confirmation could not be verified. Use /backend status to check.",
                 };
-                sink.emit(json!({"type":"notice","text":format!("{prefix} {error}")}))
-                    .await?;
+                let kind = if event.platform == "matrix" { "notice" } else { "response" };
+                sink.emit(json!({"type":kind,"text":text})).await?;
+            } else if command == "/backend" {
+                let guidance = if let Some(issue) = error.downcast_ref::<BackendSwitchIssue>() {
+                    issue.to_string()
+                } else if error.is::<StoredBackendMismatch>() {
+                    let platform = event.platform.as_str();
+                    let fresh = match platform {
+                        "matrix" if self.config["matrix"]["threadIsolation"] == true =>
+                            "For a fresh session, use a new isolated Matrix thread or a separate allowed Matrix room.",
+                        "matrix" => "For a fresh session, use a separate allowed Matrix room.",
+                        "slack" | "discord" | "mattermost" | "telegram"
+                            if boolean(&self.config[platform], "threadIsolation") =>
+                            "For a fresh session, use a new isolated thread/topic or a separate allowed conversation.",
+                        "whatsapp" | "slack" | "discord" | "mattermost" | "telegram" =>
+                            "For a fresh session, use a separate allowed conversation.",
+                        _ => "Contact the Messaging operator to start a separate conversation.",
+                    };
+                    format!("Stored backend identity or workspace differs. Restore the original launcher settings and workspace to reopen that session. {fresh}")
+                } else {
+                    match event.text.split_whitespace().nth(1) {
+                        Some("pi") => "Pi could not start or open its session. Check the gateway logs and Pi sign-in. Make Pi available on the service PATH, or set acp.backends.pi.env.PI_PATH to its absolute executable path.".into(),
+                        Some("soulsteads") => "Soulsteads could not start or open its session. Check the gateway logs and make sure acp.backends.soulsteads.command and args start an installed Soulsteads ACP launcher.".into(),
+                        _ => "Check the gateway logs, backend launch settings, and backend sign-in.".into(),
+                    }
+                };
+                let text = format!("Backend switch failed; previous selection and histories were preserved. {guidance}");
+                let kind = if event.platform == "matrix" { "notice" } else { "response" };
+                sink.emit(json!({"type":kind,"text":text})).await?;
+            } else if event.platform == "matrix" && matrix_control(&command) {
+                let text = format!("ACP control failed: {error}");
+                sink.emit(json!({"type":"notice","text":text})).await?;
             } else {
                 let message = error
                     .downcast_ref::<crate::native_client::PromptFailure>()

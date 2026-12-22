@@ -472,6 +472,85 @@ mod tests {
     use super::*;
 
     #[test]
+    fn enrolled_provider_configuration_rejects_incompatible_manifest_without_writing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for name in ["agents", "agents/build", "workspace", "harness-cwd", "harness-home"] {
+            let path = root.join(name);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let launcher = root.join("soulsteads-harness");
+        std::fs::write(&launcher, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let endpoint = "http://127.0.0.1:18002/v1";
+        let raw = json!({
+            "stateDir":root.join("agents"),
+            "agents":[{"id":"build","config":{
+                "telegram":{"enabled":false,"token":"12345:fixture-only","allowedUsers":["123"]},
+                "acp":{"defaultBackend":"soulsteads","backends":{"soulsteads":{
+                    "command":launcher,
+                    "args":["--config",root.join("harness.toml"),"--home",root.join("harness-home"),"acp"],
+                    "agentHome":root.join("harness-cwd"),
+                    "env":{"HARNESS_BASE_URL":endpoint},
+                    "sessionDefaults":{"model":"fixture"},
+                    "workspaceHarnessProvider":{"baseline":"local","selected":"local","presets":[
+                        {"id":"local","baseUrl":endpoint,"model":"fixture"}
+                    ]}
+                }}}
+            }}],
+            "privateWorkspace":{"directory":root.join("workspace"),"owner":"fixture-owner",
+                "origin":"http://127.0.0.1:8787","browserLogin":true,
+                "agents":["build"]}
+        });
+        let environment = BTreeMap::new();
+        let manifest = root.join("gateway.json");
+        let initial = serde_json::to_vec_pretty(&raw).unwrap();
+        std::fs::write(&manifest, &initial).unwrap();
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let checked = Gateway::load(raw.clone(), &environment).unwrap();
+        let editor = ConfigurationEditor::open(
+            &manifest, checked.workspace.as_ref().unwrap(), environment.clone(), &raw
+        ).unwrap();
+        let before = editor.get().unwrap();
+        let expected = before["revision"].as_str().unwrap().to_owned();
+
+        // Positive control: the same connector configuration is accepted for a
+        // host-managed, non-enrolled agent. Rejection must be due to the
+        // Workspace-only provider invariant, not incomplete fixture settings.
+        let mut ordinary = raw.clone();
+        ordinary["agents"][0]["config"]["acp"]["backends"]["soulsteads"]
+            .as_object_mut().unwrap().remove("workspaceHarnessProvider");
+        ordinary["agents"][0]["config"]["telegram"]["enabled"] = true.into();
+        Gateway::load(ordinary, &environment).unwrap();
+
+        let values = json!({"enabled":true}).as_object().unwrap().clone();
+        assert!(matches!(
+            editor.save(Change::Connector {
+                revision: expected.clone(), agent: "build".into(),
+                connector: "telegram".into(), values,
+            }),
+            Err(Failure::InvalidGateway)
+        ));
+        assert_eq!(std::fs::read(&manifest).unwrap(), initial);
+        assert_eq!(editor.get().unwrap()["revision"], expected);
+        assert_eq!(editor.get().unwrap()["agents"][0]["backends"]
+            .as_array().unwrap().iter().find(|backend| backend["id"] == "soulsteads")
+            .unwrap()["harnessProvider"]["selected"], "local");
+
+        // An allowed, Workspace-local setting still saves normally.
+        let settings = json!({"attachments.enabled":true}).as_object().unwrap().clone();
+        assert!(editor.save(Change::Connector {
+            revision: expected, agent: "build".into(),
+            connector: "web".into(), values: settings,
+        }).is_ok());
+    }
+
+    #[test]
     fn backend_discovery_checks_effective_execute_access() {
         use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().unwrap();

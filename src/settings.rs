@@ -139,7 +139,7 @@ impl Settings {
         .map_err(|_| {
             error(
                 "runtime_override",
-                "Check connector environment overrides, including WEB_PORT (0–65535).",
+                "Check connector environment overrides.",
             )
         })?;
         Ok(Self {
@@ -222,8 +222,8 @@ impl Settings {
                 "skillstore_receipt_directory",
                 "On Unix, use an existing absolute directory (not a symlink) for telegram.skillReviews.receiptDir, owned by the bridge user with no group or other permissions.",
             ))?;
-        config::enabled_web_port(&self.normalized)
-            .map_err(|_| error("web_port", "Set web.port to an integer from 0 to 65535."))?;
+        config::reject_legacy_web(&self.normalized)
+            .map_err(|_| error("legacy_web_retired", config::LEGACY_WEB_RETIRED_HINT))?;
         config::validate_platform_sdk_support(&self.normalized).map_err(|_| {
             error(
                 "platform_sdks_feature",
