@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -210,16 +210,25 @@ fn project_environment_with<R: Read>(
     Ok(result)
 }
 
-/// Returns the configured port for an enabled Web connector without binding.
-pub fn enabled_web_port(config: &Value) -> Result<Option<u16>> {
-    if !boolean(&config["web"], "enabled") {
-        return Ok(None);
+pub const LEGACY_WEB_RETIRED_HINT: &str =
+    "Legacy web chat was removed. Disable web.enabled and configure Private Workspace (docs/PRIVATE-WORKSPACE.md).";
+
+#[derive(Debug)]
+pub struct LegacyWebRetired;
+
+impl std::fmt::Display for LegacyWebRetired {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(LEGACY_WEB_RETIRED_HINT)
     }
-    config["web"]["port"]
-        .as_u64()
-        .and_then(|port| u16::try_from(port).ok())
-        .map(Some)
-        .context("Invalid web port")
+}
+
+impl std::error::Error for LegacyWebRetired {}
+
+pub fn reject_legacy_web(config: &Value) -> Result<()> {
+    if boolean(&config["web"], "enabled") {
+        bail!(LegacyWebRetired);
+    }
+    Ok(())
 }
 
 /// Checks whether this build supports the enabled SDK connectors.
@@ -250,8 +259,6 @@ pub(crate) fn apply_runtime_overrides_with(
         ("mattermost", "token", "MATTERMOST_TOKEN", false),
         ("mattermost", "teamName", "MATTERMOST_TEAM", false),
         ("telegram", "token", "TELEGRAM_BOT_TOKEN", true),
-        ("web", "host", "WEB_HOST", true),
-        ("web", "publicUrl", "WEB_PUBLIC_URL", true),
     ] {
         if let Some(value) = env.get(name).filter(|value| !value.is_empty())
             && (environment_first || string(&config[platform], field).is_empty())
@@ -262,26 +269,6 @@ pub(crate) fn apply_runtime_overrides_with(
             config[platform][field] = value.clone().into();
             applied(platform, field);
         }
-    }
-    if let Some(port) = env.get("WEB_PORT").filter(|value| !value.is_empty()) {
-        if !config["web"].is_object() {
-            bail!("Web environment overrides require a web configuration object");
-        }
-        let port = port
-            .parse::<u16>()
-            .map_err(|_| anyhow::anyhow!("WEB_PORT is invalid"))?;
-        config["web"]["port"] = port.into();
-        applied("web", "port");
-    }
-    if let Some(origins) = env
-        .get("WEB_ALLOWED_ORIGINS")
-        .filter(|value| !value.is_empty())
-    {
-        if !config["web"].is_object() {
-            bail!("Web environment overrides require a web configuration object");
-        }
-        config["web"]["allowedOrigins"] = crate::runtime::csv(origins).into();
-        applied("web", "allowedOrigins");
     }
     if let Some(value) = env.get("WHATSAPP_RESPOND_TO_OTHERS") {
         config["whatsapp"]["respondToOthers"] =

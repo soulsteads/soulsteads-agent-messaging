@@ -120,7 +120,18 @@ async fn grouped_chat_preserves_codex_native_tools_with_a_shell_like_name() {
         assert_eq!(posts.len(), 2, "{platform}: {sent:?}");
         assert!(wire_text(platform, &posts[1]["body"]).contains("native tools fixture reply"));
         let final_activity = wire_text(platform, &edits.last().unwrap()["body"]);
-        assert_eq!(final_activity.matches("exec_command").count(), 1, "{final_activity}");
+        // Discord activity uses escaped Markdown; Telegram uses literal
+        // text with formatting entities. Both must render the same tool name.
+        let native_tool = match platform {
+            "discord" => r"exec\_command",
+            "telegram" => "exec_command",
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            final_activity.matches(native_tool).count(),
+            1,
+            "{platform}: {final_activity}"
+        );
         assert_eq!(final_activity.matches("terminal").count(), 1, "{final_activity}");
         assert!(final_activity.contains("Reading"), "{final_activity}");
         assert!(final_activity.contains("Editing") || final_activity.contains("File change"), "{final_activity}");

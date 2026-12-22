@@ -11,6 +11,7 @@ on:
       - 'src/workspace.rs'
       - 'src/workspace/**'
       - 'tests/workspace-quickstart.py'
+      - 'tests/workspace-native-harness.py'
       - 'tests/fixtures/workspace-quickstart-codex.py'
       - 'tests/fixtures/workspace-quickstart-systemd.py'
       - '.github/workflows/workspace-quickstart.yml'
@@ -39,3 +40,4 @@ jobs:
           export PATH="$PWD/target/debug:$PATH"
           bash -n install.sh
           python3 tests/workspace-quickstart.py
+          python3 tests/workspace-native-harness.py

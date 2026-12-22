@@ -1,26 +1,34 @@
 #![cfg(feature = "agent-network")]
 
-use futures_util::{SinkExt, StreamExt};
+use soulsteads_messaging::{config, runtime::{Bridge, Event, Sink}};
+use std::sync::Arc;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, time::Duration};
+use std::time::Duration;
 use tokio::{
-    net::TcpListener,
-    process::Command,
     time::{sleep, timeout},
 };
+
+struct FixtureSink;
+#[async_trait::async_trait]
+impl Sink for FixtureSink {
+    async fn emit(&self, _: Value) -> anyhow::Result<()> { Ok(()) }
+}
+fn message(bridge: &Arc<Bridge>, owner: &'static str, text: &'static str) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+    let bridge = bridge.clone();
+    tokio::spawn(async move { bridge.handle(Event::web(owner, text), &FixtureSink).await })
+}
+async fn done(task: tokio::task::JoinHandle<anyhow::Result<()>>) {
+    timeout(Duration::from_secs(10), task).await.unwrap().unwrap().unwrap();
+}
 
 #[tokio::test]
 async fn opencode_registration_is_exactly_owned_and_active_root_can_call_it() {
     let root = tempfile::tempdir().unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
     let audit = root.path().join("rpc.jsonl");
     let script = root.path().join("script.json");
     let held_started = root.path().join("held-started");
     let held_release = root.path().join("held-release");
     std::fs::write(&script, json!([{"text":"builder held","startedFile":held_started,"releaseFile":held_release,"stopReason":"end_turn"}]).to_string()).unwrap();
-    let config = root.path().join("config.json");
     let settings = json!({
         "rateLimitSeconds": 0,
         "sessionStorePath": root.path().join("store.json"),
@@ -32,56 +40,15 @@ async fn opencode_registration_is_exactly_owned_and_active_root_can_call_it() {
             {"id":"builder","name":"Builder","target":{"platform":"web","context":"builder","backend":"opencode"},"allowedSenders":[]},
             {"id":"wrong","name":"Wrong backend","target":{"platform":"web","context":"wrong-backend","backend":"codex"},"allowedSenders":[]}
         ]},
-        "web":{"enabled":true,"host":"127.0.0.1","port":port,"allowedOrigins":["http://127.0.0.1"]},
+        "web":{"enabled":true},
         "matrix":{"enabled":false},"telegram":{"enabled":false},"mattermost":{"enabled":false},
         "discord":{"enabled":false},"slack":{"enabled":false},"whatsapp":{"enabled":false}
     });
-    std::fs::write(&config, settings.to_string()).unwrap();
-    let home = root.path().join("home");
-    std::fs::create_dir(&home).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_soulsteads-messaging"))
-        .current_dir(root.path())
-        .args(["--serve", "--config", config.to_str().unwrap()])
-        .env_clear()
-        .envs(BTreeMap::from([
-            ("PATH", "/usr/bin:/bin"),
-            ("HOME", home.to_str().unwrap()),
-            ("SESSION_BASE_DIR", root.path().to_str().unwrap()),
-        ]))
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+    let cfg = config::load(&settings.to_string(), &Default::default()).unwrap();
+    let bridge = Arc::new(Bridge::new(cfg, Default::default(), root.path().join("sessions")).unwrap());
+    bridge.prepare_agent_tools().await.unwrap();
     let client = reqwest::Client::new();
-    timeout(Duration::from_secs(10), async {
-        loop {
-            if client
-                .get(format!("http://127.0.0.1:{port}/health"))
-                .send()
-                .await
-                .is_ok()
-            {
-                break;
-            }
-            assert!(
-                child.try_wait().unwrap().is_none(),
-                "bridge exited before readiness"
-            );
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    let (mut socket, _) =
-        tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/ws?clientId=builder"))
-            .await
-            .unwrap();
-    let _ = socket.next().await.unwrap().unwrap();
-    socket
-        .send(json!({"type":"message","text":"hello"}).to_string().into())
-        .await
-        .unwrap();
+    let turn = message(&bridge, "builder", "hello");
     timeout(Duration::from_secs(10), async {
         while !held_started.exists() {
             sleep(Duration::from_millis(5)).await;
@@ -114,18 +81,7 @@ async fn opencode_registration_is_exactly_owned_and_active_root_can_call_it() {
         "active registered endpoint returns a permission-filtered roster, never self: {response}"
     );
     std::fs::write(&held_release, "release").unwrap();
-    timeout(Duration::from_secs(10), async {
-        loop {
-            let event: Value =
-                serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap())
-                    .unwrap();
-            if event["type"] == "done" {
-                break;
-            }
-        }
-    })
-    .await
-    .unwrap();
+    done(turn).await;
     let revoked = client.post(registration["url"].as_str().unwrap())
         .header("Authorization", registration["headers"][0]["value"].as_str().unwrap())
         .json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_agents","arguments":{}}}))
@@ -134,38 +90,15 @@ async fn opencode_registration_is_exactly_owned_and_active_root_can_call_it() {
         revoked["error"]["code"], -32003,
         "completed root must revoke endpoint scope"
     );
-    socket.close(None).await.unwrap();
     for owner in ["wrong-backend", "unregistered"] {
-        let (mut socket, _) =
-            tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/ws?clientId={owner}"))
-                .await
-                .unwrap();
-        let _ = socket.next().await.unwrap().unwrap();
-        socket
-            .send(json!({"type":"message","text":"hello"}).to_string().into())
-            .await
-            .unwrap();
-        timeout(Duration::from_secs(10), async {
-            loop {
-                let event: Value =
-                    serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap())
-                        .unwrap();
-                if event["type"] == "done" {
-                    break;
-                }
-            }
-        })
-        .await
-        .unwrap();
-        socket.close(None).await.unwrap();
+        done(message(&bridge, owner, "hello")).await;
     }
     let requests: Vec<Value> = std::fs::read_to_string(&audit)
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    child.kill().await.unwrap();
-    child.wait().await.unwrap();
+    bridge.shutdown().await.unwrap();
     let opened: Vec<_> = requests
         .iter()
         .filter(|r| r["method"] == "session/new")
