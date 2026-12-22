@@ -262,7 +262,7 @@ fn native_activity_notice(event: &Value) -> Option<Value> {
         let mut fallback = heading;
         if let Some(command) = command {
             rich.push_str(&format!(
-                "<pre><code>{}</code></pre>",
+                "<br><code>{}</code>",
                 crate::tools::escape(command)
             ));
             fallback.push('\n');
@@ -275,7 +275,7 @@ fn native_activity_notice(event: &Value) -> Option<Value> {
         return None;
     }
     Some(json!({
-        "msgtype":"m.notice", "body":plain.join("\n\n"), "m.mentions":{},
+        "msgtype":"m.notice", "body":plain.join("\n"), "m.mentions":{},
         "format":"org.matrix.custom.html", "formatted_body":html.join("<br>")
     }))
 }
@@ -297,14 +297,16 @@ mod native_activity_tests {
         assert_eq!(rendered["format"], "org.matrix.custom.html");
         let html = rendered["formatted_body"].as_str().unwrap();
         let plain = rendered["body"].as_str().unwrap();
-        assert!(html.contains("completed<pre><code>printf "));
+        assert!(html.contains("completed<br><code>printf "));
         assert!(html.contains("&lt;a&gt;&amp;"));
-        assert!(html.contains("failed<pre><code>false</code></pre>"));
+        assert!(html.contains("failed<br><code>false</code><br>💻 terminal · pending"));
         assert!(!html.contains("<a>") && !html.contains("private"));
         assert!(plain.contains("completed\nprintf '<a>&'"));
         assert!(plain.contains("failed\nfalse"));
         assert_eq!(plain.matches("completed").count(), 1);
         assert!(plain.contains("📖 Reading README.md"));
+        assert!(!plain.contains("\n\n"));
+        assert!(!html.contains("<pre>") && !html.contains("<br><br>"));
     }
 }
 

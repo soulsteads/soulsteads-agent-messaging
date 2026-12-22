@@ -646,15 +646,17 @@ async fn default_events_show_one_group_with_command_outcomes_and_separate_final(
         let rich = content["formatted_body"].as_str().unwrap();
         let plain = content["body"].as_str().unwrap();
         assert_eq!(content["m.mentions"], json!({}));
+        assert!(!rich.contains("<pre>") && !rich.contains("<br><br>"), "{rich}");
+        assert!(!plain.contains("\n\n"), "{plain}");
         assert_eq!(
             rich.contains(&format!(
-                "completed<pre><code>{success_command}</code></pre>"
+                "completed<br><code>{success_command}</code>"
             )),
             enabled,
             "{backend}: {rich}"
         );
         assert_eq!(
-            rich.contains("failed<pre><code>false</code></pre>"),
+            rich.contains("failed<br><code>false</code>"),
             enabled,
             "{backend}: {rich}"
         );

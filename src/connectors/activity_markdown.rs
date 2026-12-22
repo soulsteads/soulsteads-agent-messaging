@@ -11,7 +11,7 @@ pub(super) fn render(presentation: &Value) -> Option<String> {
                 if let Some(command) = command {
                     // Never let a line break or a fence delimiter escape code.
                     let command = command.replace(['\r', '\n'], " ").replace("```", "ˋˋˋ");
-                    text.push_str(&format!("\n\n```sh\n{command}\n```"));
+                    text.push_str(&format!("\n```sh\n{command}\n```"));
                 }
                 text
             }
@@ -21,7 +21,7 @@ pub(super) fn render(presentation: &Value) -> Option<String> {
             }
         })
         .collect::<Vec<_>>();
-    (!parts.is_empty()).then(|| parts.join("\n\n"))
+    (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
 fn escape_notice(text: &str) -> String {
@@ -59,6 +59,7 @@ mod tests {
             {"kind":"notice","text":"📖 Reading [dev](https://example.invalid) <script> @all"},
         ]}))
         .unwrap();
+        assert!(!body.contains("\n\n"), "{body}");
         let rendered = Parser::new(&body).collect::<Vec<_>>();
         assert_eq!(
             rendered

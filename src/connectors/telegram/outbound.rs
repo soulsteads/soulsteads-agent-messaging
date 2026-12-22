@@ -439,6 +439,10 @@ fn rendered_tool_output(presentation: &Value, output: &str) -> Option<Rendered> 
 }
 
 fn rendered_tool_literal(header: String, literal: Option<&str>) -> Rendered {
+    rendered_tool_literal_as(header, literal, "pre")
+}
+
+fn rendered_tool_literal_as(header: String, literal: Option<&str>, kind: &'static str) -> Rendered {
     let literal = literal.filter(|value| !value.is_empty());
     let text = literal
         .map(|value| format!("{header}\n{value}"))
@@ -452,7 +456,7 @@ fn rendered_tool_literal(header: String, literal: Option<&str>) -> Rendered {
     }];
     if let Some(value) = literal {
         entities.push(Entity {
-            kind: "pre",
+            kind,
             start: header.len() + 1,
             end: header.len() + 1 + value.len(),
             url: None,
@@ -467,15 +471,18 @@ fn rendered_chat_tool_group(presentation: &Value) -> Option<Rendered> {
     let mut rendered = Rendered { text: String::new(), entities: vec![] };
     for row in display_rows(presentation)? {
         let next = match row {
-            DisplayRow::Terminal { status, command } =>
-                rendered_tool_literal(format!("💻 terminal · {status}"), command),
+            DisplayRow::Terminal { status, command } => {
+                rendered_tool_literal_as(format!("💻 terminal · {status}"), command, "code")
+            }
             DisplayRow::Notice { text, emphasized: true } =>
                 rendered_tool_literal(text.replace('@', "＠"), None),
             DisplayRow::Notice { text, emphasized: false } => Rendered {
                 text: text.replace('@', "＠"), entities: vec![],
             }
         };
-        if !rendered.text.is_empty() { rendered.text.push_str("\n\n"); }
+        if !rendered.text.is_empty() {
+            rendered.text.push('\n');
+        }
         let offset = rendered.text.len();
         rendered.text.push_str(&next.text);
         rendered.entities.extend(next.entities.into_iter().map(|mut entity| {
