@@ -28,7 +28,7 @@ try {
   const reply='**Release notes are ready.**\n\n- Improved session recovery so work can resume after a restart.\n- Clarified setup and connection diagnostics.\n- Kept publishing separate for review.\n\n```file release-notes.md\n# Release notes\n- Improved session recovery\n- Clearer connection diagnostics\n```';
   const approvalScript=join(root,'approval-script.json');
   await writeFile(approvalScript,JSON.stringify([{
-    updates:[{update:{sessionUpdate:'tool_call',toolCallId:'approval-tool',title:'Run release tests',kind:'execute',status:'in_progress'}}],
+    updates:[{update:{sessionUpdate:'tool_call',toolCallId:'approval-tool',title:'Run release tests',kind:'execute',status:'in_progress',rawInput:{command:'cargo test --locked'}}}],
     request:{jsonrpc:'2.0',id:900,method:'session/request_permission',params:{sessionId:'fixture',toolCall:{toolCallId:'approval-tool',title:'Run release tests',kind:'execute',rawInput:{command:'cargo test --locked'}},options:[{optionId:'allow-once',kind:'allow_once'},{optionId:'deny-once',kind:'reject_once'}]}},
     expectedPermissionOutcome:{outcome:'selected',optionId:'deny-once'}
   }]),{mode:0o600});
@@ -83,7 +83,8 @@ try {
   const deny=page.getByRole('button',{name:'Deny: Run release tests',exact:true});
   await approve.waitFor();
   assert.ok(await deny.isVisible());
-  assert.ok(await page.getByText('cargo test --locked',{exact:true}).isVisible());
+  console.log('Fixture approval preview:', await page.locator('#approval-panel').innerText());
+  await page.waitForFunction(()=>document.querySelector('#approval-panel')?.textContent.includes('cargo test --locked'));
   await page.locator('#detail-heading').focus();
   await page.screenshot({path:join(out,'private-workspace-approval.png'),animations:'disabled'});
   await deny.click();
