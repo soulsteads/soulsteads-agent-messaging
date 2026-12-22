@@ -167,27 +167,36 @@ pre-upgrade backup.
 
 ## Quickstart: private browser, no chat bot
 
-On Linux x86-64 (glibc 2.39+) with a systemd user session, install and sign
-in to your agent backend first. Then run:
+On Linux x86-64 (glibc 2.39+), install and sign in to the agent you want
+to chat with. Run the installer in Bash as your normal user. No chat bot
+account or token is needed.
+
+**Try it in this terminal** (no systemd required):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh | bash
+(set -o pipefail; curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh | bash -s -- --foreground)
 ```
 
-The script uses the installed Messaging binary or downloads and verifies
-the latest release. Native setup selects your installed backend, creates a
-private localhost Workspace, starts the user service, and shows the browser
-URL. Save the locally displayed access key privately; you can remove the
-private key file after saving it. With multiple installed backends, pick one
-or append `-s -- --backend codex` to the Bash invocation. Setup requires a
-Messaging release that includes `workspace setup`; v0.6.0 does not.
+**Keep it running in the background** (requires a systemd user session):
 
-To start without systemd, append `-s -- --foreground`. The installer prints the
-exact Messaging CLI path. If it prints an `export PATH` command, run that command
-before using `soulsteads-messaging workspace setup --help` by name. The installer
-does not edit shell startup files; use the printed path (or repeat the `export PATH`
-command) in a new shell. Existing
-configuration and keys are not replaced. No external chat account is configured.
+```bash
+(set -o pipefail; curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh | bash)
+```
+
+1. Open the printed **Workspace** URL, usually `http://127.0.0.1:8787/`,
+   in a browser on the same machine. Leave the terminal open if you used
+   the first command.
+2. The first run prints where it saved your key. By default it is
+   `~/.soulsteads-messaging-local/login-key`. Copy that key into
+   **Workspace access key** and select **Sign in**. This is a Messaging key,
+   not your agent's key or account password. Store it privately before
+   deleting the file; running setup again does not issue a new key.
+3. Select the agent and send a short message to check that you get a reply.
+
+Setup uses the Messaging binary on your PATH or downloads and verifies the
+latest release. If you have more than one agent installed, choose when prompted
+or add `--backend codex` (or your agent's name) after `bash -s --`.
+Existing configuration and keys are not replaced.
 
 ## Guided Soulsteads Agent Harness setup (source builds)
 
