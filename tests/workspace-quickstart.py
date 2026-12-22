@@ -127,7 +127,12 @@ def smoke():
             while time.monotonic() < deadline and process.poll() is None:
                 try:
                     with opener.open(base + "/login", timeout=1) as response:
-                        assert b"Workspace access key" in response.read()
+                        page = response.read()
+                        assert b"Workspace access key" in page
+                        assert b"<summary>Where do I find my key?</summary>" in page
+                        assert b"~/.soulsteads-messaging-local/login-key" in page
+                        assert b"PRIVATE-WORKSPACE.md#browser-sign-in" in page
+                        assert key.encode() not in page
                     break
                 except urllib.error.URLError:
                     time.sleep(0.1)
