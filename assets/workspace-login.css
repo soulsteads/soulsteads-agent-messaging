@@ -13,3 +13,8 @@ button { border: 1px solid #146254; background: #146254; color: white; font-weig
 button:hover { background: #0d5146; }
 :focus-visible { outline: 3px solid #155eb3; outline-offset: 3px; }
 [role="alert"] { color: #8d2424; border-left: 3px solid currentColor; padding-left: .7rem; }
+.key-help { margin-top: 1.25rem; border-top: 1px solid #d8e0e8; padding-top: .5rem; }
+.key-help summary { min-height: 44px; align-content: center; cursor: pointer; font-weight: 600; }
+.key-help p { margin: .4rem 0 .7rem; }
+.key-help code { overflow-wrap: anywhere; }
+.key-help a { color: #155eb3; }
