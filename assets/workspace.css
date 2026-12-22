@@ -443,6 +443,7 @@ pre, .message { white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0
 [data-state=failed] .tool-state { background: #fff0ef; color: #9b3229; }
 #activity-summary { padding: .4rem .85rem; color: var(--muted); font-size: .8rem; }
 .tool-details { grid-column: 2 / -1; min-width: 0; }
+.tool-preview-note { grid-column: 2 / -1; min-width: 0; color: var(--muted); font-size: .75rem; overflow-wrap: anywhere; }
 .tool-details summary { cursor: pointer; color: var(--brand-strong); }
 .tool-details[open] summary { margin-bottom: .35rem; }
 .tool-literal { max-height: 9rem; padding: .4rem .5rem; margin: 0; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--tint); border-radius: .35rem; font: .78rem/1.4 ui-monospace, monospace; }

@@ -733,8 +733,15 @@ function toolRows(view, live, turnId, open = new Set()) {
       if (truncated) details.append(node('span', 'tool-limit', 'Output truncated.'));
       row.append(details);
     };
-    if (tool.command) addDetails('command', tool.command);
-    if (tool.arguments && !tool.command && !tool.skill) addDetails('arguments', tool.arguments);
+    if (tool.commandPreview === 'hidden') {
+      row.append(node('span', 'tool-preview-note', 'Command text hidden by host settings (toolMessages.showArguments).'));
+    } else {
+      if (tool.command) addDetails('command', tool.command);
+      else if (tool.commandPreview === 'unreported') {
+        row.append(node('span', 'tool-preview-note', 'No command text reported by this backend.'));
+      }
+      if (tool.arguments && !tool.command && !tool.skill) addDetails('arguments', tool.arguments);
+    }
     if (excerpt) addDetails('output', excerpt.text, excerpt.truncated);
     return row;
   });

@@ -1921,6 +1921,113 @@ async fn workspace_rejects_native_interactions_and_keeps_one_binding() {
 }
 
 #[tokio::test]
+async fn workspace_command_preview_explains_host_visibility_without_exposing_arguments() {
+    const COMMAND: &str = "printf workspace-preview-fixture";
+    for show_arguments in [None, Some(false), Some(true)] {
+        let mut f = Fixture::new();
+        let script = f.root.path().join("preview-script.json");
+        let count = f.root.path().join("preview-counter");
+        let updates = [
+            json!({"sessionUpdate":"tool_call","toolCallId":"reported","title":COMMAND,
+                "kind":"execute","status":"in_progress",
+                "rawInput":{"type":"commandExecution","command":COMMAND}}),
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"reported","status":"completed",
+                "rawOutput":{"output":"fixture-unselected-output"}}),
+            json!({"sessionUpdate":"tool_call","toolCallId":"unreported","title":"terminal",
+                "kind":"execute","status":"in_progress"}),
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"unreported","status":"completed"}),
+        ];
+        let updates: Vec<_> = updates
+            .into_iter()
+            .map(|update| json!({"update":update}))
+            .collect();
+        fs::write(
+            &script,
+            json!([{"updates":updates,"text":"Fixture done.","stopReason":"end_turn"}])
+                .to_string(),
+        )
+        .unwrap();
+        f.manifest["agents"][0]["config"]["acp"] = json!({
+            "command":env!("CARGO_BIN_EXE_acp-fixture"),"args":[],
+            "env":{"ACP_FIXTURE_MATRIX_SCRIPT":script,"ACP_FIXTURE_MATRIX_COUNTER":count}
+        });
+        let mut options = json!({"mode":"events","showOutputFor":[]});
+        if let Some(show) = show_arguments {
+            options["showArguments"] = json!(show);
+        }
+        f.manifest["agents"][0]["config"]["toolMessages"] = options;
+        fs::write(&f.config, f.manifest.to_string()).unwrap();
+        let (service, client) = f.start().await;
+        let turn: Value = call(
+            &client,
+            Method::POST,
+            RESEARCH_TURNS,
+            Some(OWNER),
+            Some(ORIGIN),
+            Some(json!({"revision":0,"text":"Review harmless command activity"})),
+        )
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        let detail = wait_for_detail(&client, RESEARCH_CHAT, |doc| {
+            doc["turns"][0]["state"] == "completed" && doc["turns"][0]["activityAvailable"] == true
+        })
+        .await;
+        assert_eq!(detail["turns"][0]["reply"], "Fixture done.");
+        let path = format!(
+            "/api/conversations/{}/turns/{}/activity",
+            turn["conversation"].as_str().unwrap(),
+            turn["id"].as_str().unwrap()
+        );
+        assert_eq!(
+            call(&client, Method::GET, &path, None, None, None)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let view: Value = call(&client, Method::GET, &path, Some(OWNER), None, None)
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let rows = view["activity"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row["status"], "completed");
+            assert_eq!(row["kind"], "execute");
+        }
+        assert!(view["toolOutput"].as_array().unwrap().is_empty());
+        assert!(!view.to_string().contains("fixture-unselected-output"));
+        let reported = rows.iter().find(|row| row["id"] == "reported").unwrap();
+        let unreported = rows.iter().find(|row| row["id"] == "unreported").unwrap();
+        if show_arguments == Some(true) {
+            assert_eq!(reported["commandPreview"], "available");
+            assert_eq!(reported["command"], COMMAND);
+            assert_eq!(unreported["commandPreview"], "unreported");
+            assert!(unreported["command"].is_null());
+        } else {
+            assert_eq!(reported["commandPreview"], "hidden");
+            assert_eq!(unreported["commandPreview"], "hidden");
+            assert!(!view.to_string().contains(COMMAND));
+            assert!(!detail.to_string().contains(COMMAND));
+            assert!(
+                rows.iter()
+                    .all(|row| row["command"].is_null() && row["arguments"].is_null())
+            );
+        }
+        service.stop().await;
+    }
+}
+
+#[tokio::test]
 async fn workspace_keeps_codex_native_tool_names_with_arguments_hidden() {
     let mut f = Fixture::new();
     f.manifest["agents"][0]["config"]["acp"] = json!({
@@ -1946,6 +2053,13 @@ async fn workspace_keeps_codex_native_tool_names_with_arguments_hidden() {
     let row = |id: &str| rows.iter().find(|row| row["id"] == id).unwrap();
     assert_eq!(row("native-shell")["title"], "Command");
     assert_eq!(row("native-shell")["kind"], "execute");
+    assert_eq!(row("native-shell")["commandPreview"], "hidden");
+    // Explicit native MCP identity must not acquire shell preview metadata,
+    // even when its name resembles the built-in command tool.
+    assert!(
+        rows.iter().filter(|row| row["id"] != "native-shell")
+            .all(|row| row["commandPreview"].is_null())
+    );
     assert_eq!(row("native-read")["label"], "Reading");
     assert_eq!(row("native-edit")["label"], "Editing");
     assert_eq!(row("native-mcp")["title"], "exec_command");
