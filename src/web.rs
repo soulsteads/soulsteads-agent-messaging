@@ -9,7 +9,7 @@ use axum::{
     },
     http::{HeaderMap, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
-    response::{Html, IntoResponse, Response},
+    response::{IntoResponse, Response},
     routing::get,
 };
 use base64::Engine;
@@ -45,11 +45,7 @@ pub fn router(bridge: Arc<Bridge>, config: Value) -> Router {
         .route("/", get(health))
         .route("/health", get(health))
         .route("/ws", get(upgrade))
-        .route("/widget.js", get(widget))
         .route("/favicon.svg", get(favicon))
-        .route("/chat", get(standalone_page))
-        .route("/test", get(test_page))
-        .route("/test-embedded", get(page))
         .layer(middleware::from_fn_with_state(state.clone(), cors))
         .with_state(state)
 }
@@ -91,41 +87,12 @@ async fn cors(State(state): State<WebState>, request: Request, next: Next) -> Re
 async fn health(State(state): State<WebState>) -> Json<Value> {
     Json(json!({"status":"ok","connector":"web","clients":state.clients.load(Ordering::Relaxed)}))
 }
-async fn widget(State(state): State<WebState>) -> impl IntoResponse {
-    let configuration=json!({"title":crate::config::string(&state.bridge.config,"botName"),"attachments":state.config["attachments"]}).to_string().replace('<',"\\u003c").replace('>',"\\u003e").replace('&',"\\u0026");
-    (
-        [
-            ("content-type", "application/javascript; charset=utf-8"),
-            ("cache-control", "no-cache"),
-        ],
-        format!(
-            "window.OpenCodeWidgetServerConfig = {configuration};\n{}\n{}\n{}",
-            include_str!("../assets/web-widget-state.js"),
-            include_str!("../assets/web-message-renderer.js"),
-            include_str!("../assets/web-widget.js")
-        ),
-    )
-}
 pub(crate) async fn favicon() -> impl IntoResponse {
     (
         [("content-type", "image/svg+xml; charset=utf-8")],
         include_str!("../assets/favicon.svg"),
     )
 }
-async fn standalone_page() -> Html<&'static str> {
-    Html(include_str!("../assets/web-chat.html"))
-}
-async fn page() -> Html<&'static str> {
-    Html(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Soulsteads Messaging</title><link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"theme-color\" content=\"#14213a\"><style>:root{color-scheme:light;font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#f5f7fb;color:#14213a}html,body{min-height:100%;margin:0}body{min-height:100vh;min-height:100dvh;background:#f5f7fb}.ss-chat-page{box-sizing:border-box;display:grid;min-height:100vh;min-height:100dvh;padding:16px;place-items:center}.ss-chat-shell{width:min(100%,1100px);height:calc(100dvh - 32px);min-height:300px;max-height:720px;background:#fff;border:1px solid #dbe4f0;border-radius:16px;box-shadow:0 16px 40px rgba(20,33,58,.12);overflow:hidden}@media(min-width:768px){.ss-chat-page{padding:32px}.ss-chat-shell{height:min(720px,calc(100dvh - 64px))}}@media(forced-colors:active){.ss-chat-shell{border-color:CanvasText;box-shadow:none}}</style></head><body><main class=\"ss-chat-page\" aria-label=\"Soulsteads Messaging chat\"><div class=\"ss-chat-shell\"><div id=\"chat\" style=\"height:100%\"></div></div></main><script>window.OpenCodeWidget = {mode:'embedded',container:'#chat'};</script><script src=\"/widget.js\"></script></body></html>",
-    )
-}
-async fn test_page() -> Html<&'static str> {
-    Html(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Widget test</title></head><body><h1>Chat bridge widget</h1><script src=\"/widget.js\"></script></body></html>",
-    )
-}
-
 async fn upgrade(
     State(state): State<WebState>,
     Query(query): Query<HashMap<String, String>>,

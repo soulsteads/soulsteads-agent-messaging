@@ -415,7 +415,7 @@ async fn web_replacement_socket_survives_old_disconnect_and_receives_active_resu
 }
 
 #[tokio::test]
-async fn web_http_origin_widget_websocket_acp_and_reconnect() {
+async fn web_retires_browser_routes_but_preserves_socket_contract() {
     let directory = tempfile::tempdir().unwrap();
     let config = configuration(directory.path());
     let bridge = Arc::new(
@@ -435,7 +435,7 @@ async fn web_http_origin_widget_websocket_acp_and_reconnect() {
     let preflight = http
         .request(
             reqwest::Method::OPTIONS,
-            format!("http://{address}/widget.js"),
+            format!("http://{address}/health"),
         )
         .header("Origin", "https://local.test")
         .send()
@@ -447,7 +447,7 @@ async fn web_http_origin_widget_websocket_acp_and_reconnect() {
         "https://local.test"
     );
     let denied_cors = http
-        .get(format!("http://{address}/widget.js"))
+        .get(format!("http://{address}/health"))
         .header("Origin", "https://evil.test")
         .send()
         .await
@@ -468,30 +468,10 @@ async fn web_http_origin_widget_websocket_acp_and_reconnect() {
             .unwrap()["status"],
         "ok"
     );
-    let widget = http
-        .get(format!("http://{address}/widget.js"))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-    assert!(widget.contains("WebSocket"));
-    assert!(widget.contains("window.OpenCodeWidgetServerConfig ="));
-    let page = http
-        .get(format!("http://{address}/chat"))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-    assert!(page.contains("window.OpenCodeWidget ="));
-    assert!(!page.contains("OpenCodeChat.init"));
-    assert!(page.contains("lang=\"en\""));
-    assert!(page.contains("<main class=\"ss-chat-page\""));
-    assert!(page.contains("aria-labelledby=\"ss-chat-title\""));
-    assert!(page.contains("<h1 id=\"ss-chat-title\">"));
+    for path in ["/chat", "/widget.js", "/test", "/test-embedded"] {
+        let response = http.get(format!("http://{address}{path}")).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND, "{path}");
+    }
     let favicon = http
         .get(format!("http://{address}/favicon.svg"))
         .send()

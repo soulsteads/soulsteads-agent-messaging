@@ -6,7 +6,7 @@
 
 - [Setup](SETUP.md)
 - [Private Messaging workspace](PRIVATE-WORKSPACE.md)
-- [Maintain an existing legacy web widget](WEB.md)
+- [Retired browser routes and legacy WebSocket clients](WEB.md)
 - [Run Matrix or Mattermost as a user service](MANUAL-SERVICE.md)
 
 ## Connections and reference
