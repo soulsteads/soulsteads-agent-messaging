@@ -270,6 +270,32 @@ pub fn run() {
                         finish(thread, &turn, "final shell fixture answer", "completed");
                         current.remove(thread);
                     }
+                    "chat-native-tools" => {
+                        let shell = json!({"type":"commandExecution","id":"native-shell",
+                            "command":"printf fixture-private-command","status":"inProgress"});
+                        let read = json!({"type":"imageView","id":"native-read",
+                            "path":"/fixture/private/native.img"});
+                        let edit = json!({"type":"fileChange","id":"native-edit","status":"inProgress",
+                            "changes":[{"path":"/fixture/private/native.txt","kind":{"type":"update"},
+                                        "diff":"fixture-private-patch"}]});
+                        let mcp = json!({"type":"mcpToolCall","id":"native-mcp","server":"fixture",
+                            "tool":"exec_command","status":"inProgress",
+                            "arguments":{"command":"fixture-private-argument"}});
+                        for mut item in [shell, read, edit, mcp] {
+                            notification("item/started", json!({"threadId":thread,"turnId":turn,"item":&item}));
+                            item["status"] = "completed".into();
+                            if item["type"] == "commandExecution" {
+                                item["exitCode"] = 0.into();
+                                item["aggregatedOutput"] = "fixture-private-output".into();
+                            }
+                            if item["type"] == "mcpToolCall" {
+                                item.as_object_mut().unwrap().remove("arguments");
+                            }
+                            notification("item/completed", json!({"threadId":thread,"turnId":turn,"item":item}));
+                        }
+                        finish(thread, &turn, "native tools fixture reply", "completed");
+                        current.remove(thread);
+                    }
                     "future-tool" => {
                         notification(
                             "item/completed",

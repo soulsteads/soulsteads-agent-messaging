@@ -518,8 +518,22 @@ impl Presenter {
         {
             entry["tool"] = name.into();
         }
+        let mut arguments = if let Some(text) = update["rawInput"].as_str() {
+            serde_json::from_str(text).unwrap_or_else(|_| json!({"raw":text}))
+        } else {
+            update["rawInput"].clone()
+        };
+        if let Some(name) = native_tool_name(&arguments) {
+            // Preserve the app-server's explicit identity, even when the
+            // name overlaps a shell alias or a later update omits input.
+            entry["native_tool"] = bounded_presentation_text(name).into();
+            if self.workspace {
+                entry["tool"] = bounded_presentation_text(name).into();
+            }
+        }
         if self.workspace
             && self.options["showArguments"] != true
+            && !entry["native_tool"].is_string()
             && is_console_tool(&entry["operation"], string(entry, "tool"))
         {
             // Some adapters use the command itself as the tool title. Replace
@@ -556,11 +570,6 @@ impl Presenter {
                 entry["tool"] = kind.to_owned().into();
             }
         }
-        let mut arguments = if let Some(text) = update["rawInput"].as_str() {
-            serde_json::from_str(text).unwrap_or_else(|_| json!({"raw":text}))
-        } else {
-            update["rawInput"].clone()
-        };
         if self.matrix_file_paths.is_some()
             && entry["tool"] == "exec"
             && let Some(args) = arguments.as_object_mut()
@@ -1372,6 +1381,13 @@ fn action_text(entry: &Value, arguments: bool) -> Option<String> {
     Some(text)
 }
 
+fn native_tool_name(details: &Value) -> Option<&str> {
+    if !matches!(details["type"].as_str(), Some("mcpToolCall" | "dynamicToolCall")) {
+        return None;
+    }
+    details["tool"].as_str().filter(|tool| !tool.trim().is_empty())
+}
+
 fn mcp_repeat_key(details: &Value) -> Option<String> {
     let kind = details["type"].as_str()?;
     let scope = match kind {
@@ -1379,9 +1395,7 @@ fn mcp_repeat_key(details: &Value) -> Option<String> {
         "dynamicToolCall" => &details["namespace"],
         _ => return None,
     };
-    let tool = details["tool"]
-        .as_str()
-        .filter(|tool| !tool.trim().is_empty())?;
+    let tool = native_tool_name(details)?;
     Some(json!([kind, scope, tool]).to_string())
 }
 
@@ -1558,7 +1572,8 @@ fn tool_activity_presentation(entry: &Value, arguments_visible: bool, workspace:
         presentation["label"] = label.into();
     }
     if workspace {
-        let terminal = is_console_tool(&entry["operation"], &tool);
+        let terminal = !entry["native_tool"].is_string()
+            && is_console_tool(&entry["operation"], &tool);
         let skill = entry["action"] == "skill";
         let preview = |keys: &[&str]| {
             keys.iter()

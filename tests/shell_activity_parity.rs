@@ -84,6 +84,52 @@ fn wire_text(platform: &str, body: &Value) -> String {
 }
 
 #[tokio::test]
+async fn grouped_chat_preserves_codex_native_tools_with_a_shell_like_name() {
+    for (platform, room, root, trigger) in [
+        ("discord", "12345", "12345", "7001"),
+        ("telegram", "-1001234", "7002", "7001"),
+    ] {
+        let requests = Requests::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .fallback(any(transport))
+            .with_state((platform, requests.clone()));
+        let server = tokio::spawn(axum::serve(listener, app).into_future());
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config::load(&json!({
+            "rateLimitSeconds":0, "sessionStorePath":dir.path().join("store.json"),
+            "toolMessages":{"showArguments":false,"showCommandPreview":false,"showOutputFor":[]},
+            "acp":chat_shell::acp(dir.path(), "codex")
+        }).to_string(), &Default::default()).unwrap();
+        let bridge = Bridge::new(cfg, Default::default(), dir.path().join("workspace")).unwrap();
+        let event = Event {
+            platform: platform.into(), room: room.into(), thread: root.into(), id: trigger.into(),
+            user: "123".into(), text: "chat-native-tools".into(), direct: false,
+            mentioned: true, bot: false, images: vec![], reply_to: None,
+        };
+        let sink = PlatformSink::new(
+            Platform::new(platform, &base, "fixture", "bot", "bridge"),
+            event.clone(),
+        );
+        bridge.handle(event, &sink).await.unwrap();
+        bridge.shutdown().await.unwrap();
+        let sent = requests.lock().await;
+        let (edits, posts): (Vec<_>, Vec<_>) =
+            sent.iter().partition(|r| edit_endpoint(platform, r));
+        assert_eq!(posts.len(), 2, "{platform}: {sent:?}");
+        assert!(wire_text(platform, &posts[1]["body"]).contains("native tools fixture reply"));
+        let final_activity = wire_text(platform, &edits.last().unwrap()["body"]);
+        assert_eq!(final_activity.matches("exec_command").count(), 1, "{final_activity}");
+        assert_eq!(final_activity.matches("terminal").count(), 1, "{final_activity}");
+        assert!(final_activity.contains("Reading"), "{final_activity}");
+        assert!(final_activity.contains("Editing") || final_activity.contains("File change"), "{final_activity}");
+        assert!(!sent.iter().any(|row| row.to_string().contains("fixture-private")));
+        server.abort();
+    }
+}
+
+#[tokio::test]
 async fn all_http_connectors_group_native_backend_outcomes_and_never_duplicate_on_failed_edit() {
     for (platform, room, root, trigger) in [
         ("mattermost", "channel", "thread-root", "trigger"),
