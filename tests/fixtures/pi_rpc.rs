@@ -200,8 +200,8 @@ pub fn run() {
                     }
                     "chat-shell-command-preview" => {
                         for (id, command) in [
-                            ("rustc", "rustc  --version"),
-                            ("uname", "uname -a"),
+                            ("rustc", r#"/bin/bash -lc "rustc  --version""#),
+                            ("uname", "/usr/bin/sh -c 'uname -a'"),
                             (
                                 "literal",
                                 "print-tool '@channel <b> ```'\nfixture-hidden-tail",

@@ -1608,6 +1608,12 @@ fn tool_activity_presentation(entry: &Value, arguments_visible: bool, workspace:
                     "unreported"
                 }
                 .into();
+                // Keep the bounded reported command for the explicit copy/disclosure
+                // control while providing a compact, shell-unwrapped inline preview.
+                presentation["commandDisplay"] = json!(["command", "cmd", "code"]
+                    .iter().filter_map(|key| details[*key].as_str())
+                    .find(|text| !text.is_empty())
+                    .and_then(chat_activity::literal_command_preview));
                 presentation["command"] = json!(command);
             } else {
                 presentation["commandPreview"] = "hidden".into();
@@ -1962,6 +1968,32 @@ mod terminal_presentation_tests {
 mod grouped_generic_tool_tests {
     use super::TurnPresenter;
     use serde_json::{Value, json};
+
+    #[test]
+    fn grouped_shell_wrapper_is_display_only_for_all_connectors() {
+        for platform in ["matrix", "mattermost", "telegram", "discord", "slack", "whatsapp"] {
+            for show_preview in [false, true] {
+                let mut presenter = TurnPresenter::new(
+                    json!({"mode":"events","showCalls":true,"showArguments":false}),
+                    platform,
+                    Value::Null,
+                ).with_chat_tool_groups(Some(show_preview));
+                let events = presenter.update(&json!({
+                    "sessionUpdate":"tool_call","toolCallId":"wrapped","title":"bash",
+                    "kind":"execute","status":"in_progress",
+                    "rawInput":{"command":r#"/usr/bin/bash -lc "printf  hello""#}
+                }));
+                let rows = &events[0]["toolPresentation"]["rows"];
+                assert_eq!(rows[0]["command"].as_str(), show_preview.then_some("printf  hello"), "{platform}");
+                assert!(!events[0].to_string().contains("/usr/bin/bash"), "{platform}");
+                let complete = presenter.update(&json!({
+                    "sessionUpdate":"tool_call_update","toolCallId":"wrapped","status":"completed"
+                }));
+                assert_eq!(complete[0]["toolPresentation"]["rows"][0]["command"].as_str(),
+                    show_preview.then_some("printf  hello"), "{platform}");
+            }
+        }
+    }
 
     #[test]
     fn sparse_generic_tool_lifecycle_is_visible_without_raw_data() {

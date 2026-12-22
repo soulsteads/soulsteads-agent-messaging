@@ -320,9 +320,53 @@ pub(crate) fn display_rows(presentation: &Value) -> Option<impl Iterator<Item = 
     )
 }
 
+/// Recognize only a single, explicitly quoted argument to a familiar shell.
+/// This is display-only lexical decoding, never shell execution/evaluation.
+/// Extra args, operators, concatenated quotes or expansions are ambiguous;
+/// keep the reported invocation intact in those cases.
+fn simple_shell_payload(command: &str) -> Option<String> {
+    let (launcher, rest) = command.trim_matches(' ').split_once(' ')?;
+    let shell = launcher.rsplit('/').next()?;
+    if !matches!(shell, "bash" | "sh" | "dash" | "zsh" | "ksh")
+        || !matches!(launcher.strip_suffix(shell)?, "" | "/bin/" | "/usr/bin/" | "/usr/local/bin/" | "/opt/homebrew/bin/")
+    {
+        return None;
+    }
+    let (flags, payload) = rest.trim_start_matches(' ').split_once(' ')?;
+    if !matches!(flags, "-c" | "-lc" | "-cl") {
+        return None;
+    }
+    let payload = payload.trim_matches(' ');
+    if let Some(inner) = payload.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        return (!inner.contains('\'')).then(|| inner.to_owned());
+    }
+    let inner = payload.strip_prefix('"')?.strip_suffix('"')?;
+    let mut decoded = String::new();
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            // An unescaped expansion or intermediate closing quote is not
+            // a literal argument. Do not guess its executed contents.
+            '"' | '$' | '`' => return None,
+            '\\' => {
+                let next = chars.next()?;
+                match next {
+                    '"' | '\\' | '$' | '`' => decoded.push(next),
+                    '\n' | '\r' => return None,
+                    _ => { decoded.push('\\'); decoded.push(next); }
+                }
+            }
+            _ => decoded.push(ch),
+        }
+    }
+    Some(decoded)
+}
+
 /// Grouped command previews intentionally show input, not tool results.
 /// Keep only the first display line and reject terminal/bidi control text.
-fn literal_command_preview(command: &str) -> Option<String> {
+pub(super) fn literal_command_preview(command: &str) -> Option<String> {
+    let payload = simple_shell_payload(command);
+    let command = payload.as_deref().unwrap_or(command);
     let split = ['\n', '\r', '\u{0085}', '\u{2028}', '\u{2029}'];
     let line = command.split(split).next()?.trim_matches(' ');
     if line.is_empty()
@@ -786,6 +830,38 @@ mod tests {
     }
 
     #[test]
+    fn shell_previews_unwrap_only_single_literal_payload_and_never_evaluate() {
+        for (reported, expected) in [
+            (r#"/usr/bin/bash -lc "git status --short""#, "git status --short"),
+            (r#"/bin/sh -c 'printf  hello'"#, "printf  hello"),
+            (r#"/opt/homebrew/bin/zsh -cl "printf 'two  spaces'""#, "printf 'two  spaces'"),
+            (r#"bash -lc "printf \"%s\" \"hello\"""#, r#"printf "%s" "hello""#),
+            (r#"bash -lc "printf '%s' \$HOME""#, "printf '%s' $HOME"),
+            ("/bin/bash -lc 'line one\nfixture-hidden-tail'", "line one…"),
+            ("git status", "git status"),
+        ] {
+            assert_eq!(literal_command_preview(reported).as_deref(), Some(expected), "{reported}");
+        }
+        for reported in [
+            r#"bash -lc "echo $SECRET""#,
+            r#"bash -lc "echo `date`""#,
+            r#"bash -lc "printf hello" extra"#,
+            r#"bash -lc "one" && echo "two""#,
+            r#"/tmp/bash -lc "echo hello""#,
+            r#"bash -lc 'unterminated"#,
+            r#"bash -lc 'printf 'hello''"#,
+        ] {
+            assert_eq!(literal_command_preview(reported).as_deref(), Some(reported), "{reported}");
+        }
+        for reported in [
+            "/bin/bash -lc 'printf \u{001b}fixture'",
+            "/bin/bash -lc 'printf \u{202e}fixture'",
+        ] {
+            assert_eq!(literal_command_preview(reported), None);
+        }
+    }
+
+    #[test]
     fn literal_preview_accepts_general_commands_and_rejects_control_text() {
         for (input, expected) in [
             ("cargo test --locked", "cargo test --locked"),
@@ -795,7 +871,7 @@ mod tests {
                 "custom-tool '日本語' --flag=value",
                 "custom-tool '日本語' --flag=value",
             ),
-            ("/bin/bash -lc 'uname -a'", "/bin/bash -lc 'uname -a'"),
+            ("/bin/bash -lc 'uname -a'", "uname -a"),
             ("git status\nprivate-fixture-tail", "git status…"),
             ("uname -a\r\nprivate-fixture-tail", "uname -a…"),
             ("uname -a\u{2028}private-fixture-tail", "uname -a…"),
