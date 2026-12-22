@@ -2694,3 +2694,129 @@ async fn workspace_native_team_activity_keeps_scoped_observations_only() {
     assert_eq!(fs::read_to_string(&count).unwrap(), "9");
     service.stop().await;
 }
+
+#[tokio::test]
+async fn manager_login_only_issues_on_private_socket_and_redeems_once() {
+    const ISSUE: &str = "/workspace/login/manager/issue";
+    const REDEEM: &str = "/workspace/login/manager/redeem";
+    let f = Fixture::new();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let manager = format!("http://{}", other.local_addr().unwrap());
+    let mut manifest = f.manifest.clone();
+    manifest["privateWorkspace"]["origin"] = json!(origin);
+    manifest["privateWorkspace"]["browserLogin"] = json!(true);
+    manifest["privateWorkspace"]["managerLoginOrigin"] = json!(manager);
+    fs::write(&f.config, manifest.to_string()).unwrap();
+    let issued = Command::new(BINARY)
+        .current_dir(f.root.path())
+        .env_clear()
+        .args(["workspace", "issue-key", "--directory"])
+        .arg(&f.dir)
+        .output()
+        .unwrap();
+    assert!(issued.status.success());
+    let key = std::str::from_utf8(&issued.stdout).unwrap().trim();
+    let socket = f.dir.join("manager-launch.sock");
+    let client = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+    let issuer = Client::builder()
+        .unix_socket(socket.clone())
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+    drop(listener);
+    let mut service = Service(f.command("--serve").stdout(Stdio::null()).spawn().unwrap());
+    for _ in 0..200 {
+        assert!(service.0.try_wait().unwrap().is_none(), "gateway exited");
+        if socket.exists()
+            && client
+                .get(format!("{origin}/login"))
+                .send()
+                .await
+                .is_ok_and(|response| response.status() == StatusCode::OK)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        fs::metadata(&socket).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let public = client
+        .post(format!("{origin}{ISSUE}"))
+        .header("Origin", &origin)
+        .bearer_auth(key)
+        .send()
+        .await
+        .unwrap();
+    assert!(!public.status().is_success());
+    let private = |secret| issuer.post(format!("{origin}{ISSUE}")).bearer_auth(secret);
+    assert_eq!(
+        private("invalid").send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        private(key)
+            .header("Host", "127.0.0.1:1")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let nonce: Value = private(key)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ticket = nonce["ticket"].as_str().unwrap();
+    assert_eq!(ticket.len(), 43);
+    let redeem = |source: &str| {
+        client
+            .post(format!("{origin}{REDEEM}"))
+            .header("Origin", source)
+            .form(&[("ticket", ticket)])
+    };
+    let denied = redeem("http://127.0.0.1:1").send().await.unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    assert!(!denied.headers().contains_key("access-control-allow-origin"));
+    assert!(!denied.headers().contains_key("set-cookie"));
+    let accepted = redeem(&manager).send().await.unwrap();
+    assert_eq!(accepted.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        accepted.headers()["access-control-allow-origin"]
+            .to_str()
+            .unwrap(),
+        manager
+    );
+    assert_eq!(
+        accepted.headers()["access-control-allow-credentials"],
+        "true"
+    );
+    let cookie = accepted.headers()["set-cookie"].to_str().unwrap();
+    assert!(cookie.contains("Secure; HttpOnly; SameSite=Strict"));
+    let replay = redeem(&manager).send().await.unwrap();
+    assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+    assert!(!replay.headers().contains_key("set-cookie"));
+    let current = client
+        .get(format!("{origin}/api/workspace"))
+        .header("Cookie", cookie.split(';').next().unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(current.status(), StatusCode::OK);
+    service.stop().await;
+    assert!(!socket.exists());
+}
