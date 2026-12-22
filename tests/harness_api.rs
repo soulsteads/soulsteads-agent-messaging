@@ -1,19 +1,21 @@
-use futures_util::{SinkExt, StreamExt};
+use async_trait::async_trait;
 use serde_json::{Value, json};
+use soulsteads_messaging::{
+    config,
+    runtime::{Bridge, Event, Sink},
+};
 use std::{
-    net::SocketAddr,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
-    net::TcpListener,
-    process::{Child, Command},
+    sync::mpsc,
     time::{sleep, timeout},
 };
 
 struct Server {
-    child: Child,
-    address: SocketAddr,
+    bridge: Arc<Bridge>,
     compact_release: PathBuf,
 }
 
@@ -107,21 +109,11 @@ impl Backend {
     }
 }
 
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.start_kill();
-    }
-}
-
 impl Server {
     async fn start(root: &Path, compact_failure: bool, backend: Backend) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        drop(listener);
         let audit = root.join(backend.audit_file());
         let marker = root.join("compact.marker");
         let compact_release = root.join("compact.release");
-        let config = root.join("config.json");
         let mut backends = serde_json::Map::new();
         backends.insert(
             backend.name().to_owned(),
@@ -135,7 +127,6 @@ impl Server {
                 "timeoutMs": 3000,
                 "backends": backends
             },
-            "web": {"enabled": true, "host": "127.0.0.1", "port": address.port(), "allowedOrigins": ["http://127.0.0.1"]},
             "telegram": {"enabled": false}, "matrix": {"enabled": false}, "mattermost": {"enabled": false},
             "slack": {"enabled": false}, "discord": {"enabled": false}, "whatsapp": {"enabled": false}
         });
@@ -147,110 +138,65 @@ impl Server {
                 .unwrap()
                 .extend(specification.as_object().unwrap().clone());
         }
-        std::fs::write(&config, settings.to_string()).unwrap();
         let home = root.join("home");
         let tmp = root.join("tmp");
-        let sessions = root.join("sessions");
         std::fs::create_dir(&home).unwrap();
         std::fs::create_dir(&tmp).unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_soulsteads-messaging"));
-        command
-            .current_dir(root)
-            .args(["--serve", "--config", config.to_str().unwrap()])
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", home)
-            .env("TMPDIR", tmp)
-            .env("SESSION_BASE_DIR", sessions)
-            .env("LANG", "C.UTF-8")
-            .env("NO_COLOR", "1")
-            .kill_on_drop(true)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        let child = command.spawn().unwrap();
-        let server = Self {
-            child,
-            address,
+        let env = std::collections::BTreeMap::from([
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("HOME".into(), home.to_string_lossy().into_owned()),
+            ("TMPDIR".into(), tmp.to_string_lossy().into_owned()),
+        ]);
+        let config = config::load(&settings.to_string(), &env).unwrap();
+        Self {
+            bridge: Arc::new(Bridge::new(config, env, root.join("sessions")).unwrap()),
             compact_release,
-        };
-        let health = reqwest::Client::new();
-        timeout(Duration::from_secs(5), async {
-            loop {
-                if let Ok(response) = health
-                    .get(format!("http://{}/health", server.address))
-                    .send()
-                    .await
-                    && response.status().is_success()
-                {
-                    break;
-                }
-                sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        server
+        }
     }
 
-    async fn stop(mut self) {
-        let _ = self.child.kill().await;
-        let _ = self.child.wait().await;
+    async fn stop(self) {
+        self.bridge.shutdown().await.unwrap();
     }
 }
 
-async fn connect(
-    server: &Server,
-) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
-    let (mut socket, _) = timeout(
-        Duration::from_secs(5),
-        tokio_tungstenite::connect_async(format!(
-            "ws://{}/ws?clientId=compact-contract",
-            server.address
-        )),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    let message = timeout(Duration::from_secs(5), socket.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    let connected: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
-    assert_eq!(connected["type"], "connected");
-    socket
+struct Recorder(mpsc::UnboundedSender<Value>);
+
+#[async_trait]
+impl Sink for Recorder {
+    async fn emit(&self, event: Value) -> anyhow::Result<()> {
+        self.0.send(event).map_err(anyhow::Error::from)
+    }
+
+    fn preserve_established_web_session(&self) -> bool {
+        true
+    }
 }
 
-async fn prompt(
-    socket: &mut tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
-    text: &str,
-) -> Vec<Value> {
-    socket
-        .send(json!({"type":"message","text":text}).to_string().into())
-        .await
-        .unwrap();
-    collect_until_done(socket).await
+fn start_prompt(server: &Server, text: &str) -> mpsc::UnboundedReceiver<Value> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let event = Event::web("compact-contract", text);
+    let bridge = server.bridge.clone();
+    tokio::spawn(async move {
+        let _ = bridge.handle_web(event, &Recorder(tx)).await;
+    });
+    rx
 }
 
-async fn collect_until_done(
-    socket: &mut tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
-) -> Vec<Value> {
+async fn prompt(server: &Server, text: &str) -> Vec<Value> {
+    collect_until_done(&mut start_prompt(server, text)).await
+}
+
+async fn collect_until_done(rx: &mut mpsc::UnboundedReceiver<Value>) -> Vec<Value> {
     timeout(Duration::from_secs(5), async {
-        let mut events = vec![];
-        loop {
-            let event: Value =
-                serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap())
-                    .unwrap();
+        let mut events = Vec::new();
+        while let Some(event) = rx.recv().await {
             let done = event["type"] == "done";
             events.push(event);
             if done {
                 return events;
             }
         }
+        panic!("bridge turn ended without done: {events:?}")
     })
     .await
     .unwrap()
@@ -275,13 +221,16 @@ fn audit(root: &Path, backend: Backend) -> Vec<Value> {
 }
 
 fn visible(events: &[Value]) -> String {
+    let chunks = events
+        .iter()
+        .filter(|event| event["type"] == "chunk")
+        .filter_map(|event| event["text"].as_str())
+        .collect::<String>();
     events
         .iter()
         .filter(|event| {
-            matches!(
-                event["type"].as_str(),
-                Some("chunk" | "response" | "notice")
-            )
+            matches!(event["type"].as_str(), Some("chunk" | "response" | "notice"))
+                && !(event["type"] == "response" && event["text"] == chunks)
         })
         .filter_map(|event| event["text"].as_str())
         .collect()
@@ -309,24 +258,16 @@ fn assert_prompt_terminal_order(events: &[Value]) {
 }
 
 #[tokio::test]
-async fn compiled_web_api_codex_compact_acknowledges_only_after_native_terminal_and_recovers() {
+async fn compiled_adapter_bridge_codex_compact_acknowledges_only_after_native_terminal_and_recovers() {
     let root = tempfile::tempdir().unwrap();
     let server = Server::start(root.path(), false, Backend::Codex).await;
-    let mut socket = connect(&server).await;
-    let setup = prompt(&mut socket, "hello").await;
+    let setup = prompt(&server, "hello").await;
     assert_eq!(visible(&setup), "native reply", "{setup:?}");
-    socket
-        .send(
-            json!({"type":"message","text":"/compact"})
-                .to_string()
-                .into(),
-        )
-        .await
-        .unwrap();
+    let mut rx = start_prompt(&server, "/compact");
     wait_for_file(&root.path().join("compact.marker")).await;
     let mut before_release = vec![];
-    while let Ok(Some(Ok(message))) = timeout(Duration::from_millis(100), socket.next()).await {
-        before_release.push(serde_json::from_str(message.to_text().unwrap()).unwrap());
+    while let Ok(Some(event)) = timeout(Duration::from_millis(100), rx.recv()).await {
+        before_release.push(event);
     }
     assert!(
         before_release.iter().all(|event: &Value| {
@@ -339,7 +280,7 @@ async fn compiled_web_api_codex_compact_acknowledges_only_after_native_terminal_
     );
     std::fs::write(&server.compact_release, "release").unwrap();
     let mut compact = before_release;
-    compact.extend(collect_until_done(&mut socket).await);
+    compact.extend(collect_until_done(&mut rx).await);
     assert_eq!(visible(&compact), "Context compacted", "{compact:?}");
     assert_eq!(
         compact
@@ -382,7 +323,7 @@ async fn compiled_web_api_codex_compact_acknowledges_only_after_native_terminal_
         "{native:?}"
     );
 
-    let followup = prompt(&mut socket, "hello").await;
+    let followup = prompt(&server, "hello").await;
     assert_eq!(visible(&followup), "native reply", "{followup:?}");
     assert!(
         followup.iter().all(|event| event["type"] != "error"),
@@ -397,19 +338,17 @@ async fn compiled_web_api_codex_compact_acknowledges_only_after_native_terminal_
         2,
         "{native:?}"
     );
-    socket.close(None).await.unwrap();
     server.stop().await;
 }
 
 #[tokio::test]
-async fn compiled_web_api_codex_compact_failure_has_no_ack_and_ordinary_empty_prompt_still_errors()
+async fn compiled_adapter_bridge_codex_compact_failure_has_no_ack_and_ordinary_empty_prompt_still_errors()
 {
     let root = tempfile::tempdir().unwrap();
     let server = Server::start(root.path(), true, Backend::Codex).await;
-    let mut socket = connect(&server).await;
-    let setup = prompt(&mut socket, "hello").await;
+    let setup = prompt(&server, "hello").await;
     assert_eq!(visible(&setup), "native reply", "{setup:?}");
-    let compact = prompt(&mut socket, "/compact").await;
+    let compact = prompt(&server, "/compact").await;
     assert!(
         compact.iter().any(|event| event["type"] == "error"),
         "{compact:?}"
@@ -420,7 +359,7 @@ async fn compiled_web_api_codex_compact_failure_has_no_ack_and_ordinary_empty_pr
     );
     assert!(!visible(&compact).contains("Sorry,"), "{compact:?}");
 
-    let empty = prompt(&mut socket, "empty").await;
+    let empty = prompt(&server, "empty").await;
     assert!(
         empty.iter().any(|event| {
             event["type"] == "error"
@@ -456,7 +395,7 @@ async fn compiled_web_api_codex_compact_failure_has_no_ack_and_ordinary_empty_pr
         .expect("initial Codex thread");
     assert_eq!(turns_before_followup[1]["params"]["threadId"], thread_id);
 
-    let followup = prompt(&mut socket, "hello").await;
+    let followup = prompt(&server, "hello").await;
     assert_eq!(visible(&followup), "native reply", "{followup:?}");
     let after = audit(root.path(), Backend::Codex);
     let turns_after_followup: Vec<_> = after
@@ -479,12 +418,11 @@ async fn compiled_web_api_codex_compact_failure_has_no_ack_and_ordinary_empty_pr
             .all(|request| request["method"] != "turn/steer"),
         "{native:?}"
     );
-    socket.close(None).await.unwrap();
     server.stop().await;
 }
 
 #[tokio::test]
-async fn compiled_web_api_native_adapter_basics_cover_prompt_and_local_commands() {
+async fn compiled_adapter_bridge_native_adapter_basics_cover_prompt_and_local_commands() {
     for (backend, expected_reply) in [
         (Backend::Claude, Some("native reply")),
         (Backend::Pi, Some("native reply")),
@@ -492,9 +430,8 @@ async fn compiled_web_api_native_adapter_basics_cover_prompt_and_local_commands(
     ] {
         let root = tempfile::tempdir().unwrap();
         let server = Server::start(root.path(), false, backend).await;
-        let mut socket = connect(&server).await;
 
-        let reply = prompt(&mut socket, "hello").await;
+        let reply = prompt(&server, "hello").await;
         assert!(!visible(&reply).is_empty(), "{}: {reply:?}", backend.name());
         if let Some(expected_reply) = expected_reply {
             assert_eq!(
@@ -506,19 +443,19 @@ async fn compiled_web_api_native_adapter_basics_cover_prompt_and_local_commands(
         }
         assert_prompt_terminal_order(&reply);
 
-        let status = prompt(&mut socket, "/status").await;
+        let status = prompt(&server, "/status").await;
         assert!(
             visible(&status).contains("Messages: 1"),
             "{}: {status:?}",
             backend.name()
         );
-        let help = prompt(&mut socket, "/help").await;
+        let help = prompt(&server, "/help").await;
         assert!(
             visible(&help).contains("Bridge commands:"),
             "{}: {help:?}",
             backend.name()
         );
-        let clear = prompt(&mut socket, "/clear").await;
+        let clear = prompt(&server, "/clear").await;
         assert!(
             visible(&clear).contains("Session cleared. Next message will start a fresh session."),
             "{}: {clear:?}",
@@ -550,7 +487,6 @@ async fn compiled_web_api_native_adapter_basics_cover_prompt_and_local_commands(
             );
         }
 
-        socket.close(None).await.unwrap();
         server.stop().await;
     }
 }

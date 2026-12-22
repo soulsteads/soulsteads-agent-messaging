@@ -1,22 +1,31 @@
 #![cfg(feature = "agent-network")]
 
-use futures_util::{SinkExt, StreamExt};
+use soulsteads_messaging::{config, runtime::{Bridge, Event, Sink}};
+use std::sync::Arc;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, time::Duration};
+use std::time::Duration;
 use tokio::{
-    net::TcpListener,
     process::Command,
     time::{sleep, timeout},
 };
 
+struct FixtureSink;
+#[async_trait::async_trait]
+impl Sink for FixtureSink {
+    async fn emit(&self, _: Value) -> anyhow::Result<()> { Ok(()) }
+}
+fn message(bridge: &Arc<Bridge>, owner: &'static str, text: &'static str) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+    let bridge = bridge.clone();
+    tokio::spawn(async move { bridge.handle(Event::web(owner, text), &FixtureSink).await })
+}
+async fn done(task: tokio::task::JoinHandle<anyhow::Result<()>>) {
+    timeout(Duration::from_secs(10), task).await.unwrap().unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn ask_agent_keeps_sender_scope_but_not_recipient_or_completed_scope() {
     let root = tempfile::tempdir().unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
     let audit = root.path().join("rpc.jsonl");
-    let config = root.path().join("config.json");
     let script = root.path().join("script.json");
     let counter = root.path().join("counter");
     let held_started = root.path().join("held-started");
@@ -41,75 +50,16 @@ async fn ask_agent_keeps_sender_scope_but_not_recipient_or_completed_scope() {
             {"id":"builder","name":"Builder","target":{"platform":"web","context":"builder","backend":"codex"},"allowedSenders":["reviewer"]},
             {"id":"reviewer","name":"Reviewer","target":{"platform":"web","context":"reviewer","backend":"codex"},"allowedSenders":["builder"]}
         ]},
-        "web":{"enabled":true,"host":"127.0.0.1","port":port,"allowedOrigins":["http://127.0.0.1"]},
+        "web":{"enabled":true},
         "matrix":{"enabled":false},"telegram":{"enabled":false},"mattermost":{"enabled":false},
         "discord":{"enabled":false},"slack":{"enabled":false},"whatsapp":{"enabled":false}
     });
-    std::fs::write(&config, settings.to_string()).unwrap();
-    let home = root.path().join("home");
-    std::fs::create_dir(&home).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_soulsteads-messaging"))
-        .current_dir(root.path())
-        .args(["--serve", "--config", config.to_str().unwrap()])
-        .env_clear()
-        .envs(BTreeMap::from([
-            ("PATH", "/usr/bin:/bin"),
-            ("HOME", home.to_str().unwrap()),
-            ("SESSION_BASE_DIR", root.path().to_str().unwrap()),
-        ]))
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+    let cfg = config::load(&settings.to_string(), &Default::default()).unwrap();
+    let bridge = Arc::new(Bridge::new(cfg, Default::default(), root.path().join("sessions")).unwrap());
+    bridge.prepare_agent_tools().await.unwrap();
     let client = reqwest::Client::new();
-    timeout(Duration::from_secs(10), async {
-        loop {
-            if client
-                .get(format!("http://127.0.0.1:{port}/health"))
-                .send()
-                .await
-                .is_ok()
-            {
-                break;
-            }
-            assert!(
-                child.try_wait().unwrap().is_none(),
-                "bridge exited before readiness"
-            );
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    let (mut reviewer, _) =
-        tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/ws?clientId=reviewer"))
-            .await
-            .unwrap();
-    let _ = reviewer.next().await.unwrap().unwrap();
-    reviewer
-        .send(
-            json!({"type":"message","text":"warm reviewer"})
-                .to_string()
-                .into(),
-        )
-        .await
-        .unwrap();
-    wait_done(&mut reviewer).await;
-
-    let (mut builder, _) =
-        tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/ws?clientId=builder"))
-            .await
-            .unwrap();
-    let _ = builder.next().await.unwrap().unwrap();
-    builder
-        .send(
-            json!({"type":"message","text":"hold builder"})
-                .to_string()
-                .into(),
-        )
-        .await
-        .unwrap();
+    done(message(&bridge, "reviewer", "warm reviewer")).await;
+    let builder = message(&bridge, "builder", "hold builder");
     timeout(Duration::from_secs(10), async {
         while !held_started.exists() {
             sleep(Duration::from_millis(5)).await;
@@ -169,45 +119,19 @@ async fn ask_agent_keeps_sender_scope_but_not_recipient_or_completed_scope() {
         "sender scope must survive the recipient turn: {ask}"
     );
     std::fs::write(&held_release, "release").unwrap();
-    wait_done(&mut builder).await;
+    done(builder).await;
     let inactive = post_tool(builder_registration, 3, "list_agents", json!({})).await;
     assert_eq!(
         inactive["error"]["code"], -32003,
         "completed human root must revoke its endpoint scope"
     );
-    builder.close(None).await.unwrap();
-    reviewer.close(None).await.unwrap();
-    child.kill().await.unwrap();
-    child.wait().await.unwrap();
-}
-
-async fn wait_done(
-    socket: &mut tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
-) {
-    timeout(Duration::from_secs(10), async {
-        loop {
-            let event: Value =
-                serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap())
-                    .unwrap();
-            if event["type"] == "done" {
-                break;
-            }
-        }
-    })
-    .await
-    .unwrap();
+    bridge.shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn compiled_bridge_registers_tools_only_for_the_configured_codex_owner() {
     let root = tempfile::tempdir().unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
     let audit = root.path().join("rpc.jsonl");
-    let config = root.path().join("config.json");
     let settings = json!({
         "rateLimitSeconds": 0,
         "sessionStorePath": root.path().join("store.json"),
@@ -218,78 +142,22 @@ async fn compiled_bridge_registers_tools_only_for_the_configured_codex_owner() {
         "agentMessaging":{"enabled":true,"tools":{"enabled":true,"harness":"codex"},"agents":[
             {"id":"builder","name":"Builder","target":{"platform":"web","context":"builder","backend":"codex"},"allowedSenders":[]}
         ]},
-        "web":{"enabled":true,"host":"127.0.0.1","port":port,"allowedOrigins":["http://127.0.0.1"]},
+        "web":{"enabled":true},
         "matrix":{"enabled":false},"telegram":{"enabled":false},"mattermost":{"enabled":false},
         "discord":{"enabled":false},"slack":{"enabled":false},"whatsapp":{"enabled":false}
     });
-    std::fs::write(&config, settings.to_string()).unwrap();
-    let home = root.path().join("home");
-    std::fs::create_dir(&home).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_soulsteads-messaging"))
-        .current_dir(root.path())
-        .args(["--serve", "--config", config.to_str().unwrap()])
-        .env_clear()
-        .envs(BTreeMap::from([
-            ("PATH", "/usr/bin:/bin"),
-            ("HOME", home.to_str().unwrap()),
-            ("SESSION_BASE_DIR", root.path().to_str().unwrap()),
-        ]))
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let client = reqwest::Client::new();
-    timeout(Duration::from_secs(10), async {
-        loop {
-            if client
-                .get(format!("http://127.0.0.1:{port}/health"))
-                .send()
-                .await
-                .is_ok()
-            {
-                break;
-            }
-            assert!(
-                child.try_wait().unwrap().is_none(),
-                "bridge exited before readiness"
-            );
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let cfg = config::load(&settings.to_string(), &Default::default()).unwrap();
+    let bridge = Arc::new(Bridge::new(cfg, Default::default(), root.path().join("sessions")).unwrap());
+    bridge.prepare_agent_tools().await.unwrap();
     for owner in ["builder", "unregistered"] {
-        let (mut socket, _) =
-            tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/ws?clientId={owner}"))
-                .await
-                .unwrap();
-        let _ = socket.next().await.unwrap().unwrap();
-        socket
-            .send(json!({"type":"message","text":"hello"}).to_string().into())
-            .await
-            .unwrap();
-        timeout(Duration::from_secs(10), async {
-            loop {
-                let event: Value =
-                    serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap())
-                        .unwrap();
-                if event["type"] == "done" {
-                    break;
-                }
-            }
-        })
-        .await
-        .unwrap();
-        socket.close(None).await.unwrap();
+        done(message(&bridge, owner, "hello")).await;
     }
     let requests: Vec<Value> = std::fs::read_to_string(&audit)
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    child.kill().await.unwrap();
-    child.wait().await.unwrap();
+    bridge.shutdown().await.unwrap();
     let opened: Vec<_> = requests
         .iter()
         .filter(|r| r["method"] == "session/new")
@@ -328,9 +196,6 @@ async fn queued_review_answers_after_restart(harness: &str) {
     let queue = path.join("review-queue");
     std::fs::create_dir(&queue).unwrap();
     std::fs::set_permissions(&queue, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
     let audit = path.join("rpc.jsonl");
     let config = path.join("config.json");
     let script = path.join("script.json");
@@ -363,51 +228,42 @@ async fn queued_review_answers_after_restart(harness: &str) {
             {"id":"reviewer","name":"Reviewer","target":{"platform":"web","context":"reviewer","backend":harness},
                 "allowedSenders":["builder"],"acceptQueuedReviews":true}
         ]},
-        "web":{"enabled":true,"host":"127.0.0.1","port":port,"allowedOrigins":["http://127.0.0.1"]},
+        "web":{"enabled":true},
         "matrix":{"enabled":false},"telegram":{"enabled":false},"mattermost":{"enabled":false},
         "discord":{"enabled":false},"slack":{"enabled":false},"whatsapp":{"enabled":false}
     });
     std::fs::write(&config, settings.to_string()).unwrap();
     std::fs::create_dir(path.join("home")).unwrap();
     let http = reqwest::Client::new();
-    let start = || async {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_soulsteads-messaging"))
+    let start = |boot: &'static str| async move {
+        let control = path.join(boot);
+        std::fs::create_dir(&control).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
             .current_dir(path)
-            .args(["--serve", "--config", config.to_str().unwrap()])
+            .args(["--ignored", "--exact", "review_queue_bridge_fixture"])
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", path.join("home"))
-            .env("SESSION_BASE_DIR", path)
+            .env("REVIEW_QUEUE_FIXTURE_CONTROL", &control)
             .stdout(std::process::Stdio::null())
             .kill_on_drop(true)
             .spawn()
             .unwrap();
         timeout(Duration::from_secs(10), async {
-            while http
-                .get(format!("http://127.0.0.1:{port}/health"))
-                .send()
-                .await
-                .is_err()
-            {
-                assert!(child.try_wait().unwrap().is_none(), "bridge exited");
+            while !control.join("ready").exists() {
+                assert!(child.try_wait().unwrap().is_none(), "fixture exited before ready");
                 sleep(Duration::from_millis(15)).await;
             }
         })
         .await
         .unwrap();
-        child
+        (child, control)
     };
-    let message = |owner: &'static str, text: &'static str| async move {
-        let (mut socket, _) =
-            tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/ws?clientId={owner}"))
-                .await
-                .unwrap();
-        let _ = socket.next().await.unwrap().unwrap();
-        socket
-            .send(json!({"type":"message","text":text}).to_string().into())
-            .await
-            .unwrap();
-        socket
+    let send_turn = |control: &std::path::Path, owner: &str, text: &str| {
+        // Publish the complete fixture prompt atomically.
+        let tmp = control.join(format!("{owner}.tmp"));
+        std::fs::write(&tmp, text).unwrap();
+        std::fs::rename(tmp, control.join(format!("{owner}.prompt"))).unwrap();
     };
     let registration = |owner: &str| {
         std::fs::read_to_string(&audit)
@@ -438,10 +294,10 @@ async fn queued_review_answers_after_restart(harness: &str) {
         }
     };
 
-    let mut child = start().await;
-    let _reviewer = message("reviewer", "hold reviewer").await;
+    let (mut child, control) = start("first-boot").await;
+    send_turn(&control, "reviewer", "hold reviewer");
     await_marker(&reviewer_started).await;
-    let _builder = message("builder", "hold builder").await;
+    send_turn(&control, "builder", "hold builder");
     await_marker(&builder_started).await;
     let sender = registration("builder");
     let agents = call(sender.clone(), "list_agents", json!({})).await;
@@ -489,14 +345,14 @@ async fn queued_review_answers_after_restart(harness: &str) {
         "queued"
     );
     child.kill().await.unwrap();
-    child.wait().await.unwrap();
+    assert_sigkill(&mut child).await;
     std::fs::write(&first_release, "").unwrap();
 
-    let mut child = start().await;
-    let mut reviewer = message("reviewer", "reattach reviewer").await;
-    wait_done(&mut reviewer).await;
+    let (mut child, control) = start("second-boot").await;
+    send_turn(&control, "reviewer", "reattach reviewer");
+    await_marker(&control.join("reviewer.done")).await;
     await_marker(&review_started).await;
-    let mut builder = message("builder", "retrieve review").await;
+    send_turn(&control, "builder", "retrieve review");
     await_marker(&sender_started).await;
     let sender = registration("builder");
     let running = call(sender.clone(), "agent_request_status", read.clone()).await;
@@ -521,7 +377,7 @@ async fn queued_review_answers_after_restart(harness: &str) {
     .await
     .unwrap();
     std::fs::write(&sender_release, "").unwrap();
-    wait_done(&mut builder).await;
+    await_marker(&control.join("builder.done")).await;
     let requests: Vec<Value> = std::fs::read_to_string(&audit)
         .unwrap()
         .lines()
@@ -539,7 +395,7 @@ async fn queued_review_answers_after_restart(harness: &str) {
     assert_eq!(prompts[0]["requestId"], id);
     assert_eq!(prompts[0]["revision"], REVISION);
     child.kill().await.unwrap();
-    child.wait().await.unwrap();
+    assert_sigkill(&mut child).await;
 }
 
 #[cfg(unix)]
@@ -551,4 +407,55 @@ async fn await_marker(path: &std::path::Path) {
     })
     .await
     .unwrap_or_else(|_| panic!("fixture marker missing at {}", path.display()));
+}
+
+#[cfg(unix)]
+async fn assert_sigkill(child: &mut tokio::process::Child) {
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(child.wait().await.unwrap().signal(), Some(9));
+}
+
+// The executable only exposes this fixture to the integration-test runner. The
+// file inbox drives synthetic chat events; the scoped MCP listener remains real.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "subprocess fixture for the review queue crash/restart tests"]
+async fn review_queue_bridge_fixture() {
+    let Some(control) = std::env::var_os("REVIEW_QUEUE_FIXTURE_CONTROL") else {
+        return;
+    };
+    let control = std::path::PathBuf::from(control);
+    let root = std::env::current_dir().unwrap();
+    let environment = std::env::vars().collect();
+    let settings = std::fs::read_to_string(root.join("config.json")).unwrap();
+    let cfg = config::load(&settings, &environment).unwrap();
+    let bridge = Arc::new(Bridge::new(cfg, environment, root).unwrap());
+    bridge.prepare_agent_tools().await.unwrap();
+
+    let mut turns = tokio::task::JoinSet::new();
+    let review_bridge = bridge.clone();
+    turns.spawn(async move {
+        let mut poll = tokio::time::interval(Duration::from_secs(1));
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            poll.tick().await;
+            review_bridge.poll_agent_reviews().await.unwrap();
+        }
+    });
+    for owner in ["reviewer", "builder"] {
+        let bridge = bridge.clone();
+        let control = control.clone();
+        turns.spawn(async move {
+            let prompt = control.join(format!("{owner}.prompt"));
+            await_marker(&prompt).await;
+            let text = std::fs::read_to_string(prompt).unwrap();
+            bridge.handle(Event::web(owner, &text), &FixtureSink).await.unwrap();
+            std::fs::write(control.join(format!("{owner}.done")), "").unwrap();
+        });
+    }
+    std::fs::write(control.join("ready"), "").unwrap();
+    while let Some(turn) = turns.join_next().await {
+        turn.unwrap();
+    }
+    unreachable!("review worker stopped before the fixture was killed");
 }

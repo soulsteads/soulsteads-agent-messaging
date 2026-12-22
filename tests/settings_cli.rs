@@ -44,12 +44,12 @@ fn list_reports_only_known_paths_and_proven_sources() {
     let list = success(run(
         temp.path(),
         &["--settings", "list", "--config", "custom.json", "--json"],
-        &[("LABEL", "synthetic_private"), ("WEB_PORT", "3420")],
+        &[("LABEL", "synthetic_private"), ("MATTERMOST_URL", "https://fixture.example")],
     ));
     let entries = list["settings"].as_array().unwrap();
     for (path, source) in [
-        ("/web/port", "env_override"),
-        ("/web/host", "default"),
+        ("/mattermost/url", "env_override"),
+        ("/mattermost/enabled", "default"),
         ("/botName", "configured"),
         ("/agentMessaging/enabled", "configured"),
     ] {
@@ -109,10 +109,7 @@ fn validate_is_strict_and_read_only() {
     }
     let fixture = r#"{"acp":{"command":"synthetic_private"}}"#;
     fs::write(&path, fixture).unwrap();
-    failure(
-        run(temp.path(), &args, &[("WEB_PORT", "synthetic_private")]),
-        "runtime_override",
-    );
+    assert_eq!(success(run(temp.path(), &args, &[("WEB_PORT", "synthetic_private")]))["valid"], true);
     assert_eq!(success(run(temp.path(), &args, &[]))["valid"], true);
 
     assert_eq!(fs::read_to_string(&path).unwrap(), fixture);
@@ -334,22 +331,22 @@ fn legacy_web_array_is_reported_as_configured_without_web_child_paths() {
     ] {
         let output = run(temp.path(), &validate, &[(key, value)]);
         assert!(!String::from_utf8_lossy(&output.stderr).contains("panicked"));
-        failure(output, "runtime_override");
+        assert_eq!(success(output)["valid"], true);
     }
 }
 
 #[test]
 fn get_returns_metadata_and_sanitizes_unknown_or_hidden_paths() {
     let temp = tempfile::tempdir().unwrap();
-    fs::write(temp.path().join(".env"), "WEB_HOST=synthetic_private\n").unwrap();
+    fs::write(temp.path().join(".env"), "MATTERMOST_URL=https://synthetic_private.example\n").unwrap();
     let entry = success(run(
         temp.path(),
-        &["--settings", "get", "/web/host", "--json"],
+        &["--settings", "get", "/mattermost/url", "--json"],
         &[],
     ));
     assert_eq!(
         entry,
-        serde_json::json!({"path":"/web/host","source":"env_override"})
+        serde_json::json!({"path":"/mattermost/url","source":"env_override"})
     );
     for path in ["/matrix/accessToken", "/synthetic_private"] {
         failure(
@@ -430,7 +427,7 @@ fn settings_help_skips_config_and_dotenv() {
 }
 
 #[test]
-fn settings_accepts_dot_relative_config_and_preserves_dotenv_precedence() {
+fn settings_accepts_dot_relative_config_and_ignores_retired_port_overrides() {
     let temp = tempfile::tempdir().unwrap();
     fs::write(temp.path().join("soulsteads-messaging.json"), "[").unwrap();
     fs::write(temp.path().join("custom.json"), "{}").unwrap();
@@ -444,7 +441,7 @@ fn settings_accepts_dot_relative_config_and_preserves_dotenv_precedence() {
         "./custom.json",
         "--json",
     ];
-    failure(run(temp.path(), &args, &[]), "runtime_override");
+    assert_eq!(success(run(temp.path(), &args, &[]))["valid"], true);
     assert_eq!(
         success(run(temp.path(), &args, &[("WEB_PORT", "0")]))["valid"],
         true
@@ -462,29 +459,13 @@ fn settings_accepts_dot_relative_config_and_preserves_dotenv_precedence() {
 }
 
 #[test]
-fn validation_checks_enabled_web_port_without_binding() {
+fn validation_refuses_enabled_legacy_web_without_binding() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("soulsteads-messaging.json");
     let args = ["--settings", "validate", "--json"];
-    for port in [
-        serde_json::json!("8080"),
-        serde_json::json!(-1),
-        serde_json::json!(65536),
-    ] {
-        fs::write(
-            &path,
-            serde_json::json!({"web": {"enabled": true, "port": port}}).to_string(),
-        )
-        .unwrap();
-        failure(run(temp.path(), &args, &[]), "web_port");
-    }
+    fs::write(&path, r#"{"web":{"enabled":true,"port":3420}}"#).unwrap();
+    failure(run(temp.path(), &args, &[]), "legacy_web_retired");
     fs::write(&path, r#"{"web":{"enabled":false,"port":65536}}"#).unwrap();
-    assert_eq!(success(run(temp.path(), &args, &[]))["valid"], true);
-    fs::write(
-        &path,
-        r#"{"web":{"enabled":true,"port":0,"host":"invalid host"}}"#,
-    )
-    .unwrap();
     assert_eq!(success(run(temp.path(), &args, &[]))["valid"], true);
 }
 
