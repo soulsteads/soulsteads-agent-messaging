@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -475,8 +475,12 @@ pub(crate) fn normalize(mut supplied: Value, env: &BTreeMap<String, String>) -> 
     validate_agent_tools(&value)?;
     crate::backend::session_defaults::SessionDefaults::read(&value["acp"])?;
     if let Some(profiles) = value["acp"]["backends"].as_object() {
-        for profile in profiles.values() {
+        for (id, profile) in profiles {
             crate::backend::session_defaults::SessionDefaults::read(profile)?;
+            if profile.get("workspaceHarnessProvider").is_some() {
+                ensure!(id == "soulsteads", "Provider presets are only supported for native Harness");
+                crate::backend::harness_provider::Catalog::read(profile)?;
+            }
         }
     }
     if value["matrix"].is_object() {

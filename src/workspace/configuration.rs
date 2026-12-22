@@ -1,8 +1,8 @@
 //! Host-enrolled gateway configuration. Only typed, non-secret edits are exposed.
 use super::{Config, configuration_fields, validate_private_directory};
 use crate::{
-    backend::{Transport, session_defaults::SessionDefaults},
-    gateway::Gateway,
+    backend::{Transport, harness_provider::Catalog, session_defaults::SessionDefaults},
+    gateway::{Agent, Gateway, PLATFORMS},
     private_journal::Disk,
 };
 use anyhow::{Context, Result, ensure};
@@ -27,6 +27,7 @@ pub struct ConfigurationEditor {
     owner: String,
     origin: String,
     agents: Vec<String>,
+    harness_provider_scopes: BTreeMap<String, Value>,
     environment: BTreeMap<String, String>,
     nonce: Uuid,
     started: String,
@@ -51,6 +52,11 @@ pub(super) enum Change {
         agent: String,
         backend: String,
         values: Map<String, Value>,
+    },
+    HarnessProvider {
+        revision: String,
+        agent: String,
+        preset: String,
     },
     AgentNetwork {
         revision: String,
@@ -111,11 +117,23 @@ impl ConfigurationEditor {
         let raw = crate::settings::parse_object(std::str::from_utf8(&bytes)?)?;
         ensure!(&raw == started, "Gateway manifest changed during startup");
         let nonce = Uuid::new_v4();
+        // An active ConfigurationEditor cannot silently gain new provider authority
+        // when its host changes enrollment, credentials, or launch settings.
+        let mut harness_provider_scopes = BTreeMap::new();
+        for row in raw["agents"].as_array().into_iter().flatten() {
+            if let Some(id) = row["id"].as_str().filter(|id| workspace.agents.iter().any(|agent| agent.as_str() == *id))
+                && row.get("homeLink").is_none_or(Value::is_null)
+                && let Some(scope) = Catalog::scope(&row["config"]["acp"]["backends"]["soulsteads"])?
+            {
+                harness_provider_scopes.insert(id.to_owned(), scope);
+            }
+        }
         Ok(Self {
             disk: Mutex::new(disk),
             owner: workspace.owner.clone(),
             origin: workspace.origin.clone(),
             agents: workspace.agents.clone(),
+            harness_provider_scopes,
             environment,
             started: revision(nonce, &bytes),
             nonce,
@@ -148,6 +166,23 @@ impl ConfigurationEditor {
         Ok((bytes, raw))
     }
 
+    fn harness_catalog(&self, row: &Value, agent: &Agent) -> Option<Catalog> {
+        // Phase one is confined to a dedicated Workspace-only non-linked agent.
+        // Connector histories and local-agent collaboration cannot inherit a new endpoint.
+        if agent.home_link.is_some() || PLATFORMS.iter().any(|platform| agent.config[*platform]["enabled"] == true)
+            || agent.config["agentMessaging"]["tools"]["enabled"] == true
+            || valid_backend(&agent.config, "soulsteads", &self.environment).is_err()
+        {
+            return None;
+        }
+        let profile = &row["config"]["acp"]["backends"]["soulsteads"];
+        let scope = Catalog::scope(profile).ok()??;
+        if self.harness_provider_scopes.get(&agent.id) != Some(&scope) {
+            return None;
+        }
+        Catalog::read(profile).ok()?
+    }
+
     fn view(&self, bytes: &[u8], raw: &Value, checked: Gateway) -> Value {
         let revision = revision(self.nonce, bytes);
         let mut network = checked
@@ -171,8 +206,15 @@ impl ConfigurationEditor {
                     let raw_acp = &raw_agent["config"]["acp"];
                     let profile = raw_acp["backends"].get(*id).or_else(|| (*id == "opencode").then_some(raw_acp));
                     let defaults = profile.and_then(|profile| SessionDefaults::read(profile).ok()).unwrap_or_default();
-                    json!({"id":id, "label":label, "available": valid_backend(&agent.config, id, &self.environment).is_ok(),
-                        "sessionDefaults":defaults})
+                    let mut info = json!({"id":id, "label":label, "available": valid_backend(&agent.config, id, &self.environment).is_ok(),
+                        "sessionDefaults":defaults});
+                    if *id == "soulsteads" && profile.is_some_and(|p| p.get("workspaceHarnessProvider").is_some()) {
+                        info["harnessProviderEnrolled"] = true.into();
+                        if let Some(catalog) = self.harness_catalog(raw_agent, &agent) {
+                            info["harnessProvider"] = catalog.view();
+                        }
+                    }
+                    info
                 }).collect();
                 let selected = acp["defaultBackend"].as_str().unwrap_or("opencode");
                 let selected = BACKENDS.iter().any(|(id, _)| *id == selected).then_some(selected);
@@ -219,6 +261,9 @@ impl ConfigurationEditor {
             }
             | Change::BackendProfile {
                 agent, revision, ..
+            }
+            | Change::HarnessProvider {
+                agent, revision, ..
             } => (agent, revision),
             Change::AgentNetwork { .. } => unreachable!("handled above"),
         };
@@ -227,6 +272,15 @@ impl ConfigurationEditor {
         }
         if !self.agents.contains(agent) {
             return Err(Failure::UnknownAgent);
+        }
+        if matches!(&change, Change::HarnessProvider { .. }) {
+            let checked = Gateway::load(raw.clone(), &self.environment).map_err(|_| Failure::InvalidGateway)?;
+            let configured = checked.agents.iter().find(|entry| entry.id.as_str() == agent.as_str()).ok_or(Failure::UnknownAgent)?;
+            let row = raw["agents"].as_array().and_then(|rows| rows.iter().find(|row| row["id"].as_str() == Some(agent.as_str())))
+                .ok_or(Failure::UnknownAgent)?;
+            // The exact host enrollment is checked before mutating the raw manifest,
+            // including all provider environment bindings other than the selected URL.
+            self.harness_catalog(row, configured).ok_or(Failure::InvalidField)?;
         }
         let row = raw["agents"]
             .as_array_mut()
@@ -276,8 +330,16 @@ impl ConfigurationEditor {
                         .as_object_mut()
                         .ok_or(Failure::InvalidGateway)?
                 };
+                if backend == "soulsteads" && profile.contains_key("workspaceHarnessProvider") {
+                    return Err(Failure::InvalidField);
+                }
                 SessionDefaults::save(profile, values).map_err(|_| Failure::InvalidField)?;
                 Some(backend)
+            }
+            Change::HarnessProvider { preset, .. } => {
+                Catalog::select(&mut row["config"]["acp"]["backends"]["soulsteads"], &preset)
+                    .map_err(|_| Failure::InvalidField)?;
+                Some("soulsteads".into())
             }
             Change::Backend { backend, .. } => {
                 if !BACKENDS.iter().any(|(id, _)| *id == backend) {
