@@ -70,6 +70,12 @@ enum WorkspaceCommand {
         directory: Option<PathBuf>,
         #[arg(long, value_enum)]
         backend: Option<soulsteads_messaging::workspace::setup::Backend>,
+        /// Existing owner-reviewed Harness TOML (for --backend soulsteads).
+        #[arg(long)]
+        harness_config: Option<PathBuf>,
+        /// Existing private Harness state directory (for --backend soulsteads).
+        #[arg(long)]
+        harness_home: Option<PathBuf>,
         #[arg(long, default_value_t = 8787)]
         port: u16,
         #[arg(long, conflicts_with = "foreground")]
@@ -1231,6 +1237,8 @@ async fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
                 WorkspaceCommand::Setup {
                     directory,
                     backend,
+                    harness_config,
+                    harness_home,
                     port,
                     prepare,
                     foreground,
@@ -1251,6 +1259,8 @@ async fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
             setup::run(Request {
                 directory,
                 backend,
+                harness_config,
+                harness_home,
                 port,
                 mode,
             })

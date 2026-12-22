@@ -147,6 +147,39 @@ To start without systemd, append `-s -- --foreground`. With the binary installed
 you can also run `soulsteads-messaging workspace setup --help`. Existing
 configuration and keys are not replaced. No external chat account is configured.
 
+## Guided Soulsteads Agent Harness setup (source builds)
+
+If your Messaging build lists `soulsteads` in `workspace setup --help`,
+you can select a separately installed native Harness. The published v0.7.0
+release does not expose this guided selector; use the
+[explicit native ACP configuration](SETUP.md#soulsteads-native-harness-opt-in-acp)
+on that release.
+
+First prepare and review your own [Harness configuration](https://github.com/soulsteads/soulsteads-agent-harness/blob/main/docs/START-HERE.md)
+with a compatible model and an existing, owned absolute `grants.workspace`
+directory. Keep its executable, private TOML file and existing mode-0700
+state directory outside that workspace. Store model credentials in the
+provider environment variables declared by the TOML, not in the Workspace
+manifest. Set those named variables privately in the setup environment
+(and the systemd user manager environment if using service mode).
+No agent or provider is started to prepare the Workspace.
+
+```bash
+soulsteads-messaging workspace setup --backend soulsteads \
+  --harness-config "$HOME/harness/agent.toml" \
+  --harness-home "$HOME/harness/state" \
+  --foreground
+```
+
+Use your actual absolute, canonical paths. The setup validates the selected
+paths, required provider settings and declared environment names, then
+writes the native ACP backend manifest. It does not test provider login or
+run a prompt; native Harness remains responsible for model access, tools,
+approvals and configuration validation. The first message starts the agent.
+Rerunning with the same options preserves the Workspace key and existing
+chat state. `--prepare` creates the Workspace without a listener. Remove
+`--foreground` only to start a Linux user service in a configured user session.
+
 ## Link a Hermes profile through Agent Home
 
 On Linux, add a Workspace-only agent for an existing Hermes profile. This uses
