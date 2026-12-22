@@ -340,8 +340,6 @@ from `stateDir`, and list agents already configured in the manifest. Follow
 `soulsteads-messaging --serve --config "$CONFIG"` and open the exact origin in
 the browser on that computer. Local mode requires built-in login and a port
 of 1024 or higher. Use `127.0.0.1` rather than `localhost` in the URL.
-Choose a different port if a legacy Web listener in the same manifest binds
-to the same loopback address or to all IPv4 addresses.
 
 Use this mode only on a trusted computer with trusted local services. HTTP
 is not encrypted, and browsers do not isolate cookies by port. Do not forward
@@ -365,7 +363,7 @@ devices, use the optional private HTTPS ingress below instead.
    ```
 
 3. Validate the complete manifest with `soulsteads-messaging --check-config --config "$CONFIG"`. Start it with `soulsteads-messaging --serve --config "$CONFIG"`. The service binds `workspace.sock` inside the configured directory and sets mode `0600`. Configure `workspace_backend` to use that socket. Run the dedicated proxy under the same service UID, or use a reviewed host-specific ACL arrangement that preserves the socket boundary. Do not loosen permissions to make a shared proxy work or forward the app through a TCP relay. Ensure no untrusted local account or other app can reach the socket. The Nginx location belongs in the virtual host's `server` block; define `$workspace_connection` in `http` scope as described in the example.
-4. From a browser on the private network, open the dedicated origin. Confirm that no credentials and an unrecognized account both fail; confirm that a permitted account can create and reopen a disposable conversation. A direct connection to the legacy Web listener must not reach the workspace API. Every private page, asset, conversation, and settings request requires the configured identity, and every write requires the configured `Origin`.
+4. From a browser on the private network, open the dedicated origin. Confirm that no credentials and an unrecognized account both fail; confirm that a permitted account can create and reopen a disposable conversation. Every private page, asset, conversation, and settings request requires the configured identity, and every write requires the configured `Origin`.
 
 ## Browser sign-in
 
@@ -402,7 +400,6 @@ also select a model or reasoning effort by ID. Find the IDs with `/model` or
 `/effort` in a chat. The harness must advertise the setting when a new
 session opens; unsupported values fail before a prompt is sent. Leave a field
 blank to use the harness default. Existing chats keep their backend and settings.
-You do not need a separate Web widget listener.
 
 The editor validates and saves changes without starting connectors or
 restarting the service. Use the normal host restart when ready. Reload and
@@ -430,6 +427,7 @@ agent tool setups keep their behavior.
 
 ## Data and recovery
 
+- If an open chat loses its connection, keep editing the draft and use **Retry connection** beside the composer. Retrying only reads the chat; it never sends the draft. If the connection drops after you send and Workspace cannot confirm it, use **Refresh chat before sending** and check the transcript first.
 - The workspace stores titles, conversation-to-agent bindings, preferences, and saved text turns in an embedded SQLite database. It keeps the historical filename `workspace.json`, but the active file is no longer JSON. The file remains owner-only (`0600`). Do not edit it or use a second writer. The selected agent's `sessions.json` separately owns native session bindings, in namespaces separate from the widget. An agent removed from the allowlist becomes inaccessible; adding it back does not transfer its history. Do not reuse an agent ID for a different trust boundary.
 - Image uploads follow the selected agent's Web image limits, additionally capped at four images, 5 MiB per image, and 8 MiB for the whole encoded request. The transcript stores an attachment count, not the uploaded bytes; the chosen agent runtime may retain the original input under its own policy.
 - Agent replies support headings, emphasis, lists, code blocks, tables, and HTTP(S) links. Raw HTML is not executed. Completed replies can include up to four downloadable text files within the saved reply size limit. Use **Create a file** in an empty direct chat to draft a request, or ask your agent to return a fenced block opening with ```` ```file notes.md ````, followed by the file text and a closing ```` ``` ```` on its own line. Downloads come from the saved reply, not from paths on the gateway. Binary files and arbitrary host-file downloads are not supported.

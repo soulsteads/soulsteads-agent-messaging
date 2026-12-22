@@ -67,7 +67,8 @@ Builds with startup diagnostics report fixed phase and category labels, with a p
 | | Supported |
 |---|---|
 | Agent runtimes | Claude Code, Codex, OpenCode, Pi, and GitHub Copilot CLI |
-| Chat connectors | Telegram, Matrix, Mattermost, Slack, Discord, WhatsApp, and the built-in web interface |
+| Built-in web chat | [Private Workspace](#web-chat-private-workspace) |
+| Chat connectors | Telegram, Matrix, Mattermost, Slack, Discord, and WhatsApp |
 | Other runtimes | Compatible [Agent Client Protocol](https://agentclientprotocol.com) (ACP) servers via a custom command |
 
 Connectors are included, not preconfigured. Not every agent and connector
@@ -79,10 +80,17 @@ combination has been tested live. See [the setup guide](docs/SETUP.md) for
   <img src="assets/diagram.svg" alt="A chat app and a coding agent exchange messages through soulsteads-messaging, which runs on your machine" />
 </p>
 
-## Private Messaging web UI
+## Web chat: Private Workspace
 
-Open the [private browser workspace](docs/PRIVATE-WORKSPACE.md), choose an agent
-from the sidebar, and send a message. Each agent has one ongoing direct chat;
+Private Workspace is the built-in web chat. Open your configured Workspace URL,
+sign in, and choose an agent from the sidebar. Depending on your setup, either
+Messaging or your HTTPS proxy handles sign-in. No external chat account is needed.
+See [Private Workspace setup](docs/PRIVATE-WORKSPACE.md) to get started.
+
+The separate `/chat` page and website widget are the [retired web chat](docs/WEB.md),
+not Private Workspace.
+
+Each agent has one ongoing direct chat;
 Messaging creates or resumes the backend session for you. Read Markdown replies,
 download generated text files, and follow tool activity. Type `/` for chat
 shortcuts, use **Stop** to request cancellation, or respond to supported one-time

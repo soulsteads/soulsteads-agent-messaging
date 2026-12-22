@@ -1,36 +1,31 @@
-//! Public WebSocket coverage for the owned OpenCode native REST/SSE adapter.
-use futures_util::{SinkExt, StreamExt};
+//! Bridge coverage for the owned OpenCode native REST/SSE adapter.
+use async_trait::async_trait;
 use serde_json::{Value, json};
-use soulsteads_messaging::{config, runtime::Bridge, web};
-use std::{collections::BTreeMap, future::IntoFuture, path::Path, sync::Arc, time::Duration};
+use soulsteads_messaging::{config, runtime::{Bridge, Event, Sink}};
+use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
-async fn collect_until_done(
-    socket: &mut tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
-) -> Vec<Value> {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let mut events = Vec::new();
-        loop {
-            let event: Value = serde_json::from_str(
-                socket
-                    .next()
-                    .await
-                    .expect("WebSocket must remain connected")
-                    .expect("WebSocket frame must be valid")
-                    .to_text()
-                    .expect("server replies must be text"),
-            )
-            .expect("server reply must be JSON");
-            let done = event["type"] == "done";
-            events.push(event);
-            if done {
-                return events;
-            }
-        }
-    })
-    .await
-    .expect("WebSocket turn must finish")
+struct Recorder(tokio::sync::mpsc::UnboundedSender<Value>);
+
+#[async_trait]
+impl Sink for Recorder {
+    async fn emit(&self, event: Value) -> anyhow::Result<()> {
+        self.0.send(event).map_err(anyhow::Error::from)
+    }
+}
+fn start(bridge: Arc<Bridge>, prompt: &str) -> (tokio::task::JoinHandle<anyhow::Result<()>>, tokio::sync::mpsc::UnboundedReceiver<Value>) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut event = Event::web("native-api-driver", prompt);
+    event.id = prompt.to_owned();
+    (tokio::spawn(async move { bridge.handle_web(event, &Recorder(tx)).await }), rx)
+}
+async fn send(bridge: Arc<Bridge>, prompt: &str) -> Vec<Value> {
+    let (task, mut rx) = start(bridge, prompt);
+    let mut events = Vec::new();
+    while let Some(event) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap() {
+        events.push(event);
+    }
+    task.await.unwrap().unwrap();
+    events
 }
 
 async fn wait_for_file(path: &Path) {
@@ -41,19 +36,6 @@ async fn wait_for_file(path: &Path) {
     })
     .await
     .expect("native fixture did not reach its durable marker");
-}
-
-async fn send(
-    socket: &mut tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
-    text: &str,
-) -> Vec<Value> {
-    socket
-        .send(json!({"type":"message","text":text}).to_string().into())
-        .await
-        .expect("WebSocket prompt write must succeed");
-    collect_until_done(socket).await
 }
 
 fn event_text(events: &[Value]) -> String {
@@ -67,7 +49,7 @@ fn event_text(events: &[Value]) -> String {
 fn position(trace: &str, expected: &str) -> usize {
     trace
         .find(expected)
-        .unwrap_or_else(|| panic!("missing {expected:?} from public WebSocket trace: {trace}"))
+        .unwrap_or_else(|| panic!("missing {expected:?} from Bridge sink trace: {trace}"))
 }
 
 fn native_state(root: &Path) -> Value {
@@ -79,7 +61,7 @@ fn native_state(root: &Path) -> Value {
 }
 
 #[tokio::test]
-async fn public_websocket_drives_owned_native_rest_sse_prompt_compaction_and_advertised_command() {
+async fn bridge_drives_owned_native_rest_sse_prompt_compaction_and_advertised_command() {
     let root = tempfile::tempdir().expect("temporary native root");
     for path in [
         "home",
@@ -115,7 +97,7 @@ async fn public_websocket_drives_owned_native_rest_sse_prompt_compaction_and_adv
         .to_string(),
         &BTreeMap::new(),
     )
-    .expect("native Web configuration must load");
+    .expect("native configuration must load");
     let bridge = Arc::new(
         Bridge::new(
             configuration.clone(),
@@ -124,41 +106,7 @@ async fn public_websocket_drives_owned_native_rest_sse_prompt_compaction_and_adv
         )
         .expect("bridge must start"),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("loopback listener");
-    let address = listener.local_addr().expect("loopback address");
-    let server = tokio::spawn(
-        axum::serve(
-            listener,
-            web::router(bridge.clone(), configuration["web"].clone()),
-        )
-        .into_future(),
-    );
-    let (mut socket, _) =
-        tokio_tungstenite::connect_async(format!("ws://{address}/ws?clientId=native-api-driver"))
-            .await
-            .expect("public WebSocket must accept loopback client");
-    let connected: Value = serde_json::from_str(
-        socket
-            .next()
-            .await
-            .expect("connected frame")
-            .expect("connected frame is valid")
-            .to_text()
-            .expect("connected frame is text"),
-    )
-    .expect("connected frame is JSON");
-    assert_eq!(connected["type"], "connected");
-
-    socket
-        .send(
-            json!({"type":"message","text":"terminal-output"})
-                .to_string()
-                .into(),
-        )
-        .await
-        .expect("public prompt write must succeed");
+    let (task, mut rx) = start(bridge.clone(), "terminal-output");
     wait_for_file(&root.path().join("started")).await;
     assert!(
         !root.path().join("release").exists(),
@@ -167,8 +115,7 @@ async fn public_websocket_drives_owned_native_rest_sse_prompt_compaction_and_adv
     let mut prompt = tokio::time::timeout(Duration::from_secs(5), async {
         let mut events = Vec::new();
         loop {
-            let message = socket.next().await.unwrap().unwrap();
-            let event: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+            let event = rx.recv().await.expect("bridge prompt still in progress");
             assert!(
                 !matches!(
                     event["type"].as_str(),
@@ -184,10 +131,13 @@ async fn public_websocket_drives_owned_native_rest_sse_prompt_compaction_and_adv
         }
     })
     .await
-    .expect("native tool output must reach WebSocket before terminal release");
+    .expect("native tool output must reach recording Sink before terminal release");
     std::fs::write(root.path().join("release"), "release")
         .expect("release the basic native prompt");
-    prompt.extend(collect_until_done(&mut socket).await);
+    while let Some(event) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap() {
+        prompt.push(event);
+    }
+    task.await.unwrap().unwrap();
     let prompt_trace = event_text(&prompt);
     let mut prior = 0;
     for expected in [
@@ -213,7 +163,7 @@ async fn public_websocket_drives_owned_native_rest_sse_prompt_compaction_and_adv
         "native prompt must have a successful public terminal receipt: {prompt:?}"
     );
 
-    let compact = send(&mut socket, "/compact").await;
+    let compact = send(bridge.clone(), "/compact").await;
     assert!(
         compact.iter().all(|event| event["type"] != "error"
             && !(event["type"] == "session_state" && event["state"] == "stale-invalidated")),
@@ -227,9 +177,9 @@ async fn public_websocket_drives_owned_native_rest_sse_prompt_compaction_and_adv
         compact
             .iter()
             .any(|event| event["type"] == "prompt_end" && event["failed"] == false),
-        "native compaction must finish on the public WebSocket: {compact:?}"
+        "native compaction must finish on the Bridge sink: {compact:?}"
     );
-    let command = send(&mut socket, "/fixture argument").await;
+    let command = send(bridge.clone(), "/fixture argument").await;
     assert!(
         event_text(&command).contains("reply:argument"),
         "advertised native command must return its fixture result: {command:?}"
@@ -241,12 +191,10 @@ async fn public_websocket_drives_owned_native_rest_sse_prompt_compaction_and_adv
         "advertised command must have a successful public terminal receipt: {command:?}"
     );
 
-    socket.close(None).await.expect("close public socket");
     bridge
         .shutdown()
         .await
         .expect("owned native bridge shutdown");
-    server.abort();
 
     let state = native_state(root.path());
     let session = state["sessions"]
