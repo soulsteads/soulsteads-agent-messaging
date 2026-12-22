@@ -42,6 +42,9 @@ use activity::{ActivityLog, append_limited};
 #[path = "server/execution.rs"]
 mod execution;
 
+#[path = "server/manager_login.rs"]
+mod manager_login;
+
 #[path = "help.rs"]
 mod help;
 #[path = "store.rs"]
@@ -521,6 +524,7 @@ pub struct Workspace {
     core: Arc<Core>,
     listener: Listener,
     socket: Option<SocketPath>,
+    manager_login: Option<(manager_login::SameUserListener, SocketPath)>,
 }
 
 /// Older releases saved Home selections beside ACP sessions, outside SQLite.
@@ -629,6 +633,11 @@ impl Workspace {
             fs::set_permissions(&socket.path, fs::Permissions::from_mode(0o600))?;
             (Listener::Unix(listener), Some(socket))
         };
+        let manager_login = config
+            .manager_login_origin
+            .as_ref()
+            .map(|_| manager_login::bind(config.manager_login_socket()))
+            .transpose()?;
         let disk = Store::open(
             disk,
             &config.directory,
@@ -664,6 +673,7 @@ impl Workspace {
             }),
             listener,
             socket,
+            manager_login,
         })
     }
 
@@ -686,6 +696,7 @@ impl Workspace {
             .route("/login", get(login_page).post(sign_in))
             .route("/login.css", get(login_styles))
             .route("/logout", post(sign_out))
+            .route(manager_login::REDEEM, post(manager_login::redeem))
             .route("/workspace.js", get(script))
             .route("/workspace.css", get(styles))
             .route("/favicon.svg", get(crate::web::favicon))
@@ -731,8 +742,11 @@ impl Workspace {
             .layer(DefaultBodyLimit::max(16 * 1024))
             .layer(middleware::from_fn_with_state(app.clone(), admit))
             .with_state(app.clone());
+        let (manager_listener, manager_socket) = self.manager_login.unzip();
+        let manager_app = app.clone();
+        let manager_stop = stop.clone();
         let shutdown = wait_for_stop(stop.clone());
-        let server = async move {
+        let http = async move {
             match self.listener {
                 Listener::Local(listener) => {
                     axum::serve(listener, router)
@@ -744,6 +758,14 @@ impl Workspace {
                         .with_graceful_shutdown(shutdown)
                         .await
                 }
+            }
+        };
+        let server = async move {
+            if let Some(listener) = manager_listener {
+                let issuer = manager_login::serve(listener, manager_app, manager_stop);
+                tokio::try_join!(http, issuer).map(|_| ())
+            } else {
+                http.await
             }
         };
         tokio::pin!(server);
@@ -778,6 +800,9 @@ impl Workspace {
                     anyhow::anyhow!("Could not settle private workspace turns on shutdown")
                 })
             });
+        let manager_socket = manager_socket
+            .as_ref()
+            .map_or(Ok(()), SocketPath::remove_owned);
         if settlement.is_err() {
             eprintln!("Could not settle private workspace turns on shutdown");
         }
@@ -790,6 +815,7 @@ impl Workspace {
                     .and_then(|result| result.map_err(Into::into)),
             )
             .and(socket)
+            .and(manager_socket)
     }
 }
 
@@ -807,8 +833,18 @@ fn exact_header(headers: &HeaderMap, name: &'static str, expected: &str) -> bool
 
 async fn admit(State(app): State<App>, request: Request, next: Next) -> Response {
     let safe_method = matches!(*request.method(), Method::GET | Method::HEAD);
-    let origin_allowed =
-        safe_method || exact_header(request.headers(), "origin", &app.config.origin);
+    let path = request.uri().path();
+    let manager_redeem =
+        path == manager_login::REDEEM && !safe_method && app.config.manager_login_origin.is_some();
+    let origin = if manager_redeem {
+        app.config
+            .manager_login_origin
+            .as_deref()
+            .unwrap_or(&app.config.origin)
+    } else {
+        &app.config.origin
+    };
+    let origin_allowed = safe_method || exact_header(request.headers(), "origin", origin);
     // Only the direct listener checks Host. The Unix socket remains behind a
     // trusted proxy and does not derive identity from any forwarded header here.
     let host_allowed = app
@@ -818,14 +854,13 @@ async fn admit(State(app): State<App>, request: Request, next: Next) -> Response
         .is_none_or(|host| {
             exact_header(request.headers(), "host", host) && request.uri().authority().is_none()
         });
-    let path = request.uri().path();
     let browser_document = matches!(path, "/" | "/login");
     let mut response = if *app.stop.borrow() || app.stop.has_changed().is_err() {
         (StatusCode::SERVICE_UNAVAILABLE, "Workspace is stopping").into_response()
     } else if !host_allowed {
         (StatusCode::FORBIDDEN, "Workspace host denied").into_response()
     } else if let Some(login) = &app.login {
-        let public = matches!(path, "/login" | "/login.css" | "/logout");
+        let public = manager_redeem || matches!(path, "/login" | "/login.css" | "/logout");
         let admitted = !public && login.admitted(request.headers());
         if !origin_allowed {
             (StatusCode::FORBIDDEN, "Workspace origin denied").into_response()
