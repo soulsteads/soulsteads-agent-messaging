@@ -1575,10 +1575,25 @@ fn tool_activity_presentation(entry: &Value, arguments_visible: bool, workspace:
             "tool"
         }
         .into();
+        if terminal {
+            // Keep the reason for an absent preview explicit through live and
+            // retained Workspace activity. This metadata is not an opt-in
+            // and never changes which arguments or output may be shown.
+            if arguments_visible {
+                let command = preview(&["command", "cmd", "code"]);
+                presentation["commandPreview"] = if command.is_some() {
+                    "available"
+                } else {
+                    "unreported"
+                }
+                .into();
+                presentation["command"] = json!(command);
+            } else {
+                presentation["commandPreview"] = "hidden".into();
+            }
+        }
         if arguments_visible {
-            if terminal {
-                presentation["command"] = json!(preview(&["command", "cmd", "code"]));
-            } else if skill {
+            if skill && !terminal {
                 presentation["skill"] = json!(preview(&["name", "id"]));
             }
             if details.as_object().is_some_and(|args| args.is_empty()) {
