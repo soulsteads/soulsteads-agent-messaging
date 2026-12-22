@@ -1,15 +1,14 @@
-# Set up the web interface
+# Legacy web chat and embedded widget
 
 **[Agent Messaging](../README.md)**  /  [All guides](guide.md)
 
 Follow [shared setup](SETUP.md#before-you-start) to install Soulsteads Messaging and configure an agent backend.
 
-The web interface is built in. You don't need to create a bot or app on another site. Start with a local bind and verify a reply before configuring remote access.
+For new browser chat setups, use the authenticated [Private Workspace](PRIVATE-WORKSPACE.md#quickstart-private-browser-no-chat-bot). It runs without a chat bot. This page is for existing deployments of `/chat` or the embedded widget.
 
 ## Configure and open the browser chat
 
-For signed-in conversations across devices, use the separate [private workspace](PRIVATE-WORKSPACE.md).
-Enabling the widget does not enable the private workspace or grant access to its conversations.
+Keep the existing deployment until your Workspace is set up and verified. The legacy browser transcript and relay sessions are separate from Workspace conversations; enabling Workspace does not copy or delete them. If you retire the legacy listener, first save any transcript you need and update any pages that embed the widget.
 
 The built-in web chat page and widget are off by default.
 

@@ -62,7 +62,7 @@ Startup errors report fixed phase and category labels, with a platform label for
 | | Supported |
 |---|---|
 | Agent runtimes | Claude Code, Codex, OpenCode, Pi, and GitHub Copilot CLI |
-| Chat connectors | Telegram, Matrix, Mattermost, Slack, Discord, WhatsApp, and the built-in web interface |
+| Chat connectors | Telegram, Matrix, Mattermost, Slack, Discord, and WhatsApp |
 | Other runtimes | Compatible [Agent Client Protocol](https://agentclientprotocol.com) (ACP) servers via a custom command |
 
 Connectors are included, not preconfigured. Not every agent and connector
@@ -74,7 +74,7 @@ combination has been tested live. See [the setup guide](docs/SETUP.md) for
   <img src="assets/diagram.svg" alt="A chat app and a coding agent exchange messages through soulsteads-messaging, which runs on your machine" />
 </p>
 
-## Private Messaging web UI
+## Web chat: Private Workspace
 
 Open the [private browser workspace](docs/PRIVATE-WORKSPACE.md), choose an agent
 from the sidebar, and send a message. Each agent has one ongoing direct chat;
