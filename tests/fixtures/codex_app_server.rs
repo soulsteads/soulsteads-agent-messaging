@@ -270,7 +270,7 @@ pub fn run() {
                         finish(thread, &turn, "final shell fixture answer", "completed");
                         current.remove(thread);
                     }
-                    "chat-native-tools" => {
+                    "chat-native-tools" | "workspace-native-tools" => {
                         let shell = json!({"type":"commandExecution","id":"native-shell",
                             "command":"printf fixture-private-command","status":"inProgress"});
                         let read = json!({"type":"imageView","id":"native-read",
@@ -292,6 +292,15 @@ pub fn run() {
                                 item.as_object_mut().unwrap().remove("arguments");
                             }
                             notification("item/completed", json!({"threadId":thread,"turnId":turn,"item":item}));
+                        }
+                        if params["input"][0]["text"] == "workspace-native-tools" {
+                            notification("item/started", json!({"threadId":thread,"turnId":turn,
+                                "item":{"type":"mcpToolCall","id":"native-mcp-read","server":"fixture",
+                                    "tool":"read","status":"inProgress",
+                                    "arguments":{"path":"/fixture/private/mcp-file.txt"}}}));
+                            notification("item/completed", json!({"threadId":thread,"turnId":turn,
+                                "item":{"type":"mcpToolCall","id":"native-mcp-read","server":"fixture",
+                                    "tool":"read","status":"completed"}}));
                         }
                         finish(thread, &turn, "native tools fixture reply", "completed");
                         current.remove(thread);

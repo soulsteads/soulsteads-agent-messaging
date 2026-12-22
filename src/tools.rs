@@ -1567,7 +1567,13 @@ fn tool_activity_presentation(entry: &Value, arguments_visible: bool, workspace:
         "status":bounded_presentation_text(entry["status"].as_str().unwrap_or("pending")),
         "arguments":arguments_visible.then(|| literal_arguments(details))
     });
-    if let Some((icon, label)) = entry["action"].as_str().and_then(action_label) {
+    // Workspace renders the action label ahead of the tool title. Don't let
+    // a familiar alias mask a named native tool, except for established
+    // skill notices whose label intentionally avoids disclosure.
+    if let Some(action) = entry["action"].as_str()
+        && (!workspace || !entry["native_tool"].is_string() || action == "skill")
+        && let Some((icon, label)) = action_label(action)
+    {
         presentation["icon"] = icon.into();
         presentation["label"] = label.into();
     }

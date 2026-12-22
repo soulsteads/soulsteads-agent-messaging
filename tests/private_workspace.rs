@@ -2103,7 +2103,7 @@ async fn workspace_keeps_codex_native_tool_names_with_arguments_hidden() {
     let (service, client) = f.start().await;
     let turn: Value = call(
         &client, Method::POST, RESEARCH_TURNS, Some(OWNER), Some(ORIGIN),
-        Some(json!({"revision":0,"text":"chat-native-tools"})),
+        Some(json!({"revision":0,"text":"workspace-native-tools"})),
     ).await.unwrap().error_for_status().unwrap().json().await.unwrap();
     let chat = format!("/api/conversations/{}", turn["conversation"].as_str().unwrap());
     let activity = format!("{chat}/turns/{}/activity", turn["id"].as_str().unwrap());
@@ -2111,7 +2111,7 @@ async fn workspace_keeps_codex_native_tool_names_with_arguments_hidden() {
     let recorded: Value = call(&client, Method::GET, &activity, Some(OWNER), None, None)
         .await.unwrap().error_for_status().unwrap().json().await.unwrap();
     let rows = recorded["activity"].as_array().unwrap();
-    assert_eq!(rows.len(), 4, "{recorded}");
+    assert_eq!(rows.len(), 5, "{recorded}");
     let row = |id: &str| rows.iter().find(|row| row["id"] == id).unwrap();
     assert_eq!(row("native-shell")["title"], "Command");
     assert_eq!(row("native-shell")["kind"], "execute");
@@ -2119,6 +2119,9 @@ async fn workspace_keeps_codex_native_tool_names_with_arguments_hidden() {
     assert_eq!(row("native-edit")["label"], "Editing");
     assert_eq!(row("native-mcp")["title"], "exec_command");
     assert_eq!(row("native-mcp")["kind"], "tool");
+    assert_eq!(row("native-mcp-read")["title"], "read");
+    assert_eq!(row("native-mcp-read")["kind"], "tool");
+    assert!(row("native-mcp-read")["label"].is_null());
     assert!(rows.iter().all(|row| row["status"] == "completed"
         && row["arguments"].is_null() && row["command"].is_null()));
     let wire = recorded.to_string();
