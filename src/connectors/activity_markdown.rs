@@ -4,24 +4,39 @@ use crate::tools::chat_activity::{DisplayRow, display_rows};
 
 /// Mattermost and Discord share Markdown code fences, not message envelopes.
 pub(super) fn render(presentation: &Value) -> Option<String> {
-    let parts = display_rows(presentation)?
-        .map(|row| match row {
+    let mut body = String::new();
+    let mut previous_had_fence = false;
+    for row in display_rows(presentation)? {
+        if !body.is_empty() {
+            // Plain Markdown rows need an explicit hard line break. A
+            // closing fence already ends its block; do not add a blank row.
+            if !previous_had_fence {
+                body.push_str("  ");
+            }
+            body.push('\n');
+        }
+        match row {
             DisplayRow::Terminal { status, command } => {
-                let mut text = format!("💻 **terminal** · {status}");
+                body.push_str(&format!("💻 **terminal** · {status}"));
                 if let Some(command) = command {
                     // Never let a line break or a fence delimiter escape code.
                     let command = command.replace(['\r', '\n'], " ").replace("```", "ˋˋˋ");
-                    text.push_str(&format!("\n```sh\n{command}\n```"));
+                    body.push_str(&format!("\n```sh\n{command}\n```"));
                 }
-                text
+                previous_had_fence = command.is_some();
             }
             DisplayRow::Notice { text, emphasized } => {
                 let text = escape_notice(text);
-                if emphasized { format!("**{text}**") } else { text }
+                if emphasized {
+                    body.push_str(&format!("**{text}**"));
+                } else {
+                    body.push_str(&text);
+                }
+                previous_had_fence = false;
             }
-        })
-        .collect::<Vec<_>>();
-    (!parts.is_empty()).then(|| parts.join("\n"))
+        }
+    }
+    (!body.is_empty()).then_some(body)
 }
 
 fn escape_notice(text: &str) -> String {
@@ -90,6 +105,7 @@ mod tests {
             }
         }
         assert!(preserved);
+        assert!(rendered.iter().any(|event| matches!(event, Event::HardBreak)));
         assert!(!body.contains("@all"));
         assert_eq!(body.matches("💻").count(), 3);
         assert!(body.contains("terminal** · running"));
