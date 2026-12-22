@@ -7,6 +7,7 @@ use super::{
         telegram_model_view,
     },
     finish_response, observe_response,
+    sessions::{CHAT_BACKENDS, MatrixBackendIssue},
 };
 use crate::{backend::Client, config::boolean};
 use anyhow::{Context, Result, bail};
@@ -374,20 +375,35 @@ impl Bridge {
             if arguments.is_empty()
                 || (arguments.len() == 1 && matches!(arguments[0], "status" | "list"))
             {
-                let mut names = vec!["opencode".to_owned()];
-                if let Some(backends) = self.config["acp"]["backends"].as_object() {
-                    names.extend(
-                        backends
-                            .keys()
-                            .filter(|name| name.as_str() != "opencode")
-                            .cloned(),
-                    );
+                let mut configured = Vec::new();
+                let mut unavailable = Vec::new();
+                for name in CHAT_BACKENDS {
+                    match self.matrix_backend_status(name) {
+                        Ok(()) => configured.push(name),
+                        Err(issue) => unavailable.push(format!("{name} ({})", issue.status())),
+                    }
                 }
-                return sink.emit(json!({"type":"notice","text":format!("Backend: {}; configured: {}", self.selected(&event.platform, context)?, names.join(", "))})).await;
+                let selected = self.selected(&event.platform, context)?;
+                let selected = if CHAT_BACKENDS.contains(&selected.as_str()) {
+                    selected.as_str()
+                } else {
+                    "unrecognized"
+                };
+                let describe = |names: &[&str]| {
+                    if names.is_empty() { "none".into() } else { names.join(", ") }
+                };
+                let unavailable_names: Vec<_> = unavailable.iter().map(String::as_str).collect();
+                let text = format!(
+                    "Backend: {selected}\nConfigured (not verified): {}\nUnavailable: {}",
+                    describe(&configured),
+                    describe(&unavailable_names)
+                );
+                return sink.emit(json!({"type":"notice","text":text})).await;
             }
             if arguments.len() != 1 {
-                bail!("Usage: /backend [name|status|list]");
+                return Err(MatrixBackendIssue::Usage.into());
             }
+            self.matrix_backend_status(arguments[0])?;
         }
         if command == "/backend" && argument.is_empty() {
             return sink.emit(json!({"type":"response","text":format!("Backend: {}",self.selected(&event.platform,context)?)})).await;

@@ -17,6 +17,70 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(super) const CHAT_BACKENDS: [&str; 6] =
+    ["opencode", "codex", "claude", "pi", "copilot", "soulsteads"];
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum MatrixBackendIssue {
+    Usage,
+    Unsupported,
+    Unconfigured,
+    SoulsteadsUnconfigured,
+    LauncherUnavailable,
+    PiPathUnavailable,
+}
+
+impl MatrixBackendIssue {
+    pub(super) fn status(self) -> &'static str {
+        match self {
+            Self::Usage | Self::Unsupported => "unsupported",
+            Self::Unconfigured | Self::SoulsteadsUnconfigured => "not configured",
+            Self::LauncherUnavailable => "launcher unavailable",
+            Self::PiPathUnavailable => "configured Pi executable unavailable",
+        }
+    }
+}
+
+impl std::fmt::Display for MatrixBackendIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Usage => "Usage: /backend [name|status|list]",
+            Self::Unsupported => "Unknown backend. Use /backend list to see supported choices.",
+            Self::Unconfigured => "This backend has no launcher configured. Use /backend list to check choices.",
+            Self::SoulsteadsUnconfigured => "Soulsteads is not configured. Set acp.backends.soulsteads.command and args for a Soulsteads ACP launcher before switching.",
+            Self::LauncherUnavailable => "The configured backend launcher is unavailable. Check the service's backend command and launch settings.",
+            Self::PiPathUnavailable => "The configured Pi executable is unavailable. Set acp.backends.pi.env.PI_PATH to an executable absolute path accessible to the gateway service user.",
+        })
+    }
+}
+
+impl std::error::Error for MatrixBackendIssue {}
+
+#[derive(Debug)]
+pub(super) struct StoredBackendMismatch;
+
+impl std::fmt::Display for StoredBackendMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Stored backend identity or workspace differs; history preserved")
+    }
+}
+
+impl std::error::Error for StoredBackendMismatch {}
+
+/// A negative check only; success does not establish that a launcher can run.
+fn absolute_path_unavailable(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    match std::fs::metadata(path) {
+        Ok(metadata) => !metadata.is_file(),
+        Err(error) => matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        ),
+    }
+}
+
 impl Bridge {
     pub(super) async fn open(
         &self,
@@ -81,7 +145,7 @@ impl Bridge {
                 || stored.backend_id.contains(";agent-home:"))
             && (stored.cwd != directory.to_string_lossy() || stored.backend_id != identity)
         {
-            bail!("Stored backend identity or workspace differs; history preserved");
+            return Err(StoredBackendMismatch.into());
         }
         let profile = if configured_home.is_none() && backend == "opencode" {
             self.backend_config(backend)?["profileDir"]
@@ -136,7 +200,7 @@ impl Bridge {
             }
             let session = if let Some(stored) = stored {
                 if stored.cwd != directory.to_string_lossy() || stored.backend_id != identity {
-                    bail!("Stored backend identity or workspace differs; history preserved");
+                    return Err(StoredBackendMismatch.into());
                 }
                 match client.load_session(&stored.session_id, true).await {
                     Ok(_) => stored.session_id,
@@ -657,21 +721,49 @@ impl Bridge {
         let Ok(config) = self.backend_config(backend) else {
             return false;
         };
-        let path = Path::new(string(config, "command"));
-        if !path.is_absolute() {
-            return false;
+        absolute_path_unavailable(Path::new(string(config, "command")))
+    }
+
+    /// Validate descriptors and known missing absolute paths only. Never
+    /// spawn an adapter, read its credentials, or imply it can authenticate.
+    pub(super) fn matrix_backend_status(
+        &self,
+        backend: &str,
+    ) -> std::result::Result<(), MatrixBackendIssue> {
+        if !CHAT_BACKENDS.contains(&backend) {
+            return Err(MatrixBackendIssue::Unsupported);
         }
-        match std::fs::metadata(path) {
-            Ok(metadata) => !metadata.is_file(),
-            Err(error) => matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ),
+        let unconfigured = if backend == "soulsteads" {
+            MatrixBackendIssue::SoulsteadsUnconfigured
+        } else {
+            MatrixBackendIssue::Unconfigured
+        };
+        let config = self.backend_config(backend).map_err(|_| unconfigured)?;
+        let command = string(config, "command");
+        if command.trim().is_empty() {
+            return Err(unconfigured);
         }
+        self.backend_launch_command(backend, config)
+            .map_err(|_| MatrixBackendIssue::LauncherUnavailable)?;
+        if absolute_path_unavailable(Path::new(command)) {
+            return Err(MatrixBackendIssue::LauncherUnavailable);
+        }
+        // A third-party ACP adapter named pi may not start the stock CLI.
+        if backend == "pi"
+            && (command == "builtin:pi"
+                || Path::new(command).file_stem().is_some_and(|name| name == "pi-acp-rust"))
+            && let Some(path) = config["env"]["PI_PATH"]
+                .as_str()
+                .or_else(|| config["env"]["PI_ACP_PI_COMMAND"].as_str())
+            && absolute_path_unavailable(Path::new(path))
+        {
+            return Err(MatrixBackendIssue::PiPathUnavailable);
+        }
+        Ok(())
     }
 
     pub(super) fn backend_config(&self, backend: &str) -> Result<&Value> {
-        if !["opencode", "codex", "claude", "pi", "copilot", "soulsteads"].contains(&backend) {
+        if !CHAT_BACKENDS.contains(&backend) {
             bail!("Unknown or unconfigured backend");
         }
         if self.config["acp"]["backends"][backend].is_object() {

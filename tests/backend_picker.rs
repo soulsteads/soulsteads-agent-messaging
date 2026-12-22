@@ -36,6 +36,95 @@ fn rpc(path: &std::path::Path) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn matrix_backend_picker_reports_known_unavailable_choices_without_switching() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let store_path = root.join("store.json");
+    let audit = root.join("codex-audit.jsonl");
+    let missing_pi = root.join("fixture-private-missing-pi");
+    let cfg = config::load(&json!({
+        "rateLimitSeconds":0, "sessionStorePath":store_path,
+        "acp":{"defaultBackend":"codex","backends":{
+            "codex":{"command":env!("CARGO_BIN_EXE_acp-fixture"),"args":[],
+                "env":{"ACP_FIXTURE_RPC_AUDIT":audit}},
+            "pi":{"command":"builtin:pi","args":[],"env":{"PI_PATH":missing_pi}},
+            "soulsteads":null
+        }}
+    }).to_string(), &BTreeMap::new()).unwrap();
+    let bridge = Bridge::new(cfg, BTreeMap::new(), root.join("workspace")).unwrap();
+    let sink = Recorder::default();
+    bridge.handle(event("/backend list"), &sink).await.unwrap();
+    assert!(!audit.exists(), "listing must not start the selected adapter");
+    let list = sink.0.lock().await[0]["text"].as_str().unwrap().to_owned();
+    assert!(list.contains("Backend: codex"), "{list}");
+    assert!(list.contains("Configured (not verified): opencode, codex"), "{list}");
+    assert!(list.contains("pi (configured Pi executable unavailable)"), "{list}");
+    assert!(list.contains("soulsteads (not configured)"), "{list}");
+    assert!(!list.contains("fixture-private"), "{list}");
+
+    bridge.handle(event("/backend codex"), &sink).await.unwrap();
+    let original = std::fs::read(&store_path).unwrap();
+    let before = rpc(&audit).len();
+    for (name, hint) in [
+        ("soulsteads", "acp.backends.soulsteads.command"),
+        ("pi", "acp.backends.pi.env.PI_PATH"),
+        ("fixture-private-unknown", "Use /backend list"),
+    ] {
+        assert!(bridge.handle(event(&format!("/backend {name}")), &sink).await.is_err());
+        let events = sink.0.lock().await;
+        let notice = events.iter().rev()
+            .find(|event| event["type"] == "notice").unwrap()["text"].as_str().unwrap();
+        assert!(notice.contains(hint) && notice.contains("previous selection"), "{notice}");
+        assert!(!notice.contains("fixture-private"), "{notice}");
+    }
+    assert_eq!(std::fs::read(&store_path).unwrap(), original);
+    assert_eq!(rpc(&audit).len(), before, "no tool was sent to the current backend");
+    bridge.handle(event("/backend status"), &sink).await.unwrap();
+    assert!(sink.0.lock().await.iter().rev().any(|event|
+        event["text"].as_str().is_some_and(|text| text.starts_with("Backend: codex\n"))));
+    bridge.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn matrix_backend_picker_explains_saved_workspace_mismatch_without_rebinding() {
+    for isolate in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let store_path = root.join("store.json");
+        let old = root.join("fixture-private-old-workspace");
+        std::fs::create_dir(&old).unwrap();
+        let cfg = config::load(&json!({
+            "rateLimitSeconds":0,"sessionStorePath":store_path,
+            "matrix":{"threadIsolation":isolate},
+            "acp":{"defaultBackend":"codex","command":env!("CARGO_BIN_EXE_acp-fixture"),
+                "args":[],"backendId":"new-opencode",
+                "backends":{"codex":{"command":env!("CARGO_BIN_EXE_acp-fixture"),"args":[]}}}
+        }).to_string(), &BTreeMap::new()).unwrap();
+        let bridge = Bridge::new(cfg, BTreeMap::new(), root.join("workspace")).unwrap();
+        let sink = Recorder::default();
+        bridge.handle(event("/backend codex"), &sink).await.unwrap();
+        let input = event("/backend opencode");
+        Store::new(&store_path).set(soulsteads_messaging::store::Entry {
+            connector:"matrix".into(), thread_id:bridge.context(&input), session_id:"retained".into(),
+            cwd:old.display().to_string(), backend_id:"old-opencode;agent-home:retained".into(),
+            updated_at:"2026-01-01T00:00:00Z".into(), backend:"opencode".into(),
+        }, false).unwrap();
+        let original = std::fs::read(&store_path).unwrap();
+        assert!(bridge.handle(input, &sink).await.is_err());
+        assert_eq!(std::fs::read(&store_path).unwrap(), original);
+        let events = sink.0.lock().await;
+        let notice = events.iter().rev()
+            .find(|event| event["type"] == "notice").unwrap()["text"].as_str().unwrap();
+        assert!(notice.contains("Restore the original launcher settings and workspace"), "{notice}");
+        assert!(notice.contains("separate allowed") && notice.contains("histories were preserved"), "{notice}");
+        assert_eq!(notice.contains("new isolated Matrix thread"), isolate, "{notice}");
+        assert!(!notice.contains("fixture-private") && !notice.contains("/clear"), "{notice}");
+        drop(events);
+        bridge.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn selecting_pi_recovers_a_missing_session_after_restart() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

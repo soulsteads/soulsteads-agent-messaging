@@ -4,7 +4,9 @@ use super::human_turn::HumanInput;
 use super::{
     Bridge, Event, MatrixAdmissionGuard, MatrixTurn, RequestAdmissionGuard, Sink,
     controls::{matrix_control, matrix_query, matrix_session_change},
-    csv, matrix_read, telegram_approval_control,
+    csv, matrix_read,
+    sessions::{MatrixBackendIssue, StoredBackendMismatch},
+    telegram_approval_control,
 };
 use crate::config::{boolean, string, strings};
 use anyhow::{Result, bail};
@@ -468,13 +470,26 @@ impl Bridge {
             && !error.is::<crate::mattermost_receipts::ReplyDeliveryError>()
         {
             if event.platform == "matrix" && matrix_control(&command) {
-                let prefix = if command == "/backend" {
-                    "Backend switch failed; previous selection and histories were preserved. Check backend configuration/authentication."
+                let text = if command == "/backend" {
+                    let guidance = if let Some(issue) = error.downcast_ref::<MatrixBackendIssue>() {
+                        issue.to_string()
+                    } else if error.is::<StoredBackendMismatch>() {
+                        let fresh = if self.config["matrix"]["threadIsolation"] == true {
+                            "For a fresh session, use a new isolated Matrix thread or a separate allowed room."
+                        } else {
+                            "For a fresh session, use a separate allowed Matrix room."
+                        };
+                        format!("Stored backend identity or workspace differs. Restore the original launcher settings and workspace to reopen that session. {fresh}")
+                    } else if event.text.split_whitespace().nth(1) == Some("pi") {
+                        "Pi could not start or open its session. Check the gateway logs and Pi sign-in. Make Pi available on the service PATH, or set acp.backends.pi.env.PI_PATH to its absolute executable path.".into()
+                    } else {
+                        "Check the gateway logs, backend launch settings, and backend sign-in.".into()
+                    };
+                    format!("Backend switch failed; previous selection and histories were preserved. {guidance}")
                 } else {
-                    "ACP control failed:"
+                    format!("ACP control failed: {error}")
                 };
-                sink.emit(json!({"type":"notice","text":format!("{prefix} {error}")}))
-                    .await?;
+                sink.emit(json!({"type":"notice","text":text})).await?;
             } else {
                 let message = error
                     .downcast_ref::<crate::native_client::PromptFailure>()
