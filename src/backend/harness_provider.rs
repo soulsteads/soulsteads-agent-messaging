@@ -170,7 +170,10 @@ mod tests {
         let before = profile.clone();
         assert!(Catalog::select(&mut profile, "https://unreviewed.example/v1").is_err());
         assert_eq!(profile, before);
-        for value in ["http://external.example/v1","https://user:secret@example.invalid/v1",
+        let mut with_userinfo = Url::parse("https://example.invalid/v1").unwrap();
+        with_userinfo.set_username("fixture-user").unwrap();
+        with_userinfo.set_password(Some("fixture-password")).unwrap();
+        for value in ["http://external.example/v1", with_userinfo.as_str(),
             "https://example.invalid/v1?token=secret","https://example.invalid/v1#secret",
             "https://example.invalid/{env:TOKEN}"] {
             profile[FIELD]["presets"][1]["baseUrl"] = json!(value);

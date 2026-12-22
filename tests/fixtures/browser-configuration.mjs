@@ -248,7 +248,8 @@ try {
   await mobile.panel.getByRole('button',{name:'Reload configuration'}).click();
   await mobile.panel.getByLabel('Agent',{exact:true}).selectOption('build');
   await mobile.panel.getByLabel('Backend profile',{exact:true}).selectOption('soulsteads');
-  const pendingProvider = mobile.panel.getByLabel('Endpoint and model preset',{exact:true});
+  const presetField = mobile.page.getByLabel('Endpoint and model preset',{exact:true});
+  const pendingProvider = mobile.panel.locator(presetField);
   assert.equal(await pendingProvider.inputValue(),'local');
   await pendingProvider.selectOption('reviewed');
   const liveProvider = await (await mobile.context.request.get(api)).json();
@@ -270,9 +271,12 @@ try {
   }
   const oldProvider = (await persisted()).agents[1].config.acp.backends.soulsteads;
   assert.equal(oldProvider.env.HARNESS_BASE_URL,localUrl);
+  const savePreset = mobile.panel.locator('form').filter({has:presetField})
+    .getByRole('button',{name:'Save changes',exact:true});
+  assert.equal(await savePreset.count(),1,'Expected one Save button in the provider preset form');
   const [presetSaved] = await Promise.all([
     mobile.page.waitForResponse(r=>r.request().method()==='PATCH' && new URL(r.url()).pathname===api),
-    mobile.panel.locator('form').filter({has:pendingProvider}).getByRole('button',{name:'Save changes'}).click(),
+    savePreset.click(),
   ]);
   assert.equal(presetSaved.status(),200);
   assert.equal((await mobile.context.request.patch(api,{headers:{Origin:origin},data:providerForm})).status(),409);
@@ -396,10 +400,12 @@ try {
   assert.ok(recoveryRpc.some(request=>['session/load','session/resume'].includes(request.method)));
   assert.ok(!recoveryRpc.some(request=>request.method==='session/new'));
 
+  assert.equal((await restored.context.request.get(api)).status(),401,'Restart invalidates the previous login');
+  assert.equal((await recovered.context.request.get(api)).status(),200,'The current login can read configuration before opt-out');
   const draft = await persisted();
   draft.privateWorkspace.configurationEditor = false;
   await writeFile(manifest, JSON.stringify(draft));
-  assert.equal((await restored.context.request.get(api)).status(),503, 'Host opt-out blocks access to the running editor');
+  assert.equal((await recovered.context.request.get(api)).status(),503,'Host opt-out blocks authenticated access to the running editor');
   await halt();
   await start(visitor.request);
   const optedOut = await signIn({width:1280,height:800},accessKey);
