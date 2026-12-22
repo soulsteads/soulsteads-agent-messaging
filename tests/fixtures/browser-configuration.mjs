@@ -246,7 +246,10 @@ try {
   // Native provider selection is independently scoped, not a backend switch.
   // No browser-entered URL, env, config path, or credential is accepted.
   await mobile.panel.getByRole('button',{name:'Back to chats'}).click();
-  await mobile.page.getByRole('button',{name:'build',exact:true}).click();
+  const agentsMenu = mobile.page.getByRole('button',{name:'Agents',exact:true});
+  await agentsMenu.waitFor({state:'visible'});
+  if (await agentsMenu.getAttribute('aria-expanded') === 'false') await agentsMenu.click();
+  await mobile.page.locator('#agents').getByRole('button',{name:'build',exact:true}).click();
   await mobile.page.locator('#detail-heading').filter({hasText:'build'}).waitFor();
   const beforeSlash = JSON.stringify(await persisted());
   const writes = [];
