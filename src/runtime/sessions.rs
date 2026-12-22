@@ -56,6 +56,25 @@ impl std::fmt::Display for BackendSwitchIssue {
 
 impl std::error::Error for BackendSwitchIssue {}
 
+/// Delivery failed after the backend command reached its response boundary.
+/// A selection acknowledgement is only sent after the new binding is saved.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum BackendReplyDelivery {
+    Status,
+    Selected,
+}
+
+impl std::fmt::Display for BackendReplyDelivery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Status => "Backend status response delivery failed",
+            Self::Selected => "Backend selection acknowledgement delivery failed after commit",
+        })
+    }
+}
+
+impl std::error::Error for BackendReplyDelivery {}
+
 #[derive(Debug)]
 pub(super) struct StoredBackendMismatch;
 

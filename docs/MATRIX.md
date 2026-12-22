@@ -158,6 +158,8 @@ restart instructions.
 Use `/backend list` to see the current backend and the configured launchers.
 “Configured (not verified)” does not mean that the agent is installed or signed
 in. A failed switch leaves your previous selection and saved sessions in place.
+If confirmation delivery is uncertain, use `/backend status` to check the saved
+selection before trying again.
 
 - **Soulsteads:** Configure the ACP launcher in `acp.backends.soulsteads.command`
   first. See [Soulsteads Native Harness](SETUP.md#soulsteads-native-harness-opt-in-acp).
@@ -226,6 +228,10 @@ name, never the full path. If the name is missing or invalid, the notice says
 `Loading skill`.
 Recognized skill loads, reads, file searches and web searches use the same icons
 and action labels in messaging apps and web chat, including in `events` mode.
+In Matrix's default grouped notices, an execution is labeled `terminal`, an
+explicit file read, write or edit gets its own file action, and a named MCP
+call shows its tool name.
+A shell command that reads a file is still one terminal call.
 
 **File labels.** Read, edit and write notices show only the file name by default,
 for example `🔧 Editing config.rs`, even when `showArguments` is `false`. File

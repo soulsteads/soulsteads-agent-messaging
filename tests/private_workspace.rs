@@ -2028,6 +2028,53 @@ async fn workspace_command_preview_explains_host_visibility_without_exposing_arg
 }
 
 #[tokio::test]
+async fn workspace_keeps_codex_native_tool_names_with_arguments_hidden() {
+    let mut f = Fixture::new();
+    f.manifest["agents"][0]["config"]["acp"] = json!({
+        "defaultBackend": "codex",
+        "backends": {"codex": {"command":"builtin:codex","args":[],
+            "env":{"CODEX_PATH":env!("CARGO_BIN_EXE_acp-fixture"),"ACP_CODEX_FIXTURE":"1"}}}
+    });
+    f.manifest["agents"][0]["config"]["toolMessages"] =
+        json!({"showArguments":false,"showOutputFor":[]});
+    fs::write(&f.config, f.manifest.to_string()).unwrap();
+    let (service, client) = f.start().await;
+    let turn: Value = call(
+        &client, Method::POST, RESEARCH_TURNS, Some(OWNER), Some(ORIGIN),
+        Some(json!({"revision":0,"text":"workspace-native-tools"})),
+    ).await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let chat = format!("/api/conversations/{}", turn["conversation"].as_str().unwrap());
+    let activity = format!("{chat}/turns/{}/activity", turn["id"].as_str().unwrap());
+    wait_for_detail(&client, &chat, |doc| doc["turns"][0]["state"] == "completed").await;
+    let recorded: Value = call(&client, Method::GET, &activity, Some(OWNER), None, None)
+        .await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let rows = recorded["activity"].as_array().unwrap();
+    assert_eq!(rows.len(), 5, "{recorded}");
+    let row = |id: &str| rows.iter().find(|row| row["id"] == id).unwrap();
+    assert_eq!(row("native-shell")["title"], "Command");
+    assert_eq!(row("native-shell")["kind"], "execute");
+    assert_eq!(row("native-shell")["commandPreview"], "hidden");
+    // Explicit native MCP identity must not acquire shell preview metadata,
+    // even when its name resembles the built-in command tool.
+    assert!(
+        rows.iter().filter(|row| row["id"] != "native-shell")
+            .all(|row| row["commandPreview"].is_null())
+    );
+    assert_eq!(row("native-read")["label"], "Reading");
+    assert_eq!(row("native-edit")["label"], "Editing");
+    assert_eq!(row("native-mcp")["title"], "exec_command");
+    assert_eq!(row("native-mcp")["kind"], "tool");
+    assert_eq!(row("native-mcp-read")["title"], "read");
+    assert_eq!(row("native-mcp-read")["kind"], "tool");
+    assert!(row("native-mcp-read")["label"].is_null());
+    assert!(rows.iter().all(|row| row["status"] == "completed"
+        && row["arguments"].is_null() && row["command"].is_null()));
+    let wire = recorded.to_string();
+    assert!(!wire.contains("fixture-private") && !wire.contains("/fixture/private"));
+    service.stop().await;
+}
+
+#[tokio::test]
 async fn workspace_live_activity_and_opt_in_approval_are_scoped_and_once_only() {
     let mut f = Fixture::new();
     let approval_receipt = f.root.path().join("approval-response.json");

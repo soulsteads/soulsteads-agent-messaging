@@ -7,7 +7,7 @@ use super::{
         telegram_model_view,
     },
     finish_response, observe_response,
-    sessions::{CHAT_BACKENDS, BackendSwitchIssue},
+    sessions::{BackendReplyDelivery, BackendSwitchIssue, CHAT_BACKENDS},
 };
 use crate::{backend::Client, config::boolean};
 use anyhow::{Context, Result, bail};
@@ -399,7 +399,10 @@ impl Bridge {
                     describe(&unavailable_names)
                 );
                 let kind = if event.platform == "matrix" { "notice" } else { "response" };
-                return sink.emit(json!({"type":kind,"text":text})).await;
+                return sink
+                    .emit(json!({"type":kind,"text":text}))
+                    .await
+                    .map_err(|error| error.context(BackendReplyDelivery::Status));
             }
             if arguments.len() != 1 {
                 return Err(BackendSwitchIssue::Usage.into());
@@ -474,7 +477,8 @@ impl Bridge {
         if command == "/backend" {
             return sink
                 .emit(json!({"type":"response","text":format!("Backend selected: {backend}")}))
-                .await;
+                .await
+                .map_err(|error| error.context(BackendReplyDelivery::Selected));
         }
         if ["/model", "/models", "/effort", "/mode", "/agent", "/config"]
             .contains(&command.as_str())

@@ -194,6 +194,101 @@ async fn backend_switch_contract_is_shared_by_the_chat_connectors() {
     }
 }
 
+#[derive(Clone, Default)]
+struct FailBackendReplyOnce {
+    recorded: Recorder,
+    failed_selection: Arc<std::sync::atomic::AtomicBool>,
+    failed_status: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait]
+impl Sink for FailBackendReplyOnce {
+    fn owned(&self) -> Option<Arc<dyn Sink>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    async fn emit(&self, value: Value) -> anyhow::Result<()> {
+        if value["type"] == "response"
+            && value["text"] == "Backend selected: codex"
+            && !self.failed_selection.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            // The switch can already be committed when a connector loses
+            // the success acknowledgement.
+            anyhow::bail!("fixture-private lost confirmation");
+        }
+        if value["text"].as_str().is_some_and(|text| text.starts_with("Backend: codex\n"))
+            && !self.failed_status.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            anyhow::bail!("fixture-private lost status");
+        }
+        self.recorded.emit(value).await
+    }
+}
+
+#[tokio::test]
+async fn backend_confirmation_delivery_failure_preserves_committed_selection() {
+    for platform in ["matrix", "discord", "slack", "mattermost", "telegram", "whatsapp", "web"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let store_path = root.join("store.json");
+        let audit = root.join("codex-audit.jsonl");
+        let exe = env!("CARGO_BIN_EXE_acp-fixture");
+        let cfg = config::load(&json!({
+            "rateLimitSeconds":0, "sessionStorePath":store_path,
+            "discord":{"allowedChannels":["123456789012345678"]},
+            "acp":{"defaultBackend":"opencode","command":exe,"args":[],
+                "backendId":"current-opencode","backends":{
+                    "codex":{"command":exe,"args":[],"env":{"ACP_FIXTURE_RPC_AUDIT":audit}}
+                }}
+        }).to_string(), &BTreeMap::new()).unwrap();
+        let bridge = Bridge::new(cfg, BTreeMap::new(), root.join("workspace")).unwrap();
+        let incoming = |text: &str| {
+            let mut input = if platform == "matrix" {
+                event(text)
+            } else {
+                Event::web("picker", text)
+            };
+            input.platform = platform.into();
+            if platform == "discord" {
+                input.direct = false;
+                input.room = "123456789012345678".into();
+            }
+            input.mentioned = true;
+            input
+        };
+        let sink = FailBackendReplyOnce::default();
+        let context = bridge.context(&incoming(""));
+        bridge.handle(incoming("/backend opencode"), &sink).await.unwrap();
+        let original = Store::new(&store_path).get(platform, &context, "opencode").unwrap().unwrap();
+        assert_eq!(bridge.selected(platform, &context).unwrap(), "opencode");
+        assert!(bridge.handle(incoming("/backend codex"), &sink).await.is_err(), "{platform}");
+        assert!(sink.failed_selection.load(std::sync::atomic::Ordering::SeqCst), "{platform}");
+        assert_eq!(bridge.selected(platform, &context).unwrap(), "codex", "{platform}");
+        assert!(Store::new(&store_path).get(platform, &context, "codex").unwrap().is_some(), "{platform}");
+        let retained = Store::new(&store_path).get(platform, &context, "opencode").unwrap().unwrap();
+        assert_eq!(retained.session_id, original.session_id, "{platform}");
+        assert_eq!(retained.backend_id, original.backend_id, "{platform}");
+
+        let persisted = std::fs::read(&store_path).unwrap();
+        let before = rpc(&audit).len();
+        assert!(bridge.handle(incoming("/backend status"), &sink).await.is_err(), "{platform}");
+        assert!(sink.failed_status.load(std::sync::atomic::Ordering::SeqCst), "{platform}");
+        assert_eq!(bridge.selected(platform, &context).unwrap(), "codex", "{platform}");
+        bridge.handle(incoming("/backend status"), &sink).await.unwrap();
+        assert_eq!(std::fs::read(&store_path).unwrap(), persisted, "{platform}");
+        assert_eq!(rpc(&audit).len(), before, "{platform}: status must not start an adapter");
+        let events = sink.recorded.0.lock().await;
+        assert!(events.iter().any(|e| e["text"].as_str().is_some_and(|text|
+            text.contains("Backend selection was saved") && text.contains("/backend status"))), "{platform}: {events:?}");
+        assert!(events.iter().any(|e| e["text"].as_str().is_some_and(|text| text.contains("Backend status could not be delivered"))), "{platform}");
+        assert!(events.iter().any(|e| e["text"].as_str().is_some_and(|text| text.starts_with("Backend: codex\n"))), "{platform}");
+        assert!(!events.iter().any(|e| e["text"].as_str().is_some_and(|text|
+            text.contains("Backend switch failed") || text.contains("fixture-private"))), "{platform}: {events:?}");
+        drop(events);
+        bridge.shutdown().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn selecting_pi_recovers_a_missing_session_after_restart() {
     let temp = tempfile::tempdir().unwrap();

@@ -5,7 +5,7 @@ use super::{
     Bridge, Event, MatrixAdmissionGuard, MatrixTurn, RequestAdmissionGuard, Sink,
     controls::{matrix_control, matrix_query, matrix_session_change},
     csv, matrix_read,
-    sessions::{BackendSwitchIssue, StoredBackendMismatch},
+    sessions::{BackendReplyDelivery, BackendSwitchIssue, StoredBackendMismatch},
     telegram_approval_control,
 };
 use crate::config::{boolean, string, strings};
@@ -469,7 +469,16 @@ impl Bridge {
         if let Err(error) = &result
             && !error.is::<crate::mattermost_receipts::ReplyDeliveryError>()
         {
-            if command == "/backend" {
+            if let Some(delivery) = error.downcast_ref::<BackendReplyDelivery>() {
+                let text = match delivery {
+                    BackendReplyDelivery::Status =>
+                        "Backend status could not be delivered. Use /backend status to check again.",
+                    BackendReplyDelivery::Selected =>
+                        "Backend selection was saved, but delivery of its confirmation could not be verified. Use /backend status to check.",
+                };
+                let kind = if event.platform == "matrix" { "notice" } else { "response" };
+                sink.emit(json!({"type":kind,"text":text})).await?;
+            } else if command == "/backend" {
                 let guidance = if let Some(issue) = error.downcast_ref::<BackendSwitchIssue>() {
                     issue.to_string()
                 } else if error.is::<StoredBackendMismatch>() {
