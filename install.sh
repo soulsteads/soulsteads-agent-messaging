@@ -11,6 +11,7 @@ main() {
   if binary=$(type -P soulsteads-messaging); then
     "$binary" workspace setup --help >/dev/null 2>&1 ||
       fail 'The installed binary does not support workspace setup. Upgrade Messaging first.'
+    printf 'Messaging CLI: %q\n' "$binary"
     exec "$binary" workspace setup "$@"
   fi
   [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] ||
@@ -64,6 +65,13 @@ main() {
   [[ -z $staged ]] || rm -f -- "$staged"
   rm -rf -- "$tmp"
   trap - EXIT
+  # The verified executable stays at its versioned path. Never edit shell
+  # startup files or replace a different launcher just to change PATH.
+  printf 'Messaging CLI: %q\n' "$binary"
+  case ":$PATH:" in
+    *":$directory:"*) ;;
+    *) printf 'To use Messaging by name in this shell: export PATH=%q:$PATH\n' "$directory" ;;
+  esac
   exec "$binary" workspace setup "$@"
 }
 

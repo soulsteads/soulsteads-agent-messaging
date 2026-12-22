@@ -51,6 +51,9 @@ before running it with Bash, or use this quickstart:
 (set -o pipefail; curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh | bash)
 ```
 
+If the installer prints an `export PATH` command, run it before using
+Messaging by name. It also prints the exact CLI path for future sessions.
+
 ## Check a gateway before starting
 
 On the published v0.7.0 release, run `soulsteads-messaging --check-config --config /path/to/gateway.json`. This checks configuration, not live startup readiness. It does not replace a startup or first-reply test.
