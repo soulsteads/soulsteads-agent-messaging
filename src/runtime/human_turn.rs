@@ -126,7 +126,7 @@ impl Bridge {
                 };
                 text.push_str(&format!("\n{name}: {status}"));
             }
-            text.push_str("\n\nThis is a read-only configuration check, not a connection test. To change a native Harness endpoint or model, open the authenticated Private Workspace Configuration and choose a host-enrolled preset, if available. Otherwise ask the Messaging operator to configure the backend on its host. Never paste API keys in chat. Changes must not overwrite saved sessions.");
+            text.push_str("\n\nThis is a read-only configuration check, not a connection test. To change a native Harness endpoint or model, open the authenticated Private Workspace Configuration (enter /bridge-config soulsteads in its chat composer), then choose a host-enrolled preset if available. Otherwise ask the Messaging operator to configure the backend on its host. Never paste API keys in chat. Changes must not overwrite saved sessions.");
             let kind = if event.platform == "matrix" { "notice" } else { "response" };
             return sink.emit(json!({"type":kind,"text":text})).await;
         }

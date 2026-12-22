@@ -245,9 +245,25 @@ try {
 
   // Native provider selection is independently scoped, not a backend switch.
   // No browser-entered URL, env, config path, or credential is accepted.
-  await mobile.panel.getByRole('button',{name:'Reload configuration'}).click();
-  await mobile.panel.getByLabel('Agent',{exact:true}).selectOption('build');
-  await mobile.panel.getByLabel('Backend profile',{exact:true}).selectOption('soulsteads');
+  await mobile.panel.getByRole('button',{name:'Back to chats'}).click();
+  await mobile.page.getByRole('button',{name:'build',exact:true}).click();
+  await mobile.page.locator('#detail-heading').filter({hasText:'build'}).waitFor();
+  const beforeSlash = JSON.stringify(await persisted());
+  const writes = [];
+  const observeSlash = request => {
+    if (['POST','PATCH'].includes(request.method()) &&
+      (new URL(request.url()).pathname.endsWith('/turns') || new URL(request.url()).pathname === api)) writes.push(request.method());
+  };
+  mobile.page.on('request', observeSlash);
+  await mobile.page.getByLabel('Message',{exact:true}).fill('/bridge-config soulsteads');
+  await mobile.page.getByRole('button',{name:'Send message'}).click();
+  await mobile.panel.getByRole('heading',{name:'Native Harness provider',exact:true}).waitFor();
+  assert.equal(await mobile.panel.getByLabel('Agent',{exact:true}).inputValue(),'build');
+  assert.equal(await mobile.panel.getByLabel('Backend profile',{exact:true}).inputValue(),'soulsteads');
+  assert.equal(await mobile.page.locator('#workspace').isVisible(),false);
+  assert.equal(JSON.stringify(await persisted()),beforeSlash,'Slash command cannot save configuration itself');
+  assert.deepEqual(writes,[],'Slash command is a local owner navigation, not a prompt or mutation');
+  mobile.page.off('request',observeSlash);
   const presetField = mobile.page.getByLabel('Endpoint and model preset',{exact:true});
   const pendingProvider = mobile.panel.locator(presetField);
   assert.equal(await pendingProvider.inputValue(),'local');

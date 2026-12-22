@@ -412,7 +412,7 @@
     }
     sync();
   }
-  async function load() {
+  async function load(requiredAgent) {
     if (busy || state.locked) return;
     attempted = busy = true;
     const drafts = captureDrafts();
@@ -423,13 +423,22 @@
       if (state.locked) return;
       model = next;
       stale = false;
+      if (requiredAgent && !model.agents.some(agent => agent.id === requiredAgent)) {
+        forms = [];
+        updateCards = [];
+        container.replaceChildren();
+        statusText('This agent is no longer available for configuration. Return to chats and choose another agent.');
+        return false;
+      }
       render(drafts);
       statusText(!model.agents.length ? 'No agents are available to configure.' : drafts.size ? 'Configuration reloaded. Review your retained edits before saving.' : model.pendingRestart ? 'Saved changes are waiting for a service restart.' : '');
+      return true;
     } catch (error) {
       if (state.locked) return;
       statusText(error.httpStatus === 404
         ? 'Configuration editing is not available in this workspace.'
         : 'Could not load configuration. Try reloading or ask the host administrator.');
+      return false;
     } finally {
       busy = false;
       refresh.hidden = false;
@@ -437,14 +446,50 @@
     }
   }
   if (entry) {
-    entry.addEventListener('click', () => {
-      if (state.locked) return;
+    function openPanel() {
       panel.hidden = false;
       entry.setAttribute('aria-pressed', 'true');
       chats.inert = true;
       heading.focus();
       window.scrollTo(0, 0);
+    }
+    entry.addEventListener('click', () => {
+      if (state.locked) return;
+      openPanel();
       if (!attempted) void load();
+    });
+    document.addEventListener('workspace-configuration-request', async event => {
+      const {agent, backend} = event.detail ?? {};
+      if (state.locked || entry.hidden || !state.agents.includes(agent)) return;
+      // Capture unsaved edits before changing the scoped selection. The same
+      // authenticated, revision-checked editor performs all writes separately.
+      if (busy) {
+        status('Configuration is still loading. Try /bridge-config again shortly.');
+        return;
+      }
+      captureDrafts();
+      // An unsuccessful reload must not leave another agent's editable form
+      // on screen while this navigation claims to target the selected chat.
+      forms = [];
+      updateCards = [];
+      container.replaceChildren();
+      selectedAgent = agent;
+      selectedConnector = undefined;
+      selectedProfile = backend;
+      openPanel();
+      // Fetch a fresh revision before allowing configuration edits for the
+      // selected chat agent, even if another agent's editor was already open.
+      if (!(await load(agent)) || state.locked || !model) return;
+      const target = model.agents.find(item => item.id === agent);
+      if (!target) {
+        statusText('This agent is no longer available for configuration. Reload configuration.');
+        return;
+      }
+      if (backend && !target.backends.some(item => item.id === backend && item.available)) {
+        statusText('The requested backend is unavailable for this agent. Check its host setup before selecting it.');
+        return;
+      }
+      container.querySelector('#configuration-backend-profile')?.focus();
     });
     document.querySelector('#configuration-back').addEventListener('click', () => {
       panel.hidden = true;
