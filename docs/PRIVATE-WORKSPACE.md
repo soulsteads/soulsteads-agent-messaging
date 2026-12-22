@@ -143,8 +143,11 @@ private key file after saving it. With multiple installed backends, pick one
 or append `-s -- --backend codex` to the Bash invocation. Setup requires a
 Messaging release that includes `workspace setup`; v0.6.0 does not.
 
-To start without systemd, append `-s -- --foreground`. With the binary installed,
-you can also run `soulsteads-messaging workspace setup --help`. Existing
+To start without systemd, append `-s -- --foreground`. The installer prints the
+exact Messaging CLI path. If it prints an `export PATH` command, run that command
+before using `soulsteads-messaging workspace setup --help` by name. The installer
+does not edit shell startup files; use the printed path (or repeat the `export PATH`
+command) in a new shell. Existing
 configuration and keys are not replaced. No external chat account is configured.
 
 ## Link a Hermes profile through Agent Home
