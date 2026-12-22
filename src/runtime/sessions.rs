@@ -21,7 +21,7 @@ pub(super) const CHAT_BACKENDS: [&str; 6] =
     ["opencode", "codex", "claude", "pi", "copilot", "soulsteads"];
 
 #[derive(Clone, Copy, Debug)]
-pub(super) enum MatrixBackendIssue {
+pub(super) enum BackendSwitchIssue {
     Usage,
     Unsupported,
     Unconfigured,
@@ -30,7 +30,7 @@ pub(super) enum MatrixBackendIssue {
     PiPathUnavailable,
 }
 
-impl MatrixBackendIssue {
+impl BackendSwitchIssue {
     pub(super) fn status(self) -> &'static str {
         match self {
             Self::Usage | Self::Unsupported => "unsupported",
@@ -41,7 +41,7 @@ impl MatrixBackendIssue {
     }
 }
 
-impl std::fmt::Display for MatrixBackendIssue {
+impl std::fmt::Display for BackendSwitchIssue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Usage => "Usage: /backend [name|status|list]",
@@ -54,7 +54,7 @@ impl std::fmt::Display for MatrixBackendIssue {
     }
 }
 
-impl std::error::Error for MatrixBackendIssue {}
+impl std::error::Error for BackendSwitchIssue {}
 
 #[derive(Debug)]
 pub(super) struct StoredBackendMismatch;
@@ -726,17 +726,17 @@ impl Bridge {
 
     /// Validate descriptors and known missing absolute paths only. Never
     /// spawn an adapter, read its credentials, or imply it can authenticate.
-    pub(super) fn matrix_backend_status(
+    pub(super) fn backend_switch_status(
         &self,
         backend: &str,
-    ) -> std::result::Result<(), MatrixBackendIssue> {
+    ) -> std::result::Result<(), BackendSwitchIssue> {
         if !CHAT_BACKENDS.contains(&backend) {
-            return Err(MatrixBackendIssue::Unsupported);
+            return Err(BackendSwitchIssue::Unsupported);
         }
         let unconfigured = if backend == "soulsteads" {
-            MatrixBackendIssue::SoulsteadsUnconfigured
+            BackendSwitchIssue::SoulsteadsUnconfigured
         } else {
-            MatrixBackendIssue::Unconfigured
+            BackendSwitchIssue::Unconfigured
         };
         let config = self.backend_config(backend).map_err(|_| unconfigured)?;
         let command = string(config, "command");
@@ -744,9 +744,9 @@ impl Bridge {
             return Err(unconfigured);
         }
         self.backend_launch_command(backend, config)
-            .map_err(|_| MatrixBackendIssue::LauncherUnavailable)?;
+            .map_err(|_| BackendSwitchIssue::LauncherUnavailable)?;
         if absolute_path_unavailable(Path::new(command)) {
-            return Err(MatrixBackendIssue::LauncherUnavailable);
+            return Err(BackendSwitchIssue::LauncherUnavailable);
         }
         // A third-party ACP adapter named pi may not start the stock CLI.
         if backend == "pi"
@@ -757,7 +757,7 @@ impl Bridge {
                 .or_else(|| config["env"]["PI_ACP_PI_COMMAND"].as_str())
             && absolute_path_unavailable(Path::new(path))
         {
-            return Err(MatrixBackendIssue::PiPathUnavailable);
+            return Err(BackendSwitchIssue::PiPathUnavailable);
         }
         Ok(())
     }

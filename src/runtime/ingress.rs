@@ -5,7 +5,7 @@ use super::{
     Bridge, Event, MatrixAdmissionGuard, MatrixTurn, RequestAdmissionGuard, Sink,
     controls::{matrix_control, matrix_query, matrix_session_change},
     csv, matrix_read,
-    sessions::{MatrixBackendIssue, StoredBackendMismatch},
+    sessions::{BackendSwitchIssue, StoredBackendMismatch},
     telegram_approval_control,
 };
 use crate::config::{boolean, string, strings};
@@ -469,26 +469,35 @@ impl Bridge {
         if let Err(error) = &result
             && !error.is::<crate::mattermost_receipts::ReplyDeliveryError>()
         {
-            if event.platform == "matrix" && matrix_control(&command) {
-                let text = if command == "/backend" {
-                    let guidance = if let Some(issue) = error.downcast_ref::<MatrixBackendIssue>() {
-                        issue.to_string()
-                    } else if error.is::<StoredBackendMismatch>() {
-                        let fresh = if self.config["matrix"]["threadIsolation"] == true {
-                            "For a fresh session, use a new isolated Matrix thread or a separate allowed room."
-                        } else {
-                            "For a fresh session, use a separate allowed Matrix room."
-                        };
-                        format!("Stored backend identity or workspace differs. Restore the original launcher settings and workspace to reopen that session. {fresh}")
-                    } else if event.text.split_whitespace().nth(1) == Some("pi") {
-                        "Pi could not start or open its session. Check the gateway logs and Pi sign-in. Make Pi available on the service PATH, or set acp.backends.pi.env.PI_PATH to its absolute executable path.".into()
-                    } else {
-                        "Check the gateway logs, backend launch settings, and backend sign-in.".into()
+            if command == "/backend" {
+                let guidance = if let Some(issue) = error.downcast_ref::<BackendSwitchIssue>() {
+                    issue.to_string()
+                } else if error.is::<StoredBackendMismatch>() {
+                    let platform = event.platform.as_str();
+                    let fresh = match platform {
+                        "matrix" if self.config["matrix"]["threadIsolation"] == true =>
+                            "For a fresh session, use a new isolated Matrix thread or a separate allowed Matrix room.",
+                        "matrix" => "For a fresh session, use a separate allowed Matrix room.",
+                        "slack" | "discord" | "mattermost" | "telegram"
+                            if boolean(&self.config[platform], "threadIsolation") =>
+                            "For a fresh session, use a new isolated thread/topic or a separate allowed conversation.",
+                        "whatsapp" | "slack" | "discord" | "mattermost" | "telegram" =>
+                            "For a fresh session, use a separate allowed conversation.",
+                        _ => "Contact the Messaging operator to start a separate conversation.",
                     };
-                    format!("Backend switch failed; previous selection and histories were preserved. {guidance}")
+                    format!("Stored backend identity or workspace differs. Restore the original launcher settings and workspace to reopen that session. {fresh}")
                 } else {
-                    format!("ACP control failed: {error}")
+                    match event.text.split_whitespace().nth(1) {
+                        Some("pi") => "Pi could not start or open its session. Check the gateway logs and Pi sign-in. Make Pi available on the service PATH, or set acp.backends.pi.env.PI_PATH to its absolute executable path.".into(),
+                        Some("soulsteads") => "Soulsteads could not start or open its session. Check the gateway logs and make sure acp.backends.soulsteads.command and args start an installed Soulsteads ACP launcher.".into(),
+                        _ => "Check the gateway logs, backend launch settings, and backend sign-in.".into(),
+                    }
                 };
+                let text = format!("Backend switch failed; previous selection and histories were preserved. {guidance}");
+                let kind = if event.platform == "matrix" { "notice" } else { "response" };
+                sink.emit(json!({"type":kind,"text":text})).await?;
+            } else if event.platform == "matrix" && matrix_control(&command) {
+                let text = format!("ACP control failed: {error}");
                 sink.emit(json!({"type":"notice","text":text})).await?;
             } else {
                 let message = error

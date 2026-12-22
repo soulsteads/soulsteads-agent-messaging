@@ -125,6 +125,76 @@ async fn matrix_backend_picker_explains_saved_workspace_mismatch_without_rebindi
 }
 
 #[tokio::test]
+async fn backend_switch_contract_is_shared_by_the_chat_connectors() {
+    for platform in ["discord", "slack", "mattermost", "telegram", "whatsapp"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let store_path = root.join("store.json");
+        let audit = root.join("codex-audit.jsonl");
+        let missing = root.join("fixture-private-missing");
+        let exe = env!("CARGO_BIN_EXE_acp-fixture");
+        let cfg = config::load(&json!({
+            "rateLimitSeconds":0, "sessionStorePath":store_path,
+            "discord":{"allowedChannels":["123456789012345678"]},
+            "acp":{"defaultBackend":"opencode","command":exe,"args":[],
+                "backendId":"current-opencode","backends":{
+                    "codex":{"command":exe,"args":[],"env":{"ACP_FIXTURE_RPC_AUDIT":audit}},
+                    "claude":{"command":missing,"args":[]},
+                    "copilot":{"command":"fixture-private-absent-acp-command-74d0","args":[]}
+                }}
+        }).to_string(), &BTreeMap::new()).unwrap();
+        let bridge = Bridge::new(cfg, BTreeMap::new(), root.join("workspace")).unwrap();
+        let incoming = |text: &str| {
+            let mut input = Event::web("picker", text);
+            input.platform = platform.into();
+            if platform == "discord" {
+                input.direct = false;
+                input.room = "123456789012345678".into();
+            }
+            input.mentioned = true;
+            input
+        };
+        let sink = Recorder::default();
+        bridge.handle(incoming("/backend list"), &sink).await.unwrap();
+        assert!(!audit.exists(), "{platform}: list launched an adapter");
+        assert!(sink.0.lock().await.iter().any(|item| item["text"]
+            .as_str().is_some_and(|text| text.contains("Backend: opencode")
+                && text.contains("Configured (not verified): opencode, codex")
+                && text.contains("claude (launcher unavailable)")
+                && !text.contains("fixture-private"))), "{platform}");
+
+        let context = bridge.context(&incoming(""));
+        bridge.handle(incoming("/backend codex"), &sink).await.unwrap();
+        assert_eq!(bridge.selected(platform, &context).unwrap(), "codex", "{platform}");
+        assert!(audit.exists(), "{platform}: successful switch never started Codex");
+        Store::new(&store_path).set(soulsteads_messaging::store::Entry {
+            connector:platform.into(), thread_id:context.clone(), session_id:"retained".into(),
+            cwd:root.display().to_string(), backend_id:"old-opencode;agent-home:retained".into(),
+            updated_at:"2026-01-01T00:00:00Z".into(), backend:"opencode".into(),
+        }, false).unwrap();
+        let initial = std::fs::read(&store_path).unwrap();
+        for (name, hint) in [
+            ("claude", "configured backend launcher is unavailable"),
+            ("soulsteads", "acp.backends.soulsteads.command"),
+            ("copilot", "Check the gateway logs"),
+            ("fixture-private-unknown", "Use /backend list"),
+            ("opencode", "separate allowed conversation"),
+        ] {
+            assert!(bridge.handle(incoming(&format!("/backend {name}")), &sink).await.is_err(), "{platform}: {name}");
+            let events = sink.0.lock().await;
+            let response = events.iter().rev()
+                .find(|event| event["type"] == "response").unwrap()["text"].as_str().unwrap();
+            assert!(response.contains(hint) && response.contains("histories were preserved"), "{platform}: {response}");
+            assert!(!response.contains("fixture-private") && !response.contains("/clear"), "{platform}: {response}");
+        }
+        assert_eq!(std::fs::read(&store_path).unwrap(), initial, "{platform}");
+        assert_eq!(bridge.selected(platform, &context).unwrap(), "codex", "{platform}");
+        assert!(!rpc(&audit).iter().any(|row| row["method"] == "session/prompt"), "{platform}");
+        bridge.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn selecting_pi_recovers_a_missing_session_after_restart() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

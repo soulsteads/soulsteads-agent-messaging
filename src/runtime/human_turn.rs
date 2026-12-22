@@ -7,7 +7,7 @@ use super::{
         telegram_model_view,
     },
     finish_response, observe_response,
-    sessions::{CHAT_BACKENDS, MatrixBackendIssue},
+    sessions::{CHAT_BACKENDS, BackendSwitchIssue},
 };
 use crate::{backend::Client, config::boolean};
 use anyhow::{Context, Result, bail};
@@ -370,7 +370,7 @@ impl Bridge {
                 .await?;
             return Ok(());
         }
-        if event.platform == "matrix" && command == "/backend" {
+        if command == "/backend" {
             let arguments: Vec<_> = argument.split_whitespace().collect();
             if arguments.is_empty()
                 || (arguments.len() == 1 && matches!(arguments[0], "status" | "list"))
@@ -378,7 +378,7 @@ impl Bridge {
                 let mut configured = Vec::new();
                 let mut unavailable = Vec::new();
                 for name in CHAT_BACKENDS {
-                    match self.matrix_backend_status(name) {
+                    match self.backend_switch_status(name) {
                         Ok(()) => configured.push(name),
                         Err(issue) => unavailable.push(format!("{name} ({})", issue.status())),
                     }
@@ -398,15 +398,13 @@ impl Bridge {
                     describe(&configured),
                     describe(&unavailable_names)
                 );
-                return sink.emit(json!({"type":"notice","text":text})).await;
+                let kind = if event.platform == "matrix" { "notice" } else { "response" };
+                return sink.emit(json!({"type":kind,"text":text})).await;
             }
             if arguments.len() != 1 {
-                return Err(MatrixBackendIssue::Usage.into());
+                return Err(BackendSwitchIssue::Usage.into());
             }
-            self.matrix_backend_status(arguments[0])?;
-        }
-        if command == "/backend" && argument.is_empty() {
-            return sink.emit(json!({"type":"response","text":format!("Backend: {}",self.selected(&event.platform,context)?)})).await;
+            self.backend_switch_status(arguments[0])?;
         }
         let backend = if command == "/backend" {
             argument.to_owned()
