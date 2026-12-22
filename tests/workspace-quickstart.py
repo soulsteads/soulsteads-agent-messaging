@@ -259,7 +259,7 @@ def download_path():
         scratch = Path(scratch)
         tools = scratch / "tools"
         tools.mkdir()
-        for name in ("bash", "uname", "getconf", "tar", "sha256sum", "awk",
+        for name in ("bash", "uname", "getconf", "tar", "gzip", "sha256sum", "awk",
                      "mktemp", "mkdir", "chmod", "cat", "ln", "rm", "cmp"):
             (tools / name).symlink_to(Path(shutil.which(name)).resolve())
         fake = tools / "codex"
