@@ -299,7 +299,7 @@ pub async fn run(bot: Bot, mut shutdown: tokio::sync::watch::Receiver<bool>) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{event_from_message, reply_text};
+    use super::{event_from_message, render_activity, reply_text};
     use serde_json::json;
     use whatsapp_rust::{
         wacore::types::message::{MessageInfo, MessageSource},
