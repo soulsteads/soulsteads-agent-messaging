@@ -75,4 +75,6 @@ main() {
   exec "$binary" workspace setup "$@"
 }
 
-main "$@"
+{
+  main "$@"
+}
