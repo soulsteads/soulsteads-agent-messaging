@@ -207,7 +207,7 @@ async function assertHomePreview(origin) {
 }
 
 try {
-  for (const dir of ['work', 'agents', 'agents/research', 'agents/build', 'agents/operations', 'agents/history']) {
+  for (const dir of ['work', 'agents', 'agents/research', 'agents/build', 'agents/operations', 'agents/quiet-operations', 'agents/history']) {
     await mkdir(join(root, dir), {mode: 0o700});
   }
   await chmod(root, 0o700);
@@ -221,8 +221,9 @@ try {
       {id: 'history', config: agent},
       {id: 'operations', config: {rateLimitSeconds: 0, acp: {command: backend, args: []},
         toolMessages: {mode: 'events', showArguments: true, showOutputFor: ['bash']}}},
+      {id: 'quiet-operations', config: {rateLimitSeconds: 0, acp: {command: backend, args: []}}},
     ],
-    privateWorkspace: {directory: join(root, 'work'), owner, origin, browserLogin: true, agents: ['research', 'build', 'operations', 'history'], toolApprovals: true, ...(!proxyMode && {configurationEditor: false})},
+    privateWorkspace: {directory: join(root, 'work'), owner, origin, browserLogin: true, agents: ['research', 'build', 'operations', 'quiet-operations', 'history'], toolApprovals: true, ...(!proxyMode && {configurationEditor: false})},
   }), {mode: 0o600});
   const archiveId = randomUUID();
   const longChatId = randomUUID();
@@ -456,7 +457,7 @@ try {
   const idlePoll = await page.waitForResponse(response =>
     new URL(response.url()).pathname === firstChatUrl && response.status() === 304);
   assert.equal(idlePoll.request().headers()['if-none-match'], emptyTag, 'Idle polling reuses the initial authenticated validator');
-  assert.equal(await page.getByRole('list', {name: 'Direct chats'}).getByRole('button').count(), 4);
+  assert.equal(await page.getByRole('list', {name: 'Direct chats'}).getByRole('button').count(), 5);
   assert.equal(await page.getByRole('button', {name: 'New chat', exact: true}).count(), 0);
   const desktopToggle = page.getByRole('button', {name: 'Agents', exact: true});
   assert.equal(await desktopToggle.isVisible(), true, 'Desktop must have a sidebar toggle');
@@ -1255,7 +1256,7 @@ try {
   await says(mobile, '#conversation-results', 'No chats or agents match your search.');
   assert.equal(await saved.getByRole('button').count(), 0);
   await search.fill('');
-  assert.equal(await saved.getByRole('button').count(), 4);
+  assert.equal(await saved.getByRole('button').count(), 5);
 
   await stop(gateway);
   assert.equal(gateway.exitCode, 0, gateway.diagnostic);
@@ -1684,6 +1685,32 @@ try {
   const otherAvailability = await (await narrow.request.get(`/api/conversations/${otherChat.id}`)).json();
   assert.equal(otherAvailability.activityTurnIds.some(id => retained.includes(id)), false,
     'Availability does not disclose another conversation’s retained IDs');
+
+  // A separate agent keeps the default argument/privacy policy. A real ACP
+  // fixture reports the same command, but its text must not enter API or DOM.
+  if (await conversationsButton.getAttribute('aria-expanded') === 'false') await conversationsButton.click();
+  await mobile.getByRole('button', {name: 'quiet-operations', exact: true}).click();
+  await says(mobile, '#detail-heading', 'quiet-operations');
+  await mobile.getByLabel('Message', {exact: true}).fill('workspace-tool-presentation');
+  await mobile.getByRole('button', {name: 'Send message'}).click();
+  const quietDetail = await waitFor(
+    async () => (await narrow.request.get('/api/agents/quiet-operations/chat')).json(),
+    detail => detail.turns.at(-1)?.state === 'completed' && detail.turns.at(-1)?.activityAvailable,
+    gateway
+  );
+  await says(mobile, '#transcript', 'Activity demo done.');
+  const quietActivity = mobile.getByRole('region', {name: 'Tool activity'});
+  const quietDrawer = quietActivity.locator('details').first();
+  if (!(await quietDrawer.evaluate(el => el.open))) await quietDrawer.locator(':scope > summary').click();
+  await quietActivity.getByText('Command text hidden by host settings (toolMessages.showArguments).', {exact: true}).waitFor();
+  assert.equal(await quietActivity.getByText('Show command', {exact:true}).count(), 0);
+  assert.equal(await quietActivity.getByText("printf 'workspace demo'", {exact:true}).count(), 0);
+  const quietReplay = await narrow.request.get(`/api/conversations/${quietDetail.id}/turns/${quietDetail.turns.at(-1).id}/activity`);
+  assert.equal(quietReplay.status(), 200);
+  const quietView = await quietReplay.json();
+  assert.equal(quietView.activity.find(row => row.id === 'command-1').commandPreview, 'hidden');
+  assert.equal(JSON.stringify(quietView).includes("printf 'workspace demo'"), false);
+  assert.equal(await mobile.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
 
   // A backend may complete instead of cancelling after acknowledging Stop.
   if (await conversationsButton.getAttribute('aria-expanded') === 'false') await conversationsButton.click();
