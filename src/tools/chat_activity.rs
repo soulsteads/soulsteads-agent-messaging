@@ -30,8 +30,6 @@ impl ChatActivity {
             .as_str()
             .or_else(|| update["title"].as_str())
             .unwrap_or("");
-        let terminal =
-            update["nativeOpenCodeShell"] == true || is_console_tool(&update["kind"], label);
         let Some(id) = update["toolCallId"]
             .as_str()
             .filter(|id| !id.is_empty() && id.len() <= 1024 && !id.chars().any(char::is_control))
@@ -44,7 +42,24 @@ impl ChatActivity {
             .iter()
             .position(|(candidate, _)| *candidate == key);
         let previous = call_position.map(|index| &self.rows[index].1);
-        let terminal = terminal || previous.is_some_and(|row| row["kind"] == "terminal");
+        let parsed;
+        let arguments = if let Some(raw) = update["rawInput"].as_str().filter(|raw| raw.len() <= 8192) {
+            parsed = serde_json::from_str(raw).unwrap_or(Value::Null);
+            &parsed
+        } else {
+            &update["rawInput"]
+        };
+        // On Matrix, actual native MCP metadata outranks shell-looking names.
+        // A sparse completion can omit the native input altogether.
+        let named_mcp = presenter.matrix_file_labels
+            && (super::mcp_repeat_key(arguments).is_some()
+                || presenter.entries.iter().any(|entry| {
+                    entry["id"] == id && super::mcp_repeat_key(&entry["details"]).is_some()
+                }));
+        let terminal = !named_mcp
+            && (update["nativeOpenCodeShell"] == true
+                || is_console_tool(&update["kind"], label)
+                || previous.is_some_and(|row| row["kind"] == "terminal"));
         let row = if terminal {
             let status = previous
                 .and_then(|row| row["status"].as_str())
@@ -74,14 +89,6 @@ impl ChatActivity {
                     _ => status,
                 }
             };
-            let parsed;
-            let arguments =
-                if let Some(raw) = update["rawInput"].as_str().filter(|raw| raw.len() <= 8192) {
-                    parsed = serde_json::from_str(raw).unwrap_or(Value::Null);
-                    &parsed
-                } else {
-                    &update["rawInput"]
-                };
             let command = ["command", "cmd", "code"]
                 .iter()
                 .find_map(|key| arguments[*key].as_str());
