@@ -249,34 +249,49 @@ fn native_activity_notice(event: &Value) -> Option<Value> {
     let page = &event["toolPresentation"];
     use crate::tools::chat_activity::{DisplayRow, display_rows};
     let mut plain = Vec::new();
-    let mut html = Vec::new();
+    let mut html = String::new();
+    let mut previous_preview = None;
     for row in display_rows(page)? {
         let (heading, command, emphasized) = match row {
-            DisplayRow::Terminal { status, command } => (format!("💻 terminal · {status}"), command, false),
+            DisplayRow::Terminal { status, command } => {
+                (format!("💻 terminal · {status}"), command, false)
+            }
             DisplayRow::Notice { text, emphasized } => (text.to_owned(), None, emphasized),
         };
         let mut rich = crate::tools::escape(&heading).replace('\n', "<br>");
         if emphasized {
             rich = format!("<strong>{rich}</strong>");
         }
+        // Matrix clients allow <pre>, but may strip CSS on inline <code>.
+        // Share one preformatted block across adjacent previews: preserve ASCII
+        // spaces for rendering and copying without a block margin between calls.
+        let has_preview = command.is_some();
+        match (previous_preview, has_preview) {
+            (Some(true), true) => html.push('\n'),
+            (Some(true), false) => html.push_str("</pre>"),
+            (Some(false), false) => html.push_str("<br>"),
+            (_, true) => html.push_str("<pre>"),
+            (None, false) => {}
+        }
+        html.push_str(&rich);
         let mut fallback = heading;
         if let Some(command) = command {
-            rich.push_str(&format!(
-                "<br><code>{}</code>",
-                crate::tools::escape(command)
-            ));
+            html.push_str(&format!("\n<code>{}</code>", crate::tools::escape(command)));
             fallback.push('\n');
             fallback.push_str(command);
         }
         plain.push(fallback);
-        html.push(rich);
+        previous_preview = Some(has_preview);
+    }
+    if previous_preview == Some(true) {
+        html.push_str("</pre>");
     }
     if plain.is_empty() {
         return None;
     }
     Some(json!({
         "msgtype":"m.notice", "body":plain.join("\n"), "m.mentions":{},
-        "format":"org.matrix.custom.html", "formatted_body":html.join("<br>")
+        "format":"org.matrix.custom.html", "formatted_body":html
     }))
 }
 
@@ -287,26 +302,28 @@ mod native_activity_tests {
     #[test]
     fn shell_notice_keeps_two_distinct_outcomes_and_escapes_code() {
         let event = json!({"toolPresentation":{"kind":"chat_tool_activity","rows":[
-            {"kind":"terminal","command":"printf '<a>&'","status":"completed"},
+            {"kind":"terminal","command":"printf 'a  b <a>&'","status":"completed"},
             {"kind":"terminal","command":"false","status":"failed"},
-            {"kind":"terminal","command":null,"status":"pending","arguments":"private"},
-            {"kind":"notice","text":"📖 Reading README.md"}
+            {"kind":"notice","text":"📖 Reading README.md","arguments":"private"},
+            {"kind":"terminal","command":"pwd","status":"running"}
         ]}});
         let rendered = native_activity_notice(&event).unwrap();
         assert_eq!(rendered["msgtype"], "m.notice");
         assert_eq!(rendered["format"], "org.matrix.custom.html");
         let html = rendered["formatted_body"].as_str().unwrap();
         let plain = rendered["body"].as_str().unwrap();
-        assert!(html.contains("completed<br><code>printf "));
-        assert!(html.contains("&lt;a&gt;&amp;"));
-        assert!(html.contains("failed<br><code>false</code><br>💻 terminal · pending"));
+        // The Playwright renderer regression consumes this exact wire markup.
+        assert_eq!(
+            html,
+            include_str!("../../../tests/fixtures/matrix-compact-activity.html").trim_end()
+        );
         assert!(!html.contains("<a>") && !html.contains("private"));
-        assert!(plain.contains("completed\nprintf '<a>&'"));
+        assert!(plain.contains("completed\nprintf 'a  b <a>&'"));
         assert!(plain.contains("failed\nfalse"));
         assert_eq!(plain.matches("completed").count(), 1);
         assert!(plain.contains("📖 Reading README.md"));
         assert!(!plain.contains("\n\n"));
-        assert!(!html.contains("<pre>") && !html.contains("<br><br>"));
+        assert_eq!(html.matches("<pre>").count(), 2);
     }
 }
 

@@ -25,24 +25,24 @@ pub fn write_pairing_qr(directory: &std::path::Path, code: &str) -> Result<()> {
 
 type ActivityIds = Arc<Mutex<HashMap<String, Option<String>>>>;
 
-#[derive(Clone)]
-pub struct WhatsAppSink {
-    context: MessageContext,
-    activity_ids: ActivityIds,
+/// The connector owns reply/edit selection. The transport only executes the
+/// selected operation and returns the SDK's outbound message ID.
+#[async_trait]
+trait WhatsAppTransport: Clone + Send + Sync + 'static {
+    async fn reply(&self, text: &str) -> Result<String>;
+    async fn edit(&self, message_id: &str, text: &str) -> Result<()>;
+    async fn upload(&self, name: &str, mime: &str, bytes: Vec<u8>) -> Result<()>;
 }
 
-impl WhatsAppSink {
-    pub fn new(context: MessageContext) -> Self {
-        Self {
-            context,
-            activity_ids: Default::default(),
-        }
-    }
-}
 #[async_trait]
-impl Sink for WhatsAppSink {
-    fn owned(&self) -> Option<Arc<dyn Sink>> {
-        Some(Arc::new(self.clone()))
+impl WhatsAppTransport for MessageContext {
+    async fn reply(&self, text: &str) -> Result<String> {
+        Ok(MessageContext::reply(self, text).await?.message_id)
+    }
+    async fn edit(&self, message_id: &str, text: &str) -> Result<()> {
+        self.edit_message(message_id.to_owned(), Message::text(text))
+            .await?;
+        Ok(())
     }
     async fn upload(&self, name: &str, mime: &str, bytes: Vec<u8>) -> Result<()> {
         use whatsapp_rust::{download::MediaType, upload::UploadOptions};
@@ -52,14 +52,36 @@ impl Sink for WhatsAppSink {
             MediaType::Document
         };
         let uploaded = self
-            .context
             .client
             .upload(bytes, kind, UploadOptions::new())
             .await?;
-        self.context
-            .send_message(media_message(name, mime, uploaded))
+        self.send_message(media_message(name, mime, uploaded))
             .await?;
         Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub struct WhatsAppSink<T = MessageContext> {
+    context: T,
+    activity_ids: ActivityIds,
+}
+
+impl<T> WhatsAppSink<T> {
+    pub fn new(context: T) -> Self {
+        Self {
+            context,
+            activity_ids: Default::default(),
+        }
+    }
+}
+#[async_trait]
+impl<T: WhatsAppTransport> Sink for WhatsAppSink<T> {
+    fn owned(&self) -> Option<Arc<dyn Sink>> {
+        Some(Arc::new(self.clone()))
+    }
+    async fn upload(&self, name: &str, mime: &str, bytes: Vec<u8>) -> Result<()> {
+        self.context.upload(name, mime, bytes).await
     }
     async fn emit(&self, event: Value) -> Result<()> {
         if matches!(event["type"].as_str(), Some("activity" | "activity_update"))
@@ -76,18 +98,14 @@ impl Sink for WhatsAppSink {
             };
             let mut sent = self.activity_ids.lock().await;
             match sent.get(id) {
-                Some(Some(message_id)) => {
-                    self.context
-                        .edit_message(message_id.clone(), Message::text(text))
-                        .await?;
-                }
+                Some(Some(message_id)) => self.context.edit(message_id, &text).await?,
                 // An uncertain send or a settlement without an original is not
                 // permission to duplicate a page or post into another turn.
                 Some(None) => {}
                 None if event["type"] == "activity" && sent.len() < 16 => {
                     sent.insert(id.to_owned(), None);
-                    let receipt = self.context.reply(text).await?;
-                    sent.insert(id.to_owned(), Some(receipt.message_id));
+                    let message_id = self.context.reply(&text).await?;
+                    sent.insert(id.to_owned(), Some(message_id));
                 }
                 None => {}
             }
@@ -104,8 +122,12 @@ fn render_activity(presentation: &Value) -> Option<String> {
             DisplayRow::Terminal { status, command } => {
                 let mut text = format!("💻 terminal · {status}");
                 if let Some(command) = command {
-                    let command = command.replace(['\r', '\n'], " ").replace('`', "ˋ");
-                    text.push_str(&format!("\n```{command}```"));
+                    // Escape only a triplet that would close WhatsApp's code
+                    // span, and separate edge backticks from the wrapper.
+                    let command = command.replace(['\r', '\n'], " ").replace("```", "``ˋ");
+                    let open_gap = if command.starts_with('`') { "\n" } else { "" };
+                    let close_gap = if command.ends_with('`') { "\n" } else { "" };
+                    text.push_str(&format!("\n```{open_gap}{command}{close_gap}```"));
                 }
                 text
             }
@@ -299,8 +321,12 @@ pub async fn run(bot: Bot, mut shutdown: tokio::sync::watch::Receiver<bool>) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{event_from_message, render_activity, reply_text};
-    use serde_json::json;
+    use super::{WhatsAppSink, WhatsAppTransport, event_from_message, render_activity, reply_text};
+    use crate::{runtime::Sink, tools::TurnPresenter};
+    use anyhow::Result;
+    use async_trait::async_trait;
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
     use whatsapp_rust::{
         wacore::types::message::{MessageInfo, MessageSource},
         waproto::whatsapp as wa,
@@ -341,7 +367,7 @@ mod tests {
         let rows = json!({"kind":"chat_tool_activity","rows":[
             {"kind":"terminal","status":"completed","command":"cargo test --locked",
              "output":"private stdout"},
-            {"kind":"terminal","status":"failed","command":"another `command`"},
+            {"kind":"terminal","status":"failed","command":"another `command` now"},
             {"kind":"notice","text":"📖 Reading file_name — completed"},
             {"kind":"terminal","status":"running"}
         ]});
@@ -349,12 +375,117 @@ mod tests {
             render_activity(&rows).as_deref(),
             Some(concat!(
                 "💻 terminal · completed\n```cargo test --locked```\n",
-                "💻 terminal · failed\n```another ˋcommandˋ```\n",
+                "💻 terminal · failed\n```another `command` now```\n",
                 "📖 Reading file_name — completed\n",
                 "💻 terminal · running"
             ))
         );
         assert!(render_activity(&json!({"kind":"tool_output","text":"ignored"})).is_none());
+    }
+
+    #[test]
+    fn command_fence_collision_isolated_from_ordinary_backticks() {
+        let rows = json!({"kind":"chat_tool_activity","rows":[
+            {"kind":"terminal","status":"completed","command":"echo `whoami` now"},
+            {"kind":"terminal","status":"failed","command":"`date`"},
+            {"kind":"terminal","status":"completed","command":"printf '````' x `date`"}
+        ]});
+        assert_eq!(
+            render_activity(&rows).as_deref(),
+            Some(concat!(
+                "💻 terminal · completed\n```echo `whoami` now```\n",
+                "💻 terminal · failed\n```\n`date`\n```\n",
+                "💻 terminal · completed\n```printf '``ˋ`' x `date`\n```"
+            ))
+        );
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Delivery {
+        Reply(String),
+        Edit { message_id: String, text: String },
+    }
+
+    #[derive(Clone, Default)]
+    struct RecordingTransport(Arc<Mutex<Vec<Delivery>>>);
+
+    #[async_trait]
+    impl WhatsAppTransport for RecordingTransport {
+        async fn reply(&self, text: &str) -> Result<String> {
+            self.0.lock().unwrap().push(Delivery::Reply(text.into()));
+            Ok("whatsapp-receipt-id".into())
+        }
+        async fn edit(&self, message_id: &str, text: &str) -> Result<()> {
+            self.0.lock().unwrap().push(Delivery::Edit {
+                message_id: message_id.into(),
+                text: text.into(),
+            });
+            Ok(())
+        }
+        async fn upload(&self, _: &str, _: &str, _: Vec<u8>) -> Result<()> {
+            unreachable!("the activity fixture never uploads media")
+        }
+    }
+
+    #[tokio::test]
+    async fn grouped_activity_updates_and_settlement_edit_the_original_reply() -> Result<()> {
+        let transport = RecordingTransport::default();
+        let sink = WhatsAppSink::new(transport.clone());
+        let updates_sink = sink.owned().expect("owned sink for callbacks");
+        let mut presenter = TurnPresenter::new(Value::Null, "whatsapp", Value::Null)
+            .with_chat_tool_groups(Some(true));
+        let start = |id, command| {
+            json!({
+                "sessionUpdate":"tool_call", "toolCallId":id, "title":"bash", "kind":"execute",
+                "status":"in_progress", "rawInput":{"command":command}
+            })
+        };
+        let changes = [
+            start("first", "pwd"),
+            start("second", "git status"),
+            json!({"sessionUpdate":"tool_call_update", "toolCallId":"first", "status":"completed"}),
+        ];
+        for (index, change) in changes.iter().enumerate() {
+            let mut events = presenter.update(change);
+            assert_eq!(events.len(), 1, "{events:?}");
+            let event = events.remove(0);
+            assert_eq!(event["activityId"], "chat-tools:0");
+            assert_eq!(event["type"], "activity");
+            if index == 0 {
+                // An update lacking its original cannot create another post.
+                let mut unmatched = event.clone();
+                unmatched["activityId"] = "unmatched".into();
+                unmatched["type"] = "activity_update".into();
+                updates_sink.emit(unmatched).await?;
+                sink.emit(event).await?;
+            } else {
+                updates_sink.emit(event).await?;
+            }
+        }
+        let mut settled = presenter.finish();
+        assert_eq!(settled.len(), 1);
+        assert_eq!(settled[0]["type"], "activity_update");
+        assert_eq!(settled[0]["activityId"], "chat-tools:0");
+        updates_sink.emit(settled.remove(0)).await?;
+        assert!(presenter.finish().is_empty());
+
+        let delivered = transport.0.lock().unwrap();
+        let edit = |text: &str| Delivery::Edit {
+            message_id: "whatsapp-receipt-id".into(),
+            text: text.into(),
+        };
+        assert_eq!(
+            delivered.as_slice(),
+            [
+                Delivery::Reply("💻 terminal · running\n```pwd```".into()),
+                edit("💻 terminal · running\n```pwd```\n💻 terminal · running\n```git status```"),
+                edit("💻 terminal · completed\n```pwd```\n💻 terminal · running\n```git status```"),
+                edit(
+                    "💻 terminal · completed\n```pwd```\n💻 terminal · outcome unavailable\n```git status```"
+                ),
+            ]
+        );
+        Ok(())
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Bounded, per-turn tool activity shared by the chat connectors.
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 use super::{Presenter, is_console_tool, utf16_prefix};
 
@@ -9,10 +10,11 @@ const ROWS_PER_POST: usize = 4;
 const MAX_ROWS: usize = 64;
 const PREVIEW_LIMIT: usize = 144;
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 enum RowKey {
     Call(String),
     RepeatedTool(String),
+    Vacant,
 }
 
 #[derive(Default)]
@@ -37,11 +39,11 @@ impl ChatActivity {
             return vec![];
         };
         let mut key = RowKey::Call(id.to_owned());
-        let position = self
+        let call_position = self
             .rows
             .iter()
             .position(|(candidate, _)| *candidate == key);
-        let previous = position.map(|index| &self.rows[index].1);
+        let previous = call_position.map(|index| &self.rows[index].1);
         let terminal = terminal || previous.is_some_and(|row| row["kind"] == "terminal");
         let row = if terminal {
             let status = previous
@@ -142,36 +144,51 @@ impl ChatActivity {
                 }
             }
         };
-        let position = self
+        let mut position = self
             .rows
             .iter()
             .position(|(candidate, _)| *candidate == key);
-        if let Some(index) = position
-            && row["repeatCount"].is_u64()
-            && self.rows[index].1["text"] == row["text"]
+        let mut changed = BTreeSet::new();
+        if matches!(key, RowKey::RepeatedTool(_))
+            && let Some(provisional) = call_position
         {
-            // A known failure can change the state while the heading stays
-            // "running". Save it for settlement without a redundant edit.
-            self.rows[index].1 = row;
-            return vec![];
+            if position.is_some() {
+                // The call joined an existing repeated-tool row. Keep other
+                // slots fixed so already published page IDs do not shift.
+                self.rows[provisional] = (RowKey::Vacant, Value::Null);
+                changed.insert(provisional / ROWS_PER_POST);
+            } else {
+                // The first named update promotes the provisional row in place.
+                self.rows[provisional].0 = key.clone();
+                position = Some(provisional);
+            }
         }
-        if position.is_some_and(|index| self.rows[index].1 == row)
-            || (position.is_none() && self.rows.len() >= MAX_ROWS)
-        {
-            return vec![];
-        }
-        let index = if let Some(index) = position {
-            self.rows[index].1 = row;
-            index
-        } else {
+        if let Some(index) = position {
+            let previous = &self.rows[index].1;
+            if *previous != row {
+                // A known failure can change the state while the heading
+                // stays "running". Save it without a redundant edit.
+                if !row["repeatCount"].is_u64() || previous["text"] != row["text"] {
+                    changed.insert(index / ROWS_PER_POST);
+                }
+                self.rows[index].1 = row;
+            }
+        } else if let Some(index) = self.rows.iter().position(|(key, _)| *key == RowKey::Vacant) {
+            self.rows[index] = (key, row);
+            changed.insert(index / ROWS_PER_POST);
+        } else if self.rows.len() < MAX_ROWS {
+            let index = self.rows.len();
             self.rows.push((key, row));
-            self.rows.len() - 1
-        };
-        vec![self.page(index / ROWS_PER_POST, "activity")]
+            changed.insert(index / ROWS_PER_POST);
+        }
+        changed
+            .into_iter()
+            .map(|page| self.page(page, "activity"))
+            .collect()
     }
 
     pub(super) fn finish(&mut self) -> Vec<Value> {
-        let mut changed = std::collections::BTreeSet::new();
+        let mut changed = BTreeSet::new();
         for (index, (_, row)) in self.rows.iter_mut().enumerate() {
             if matches!(row["status"].as_str(), Some("pending" | "running")) {
                 if row["kind"] == "terminal" {
@@ -195,13 +212,17 @@ impl ChatActivity {
     }
 
     fn page(&self, page: usize, event_type: &str) -> Value {
-        let rows = self
+        let rows: Vec<_> = self
             .rows
             .iter()
             .skip(page * ROWS_PER_POST)
             .take(ROWS_PER_POST)
-            .map(|(_, row)| row)
-            .collect::<Vec<_>>();
+            .filter_map(|(key, row)| (*key != RowKey::Vacant).then_some(row))
+            .collect();
+        // Connectors cannot post an empty body. Clear a now-empty page via
+        // a neutral edit, never by leaving the provisional outcome visible.
+        let empty = json!({"kind":"notice","text":"Tool activity consolidated."});
+        let rows = if rows.is_empty() { vec![&empty] } else { rows };
         json!({
             "type":event_type,
             "activityId":format!("chat-tools:{page}"),
@@ -472,6 +493,121 @@ mod tests {
                 == "chat_tool_activity"
                 && event.to_string().contains("selected stdout fixture")));
         }
+    }
+
+    fn sparse_call(id: &str) -> Value {
+        json!({"sessionUpdate":"tool_call","toolCallId":id,"status":"in_progress"})
+    }
+
+    fn named_call(id: &str, kind: &str, status: &str) -> Value {
+        json!({"sessionUpdate":"tool_call_update","toolCallId":id,"status":status,
+            "rawInput":{"type":kind,"server":"fixture","namespace":"fixture","tool":"lookup"}})
+    }
+
+    #[test]
+    fn named_completion_replaces_the_provisional_row_before_turn_settlement() {
+        for kind in ["mcpToolCall", "dynamicToolCall"] {
+            let mut presenter = super::super::TurnPresenter::new(
+                json!({"mode":"events"}),
+                "mattermost",
+                Value::Null,
+            )
+            .with_chat_tool_groups(Some(true));
+            let started = presenter.update(&sparse_call("call"));
+            assert_eq!(
+                started[0]["toolPresentation"]["rows"][0]["text"],
+                "⚙️ Tool — running"
+            );
+
+            let completed = presenter.update(&named_call("call", kind, "completed"));
+            assert_eq!(completed[0]["activityId"], started[0]["activityId"]);
+            let rows = completed[0]["toolPresentation"]["rows"].as_array().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["text"], "⚙️ lookup — completed");
+            assert!(
+                presenter.finish().is_empty(),
+                "completed call must not settle twice"
+            );
+        }
+    }
+
+    #[test]
+    fn sparse_completion_keeps_the_promoted_repeat_identity() {
+        let mut presenter = Presenter::new(json!({"mode":"events"}));
+        presenter.grouped_tool_repeats = true;
+        let mut group = ChatActivity::default();
+        let started = group.update(&mut presenter, &sparse_call("call"));
+        let named = group.update(
+            &mut presenter,
+            &named_call("call", "mcpToolCall", "in_progress"),
+        );
+        assert_eq!(named[0]["activityId"], started[0]["activityId"]);
+        assert_eq!(
+            named[0]["toolPresentation"]["rows"][0]["text"],
+            "⚙️ lookup — running"
+        );
+
+        let completed = group.update(
+            &mut presenter,
+            &json!({"sessionUpdate":"tool_call_update","toolCallId":"call","status":"completed"}),
+        );
+        assert_eq!(completed[0]["activityId"], started[0]["activityId"]);
+        let rows = completed[0]["toolPresentation"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["text"], "⚙️ lookup — completed");
+        assert!(group.finish().is_empty());
+    }
+
+    #[test]
+    fn promotion_into_an_existing_repeated_row_edits_both_published_pages() {
+        let mut presenter = Presenter::new(json!({"mode":"events"}));
+        presenter.grouped_tool_repeats = true;
+        let mut group = ChatActivity::default();
+        group.update(
+            &mut presenter,
+            &named_call("first", "mcpToolCall", "completed"),
+        );
+        for index in 1..ROWS_PER_POST {
+            group.update(
+                &mut presenter,
+                &json!({
+                    "sessionUpdate":"tool_call","toolCallId":format!("shell-{index}"),
+                    "kind":"execute","status":"completed"
+                }),
+            );
+        }
+        let sparse = group.update(&mut presenter, &sparse_call("second"));
+        assert_eq!(sparse[0]["activityId"], "chat-tools:1");
+        let promoted = group.update(
+            &mut presenter,
+            &named_call("second", "mcpToolCall", "failed"),
+        );
+        assert_eq!(promoted.len(), 2);
+        assert_eq!(promoted[0]["activityId"], "chat-tools:0");
+        assert_eq!(
+            promoted[0]["toolPresentation"]["rows"][0]["text"],
+            "⚙️ lookup (2x) — failed"
+        );
+        assert_eq!(
+            promoted[0]["toolPresentation"]["rows"]
+                .as_array()
+                .unwrap()
+                .len(),
+            ROWS_PER_POST
+        );
+        assert_eq!(promoted[1]["activityId"], "chat-tools:1");
+        assert_eq!(
+            promoted[1]["toolPresentation"]["rows"][0]["text"],
+            "Tool activity consolidated."
+        );
+        assert!(group.finish().is_empty());
+
+        let reused = group.update(&mut presenter, &sparse_call("third"));
+        assert_eq!(reused[0]["activityId"], "chat-tools:1");
+        assert_eq!(
+            reused[0]["toolPresentation"]["rows"][0]["text"],
+            "⚙️ Tool — running"
+        );
     }
 
     #[test]
