@@ -42,7 +42,7 @@ fn slack_event(id: u64, room: &str, kind: &str, user: &str) -> Value {
 async fn exercise(kind: &str, settings: Value, events: Vec<(Value, bool)>) -> Result<()> {
     let case = PROTOCOLS.iter().find(|case| case.kind == kind).unwrap();
     let (mut run, root) =
-        RunningReplay::start_with_fixture(case, false, false, None, Some((settings, 0))).await?;
+        RunningReplay::start_with_fixture(case, false, false, None, Some((settings, 0)), false).await?;
     let mut expected_count = 0;
     let mut expected_destinations = Vec::new();
     let identity = if kind == "slack" { "UBOT" } else { "BOT" };
@@ -213,7 +213,7 @@ async fn discord_rate_limited_prompt_gets_existing_reply_with_or_without_channel
             settings["allowedChannels"] = json!([PARENT]);
         }
         let (mut run, root) =
-            RunningReplay::start_with_fixture(case, false, false, None, Some((settings, 60)))
+            RunningReplay::start_with_fixture(case, false, false, None, Some((settings, 60)), false)
                 .await?;
         run.fixture
             .enqueue_socket(discord_event(10, PARENT, Some(GUILD), "human"))
