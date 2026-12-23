@@ -285,12 +285,14 @@
                 <button id="send" type="submit" class="primary" aria-label="Send message">Send <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5m-6 6 6-6 6 6"/></svg></button>
               </div>
               <div id="image-selection" hidden>
-                <p id="image-names" role="status"></p>
+                <p id="image-names" class="sr-only" role="status"></p>
+                <ul id="image-previews" aria-label="Selected images"></ul>
                 <button id="clear-images" type="button">Clear attachments</button>
               </div>
               <p id="send-feedback" class="draft-conflict" role="status" hidden></p>
               <p id="image-error" class="draft-conflict" role="status" hidden></p>
               <div class="composer-notes">
+                <button id="command-launcher" type="button" aria-label="Workspace commands" aria-controls="workspace-commands" aria-expanded="false" title="Open Workspace commands"><kbd aria-hidden="true">/</kbd> Commands</button>
                 <p id="composer-help">Type <kbd>/</kbd> for commands · Shift+Enter for a new line</p>
                 <p id="image-limits" hidden></p>
               </div>
