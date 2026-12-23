@@ -68,6 +68,54 @@ impl std::fmt::Display for PiSessionMissing {
 
 impl std::error::Error for PiSessionMissing {}
 
+/// Fixed ACP application codes for failures actually reported by native Pi.
+/// Never derive these from free-form provider error strings.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PiFailure {
+    PromptRejected,
+    Generation,
+    UnexpectedAbort,
+    NativeEvent,
+    PromptRejectedNoModelReported,
+}
+
+impl PiFailure {
+    pub(crate) fn code(self) -> i32 {
+        match self {
+            Self::PromptRejected => -32071,
+            Self::Generation => -32072,
+            Self::UnexpectedAbort => -32073,
+            Self::NativeEvent => -32074,
+            Self::PromptRejectedNoModelReported => -32075,
+        }
+    }
+
+    pub(crate) fn from_code(code: i32) -> Option<Self> {
+        Some(match code {
+            -32071 => Self::PromptRejected,
+            -32072 => Self::Generation,
+            -32073 => Self::UnexpectedAbort,
+            -32074 => Self::NativeEvent,
+            -32075 => Self::PromptRejectedNoModelReported,
+            _ => return None,
+        })
+    }
+}
+
+impl std::fmt::Display for PiFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::PromptRejected => "Pi rejected the prompt at submission",
+            Self::Generation => "Pi reported a generation failure",
+            Self::UnexpectedAbort => "Pi reported an unexpected abort",
+            Self::NativeEvent => "Pi reported a native error event",
+            Self::PromptRejectedNoModelReported => "Pi rejected the prompt; its last observed state reported no selected model",
+        })
+    }
+}
+
+impl std::error::Error for PiFailure {}
+
 pub(crate) fn protocol_error(error: impl std::fmt::Display) -> agent_client_protocol::Error {
     let message = error.to_string();
     let mut end = message.len().min(8192);

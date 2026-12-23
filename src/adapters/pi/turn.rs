@@ -1,5 +1,5 @@
 //! One ACP collector across native steps, retries and queued admissions.
-use super::process::Process;
+use super::{super::PiFailure, process::Process};
 use anyhow::{Result, bail};
 use std::{
     collections::HashMap,
@@ -12,8 +12,31 @@ use tokio::sync::{Mutex, watch};
 #[derive(Clone)]
 pub(super) enum Terminal {
     Complete(String),
-    Error(String),
+    Error(TurnFailure),
 }
+
+#[derive(Clone)]
+pub(super) enum TurnFailure {
+    Reported(PiFailure),
+    Other(String),
+}
+
+impl TurnFailure {
+    pub(super) fn from_error(error: &anyhow::Error) -> Self {
+        match error.downcast_ref::<PiFailure>() {
+            Some(failure) => Self::Reported(*failure),
+            None => Self::Other(error.to_string()),
+        }
+    }
+
+    pub(super) fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::Reported(failure) => failure.into(),
+            Self::Other(message) => anyhow::Error::msg(message),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Completion {
     pub(super) admissions: usize,
@@ -21,7 +44,7 @@ pub(super) struct Completion {
     pub(super) started: bool,
     pub(super) finished: bool,
     pub(super) cancelled: bool,
-    pub(super) failure: Option<String>,
+    pub(super) failure: Option<TurnFailure>,
 }
 pub(super) struct Turn {
     pub(super) live: Arc<AtomicBool>,
@@ -95,7 +118,7 @@ impl Turn {
         status.settled = true;
         self.complete_if_ready(&mut status);
     }
-    pub(super) fn fail(&self, error: String) {
+    pub(super) fn fail(&self, error: TurnFailure) {
         let mut status = self.status.lock().unwrap();
         status.failure = Some(error);
     }
