@@ -85,7 +85,7 @@ pub fn run() {
     let mut streaming = false;
     let mut thinking = "off".to_owned();
     let mut model = "reasoning".to_owned();
-    let no_model = std::env::var_os("PI_FIXTURE_NO_MODEL").is_some();
+    let mut no_model = std::env::var_os("PI_FIXTURE_NO_MODEL").is_some();
     let mut pending_dialog = false;
     let mut compact = None::<Value>;
     for line in io::stdin().lock().lines() {
@@ -200,6 +200,11 @@ pub fn run() {
                     "native-error" => {
                         send(json!({"type":"error","message":"fixture-private-native-error"}));
                         send(json!({"type":"agent_settled"}));
+                        streaming = false;
+                    }
+                    "select-model-during-turn" | "drop-model-during-turn" => {
+                        no_model = prompt == "drop-model-during-turn";
+                        reply(&path, "model selection changed", true);
                         streaming = false;
                     }
                     "retry" => {

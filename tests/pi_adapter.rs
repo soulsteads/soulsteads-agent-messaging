@@ -274,6 +274,30 @@ async fn pi_prompt_rejection_identifies_last_observed_missing_model() {
 }
 
 #[tokio::test]
+async fn pi_model_observation_tracks_later_existing_state_checks() {
+    let root = tempfile::tempdir().unwrap();
+    let mut options = options(root.path());
+    options.env.insert("PI_FIXTURE_NO_MODEL".into(), "1".into());
+    let client = Client::connect(options).await.unwrap();
+    client.new_session().await.unwrap();
+    let code = |error: anyhow::Error| -> i32 {
+        error.downcast_ref::<agent_client_protocol::Error>().unwrap().code.into()
+    };
+    assert_eq!(code(client.prompt("fail-ack", vec![]).await.unwrap_err()), -32075);
+    let state_checks = || audit(root.path()).iter()
+        .filter(|row| row["type"] == "get_state").count();
+    let before = state_checks();
+    client.prompt("select-model-during-turn", vec![]).await.unwrap();
+    assert_eq!(state_checks(), before + 1, "only the existing completion state check");
+    assert_eq!(code(client.prompt("fail-ack", vec![]).await.unwrap_err()), -32071);
+    let before = state_checks();
+    client.prompt("drop-model-during-turn", vec![]).await.unwrap();
+    assert_eq!(state_checks(), before + 1, "only the existing completion state check");
+    assert_eq!(code(client.prompt("fail-ack", vec![]).await.unwrap_err()), -32075);
+    client.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn pi_cancellation_clears_queue_and_reaches_native_idle() {
     let root = tempfile::tempdir().unwrap();
     let client = Client::connect(options(root.path())).await.unwrap();
