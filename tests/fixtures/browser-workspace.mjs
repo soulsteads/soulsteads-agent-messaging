@@ -708,9 +708,10 @@ try {
   await commandLauncher.click();
   assert.equal(await commands.isVisible(), true);
   assert.equal(await commandLauncher.getAttribute('aria-expanded'), 'true');
-  assert.equal(await message.inputValue(), '/');
+  assert.equal(await message.inputValue(), '', 'Opening the command launcher must not insert draft text');
   await message.press('Escape');
   assert.equal(await commandLauncher.getAttribute('aria-expanded'), 'false');
+  assert.equal(await message.inputValue(), '');
   assert.equal((await readChat()).id, null, 'The launcher must not send a prompt');
   await message.fill('');
   await message.fill('/');
@@ -1184,7 +1185,7 @@ try {
     await composer.fill('');
     const launcher = mobile.getByRole('button', {name:'Workspace commands',exact:true});
     await launcher.click();
-    assert.equal(await composer.inputValue(),'/');
+    assert.equal(await composer.inputValue(),'');
     const palette = await mobile.getByRole('group', {name: 'Workspace commands'}).boundingBox();
     assert.ok(palette && palette.x >= 0 && palette.x + palette.width <= viewport.width,
       `The command menu should fit the ${viewport.width}px viewport`);
@@ -1867,6 +1868,67 @@ try {
   assert.equal((await narrow.request.get('/api/workspace')).status(), 200);
   assert.deepEqual(errors, []);
   await assertHomePreview(origin);
+  // Touch emulation and shortened CSS viewports are not a physical IME test.
+  // Use the real service and a synthetic image to prove a purely visual menu
+  // cannot leave text that prevents an image-only message from being admitted.
+  const touch = await browser.newContext({baseURL:origin, ignoreHTTPSErrors:proxyMode,
+    viewport:{width:411,height:814}, isMobile:true, hasTouch:true});
+  touch.setDefaultTimeout(7500);
+  try {
+    const phone = await touch.newPage();
+    await phone.goto('/');
+    assert.equal((await signIn(phone)).status(),303);
+    const composer = phone.getByRole('textbox',{name:'Message',exact:true});
+    const sidebar = phone.getByRole('button',{name:'Agents',exact:true});
+    const research = phone.getByRole('button',{name:'research',exact:true});
+    await composer.waitFor();
+    if (!(await research.isVisible())) await sidebar.tap();
+    await research.tap();
+    await says(phone,'#detail-heading','research');
+    assert.equal(await phone.evaluate(()=>matchMedia('(pointer: coarse)').matches),true);
+    const launcher = phone.getByRole('button',{name:'Workspace commands',exact:true});
+    const palette = phone.getByRole('group',{name:'Workspace commands'});
+    const writes = [];
+    phone.on('request',request=>{
+      if (request.method()==='POST' && new URL(request.url()).pathname==='/api/agents/research/chat/turns') writes.push(request.postDataJSON());
+    });
+    for (const [viewport, dismiss] of [[{width:411,height:430},'tap'],[{width:749,height:400},'escape']]) {
+      await phone.setViewportSize(viewport);
+      assert.equal(await composer.inputValue(),'');
+      await launcher.tap();
+      assert.equal(await composer.inputValue(),'');
+      assert.equal(await palette.isVisible(),true);
+      assert.equal(await palette.locator('button').first().evaluate(button=>{
+        const rect=button.getBoundingClientRect(), v=window.visualViewport;
+        return rect.left>=0 && rect.right<=innerWidth && rect.top>=v.offsetTop
+          && rect.bottom<=v.offsetTop+v.height+1;
+      }),true,'The first command remains in the shortened visible viewport');
+      if (dismiss==='tap') await launcher.tap();
+      else await composer.press('Escape');
+      assert.equal(await palette.isVisible(),false);
+      assert.equal(await composer.inputValue(),'');
+      await phone.getByLabel('Attach images').setInputFiles(attachment);
+      const before = writes.length;
+      const admitted = phone.waitForResponse(response=>response.request().method()==='POST' && new URL(response.url()).pathname==='/api/agents/research/chat/turns');
+      await phone.getByRole('button',{name:'Send message',exact:true}).tap();
+      assert.equal((await admitted).status(),202);
+      assert.equal(writes.length,before+1);
+      assert.equal(writes.at(-1).text,'');
+      assert.equal(writes.at(-1).images.length,1);
+      await waitFor(async()=>(await touch.request.get('/api/agents/research/chat')).json(),
+        row=>row.turns.at(-1)?.state==='completed' && row.turns.at(-1)?.attachments===1,gateway);
+      await phone.getByRole('button',{name:'Stop generation'}).waitFor({state:'hidden'});
+      assert.equal(await composer.inputValue(),'');
+      assert.equal(await phone.locator('#image-selection').isVisible(),false);
+    }
+    assert.equal(writes.length,2,'Each dismissal permits exactly one image-only message');
+    await composer.fill('/');
+    await composer.press('Escape');
+    assert.equal(await composer.inputValue(),'/', 'A manually typed slash is still a real command draft');
+    await composer.fill('');
+  } finally {
+    await touch.close();
+  }
   // Keep a stale open tab across a real gateway restart that removes its agent.
   const removedContext = await browser.newContext({baseURL: origin, ignoreHTTPSErrors: proxyMode});
   removedContext.setDefaultTimeout(7500);
