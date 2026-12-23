@@ -1282,6 +1282,8 @@ try {
   assert.equal(await activity.evaluate(el => el.getAnimations({subtree: true}).length), 0);
   assert.equal((await guest.request.post(`${controls}/turns/${running.turns.at(-1).id}/cancel`, {headers: {Origin: origin}})).status(), 401);
   assert.equal(await mobile.getByRole('button', {name: 'Stop generation'}).isVisible(), true);
+  assert.equal(await mobile.locator('#send-icon').isVisible(),false,'Stop hides the send arrow');
+  assert.equal(await mobile.locator('#stop-icon').isVisible(),true,'Stop shows the square icon');
   if (polishScreenshots) await mobile.screenshot({path:join(polishScreenshots,'composer-stop-mobile.png'),animations:'disabled'});
   const mobileMessage = mobile.getByLabel('Message', {exact: true});
   await mobileMessage.fill('/status');
@@ -1827,6 +1829,8 @@ try {
   assert.deepEqual(turnWrites, [`${buildPath}/turns`, cancelPath], 'No turn is replayed during cancellation settlement');
   assert.equal(await runningComposer.inputValue(),draftWhileRunning,'Stopping must preserve the next unsent draft');
   assert.equal(await mobile.locator('#send').getAttribute('aria-label'),'Send message');
+  assert.equal(await mobile.locator('#send-icon').isVisible(),true,'Settling restores the send arrow');
+  assert.equal(await mobile.locator('#stop-icon').isVisible(),false,'Settling hides the square icon');
   await runningComposer.fill('');
   // A turn can finish on another device while the user is pressing Stop.
   // Releasing the held press must not turn it into an unintended Send.
@@ -1844,6 +1848,39 @@ try {
   assert.equal(await mobile.locator('#send').evaluate(button=>button.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true}))),false);
   assert.equal(turnWrites.length,beforeStaleClick,'A stale Stop press cannot submit the next draft');
   assert.equal(await runningComposer.inputValue(),retainedNext);
+  await runningComposer.fill('');
+  // Real keyboard activation: hold Space on Stop until the separate owner
+  // request settles the turn, then release. It must not submit the draft.
+  await runningComposer.fill(completionPrompt);
+  await mobile.locator('#send').focus();
+  await mobile.keyboard.press('Enter');
+  const keyboardRunning=await waitFor(readBuild,row=>row.turns.at(-1)?.id!==nextRunning.turns.at(-1).id && row.turns.at(-1)?.state==='running',gateway);
+  await mobile.getByRole('button',{name:'Stop generation'}).waitFor();
+  const keyboardDraft='Draft retained across held Space';
+  await runningComposer.fill(keyboardDraft);
+  await mobile.locator('#send').focus();
+  await mobile.keyboard.down('Space');
+  const keyboardCancel=`/api/conversations/${keyboardRunning.id}/turns/${keyboardRunning.turns.at(-1).id}/cancel`;
+  assert.equal((await narrow.request.post(keyboardCancel,{headers:{Origin:origin}})).status(),202);
+  await mobile.getByRole('button',{name:'Send message'}).waitFor();
+  const beforeRelease=turnWrites.length;
+  await mobile.keyboard.up('Space');
+  await mobile.waitForTimeout(250);
+  assert.equal(turnWrites.length,beforeRelease,'Held Space on Stop must not send a draft after external settlement');
+  assert.equal(await runningComposer.inputValue(),keyboardDraft);
+  // Positive control: the same focused button still submits with keyboard.
+  await runningComposer.fill(completionPrompt);
+  await mobile.locator('#send').focus();
+  await mobile.keyboard.press('Space');
+  const positiveKeyboard=await waitFor(readBuild,row=>row.turns.at(-1)?.id!==keyboardRunning.turns.at(-1).id && row.turns.at(-1)?.state==='running',gateway);
+  await mobile.getByRole('button',{name:'Stop generation'}).waitFor();
+  const positiveCancel=`/api/conversations/${positiveKeyboard.id}/turns/${positiveKeyboard.turns.at(-1).id}/cancel`;
+  const positiveAck=mobile.waitForResponse(response=>new URL(response.url()).pathname===positiveCancel&&response.request().method()==='POST');
+  await mobile.locator('#send').focus();
+  await mobile.keyboard.press('Space');
+  assert.equal((await positiveAck).status(),202);
+  await mobile.getByRole('button',{name:'Send message'}).waitFor();
+  console.log('Real Space down/settlement/up regression and keyboard Send/Stop positive controls passed.');
   await runningComposer.fill('');
   mobile.off('request', trackTurnWrite);
   const [mobileSession] = await narrow.cookies();

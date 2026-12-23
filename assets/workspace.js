@@ -1815,8 +1815,9 @@ function syncSend(active = Boolean(activeTurn())) {
   button.dataset.mode = active ? 'stop' : 'send';
   button.setAttribute('aria-label', active ? (cancellation ? 'Stopping generation' : 'Stop generation') : 'Send message');
   $('send-label').textContent = active ? (cancellation ? 'Stopping' : 'Stop') : 'Send';
-  $('send-icon').hidden = active;
-  $('stop-icon').hidden = !active;
+  // These are SVG elements; toggle the real attribute, not an HTML-only property.
+  $('send-icon').toggleAttribute('hidden', active);
+  $('stop-icon').toggleAttribute('hidden', !active);
   button.disabled = state.busy || !draftAgent() || (active ? cancellation :
     (!localComposerCommand() && (state.chatReadFailure || state.writeUnconfirmed || state.directChanged || !homeReady())));
   syncCommandLauncher();
