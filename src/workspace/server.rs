@@ -259,6 +259,37 @@ fn valid_prompt(text: &str, images: usize) -> bool {
         && text.chars().all(valid_transcript_char)
 }
 
+// Direct Workspace turns carry prompts only, not connector controls. The
+// authenticated UI handles these names locally (or explains unavailable
+// controls). Reject them here too before cooldown, reservation or dispatch:
+// older clients must not forward a backend/configuration command as a prompt.
+fn workspace_control_prompt(text: &str) -> bool {
+    let Some(token) = text.split_whitespace().next() else {
+        return false;
+    };
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "/" | "/search" | "/file" | "/status" | "/backend" | "/bridge-config" | "/bridge_config"
+        | "/stop" | "/cancel" | "/help" | "/commands" | "/h" | "/model" | "/models" | "/effort"
+        | "/mode" | "/agent" | "/config" | "/compact" | "/clear" | "/reset" | "/restart"
+        | "/p" | "/projects" | "/s" | "/sessions" | "/m" | "/mirror" | "/r" | "/reload"
+        | "/d" | "/detach" | "/resume" | "/recover" | "/approve" | "/deny"
+    )
+}
+
+#[test]
+fn workspace_reserves_shared_bridge_commands_at_both_boundaries() {
+    let script = include_str!("../../assets/workspace.js");
+    for &(name, _) in crate::runtime::BRIDGE_CHAT_COMMANDS {
+        let command = format!("/{name}");
+        assert!(workspace_control_prompt(&command), "{command}");
+        assert!(script.contains(&format!("'{command}'")), "{command} missing in Workspace UI");
+    }
+    for prompt in ["/fixture-native argument", "/some/path", "Explain /backend", "/backend-other"] {
+        assert!(!workspace_control_prompt(prompt), "{prompt}");
+    }
+}
+
 fn valid_transcript_char(c: char) -> bool {
     !c.is_control() || matches!(c, '\n' | '\r' | '\t')
 }
@@ -1308,7 +1339,10 @@ async fn chat(
         if home.is_none() {
             let choices = config.approved_backend_choices(&agent);
             if !choices.is_empty() {
-                value["backendChoices"] = json!(choices.iter().map(|id| json!({"id":id,"available":bridge.workspace_backend_choice_available(id)})).collect::<Vec<_>>());
+                value["backendChoices"] = json!(choices.iter().map(|id| {
+                    let (available, launcher_status) = bridge.workspace_backend_choice_status(id);
+                    json!({"id": id, "available": available, "launcherStatus": launcher_status})
+                }).collect::<Vec<_>>());
             }
         }
         if let Some(backend) = backend && (!config.approves_backend(&agent, backend)
@@ -2219,6 +2253,12 @@ async fn send(
     Json(input): Json<NewTurn>,
 ) -> Result<(StatusCode, Json<Turn>), SendError> {
     let bridge = app.agents.get(&agent).ok_or(NOT_FOUND)?.clone();
+    if workspace_control_prompt(&input.text) {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Workspace control commands must be handled in the Workspace UI. Use its command menu.",
+        ).into());
+    }
     let cooldown = app.cooldowns.get(&agent).ok_or(NOT_FOUND)?.clone();
     // Give a known, definitely-unsent rejection priority over worker capacity.
     // Recheck inside the owned worker before taking any journal action.

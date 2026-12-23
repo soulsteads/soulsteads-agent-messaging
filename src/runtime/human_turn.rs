@@ -105,30 +105,9 @@ impl Bridge {
         // session opening, and any mutable conversation state.
         if matches!(command.as_str(), "/bridge-config" | "/bridge_config") {
             let args: Vec<_> = command_text.split_whitespace().skip(1).collect();
-            let selected = self.selected(&event.platform, context)?;
-            let selected = if CHAT_BACKENDS.contains(&selected.as_str()) {
-                selected.as_str()
-            } else {
-                "unrecognized"
-            };
-            let targets: Vec<&str> = match args.as_slice() {
-                [] | ["status"] | ["list"] => CHAT_BACKENDS.to_vec(),
-                [name] if CHAT_BACKENDS.contains(name) => vec![*name],
-                _ => return sink.emit(json!({"type":"response","text":
-                    "Usage: /bridge-config [backend|status|list]. Do not send credentials in chat."
-                })).await,
-            };
-            let mut text = format!("Messaging backend configuration\nCurrent backend: {selected}\n");
-            for name in targets {
-                let status = match self.backend_switch_status(name) {
-                    Ok(()) => "Configured (not verified). Check the backend's own model and sign-in settings.".to_owned(),
-                    Err(issue) => format!("{}: {issue}", issue.status()),
-                };
-                text.push_str(&format!("\n{name}: {status}"));
-            }
-            text.push_str("\n\nThis is a read-only configuration check, not a connection test. To change a native Harness endpoint or model, open the authenticated Private Workspace Configuration (enter /bridge-config soulsteads in its chat composer), then choose a host-enrolled preset if available. Otherwise ask the Messaging operator to configure the backend on its host. Never paste API keys in chat. Changes must not overwrite saved sessions.");
+            let text = self.bridge_config_menu(&event.platform, context, &args)?;
             let kind = if event.platform == "matrix" { "notice" } else { "response" };
-            return sink.emit(json!({"type":kind,"text":text})).await;
+            return sink.emit(json!({"type":kind,"text":text,"configurationMenu":true})).await;
         }
         let cancel_dispatch = if command == "/cancel" {
             if let Some(turn) = &turn {

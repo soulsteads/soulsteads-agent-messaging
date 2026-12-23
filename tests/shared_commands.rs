@@ -110,7 +110,7 @@ fn source_cases(root: &Path, steps: &Value, picker: &Value) -> Vec<Value> {
                 }) {
                     let tail = tail.replacen(
                         "- /backend - Show or switch the backend\n",
-                        "- /backend - Show or switch the backend\n- /bridge-config - Show Messaging backend setup guidance\n",
+                        "- /backend - Show or switch the backend\n- /bridge-config - Open Messaging backend configuration menu\n",
                         1,
                     );
                     *value = json!(format!(

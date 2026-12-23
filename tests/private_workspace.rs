@@ -2401,7 +2401,11 @@ async fn owner_backend_choice_creates_distinct_chat_and_never_falls_back() {
     let snapshot = get_chat(&client,&origin,&cookie).await;
     assert!(snapshot["id"].is_null());
     assert_eq!(snapshot["executionContext"]["backend"],"opencode");
-    assert_eq!(snapshot["backendChoices"],json!([{"id":"opencode","available":true},{"id":"codex","available":true},{"id":"pi","available":false}]));
+    assert_eq!(snapshot["backendChoices"], json!([
+        {"id":"opencode","available":true,"launcherStatus":"launcher configured"},
+        {"id":"codex","available":true,"launcherStatus":"launcher configured"},
+        {"id":"pi","available":false,"launcherStatus":"launcher unavailable"},
+    ]));
     assert!(!snapshot.to_string().contains(old_audit.to_str().unwrap()));
     assert!(!old_audit.exists() && !new_audit.exists());
     let create = |cookie: &str, origin_header: &str, body: Value| client.post(format!("{origin}{RESEARCH_CHAT}/new"))
@@ -2417,12 +2421,36 @@ async fn owner_backend_choice_creates_distinct_chat_and_never_falls_back() {
     assert_eq!(create(&cookie,&origin,missing).send().await.unwrap().status(),StatusCode::FAILED_DEPENDENCY);
     let mut forbidden_field = first.clone(); forbidden_field["command"] = json!("unapproved");
     assert_eq!(create(&cookie,&origin,forbidden_field).send().await.unwrap().status(),StatusCode::UNPROCESSABLE_ENTITY);
+    for command in [
+        "/", "/SEARCH", "/file", "/status", "/backend", "/backend list", "  /BACKEND\tcodex ",
+        "/bridge-config soulsteads model", "/bridge_config pi auth fixture-private-value",
+        "/help", "/commands all 2", "/h", "/stop", "/cancel", "/model x", "/models",
+        "/effort list", "/mode", "/agent", "/config", "/compact", "/clear", "/reset",
+        "/restart", "/p", "/projects", "/s", "/sessions", "/m", "/mirror", "/r",
+        "/reload", "/d", "/detach", "/resume", "/recover", "/approve", "/deny",
+    ] {
+        let rejected = send(&cookie,json!(0),command).send().await.unwrap();
+        assert_eq!(rejected.status(),StatusCode::UNPROCESSABLE_ENTITY, "{command}");
+        assert_eq!(rejected.text().await.unwrap(),
+            "Workspace control commands must be handled in the Workspace UI. Use its command menu.");
+    }
+    let still_empty = get_chat(&client,&origin,&cookie).await;
+    assert!(still_empty["id"].is_null());
+    assert!(!old_audit.exists() && !new_audit.exists(), "control admission launched a backend");
     assert_eq!(get_chat(&client,&origin,&cookie).await["revision"],0);
-    assert_eq!(send(&cookie,json!(0),"Original prompt").send().await.unwrap().status(),StatusCode::ACCEPTED);
+    // An actual native command not owned by the bridge remains a prompt.
+    assert_eq!(send(&cookie,json!(0),"/fixture-native Original prompt").send().await.unwrap().status(),StatusCode::ACCEPTED);
     let first_chat = wait_chat(&client,&origin,&cookie,"completed").await;
     let old_id = first_chat["id"].clone();
     assert!(old_audit.exists() && !new_audit.exists());
     let old_reply = first_chat["turns"][0]["reply"].clone();
+    let old_launch = fs::read(&old_audit).unwrap();
+    assert_eq!(send(&cookie,first_chat["revision"].clone(),"/backend codex").send().await.unwrap().status(),StatusCode::UNPROCESSABLE_ENTITY);
+    let unchanged = get_chat(&client,&origin,&cookie).await;
+    assert_eq!(unchanged["revision"],first_chat["revision"]);
+    assert_eq!(unchanged["turns"],first_chat["turns"]);
+    assert_eq!(fs::read(&old_audit).unwrap(),old_launch);
+    assert!(!new_audit.exists());
     assert_eq!(send(&cookie,first_chat["revision"].clone(),"Hold for cancellation").send().await.unwrap().status(),StatusCode::ACCEPTED);
     let running = wait_chat(&client,&origin,&cookie,"running").await;
     let proposed = json!({"conversation":old_id,"revision":running["revision"],"backend":"codex","archive_previous":true});

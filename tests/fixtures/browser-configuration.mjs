@@ -69,6 +69,13 @@ async function openTelegram(view) {
   assert.equal(await view.page.locator('#connector-title').evaluate(el=>document.activeElement===el),true);
   return view.panel.locator('fieldset').filter({has:view.page.getByLabel('Native slash commands',{exact:true})});
 }
+async function openAgentChat(view, agent) {
+  const agentsMenu = view.page.getByRole('button',{name:'Agents',exact:true});
+  await agentsMenu.waitFor({state:'visible'});
+  if (await agentsMenu.getAttribute('aria-expanded') === 'false') await agentsMenu.click();
+  await view.page.locator('#agents').getByRole('button',{name:agent,exact:true}).click();
+  await view.page.locator('#detail-heading').filter({hasText:agent}).waitFor();
+}
 try {
   for (const dir of ['agents','agents/research','agents/build','work','harness-cwd','harness-home']) await mkdir(join(root,dir), {mode:0o700});
   const harnessFixture = join(root,'soulsteads-harness');
@@ -246,11 +253,25 @@ try {
   // Native provider selection is independently scoped, not a backend switch.
   // No browser-entered URL, env, config path, or credential is accepted.
   await mobile.panel.getByRole('button',{name:'Back to chats'}).click();
-  const agentsMenu = mobile.page.getByRole('button',{name:'Agents',exact:true});
-  await agentsMenu.waitFor({state:'visible'});
-  if (await agentsMenu.getAttribute('aria-expanded') === 'false') await agentsMenu.click();
-  await mobile.page.locator('#agents').getByRole('button',{name:'build',exact:true}).click();
-  await mobile.page.locator('#detail-heading').filter({hasText:'build'}).waitFor();
+  await openAgentChat(mobile, 'research');
+  const beforeModelSlash = JSON.stringify(await persisted());
+  const modelWrites = [];
+  const observeModelSlash = request => {
+    if (['POST','PATCH'].includes(request.method())) modelWrites.push(new URL(request.url()).pathname);
+  };
+  mobile.page.on('request',observeModelSlash);
+  await mobile.page.getByLabel('Message',{exact:true}).fill('/bridge-config copilot model');
+  await mobile.page.getByRole('button',{name:'Send message'}).click();
+  await mobile.panel.getByLabel('Model ID',{exact:true}).waitFor();
+  await mobile.page.waitForFunction(() => document.activeElement?.dataset.configurationSessionDefault === 'model');
+  assert.equal(await mobile.panel.getByLabel('Agent',{exact:true}).inputValue(),'research');
+  assert.equal(await mobile.panel.getByLabel('Backend profile',{exact:true}).inputValue(),'copilot');
+  assert.equal(await mobile.panel.getByLabel('Model ID',{exact:true}).inputValue(),'provider/model-two');
+  assert.equal(JSON.stringify(await persisted()),beforeModelSlash);
+  assert.deepEqual(modelWrites,[],'Non-Harness model shortcut only opens the scoped editor');
+  mobile.page.off('request',observeModelSlash);
+  await mobile.panel.getByRole('button',{name:'Back to chats'}).click();
+  await openAgentChat(mobile, 'build');
   const beforeSlash = JSON.stringify(await persisted());
   const writes = [];
   const observeSlash = request => {
@@ -293,7 +314,7 @@ try {
     await mobile.page.waitForFunction(() => !document.querySelector('#configuration-refresh').disabled);
     assert.equal(await mobile.panel.locator('form').count(),0,'No editable fallback form');
   };
-  await mobile.page.getByLabel('Message',{exact:true}).fill('/bridge-config soulsteads');
+  await mobile.page.getByLabel('Message',{exact:true}).fill('/bridge-config soulsteads endpoint');
   await mobile.page.getByRole('button',{name:'Send message'}).click();
   const missingAgent = /This agent is no longer available for configuration/;
   const missingBackend = /The requested backend is unavailable for this agent/;
@@ -383,9 +404,10 @@ try {
     await mobile.page.unroute(configRoute, holdConfigurationRead);
   }
   await mobile.panel.getByRole('button',{name:'Back to chats'}).click();
-  await mobile.page.getByLabel('Message',{exact:true}).fill('/bridge-config soulsteads');
+  await mobile.page.getByLabel('Message',{exact:true}).fill('/bridge-config soulsteads model');
   await mobile.page.getByRole('button',{name:'Send message'}).click();
   await mobile.panel.getByRole('heading',{name:'Native Harness provider',exact:true}).waitFor();
+  await mobile.page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Endpoint and model preset');
   assert.equal(await mobile.panel.getByLabel('Agent',{exact:true}).inputValue(),'build');
   assert.equal(JSON.stringify(await persisted()),beforeSlash,'Slash command cannot save configuration itself');
   assert.deepEqual(writes,[],'Slash command is a local owner navigation, not a prompt or mutation');

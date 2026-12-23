@@ -1,5 +1,6 @@
 //! Bridge ownership and entry points; behavior lives in focused runtime modules.
 
+mod bridge_config;
 mod controls;
 #[cfg(feature = "agent-network")]
 mod gateway_network;
@@ -43,7 +44,7 @@ pub(crate) const BRIDGE_CHAT_COMMANDS: &[(&str, &str)] = &[
     ("help", "Show available commands"),
     ("status", "Show current chat session info"),
     ("backend", "Show or switch the backend"),
-    ("bridge_config", "Show Messaging backend setup guidance"),
+    ("bridge_config", "Open Messaging backend configuration menu"),
     ("model", "Show or switch the model"),
 ];
 
@@ -1270,7 +1271,19 @@ impl Bridge {
 
     #[cfg(unix)]
     pub(crate) fn workspace_backend_choice_available(&self, backend: &str) -> bool {
-        self.home_link.is_none() && self.backend_switch_status(backend).is_ok()
+        self.workspace_backend_choice_status(backend).0
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn workspace_backend_choice_status(&self, backend: &str) -> (bool, &'static str) {
+        // Return only fixed launcher diagnostics, never host configuration values.
+        if self.home_link.is_some() {
+            return (false, "not available for an Agent Home");
+        }
+        match self.backend_switch_status(backend) {
+            Ok(()) => (true, "launcher configured"),
+            Err(issue) => (false, issue.status()),
+        }
     }
 
     #[cfg(unix)]

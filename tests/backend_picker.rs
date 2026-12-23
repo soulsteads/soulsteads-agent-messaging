@@ -58,7 +58,26 @@ async fn matrix_backend_picker_reports_known_unavailable_choices_without_switchi
     let status = sink.0.lock().await[0]["text"].as_str().unwrap().to_owned();
     assert!(status.contains("soulsteads: not configured"), "{status}");
     assert!(status.contains("Private Workspace Configuration"), "{status}");
-    assert!(status.contains("read-only"), "{status}");
+    assert!(status.to_ascii_lowercase().contains("read-only"), "{status}");
+    assert!(status.contains("/bridge-config soulsteads endpoint"), "{status}");
+    bridge.handle(event("/bridge-config"), &sink).await.unwrap();
+    bridge.handle(event("/bridge-config soulsteads model"), &sink).await.unwrap();
+    bridge.handle(event("/bridge-config soulsteads launcher"), &sink).await.unwrap();
+    let recorded = sink.0.lock().await;
+    let menu_events: Vec<_> = recorded.iter().filter(|event| event["configurationMenu"] == true).collect();
+    assert_eq!(menu_events.len(), 4);
+    let summary = menu_events[1]["text"].as_str().unwrap();
+    for name in ["opencode", "codex", "claude", "pi", "copilot", "soulsteads"] {
+        assert!(summary.contains(&format!("/bridge-config {name}")), "{summary}");
+    }
+    assert!(summary.contains("LLM/model and sign-in are not verified"), "{summary}");
+    assert!(summary.len() < 1000, "{summary}");
+    assert!(menu_events[2]["text"].as_str().unwrap().contains("enrolled endpoint/model preset"));
+    assert!(menu_events[3]["text"].as_str().unwrap().contains("acp.backends.soulsteads.command"));
+    assert!(menu_events.iter().all(|event| event["configurationMenu"] == true));
+    drop(menu_events);
+    drop(recorded);
+    assert!(!audit.exists(), "menu navigation must not launch a backend");
     bridge.handle(event("/backend list"), &sink).await.unwrap();
     assert!(!audit.exists(), "listing must not start the selected adapter");
     let list = sink.0.lock().await.iter().rev().find(|event| event["type"] == "notice")
@@ -258,18 +277,44 @@ async fn backend_switch_contract_is_shared_by_the_chat_connectors() {
             input
         };
         let sink = Recorder::default();
-        for command in ["/bridge-config", "/bridge_config pi", "/bridge-config fixture-private-argument"] {
+        for command in [
+            "/bridge-config", "/bridge_config pi", "/bridge-config pi endpoint",
+            "/bridge-config pi auth", "/bridge-config pi launcher", "/bridge-config codex model",
+            "/bridge-config soulsteads endpoint", "/bridge-config fixture-private-argument",
+            "/bridge-config pi auth fixture-private-argument", "/bridge-config codex status",
+            "/bridge-config soulsteads status",
+        ] {
             bridge.handle(incoming(command), &sink).await.unwrap();
         }
-        assert!(!audit.exists(), "{platform}: configuration status launched an adapter");
-        let responses = sink.0.lock().await;
-        assert!(responses.iter().any(|item| item["text"].as_str().is_some_and(|text|
-            text.contains("Messaging backend configuration") && text.contains("Private Workspace Configuration"))), "{platform}");
-        assert!(responses.iter().any(|item| item["text"].as_str().is_some_and(|text|
-            text.contains("Usage: /bridge-config"))), "{platform}");
+        assert!(!audit.exists(), "{platform}: configuration menu launched an adapter");
+        let recorded = sink.0.lock().await;
+        let responses: Vec<_> = recorded.iter().filter(|event| event["configurationMenu"] == true).collect();
+        assert_eq!(responses.len(), 11, "{platform}");
+        let prefix = if platform == "telegram" { "/bridge_config" } else { "/bridge-config" };
+        let summary = responses[0]["text"].as_str().unwrap();
+        for name in ["opencode", "codex", "claude", "pi", "copilot", "soulsteads"] {
+            assert!(summary.contains(&format!("{prefix} {name}")), "{platform}: {summary}");
+        }
+        assert!(summary.contains("LLM/model and sign-in are not verified"), "{summary}");
+        let pi = responses[1]["text"].as_str().unwrap();
+        for option in ["model", "endpoint", "auth", "launcher", "status"] {
+            assert!(pi.contains(&format!("{prefix} pi {option}")), "{platform}: {pi}");
+        }
+        assert!(responses[2]["text"].as_str().unwrap().contains("models.json"));
+        assert!(responses[3]["text"].as_str().unwrap().contains("environment mapping"));
+        assert!(responses[4]["text"].as_str().unwrap().contains("acp.backends.pi.env.PI_PATH"));
+        let model = responses[5]["text"].as_str().unwrap();
+        assert!(model.contains("/backend codex") && model.contains("Model ID or Reasoning effort ID"), "{model}");
+        assert!(responses[6]["text"].as_str().unwrap().contains("Private Workspace chat"));
+        assert!(responses[7]["text"].as_str().unwrap().contains(&format!("Usage: {prefix}")));
+        assert!(responses[8]["text"].as_str().unwrap().contains(&format!("Usage: {prefix}")));
+        assert!(responses[9]["text"].as_str().unwrap().contains("LLM/model, endpoint and authentication are not verified"));
+        assert!(responses[10]["text"].as_str().unwrap().contains("acp.backends.soulsteads.command"));
+        assert!(responses.iter().all(|item| item["configurationMenu"] == true));
         assert!(!responses.iter().any(|item| item["text"].as_str().is_some_and(|text|
             text.contains("fixture-private"))), "{platform}");
         drop(responses);
+        drop(recorded);
         bridge.handle(incoming("/backend list"), &sink).await.unwrap();
         assert!(!audit.exists(), "{platform}: list launched an adapter");
         assert!(sink.0.lock().await.iter().any(|item| item["text"]
