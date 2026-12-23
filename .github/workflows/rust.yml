@@ -65,6 +65,7 @@ jobs:
     - name: Private workspace loopback and Chromium journeys
       env:
         SOULSTEADS_CHAT_POLISH_CAPTURE_DIR: ${{ runner.temp }}/workspace-polish
+        SOULSTEADS_CONFIGURATION_SCREENSHOT_DIR: ${{ runner.temp }}/workspace-polish
       run: |
         set -euo pipefail
         "$PLAYWRIGHT_CHROMIUM_EXECUTABLE" --version

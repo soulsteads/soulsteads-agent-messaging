@@ -626,11 +626,10 @@ pre, .message { white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0
 .connector-card-top, .connector-title-row { display: flex; align-items: center; gap: .55rem; }
 .connector-card-top { justify-content: space-between; }
 .connector-mark { display: grid; place-items: center; flex: none; width: 2.3rem; height: 2.3rem; border-radius: .7rem; background: var(--brand-soft); color: var(--brand-strong); font-size: .72rem; font-weight: 800; letter-spacing: .04em; }
-.connector-mark[data-connector=telegram] { background: #e2f0ff; color: #144c87; }
-.connector-mark[data-connector=matrix] { background: #e9ecf0; color: #263646; }
-.connector-mark[data-connector=mattermost] { background: #eee9fd; color: #503888; }
-.connector-mark[data-connector=slack] { background: #f4e7ee; color: #74375d; }
-.connector-mark[data-connector=discord] { background: #ebeaff; color: #48419a; }
+.connector-mark.connector-logo { background: #fff; border: 1px solid #d8dee5; }
+.connector-logo img { display: block; width: 1.65rem; height: 1.65rem; object-fit: contain; }
+.connector-attribution { color: var(--muted); font-size: .72rem; line-height: 1.4; margin: .35rem 0 .65rem; }
+.connector-attribution a { color: var(--muted); text-decoration: underline; }
 .connector-chip { border-radius: 1rem; background: #eef1f4; color: #485a6d; padding: .22rem .48rem; font-size: .72rem; font-weight: 700; white-space: nowrap; }
 .connector-chip[data-tone=ready] { background: var(--brand-soft); color: var(--brand-strong); }
 .connector-chip[data-tone=attention] { background: #fff2d9; color: #775000; }
