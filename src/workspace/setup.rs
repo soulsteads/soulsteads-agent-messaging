@@ -24,11 +24,12 @@ const MANIFEST: &str = "workspace.json";
 const KEY_FILE: &str = "login-key";
 #[cfg(target_os = "linux")]
 const UNIT: &str = "soulsteads-messaging.service";
-const BACKENDS: [Backend; 4] = [
+const BACKENDS: [Backend; 5] = [
     Backend::Codex,
     Backend::Claude,
     Backend::Opencode,
     Backend::Pi,
+    Backend::Soulsteads,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -37,6 +38,7 @@ pub enum Backend {
     Claude,
     Opencode,
     Pi,
+    Soulsteads,
 }
 
 impl Backend {
@@ -46,6 +48,15 @@ impl Backend {
             Self::Claude => "claude",
             Self::Opencode => "opencode",
             Self::Pi => "pi",
+            Self::Soulsteads => "soulsteads-harness",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        if self == Self::Soulsteads {
+            "soulsteads"
+        } else {
+            self.executable()
         }
     }
 }
@@ -60,6 +71,8 @@ pub enum Mode {
 pub struct Request {
     pub directory: Option<PathBuf>,
     pub backend: Option<Backend>,
+    pub harness_config: Option<PathBuf>,
+    pub harness_home: Option<PathBuf>,
     pub port: u16,
     pub mode: Mode,
 }
@@ -86,16 +99,22 @@ fn select_backend(requested: Option<Backend>) -> Result<(Backend, PathBuf)> {
         return available
             .into_iter()
             .find(|(candidate, _)| *candidate == backend)
-            .with_context(|| format!("Install and sign in to {} first.", backend.executable()));
+            .with_context(|| {
+                if backend == Backend::Soulsteads {
+                    "Install soulsteads-harness and prepare its provider configuration first.".to_owned()
+                } else {
+                    format!("Install and sign in to {} first.", backend.executable())
+                }
+            });
     }
     match available.as_slice() {
-        [] => bail!("Install and sign in to Codex, Claude Code, OpenCode or Pi first."),
+        [] => bail!("Install Codex, Claude Code, OpenCode, Pi or Soulsteads Agent Harness first."),
         [one] => return Ok(one.clone()),
         _ => {}
     }
     let names = available
         .iter()
-        .map(|(backend, _)| backend.executable())
+        .map(|(backend, _)| backend.name())
         .collect::<Vec<_>>()
         .join(", ");
     let mut tty = terminal()
@@ -106,7 +125,7 @@ fn select_backend(requested: Option<Backend>) -> Result<(Backend, PathBuf)> {
     BufReader::new(tty).take(32).read_line(&mut answer)?;
     available
         .into_iter()
-        .find(|(backend, _)| backend.executable() == answer.trim())
+        .find(|(backend, _)| backend.name() == answer.trim())
         .context("Choose an installed backend with --backend.")
 }
 
@@ -132,7 +151,145 @@ fn check_loopback_port(port: u16) -> Result<()> {
     Ok(())
 }
 
-fn prepare(root: &Path, backend: Backend, port: u16, mode: Mode) -> Result<bool> {
+// The Harness config is selected by the user, not generated from guessed model
+// credentials or copied into the agent's writable project. We only inspect the
+// explicit workspace and named provider variables needed to build the ACP
+// manifest. Native Harness still owns config validation and provider execution.
+fn harness_acp(
+    config: Option<&Path>,
+    home: Option<&Path>,
+    executable: &Path,
+    messaging_root: &Path,
+) -> Result<(Value, Vec<String>)> {
+    let config = config.context(
+        "For --backend soulsteads, supply --harness-config with your reviewed Harness TOML.",
+    )?;
+    let home = home.context(
+        "For --backend soulsteads, supply --harness-home with an existing private Harness state directory.",
+    )?;
+    for (path, label) in [(config, "Harness config"), (home, "Harness home")] {
+        ensure!(
+            path.is_absolute() && path.canonicalize().ok().as_deref() == Some(path),
+            "{label} must be an existing absolute canonical path without symlinks."
+        );
+        validate_private_ancestry(path)?;
+    }
+    validate_private_directory(home)?;
+    // SAFETY: geteuid has no preconditions and does not change process state.
+    let uid = unsafe { libc::geteuid() };
+    let meta = fs::symlink_metadata(config)?;
+    ensure!(
+        meta.is_file() && meta.uid() == uid && meta.mode() & 0o077 == 0,
+        "Harness config must be a private regular file owned by you (mode 0600 or stricter)."
+    );
+    const MAX_CONFIG: u64 = 1024 * 1024;
+    let mut raw = String::new();
+    fs::File::open(config)?
+        .take(MAX_CONFIG + 1)
+        .read_to_string(&mut raw)
+        .context("Harness config must be readable UTF-8 TOML.")?;
+    ensure!(raw.len() as u64 <= MAX_CONFIG, "Harness config exceeds 1 MiB.");
+    // TOML parse errors can include input fragments (for example secrets).
+    // Never print those fragments in setup diagnostics.
+    let document: toml::Value = toml::from_str(&raw)
+        .map_err(|_| anyhow::anyhow!("Harness config must be valid TOML."))?;
+    let workspace = PathBuf::from(
+        document
+            .get("grants")
+            .and_then(|grants| grants.get("workspace"))
+            .and_then(toml::Value::as_str)
+            .context("Set the existing absolute grants.workspace in the Harness config.")?,
+    );
+    ensure!(
+        workspace.is_absolute()
+            && workspace.canonicalize().ok().as_deref() == Some(workspace.as_path()),
+        "Harness grants.workspace must name an existing canonical directory."
+    );
+    let workspace_meta = fs::symlink_metadata(&workspace)?;
+    ensure!(
+        workspace_meta.is_dir()
+            && workspace_meta.uid() == uid
+            && workspace_meta.mode() & 0o022 == 0,
+        "Harness workspace must be an owned directory without group or world write access."
+    );
+    validate_private_ancestry(&workspace)?;
+    validate_private_ancestry(executable)?;
+    let exe_meta = fs::symlink_metadata(executable)?;
+    ensure!(
+        exe_meta.is_file()
+            && (exe_meta.uid() == uid || exe_meta.uid() == 0)
+            && exe_meta.mode() & 0o022 == 0,
+        "Harness executable must be controlled by you or root."
+    );
+    ensure!(
+        [config, home, executable, messaging_root]
+            .iter()
+            .all(|path| !path.starts_with(&workspace))
+            && !workspace.starts_with(messaging_root),
+        "Keep the Harness executable, config, state and Messaging directory outside the Harness workspace."
+    );
+    ensure!(
+        !home.starts_with(messaging_root) && !messaging_root.starts_with(home),
+        "Use separate Harness and Messaging state directories."
+    );
+    let provider = document
+        .get("provider")
+        .and_then(toml::Value::as_table)
+        .context("Set the provider and model in your Harness config first.")?;
+    ensure!(
+        provider.get("model").and_then(toml::Value::as_str).is_some_and(|name| !name.trim().is_empty()),
+        "Set the provider model in your Harness config."
+    );
+    ensure!(
+        provider.get("base_url").and_then(toml::Value::as_str).is_some_and(|url| !url.trim().is_empty())
+            || provider.get("base_url_env").and_then(toml::Value::as_str).is_some_and(|name| !name.is_empty()),
+        "Set provider.base_url or provider.base_url_env in your Harness config."
+    );
+    let mut variables = Vec::new();
+    let mut values = serde_json::Map::new();
+    for field in ["base_url_env", "api_key_env"] {
+        if let Some(entry) = provider.get(field) {
+            let name = entry
+                .as_str()
+                .context("Harness provider environment variable names must be strings.")?;
+            let mut bytes = name.bytes();
+            ensure!(
+                name.len() <= 128
+                    && bytes.next().is_some_and(|c| c.is_ascii_uppercase() || c == b'_')
+                    && bytes.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_'),
+                "Use an uppercase provider environment variable name (letters, digits, underscores)."
+            );
+            ensure!(
+                env::var(name).is_ok_and(|value| !value.is_empty()),
+                "Set the named Harness provider variable {name} in this setup environment."
+            );
+            // Store variable references only, never copy credential values.
+            values.insert(name.to_owned(), json!(format!("{{env:{name}}}")));
+            if !variables.iter().any(|variable| variable == name) {
+                variables.push(name.to_owned());
+            }
+        }
+    }
+    for path in [config, home, executable, workspace.as_path()] {
+        ensure!(path.to_str().is_some(), "Harness setup requires UTF-8 paths.");
+    }
+    Ok((
+        json!({
+            "defaultBackend": "soulsteads",
+            "backends": {
+                "soulsteads": {
+                    "command": executable,
+                    "args": ["--config", config.to_str().unwrap(), "--home", home.to_str().unwrap(), "acp"],
+                    "agentHome": workspace,
+                    "env": values
+                }
+            }
+        }),
+        variables,
+    ))
+}
+
+fn prepare(root: &Path, acp: Value, port: u16, mode: Mode) -> Result<bool> {
     ensure!(
         root.is_absolute() && root != Path::new("/"),
         "Choose an absolute private directory, not /."
@@ -173,7 +330,7 @@ fn prepare(root: &Path, backend: Backend, port: u16, mode: Mode) -> Result<bool>
         }
         validate_private_directory(dir)?;
     }
-    let mut agent = json!({"acp": {"defaultBackend": backend.executable(), "agentHome": files}});
+    let mut agent = json!({"acp": acp});
     for connector in [
         "telegram",
         "discord",
@@ -250,8 +407,14 @@ fn manager(args: &[&str]) -> Result<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn check_manager(backend: Backend, shell: &Path) -> Result<()> {
+fn check_manager(backend: Backend, shell: &Path, variables: &[String]) -> Result<()> {
     let environment = manager(&["show-environment"])?;
+    for name in variables {
+        ensure!(
+            environment.lines().any(|line| line.split_once('=').is_some_and(|(key, value)| key == name.as_str() && !value.is_empty())),
+            "The user manager is missing Harness provider variable {name}. Use --foreground or configure the user service environment privately."
+        );
+    }
     let path = environment
         .lines()
         .find_map(|line| line.strip_prefix("PATH="));
@@ -366,15 +529,29 @@ pub async fn run(request: Request) -> Result<()> {
             .join(".soulsteads-messaging-local"),
     };
     let (backend, executable) = select_backend(request.backend)?;
+    let (acp, variables) = if backend == Backend::Soulsteads {
+        harness_acp(
+            request.harness_config.as_deref(),
+            request.harness_home.as_deref(),
+            &executable,
+            &root,
+        )?
+    } else {
+        ensure!(
+            request.harness_config.is_none() && request.harness_home.is_none(),
+            "--harness-config and --harness-home require --backend soulsteads."
+        );
+        (json!({"defaultBackend": backend.name(), "agentHome": root.join("files")}), Vec::new())
+    };
     #[cfg(not(target_os = "linux"))]
-    let _ = executable;
+    let _ = variables;
     if mode == Mode::Service {
         #[cfg(target_os = "linux")]
-        check_manager(backend, &executable)?;
+        check_manager(backend, &executable, &variables)?;
         #[cfg(not(target_os = "linux"))]
         bail!("Use --foreground or --prepare on this platform.");
     }
-    let fresh = prepare(&root, backend, request.port, mode)?;
+    let fresh = prepare(&root, acp, request.port, mode)?;
     #[cfg(not(target_os = "linux"))]
     let _ = fresh;
     let exe = env::current_exe()?;

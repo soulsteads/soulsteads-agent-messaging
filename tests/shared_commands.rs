@@ -3,14 +3,12 @@
 #[path = "support/reference_source.rs"]
 mod reference_source;
 use async_trait::async_trait;
-use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use soulsteads_messaging::{
     config,
     runtime::{Bridge, Event, Sink},
-    web,
 };
-use std::{collections::BTreeMap, future::IntoFuture, path::Path, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, path::Path, time::Duration};
 use tokio::sync::Mutex;
 
 #[derive(Default)]
@@ -147,126 +145,72 @@ fn presentation(events: &[Value]) -> (Vec<Value>, Vec<Value>) {
     (output, states)
 }
 
-async fn compare_web_and_library(steps: Value) {
-    compare_web_and_library_with_picker(steps, json!({"enabled":false})).await;
+async fn compare_library(steps: Value) {
+    compare_library_with_picker(steps, json!({"enabled":false})).await;
 }
 
-async fn compare_web_and_library_with_picker(steps: Value, picker: Value) {
+async fn compare_library_with_picker(steps: Value, picker: Value) {
     let root = tempfile::tempdir().unwrap();
     let cases = source_cases(&root.path().join("source"), &steps, &picker);
     let mut mismatches = Vec::new();
-    for wire in [false, true] {
-        let destination = root.path().join(if wire { "web" } else { "library" });
-        prepare(&destination, &steps, &picker);
-        let configuration = configuration(&destination, &picker);
-        let bridge = Arc::new(
-            Bridge::new(
-                configuration.clone(),
-                BTreeMap::new(),
-                destination.join("sessions"),
-            )
-            .unwrap(),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(
-            axum::serve(
-                listener,
-                web::router(bridge.clone(), configuration["web"].clone()),
-            )
-            .into_future(),
-        );
-        let (mut socket, _) =
-            tokio_tungstenite::connect_async(format!("ws://{address}/ws?clientId=shared"))
-                .await
-                .unwrap();
-        socket.next().await.unwrap().unwrap();
-        for case in &cases {
-            let text = case["text"].as_str().unwrap();
-            let label = text.chars().take(60).collect::<String>();
-            let recorder = Recorder::default();
-            let mut events = Vec::new();
-            if wire {
-                socket
-                    .send(json!({"type":"message","text":text}).to_string().into())
-                    .await
-                    .unwrap();
-                tokio::time::timeout(Duration::from_secs(8), async {
-                    loop {
-                        let event: Value = serde_json::from_str(
-                            socket.next().await.unwrap().unwrap().to_text().unwrap(),
-                        )
-                        .unwrap();
-                        let done = event["type"] == "done";
-                        events.push(event);
-                        if done {
-                            break;
-                        }
-                    }
-                })
-                .await
-                .unwrap();
-            } else {
-                let result = bridge
-                    .handle_web(Event::web("shared", text), &recorder)
-                    .await;
-                if let Err(error) = result {
-                    mismatches.push(format!("library {label:?}: {error}"));
-                }
-                events = recorder.0.into_inner();
-            }
-            let (output, states) = presentation(&events);
-            let expected = if wire {
-                &case["output"]
-            } else {
-                &case["libraryOutput"]
-            };
-            if json!(output) != *expected || json!(states) != case["states"] {
-                mismatches.push(format!(
-                    "{} {label:?}: Source={} Rust={}",
-                    if wire { "WebSocket" } else { "library" },
-                    json!({"output":expected,"states":case["states"]}),
-                    json!({"output":output,"states":states})
-                ));
-            }
-            let requests: Vec<Value> = std::fs::read_to_string(destination.join("audit.jsonl"))
-                .unwrap_or_default()
-                .lines()
-                .map(|line| serde_json::from_str(line).unwrap())
-                .collect();
-            let prompts: Vec<_> = requests
-                .iter()
-                .filter(|request| request["method"] == "session/prompt")
-                .map(|request| request["params"]["prompt"][0]["text"].clone())
-                .collect();
-            let opens = requests
-                .iter()
-                .filter(|request| request["method"] == "session/new")
-                .count();
-            let deletes = requests
-                .iter()
-                .filter(|request| request["method"] == "session/delete")
-                .count();
-            if json!(prompts) != case["prompts"]
-                || json!(opens) != case["sessionOpens"]
-                || json!(deletes) != case["sessionDeletes"]
-            {
-                mismatches.push(format!(
-                    "{} {label:?}: ACP prompt/open/delete audit differs from Source",
-                    if wire { "WebSocket" } else { "library" }
-                ));
-            }
+    let destination = root.path().join("library");
+    prepare(&destination, &steps, &picker);
+    let bridge = Bridge::new(
+        configuration(&destination, &picker),
+        BTreeMap::new(),
+        destination.join("sessions"),
+    )
+    .unwrap();
+    for case in &cases {
+        let text = case["text"].as_str().unwrap();
+        let label = text.chars().take(60).collect::<String>();
+        let recorder = Recorder::default();
+        if let Err(error) = bridge.handle_web(Event::web("shared", text), &recorder).await {
+            mismatches.push(format!("library {label:?}: {error}"));
         }
-        socket.close(None).await.unwrap();
-        bridge.shutdown().await.unwrap();
-        server.abort();
+        let (output, states) = presentation(&recorder.0.into_inner());
+        let expected = &case["libraryOutput"];
+        if json!(output) != *expected || json!(states) != case["states"] {
+            mismatches.push(format!(
+                "library {label:?}: Source={} Rust={}",
+                json!({"output":expected,"states":case["states"]}),
+                json!({"output":output,"states":states})
+            ));
+        }
+        let requests: Vec<Value> = std::fs::read_to_string(destination.join("audit.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let prompts: Vec<_> = requests
+            .iter()
+            .filter(|request| request["method"] == "session/prompt")
+            .map(|request| request["params"]["prompt"][0]["text"].clone())
+            .collect();
+        let opens = requests
+            .iter()
+            .filter(|request| request["method"] == "session/new")
+            .count();
+        let deletes = requests
+            .iter()
+            .filter(|request| request["method"] == "session/delete")
+            .count();
+        if json!(prompts) != case["prompts"]
+            || json!(opens) != case["sessionOpens"]
+            || json!(deletes) != case["sessionDeletes"]
+        {
+            mismatches.push(format!(
+                "library {label:?}: ACP prompt/open/delete audit differs from Source"
+            ));
+        }
     }
+    bridge.shutdown().await.unwrap();
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
 #[tokio::test]
 async fn shared_status_uses_actual_source_clean_output_character_counts() {
-    compare_web_and_library(json!([
+    compare_library(json!([
         {"id":"shared","text":"hello","reply":"Report: /fixture/report.md"},
         {"id":"shared","text":"/status"}
     ]))
@@ -303,7 +247,7 @@ fn shared_status_rounding_matches_source_ingress_using_actual_completed_prompt_s
 
 #[tokio::test]
 async fn shared_status_context_percentage_matches_source_decimal_rounding() {
-    compare_web_and_library(json!([
+    compare_library(json!([
         {"id":"shared","text":"x".repeat(988)},
         {"id":"shared","text":"/status"},
         {"id":"shared","text":"/clear"},
@@ -329,7 +273,7 @@ async fn shared_help_picker_options_match_source_without_opening_a_backend() {
         json!({"enabled":true,"connectors":["web"],"mirrorIntervalSeconds":17}),
         json!({"enabled":true,"connectors":["matrix"],"mirrorIntervalSeconds":17}),
     ] {
-        compare_web_and_library_with_picker(
+        compare_library_with_picker(
             json!([
                 {"id":"shared","text":"/help"},
                 {"id":"shared","text":"/h"},
@@ -344,7 +288,7 @@ async fn shared_help_picker_options_match_source_without_opening_a_backend() {
 #[tokio::test]
 async fn web_unknown_malformed_and_picker_disabled_commands_do_not_forward_but_advertised_commands_do()
  {
-    compare_web_and_library(json!([
+    compare_library(json!([
         {"id":"shared","text":"/summary before-session"},
         {"id":"shared","text":"/help extra"},
         {"id":"shared","text":"/status extra"},
@@ -386,7 +330,7 @@ async fn web_unknown_malformed_and_picker_disabled_commands_do_not_forward_but_a
 
 #[tokio::test]
 async fn shared_local_commands_match_actual_source_web_ingress_and_completed_prompt_accounting() {
-    compare_web_and_library(json!([
+    compare_library(json!([
         {"id":"shared","text":"/status"},
         {"id":"shared","text":"/help"},
         {"id":"shared","text":" \t/H \n"},

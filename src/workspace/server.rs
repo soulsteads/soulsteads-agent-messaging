@@ -540,7 +540,7 @@ fn migrate_home_links(
 }
 
 impl Workspace {
-    pub fn bind(config: Config, agents: BTreeMap<String, Arc<Bridge>>) -> Result<Self> {
+    pub fn bind(mut config: Config, agents: BTreeMap<String, Arc<Bridge>>) -> Result<Self> {
         let address = config.listener_address()?;
         ensure!(
             agents.len() == config.agents.len()
@@ -579,11 +579,24 @@ impl Workspace {
             fs::set_permissions(&socket.path, fs::Permissions::from_mode(0o600))?;
             (Listener::Unix(listener), Some(socket))
         };
-        let manager_login = config
-            .manager_login_origin
-            .as_ref()
-            .map(|_| manager_login::bind(config.manager_login_socket()))
-            .transpose()?;
+        let manager_login = if config.manager_login_origin.is_some() {
+            match manager_login::bind(config.manager_login_socket()) {
+                Ok(issuer) => Some(issuer),
+                Err(_) => {
+                    // Do not enable Manager redemption without a working issuer.
+                    config.manager_login_origin = None;
+                    eprintln!(
+                        "Workspace Manager sign-in unavailable: could not open manager-launch.sock \
+                         in privateWorkspace.directory. Use Workspace access-key sign-in. \
+                         Check directory permissions and whether another issuer is active. \
+                         Only remove a confirmed stale socket, then restart Messaging."
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let disk = Store::open(
             disk,
             &config.directory,

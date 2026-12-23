@@ -17,6 +17,89 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(super) const CHAT_BACKENDS: [&str; 6] =
+    ["opencode", "codex", "claude", "pi", "copilot", "soulsteads"];
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum BackendSwitchIssue {
+    Usage,
+    Unsupported,
+    Unconfigured,
+    SoulsteadsUnconfigured,
+    LauncherUnavailable,
+    PiPathUnavailable,
+}
+
+impl BackendSwitchIssue {
+    pub(super) fn status(self) -> &'static str {
+        match self {
+            Self::Usage | Self::Unsupported => "unsupported",
+            Self::Unconfigured | Self::SoulsteadsUnconfigured => "not configured",
+            Self::LauncherUnavailable => "launcher unavailable",
+            Self::PiPathUnavailable => "configured Pi executable unavailable",
+        }
+    }
+}
+
+impl std::fmt::Display for BackendSwitchIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Usage => "Usage: /backend [name|status|list]",
+            Self::Unsupported => "Unknown backend. Use /backend list to see supported choices.",
+            Self::Unconfigured => "This backend has no launcher configured. Use /backend list to check choices.",
+            Self::SoulsteadsUnconfigured => "Soulsteads is not configured. Set acp.backends.soulsteads.command and args for a Soulsteads ACP launcher before switching.",
+            Self::LauncherUnavailable => "The configured backend launcher is unavailable. Check the service's backend command and launch settings.",
+            Self::PiPathUnavailable => "The configured Pi executable is unavailable. Set acp.backends.pi.env.PI_PATH to an executable absolute path accessible to the gateway service user.",
+        })
+    }
+}
+
+impl std::error::Error for BackendSwitchIssue {}
+
+/// Delivery failed after the backend command reached its response boundary.
+/// A selection acknowledgement is only sent after the new binding is saved.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum BackendReplyDelivery {
+    Status,
+    Selected,
+}
+
+impl std::fmt::Display for BackendReplyDelivery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Status => "Backend status response delivery failed",
+            Self::Selected => "Backend selection acknowledgement delivery failed after commit",
+        })
+    }
+}
+
+impl std::error::Error for BackendReplyDelivery {}
+
+#[derive(Debug)]
+pub(super) struct StoredBackendMismatch;
+
+impl std::fmt::Display for StoredBackendMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Stored backend identity or workspace differs; history preserved")
+    }
+}
+
+impl std::error::Error for StoredBackendMismatch {}
+
+/// A negative check only; success does not establish that a launcher can run.
+fn absolute_path_unavailable(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    match std::fs::metadata(path) {
+        Ok(metadata) => !metadata.is_file(),
+        Err(error) => matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        ),
+    }
+}
+
 impl Bridge {
     pub(super) async fn open(
         &self,
@@ -81,7 +164,7 @@ impl Bridge {
                 || stored.backend_id.contains(";agent-home:"))
             && (stored.cwd != directory.to_string_lossy() || stored.backend_id != identity)
         {
-            bail!("Stored backend identity or workspace differs; history preserved");
+            return Err(StoredBackendMismatch.into());
         }
         let profile = if configured_home.is_none() && backend == "opencode" {
             self.backend_config(backend)?["profileDir"]
@@ -136,7 +219,7 @@ impl Bridge {
             }
             let session = if let Some(stored) = stored {
                 if stored.cwd != directory.to_string_lossy() || stored.backend_id != identity {
-                    bail!("Stored backend identity or workspace differs; history preserved");
+                    return Err(StoredBackendMismatch.into());
                 }
                 match client.load_session(&stored.session_id, true).await {
                     Ok(_) => stored.session_id,
@@ -211,15 +294,21 @@ impl Bridge {
 
     pub(super) fn backend_identity(&self, backend: &str) -> Result<String> {
         let config = self.backend_config(backend)?;
+        let provider_identity = if backend == "soulsteads" {
+            crate::backend::harness_provider::Catalog::identity_suffix(config)?
+        } else {
+            String::new()
+        };
         if !string(config, "backendId").is_empty() {
             if let Some(home) = self.agent_home(backend)? {
                 return Ok(format!(
-                    "{};agent-home:{}",
+                    "{};agent-home:{}{}",
                     string(config, "backendId"),
-                    home.display()
+                    home.display(),
+                    provider_identity
                 ));
             }
-            return Ok(string(config, "backendId").to_owned());
+            return Ok(format!("{}{provider_identity}", string(config, "backendId")));
         }
         let identity = std::iter::once(string(config, "command").to_owned())
             .chain(strings(config, "args"))
@@ -228,10 +317,10 @@ impl Bridge {
             "command-sha256:{:x}",
             Sha256::digest(serde_json::to_vec(&identity)?)
         );
-        Ok(self
+        Ok(format!("{}{provider_identity}", self
             .agent_home(backend)?
             .map(|home| format!("{base};agent-home:{}", home.display()))
-            .unwrap_or(base))
+            .unwrap_or(base)))
     }
     pub(super) async fn clear_stored(&self, platform: &str, context: &str, backend: &str) -> Result<bool> {
         let Some(entry) = self.store.get(platform, context, backend)? else {
@@ -657,21 +746,49 @@ impl Bridge {
         let Ok(config) = self.backend_config(backend) else {
             return false;
         };
-        let path = Path::new(string(config, "command"));
-        if !path.is_absolute() {
-            return false;
+        absolute_path_unavailable(Path::new(string(config, "command")))
+    }
+
+    /// Validate descriptors and known missing absolute paths only. Never
+    /// spawn an adapter, read its credentials, or imply it can authenticate.
+    pub(super) fn backend_switch_status(
+        &self,
+        backend: &str,
+    ) -> std::result::Result<(), BackendSwitchIssue> {
+        if !CHAT_BACKENDS.contains(&backend) {
+            return Err(BackendSwitchIssue::Unsupported);
         }
-        match std::fs::metadata(path) {
-            Ok(metadata) => !metadata.is_file(),
-            Err(error) => matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ),
+        let unconfigured = if backend == "soulsteads" {
+            BackendSwitchIssue::SoulsteadsUnconfigured
+        } else {
+            BackendSwitchIssue::Unconfigured
+        };
+        let config = self.backend_config(backend).map_err(|_| unconfigured)?;
+        let command = string(config, "command");
+        if command.trim().is_empty() {
+            return Err(unconfigured);
         }
+        self.backend_launch_command(backend, config)
+            .map_err(|_| BackendSwitchIssue::LauncherUnavailable)?;
+        if absolute_path_unavailable(Path::new(command)) {
+            return Err(BackendSwitchIssue::LauncherUnavailable);
+        }
+        // A third-party ACP adapter named pi may not start the stock CLI.
+        if backend == "pi"
+            && (command == "builtin:pi"
+                || Path::new(command).file_stem().is_some_and(|name| name == "pi-acp-rust"))
+            && let Some(path) = config["env"]["PI_PATH"]
+                .as_str()
+                .or_else(|| config["env"]["PI_ACP_PI_COMMAND"].as_str())
+            && absolute_path_unavailable(Path::new(path))
+        {
+            return Err(BackendSwitchIssue::PiPathUnavailable);
+        }
+        Ok(())
     }
 
     pub(super) fn backend_config(&self, backend: &str) -> Result<&Value> {
-        if !["opencode", "codex", "claude", "pi", "copilot", "soulsteads"].contains(&backend) {
+        if !CHAT_BACKENDS.contains(&backend) {
             bail!("Unknown or unconfigured backend");
         }
         if self.config["acp"]["backends"][backend].is_object() {

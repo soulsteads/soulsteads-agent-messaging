@@ -7,7 +7,6 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    net::{Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
 };
 
@@ -50,18 +49,6 @@ pub struct Gateway {
     pub workspace: Option<crate::workspace::Config>,
 }
 
-/// Fixed startup hint; it contains neither of the configured bind addresses.
-#[derive(Debug)]
-pub struct WorkspaceLoopbackWebPortConflict;
-
-impl std::fmt::Display for WorkspaceLoopbackWebPortConflict {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("privateWorkspace.origin loopback port conflicts with an enabled agent's web.port; use different ports")
-    }
-}
-
-impl std::error::Error for WorkspaceLoopbackWebPortConflict {}
-
 impl Gateway {
     pub fn load(value: Value, environment: &BTreeMap<String, String>) -> Result<Self> {
         let Manifest { state_dir, agents, private_workspace } = serde_json::from_value(value).map_err(|_| {
@@ -81,7 +68,6 @@ impl Gateway {
         let mut mattermost_tokens = BTreeSet::new();
         let mut socket_tokens = BTreeSet::new();
         let mut whatsapp_enabled = false;
-        let mut web_ports = BTreeMap::new();
         let mut result = Vec::with_capacity(agents.len());
         for AgentConfig {
             id,
@@ -204,27 +190,6 @@ impl Gateway {
                 ensure!(!whatsapp_enabled, "A gateway supports one WhatsApp binding");
                 whatsapp_enabled = true;
             }
-            if let Some(port) = config::enabled_web_port(&config)? {
-                let host = config::string(&config["web"], "host");
-                ensure!(
-                    port != 0 && !host.is_empty(),
-                    "Web requires a host and a nonzero port"
-                );
-                // Check the effective values after interpolation. The legacy
-                // wildcard default is deliberately not valid in a gateway.
-                ensure!(
-                    config["web"]["allowedOrigins"]
-                        .as_array()
-                        .is_some_and(
-                            |origins| !origins.is_empty() && origins.iter().all(exact_web_origin)
-                        ),
-                    "Enabled gateway Web bindings require web.allowedOrigins to list exact HTTP(S) origins (no wildcard or path)"
-                );
-                ensure!(
-                    web_ports.insert(port, host.to_owned()).is_none(),
-                    "Duplicate Web port"
-                );
-            }
             result.push(Agent {
                 id,
                 config,
@@ -233,17 +198,31 @@ impl Gateway {
             });
         }
         check_home_accounts(&result, environment, &state_dir)?;
-        if let Some(workspace) = &private_workspace
-            && let Some(port) = workspace.validate(&state_dir, &result)?
-        {
-            // Check literal bindings only; DNS and dual-stack OS defaults
-            // cannot be known from the manifest alone.
-            ensure!(
-                !web_ports
-                    .get(&port)
-                    .is_some_and(|host| binds_ipv4_loopback(host)),
-                WorkspaceLoopbackWebPortConflict
-            );
+        if let Some(workspace) = &private_workspace {
+            workspace.validate(&state_dir, &result)?;
+        }
+        // Provider enrollment is an invariant of the *resulting* manifest.
+        // Both startup and browser configuration saves use this validator:
+        // a dedicated enrolled agent must not acquire chat connector or Agent
+        // Network access while retaining its Workspace-only provider choices.
+        for agent in &result {
+            if agent.config["acp"]["backends"]["soulsteads"]
+                .get("workspaceHarnessProvider")
+                .is_some()
+            {
+                let workspace = private_workspace
+                    .as_ref()
+                    .filter(|workspace| workspace.includes(&agent.id))
+                    .context("Native Harness provider presets require a dedicated Workspace agent")?;
+                let network = workspace.agent_network();
+                ensure!(
+                    agent.home_link.is_none()
+                        && !PLATFORMS.iter().any(|platform| agent.config[*platform]["enabled"] == true)
+                        && agent.config["agentMessaging"]["tools"]["enabled"] != true
+                        && !(network.enabled && network.peers.iter().any(|peer| peer.agent == agent.id)),
+                    "Native Harness provider presets require a Workspace-only, non-linked agent"
+                );
+            }
         }
         Ok(Self {
             state: state_dir,
@@ -306,29 +285,8 @@ fn overlap(first: &Path, second: &Path) -> bool {
     first.starts_with(second) || second.starts_with(first)
 }
 
-fn binds_ipv4_loopback(host: &str) -> bool {
-    let address = host.parse::<Ipv4Addr>().ok().or_else(|| {
-        host.strip_prefix('[')?
-            .strip_suffix(']')?
-            .parse::<Ipv6Addr>()
-            .ok()?
-            .to_ipv4_mapped()
-    });
-    address.is_some_and(|ip| ip == Ipv4Addr::LOCALHOST || ip.is_unspecified())
-}
-
-fn exact_web_origin(value: &Value) -> bool {
-    value.as_str().is_some_and(|origin| {
-        !origin.contains('*')
-            && url::Url::parse(origin).is_ok_and(|url| {
-                matches!(url.scheme(), "http" | "https")
-                    && url.origin().ascii_serialization() == origin
-            })
-    })
-}
-
 fn prepare_agent(
-    mut input: Value,
+    input: Value,
     state: &Path,
     environment: &BTreeMap<String, String>,
     private_workspace: bool,
@@ -380,12 +338,10 @@ fn prepare_agent(
         input.pointer("/telegram/skillReviews").is_none(),
         "telegram.skillReviews is not supported in a gateway manifest"
     );
-    if input["web"].is_object() && input["web"].get("host").is_none() {
-        input["web"]["host"] = "127.0.0.1".into();
-    }
     let custom_whatsapp_path = input.pointer("/whatsapp/authFolder").is_some();
     let mut config = config::normalize(input, environment)
         .map_err(|_| anyhow::anyhow!("Invalid agent settings"))?;
+    config::reject_legacy_web(&config)?;
     ensure!(
         private_workspace || PLATFORMS.iter().any(|p| config[*p]["enabled"] == true),
         "No connectors enabled for agent"

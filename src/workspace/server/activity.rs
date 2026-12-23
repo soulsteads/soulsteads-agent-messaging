@@ -110,9 +110,16 @@ impl ActivityLog {
         let mut rows = Vec::new();
         let mut completed = None;
         let mut push = |p: &Value| {
-            rows.push(json!({"id":p["id"], "title":p["tool"], "kind":p["operation"],
+            let mut row = json!({"id":p["id"], "title":p["tool"], "kind":p["operation"],
                 "status":p["status"], "arguments":p["arguments"], "command":p["command"], "skill":p["skill"],
-                "icon":p["icon"], "label":p["label"]}));
+                "icon":p["icon"], "label":p["label"]});
+            if let Some(reason) = p.get("commandPreview") {
+                row["commandPreview"] = reason.clone();
+            }
+            if let Some(display) = p.get("commandDisplay") {
+                row["commandDisplay"] = display.clone();
+            }
+            rows.push(row);
         };
         for (_, p) in &self.notices {
             match p["kind"].as_str() {

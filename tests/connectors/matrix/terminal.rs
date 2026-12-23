@@ -647,14 +647,21 @@ async fn default_events_show_one_group_with_command_outcomes_and_separate_final(
         let plain = content["body"].as_str().unwrap();
         assert_eq!(content["m.mentions"], json!({}));
         assert_eq!(
+            rich.matches("<pre>").count(),
+            usize::from(enabled),
+            "{rich}"
+        );
+        assert!(!rich.contains("<br><br>"), "{rich}");
+        assert!(!plain.contains("\n\n"), "{plain}");
+        assert_eq!(
             rich.contains(&format!(
-                "completed<pre><code>{success_command}</code></pre>"
+                "completed\n<code>{success_command}</code>\n💻 terminal · failed"
             )),
             enabled,
             "{backend}: {rich}"
         );
         assert_eq!(
-            rich.contains("failed<pre><code>false</code></pre>"),
+            rich.contains("failed\n<code>false</code></pre>"),
             enabled,
             "{backend}: {rich}"
         );
@@ -684,26 +691,47 @@ async fn default_events_show_one_group_with_command_outcomes_and_separate_final(
 
 #[tokio::test]
 async fn grouped_matrix_updates_one_repeated_tool_notice() {
-    for (outcome, show_arguments) in [
-        ("completed", false), ("completed", true), ("failed", false), ("failed", true),
+    for (outcome, show_arguments, full_paths, mcp_tool, file_tool) in [
+        ("completed", false, false, "github.get_pr_info", "read"),
+        ("completed", true, true, "exec", "write"),
+        ("failed", false, false, "exec", "edit"),
+        ("failed", true, true, "github.get_pr_info", "read"),
     ] {
         let fixture = Fixture::start().await;
         let dir = tempfile::tempdir().unwrap();
         let sink = fixture.sink(&dir.path().join("sdk"), true).await;
+        let tool_type = if mcp_tool == "exec" && outcome == "failed" {
+            "dynamicToolCall"
+        } else {
+            "mcpToolCall"
+        };
         let call = |id| {
-            json!({"sessionUpdate":"tool_call","toolCallId":id,"title":"github.get_pr_info",
+            json!({"sessionUpdate":"tool_call","toolCallId":id,"title":mcp_tool,
                 "kind":"other","status":"in_progress","rawInput":{
-                    "type":"mcpToolCall","server":"fixture","tool":"github.get_pr_info",
-                    "arguments":{"query":"private-mcp-argument"}
+                    "type":tool_type,"server":"fixture","namespace":"fixture","tool":mcp_tool,
+                    "arguments":{"command":"private-mcp-argument"}
                 }})
         };
+        let (filename, file_kind, file_label) = match file_tool {
+            "write" => ("new.txt", "edit", "📝 Writing"),
+            "edit" => ("existing.txt", "edit", "🔧 Editing"),
+            _ => ("SKILL.md", "read", "📖 Reading"),
+        };
+        let file_path = format!("/fixture/private/example/{filename}");
         let updates = json!([
             call("mcp-a"),
             call("mcp-b"),
-            {"sessionUpdate":"tool_call_update","toolCallId":"mcp-a","status":"completed"},
-            {"sessionUpdate":"tool_call_update","toolCallId":"mcp-b","status":outcome},
-            {"sessionUpdate":"tool_call","toolCallId":"shell-a","kind":"execute","status":"completed","rawInput":{"command":"printf hello"}},
-            {"sessionUpdate":"tool_call","toolCallId":"shell-b","kind":"execute","status":"failed","rawInput":{"command":"printf hello"}}
+            {"sessionUpdate":"tool_call_update","toolCallId":"mcp-a","title":mcp_tool,"kind":"other","status":"completed"},
+            {"sessionUpdate":"tool_call_update","toolCallId":"mcp-b","title":mcp_tool,"kind":"other","status":outcome},
+            {"sessionUpdate":"tool_call","toolCallId":"file","name":file_tool,"title":file_tool,"kind":file_kind,"status":"in_progress",
+                "rawInput":{"filePath":file_path,"unrelated":"private-file-argument"}},
+            {"sessionUpdate":"tool_call_update","toolCallId":"file","status":"completed"},
+            {"sessionUpdate":"tool_call","toolCallId":"shell-a","kind":"execute","status":"in_progress",
+                "rawInput":{"type":"commandExecution","command":"printf hello",
+                    "commandActions":[{"type":"read","path":"/untrusted/shell-only.txt"}]}},
+            {"sessionUpdate":"tool_call_update","toolCallId":"shell-a","status":"completed","rawOutput":{"exitCode":0}},
+            {"sessionUpdate":"tool_call","toolCallId":"shell-b","kind":"execute","status":"in_progress","rawInput":{"command":"printf hello"}},
+            {"sessionUpdate":"tool_call_update","toolCallId":"shell-b","status":"completed","rawOutput":{"exitCode":1}}
         ]);
         let command = json!({"command":"/usr/bin/python3",
             "args":[concat!(env!("CARGO_MANIFEST_DIR"),"/tests/fixtures/matrix-terminal-peer.py")],
@@ -711,7 +739,7 @@ async fn grouped_matrix_updates_one_repeated_tool_notice() {
         let supplied = json!({
             "rateLimitSeconds":0,"sessionStorePath":dir.path().join("store.json"),
             "toolMessages":{"showArguments":show_arguments},
-            "matrix":{"respondToAllMessages":true,"allowedUsers":["@human:local"]},
+            "matrix":{"respondToAllMessages":true,"allowedUsers":["@human:local"],"showFullPaths":full_paths},
             "acp":{"defaultBackend":"codex","backends":{"codex":command}}
         });
         let cfg = crate::config::load(&supplied.to_string(), &Default::default()).unwrap();
@@ -737,13 +765,23 @@ async fn grouped_matrix_updates_one_repeated_tool_notice() {
         }
         let rich = content["formatted_body"].as_str().unwrap();
         let plain = content["body"].as_str().unwrap();
-        let heading = format!("⚙️ github.get_pr_info (2x) — {outcome}");
-        assert_eq!(plain.matches("github.get_pr_info").count(), 1, "{plain}");
-        assert!(plain.contains(&heading));
+        let heading = format!("⚙️ {mcp_tool} (2x) — {outcome}");
+        assert_eq!(plain.matches(&heading).count(), 1, "{plain}");
         assert!(rich.contains(&format!("<strong>{heading}</strong>")), "{rich}");
         assert_eq!(rich.matches("<code>printf hello</code>").count(), 2, "{rich}");
+        assert_eq!(plain.matches("💻 terminal · completed").count(), 1, "{plain}");
+        assert_eq!(plain.matches("💻 terminal · failed").count(), 1, "{plain}");
+        let path_label = if full_paths { file_path.as_str() } else { filename };
+        let file_notice = format!("{file_label} {path_label} — completed");
+        assert_eq!(plain.matches(file_notice.as_str()).count(), 1, "{plain}");
+        assert_eq!(plain.contains("/fixture/private/"), full_paths, "{plain}");
+        let running = format!("{mcp_tool} (2x) — running");
         assert!(edits.iter().any(|row| row["m.new_content"]["body"].as_str()
-            .is_some_and(|body| body.contains("github.get_pr_info (2x) — running"))));
-        assert!(!sent.iter().any(|row| row.to_string().contains("private-mcp-argument")));
+            .is_some_and(|body| body.contains(&running))));
+        assert!(sent.iter().all(|row| {
+            let published = row.to_string();
+            !["private-mcp-argument", "private-file-argument", "shell-only.txt"]
+                .iter().any(|hidden| published.contains(*hidden))
+        }));
     }
 }

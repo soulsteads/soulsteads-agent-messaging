@@ -36,11 +36,9 @@ impl Fixture {
             "rateLimitSeconds":0,
             "acp":{"command":env!("CARGO_BIN_EXE_acp-fixture"),"args":["--echo-prompt"]},
         });
-        let legacy = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = legacy.local_addr().unwrap().port();
         let manifest = json!({
             "stateDir":state,
-            "agents":[{"id":"research","config":agent}, {"id":"build","config":{"web":{"enabled":true,"host":"127.0.0.1","port":port,"allowedOrigins":[ORIGIN]}}}],
+            "agents":[{"id":"research","config":agent}],
             "privateWorkspace":{"directory":dir,"owner":OWNER,"origin":ORIGIN,"agents":["research"]},
         });
         let config = canonical.join("gateway.json");
@@ -775,12 +773,6 @@ async fn workspace_preflight_matches_loopback_startup_readiness() {
     let workspace_origin = format!("http://127.0.0.1:{port}");
     manifest["privateWorkspace"]["origin"] = json!(workspace_origin);
     manifest["privateWorkspace"]["browserLogin"] = json!(true);
-    // Reserve both fixture ports at once, then release them before serving.
-    let legacy_lease = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let legacy_port = legacy_lease.local_addr().unwrap().port();
-    let web = &mut manifest["agents"][1]["config"]["web"];
-    web["port"] = json!(legacy_port);
-    web["allowedOrigins"] = json!([format!("http://127.0.0.1:{legacy_port}")]);
     fs::write(&f.config, manifest.to_string()).unwrap();
 
     let check = f.check();
@@ -795,53 +787,7 @@ async fn workspace_preflight_matches_loopback_startup_readiness() {
     assert_eq!(fs::read_dir(&f.dir).unwrap().count(), 0);
     issue_fixture_key(&f, &f.dir);
 
-    manifest["agents"][1]["config"]["web"]["port"] = json!(port);
-    fs::write(&f.config, manifest.to_string()).unwrap();
     drop(lease);
-    drop(legacy_lease);
-    for mode in ["--check-config", "--check-startup", "--serve"] {
-        let output = tokio::time::timeout(
-            Duration::from_secs(5),
-            tokio::process::Command::from(f.command(mode))
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        let diagnostic = String::from_utf8(output.stderr).unwrap();
-        assert_eq!(output.status.code(), Some(1), "{mode}: {diagnostic}");
-        assert!(
-            diagnostic.contains("privateWorkspace.origin") && diagnostic.contains("web.port"),
-            "{mode}: {diagnostic}"
-        );
-        assert!(
-            !diagnostic.contains(&workspace_origin),
-            "{mode}: {diagnostic}"
-        );
-        assert!(output.stdout.is_empty());
-        assert_eq!(fs::read_dir(&f.dir).unwrap().count(), 1);
-    }
-
-    for (host, conflicts) in [
-        ("0.0.0.0", true),
-        ("[::ffff:127.0.0.1]", true),
-        ("127.0.0.2", false),
-    ] {
-        manifest["agents"][1]["config"]["web"]["host"] = json!(host);
-        fs::write(&f.config, manifest.to_string()).unwrap();
-        let check = f.check();
-        assert_eq!(
-            !check.status.success(),
-            conflicts,
-            "{host}: {}",
-            String::from_utf8_lossy(&check.stderr)
-        );
-    }
-
-    manifest["agents"][1]["config"]["web"]["host"] = json!("127.0.0.1");
-    manifest["agents"][1]["config"]["web"]["port"] = json!(legacy_port);
-    fs::write(&f.config, manifest.to_string()).unwrap();
     let check = f.check();
     assert!(
         check.status.success(),
@@ -855,10 +801,7 @@ async fn workspace_preflight_matches_loopback_startup_readiness() {
         .timeout(Duration::from_secs(1))
         .build()
         .unwrap();
-    for url in [
-        format!("{workspace_origin}/login"),
-        format!("http://127.0.0.1:{legacy_port}/chat"),
-    ] {
+    for url in [format!("{workspace_origin}/login")] {
         let mut ready = false;
         for _ in 0..100 {
             if client
@@ -1192,7 +1135,8 @@ async fn private_workspace_guards_its_pages_and_chat_routes() {
 #[tokio::test]
 async fn prompts_are_durable_and_routed_to_separate_agent_sessions() {
     let mut f = Fixture::new();
-    f.manifest["agents"][1]["config"] = f.manifest["agents"][0]["config"].clone();
+    let build = json!({"id":"build","config":f.manifest["agents"][0]["config"]});
+    f.manifest["agents"].as_array_mut().unwrap().push(build);
     f.manifest["privateWorkspace"]["agents"] = json!(["research", "build"]);
     fs::write(&f.config, f.manifest.to_string()).unwrap();
     let (service, client) = f.start().await;
@@ -1928,21 +1872,8 @@ async fn uncertain_native_admission_retires_transport_without_replaying() {
 }
 
 #[tokio::test]
-async fn same_agent_workspace_and_widget_keep_sessions_and_interactions_separate() {
-    use futures_util::{SinkExt, StreamExt};
-    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-
-    let mut f = native_fixture(None);
-    let web = f.manifest["agents"][1]["config"]
-        .as_object_mut()
-        .unwrap()
-        .remove("web")
-        .unwrap();
-    let port = web["port"].as_u64().unwrap();
-    f.manifest["agents"][0]["config"]["web"] = web;
-    // Both routes use the same bridge. The second agent is workspace-only.
-    f.manifest["privateWorkspace"]["agents"] = json!(["research", "build"]);
-    fs::write(&f.config, f.manifest.to_string()).unwrap();
+async fn workspace_rejects_native_interactions_and_keeps_one_binding() {
+    let f = native_fixture(None);
     fs::write(f.root.path().join("release"), "").unwrap();
     let (service, client) = f.start().await;
     let (path, _) = start_fixture_turn(&client, "permission").await;
@@ -1961,47 +1892,6 @@ async fn same_agent_workspace_and_widget_keep_sessions_and_interactions_separate
     assert_eq!(response.status(), StatusCode::ACCEPTED);
     let second = wait_for_detail(&client, &path, |doc| doc["turns"][1]["state"] != "running").await;
     assert_eq!(second["turns"][1]["state"], "completed");
-    let mut request = format!("ws://127.0.0.1:{port}/ws?clientId=widget-fixture")
-        .into_client_request()
-        .unwrap();
-    request
-        .headers_mut()
-        .insert("Origin", ORIGIN.parse().unwrap());
-    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
-    let connected = tokio::time::timeout(Duration::from_secs(5), socket.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    let connected: Value = serde_json::from_str(connected.to_text().unwrap()).unwrap();
-    assert_eq!(connected["type"], "connected");
-    assert_eq!(connected["hasSession"], false);
-    socket
-        .send(
-            json!({"type":"message", "text":"Widget-only message"})
-                .to_string()
-                .into(),
-        )
-        .await
-        .unwrap();
-    let mut received = String::new();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let frame = socket.next().await.unwrap().unwrap();
-            let row: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
-            if row["type"] == "chunk" {
-                received.push_str(row["text"].as_str().unwrap());
-            }
-            if row["type"] == "done" {
-                break;
-            }
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(received, "reply:Widget-only message");
-    socket.close(None).await.unwrap();
-
     let state: Value =
         serde_json::from_slice(&fs::read(f.root.path().join("native-state.json")).unwrap())
             .unwrap();
@@ -2010,7 +1900,7 @@ async fn same_agent_workspace_and_widget_keep_sessions_and_interactions_separate
     )
     .unwrap();
     let bindings = bindings["sessions"].as_array().unwrap();
-    assert_eq!(bindings.len(), 2);
+    assert_eq!(bindings.len(), 1);
     let binding = |connector| {
         bindings
             .iter()
@@ -2018,74 +1908,174 @@ async fn same_agent_workspace_and_widget_keep_sessions_and_interactions_separate
             .unwrap()
     };
     let workspace = binding("workspace");
-    let widget = binding("web");
-    assert_ne!(workspace["sessionId"], widget["sessionId"]);
     let session = &state["sessions"][workspace["sessionId"].as_str().unwrap()];
     assert_eq!(session["decisions"], json!(["reject"]));
     assert_eq!(session["formCancelled"], true);
     assert!(session["formAnswers"].is_null());
     assert_eq!(session["submissions"], 2);
-    assert_eq!(
-        state["sessions"][widget["sessionId"].as_str().unwrap()]["submissions"],
-        1
-    );
+    for route in ["/chat", "/widget.js", "/test", "/test-embedded", "/ws"] {
+        let response = call(&client, Method::GET, route, Some(OWNER), Some(ORIGIN), None).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{route}");
+    }
     service.stop().await;
 }
 
 #[tokio::test]
-async fn legacy_web_listener_does_not_serve_private_workspace_routes() {
-    let f = Fixture::new();
-    let (service, _) = f.start().await;
-    let port = f.manifest["agents"][1]["config"]["web"]["port"]
-        .as_u64()
+async fn workspace_command_preview_explains_host_visibility_without_exposing_arguments() {
+    const COMMAND: &str = r#"/usr/bin/bash -lc "printf workspace-preview-fixture""#;
+    const DISPLAY: &str = "printf workspace-preview-fixture";
+    for show_arguments in [None, Some(false), Some(true)] {
+        let mut f = Fixture::new();
+        let script = f.root.path().join("preview-script.json");
+        let count = f.root.path().join("preview-counter");
+        let updates = [
+            json!({"sessionUpdate":"tool_call","toolCallId":"reported","title":COMMAND,
+                "kind":"execute","status":"in_progress",
+                "rawInput":{"type":"commandExecution","command":COMMAND}}),
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"reported","status":"completed",
+                "rawOutput":{"output":"fixture-unselected-output"}}),
+            json!({"sessionUpdate":"tool_call","toolCallId":"unreported","title":"terminal",
+                "kind":"execute","status":"in_progress"}),
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"unreported","status":"completed"}),
+        ];
+        let updates: Vec<_> = updates
+            .into_iter()
+            .map(|update| json!({"update":update}))
+            .collect();
+        fs::write(
+            &script,
+            json!([{"updates":updates,"text":"Fixture done.","stopReason":"end_turn"}])
+                .to_string(),
+        )
         .unwrap();
-    let origin = format!("http://127.0.0.1:{port}");
-    let client = Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(2))
-        .build()
-        .unwrap();
-    let mut ready = false;
-    for _ in 0..40 {
-        if client
-            .get(format!("{origin}/health"))
-            .send()
-            .await
-            .is_ok_and(|response| response.status() == StatusCode::OK)
-        {
-            ready = true;
-            break;
+        f.manifest["agents"][0]["config"]["acp"] = json!({
+            "command":env!("CARGO_BIN_EXE_acp-fixture"),"args":[],
+            "env":{"ACP_FIXTURE_MATRIX_SCRIPT":script,"ACP_FIXTURE_MATRIX_COUNTER":count}
+        });
+        let mut options = json!({"mode":"events","showOutputFor":[]});
+        if let Some(show) = show_arguments {
+            options["showArguments"] = json!(show);
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    assert!(ready, "legacy Web listener did not start");
-    for path in ["/chat", "/test-embedded"] {
-        let response = client.get(format!("{origin}{path}")).send().await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert!(
-            response
-                .text()
+        f.manifest["agents"][0]["config"]["toolMessages"] = options;
+        fs::write(&f.config, f.manifest.to_string()).unwrap();
+        let (service, client) = f.start().await;
+        let turn: Value = call(
+            &client,
+            Method::POST,
+            RESEARCH_TURNS,
+            Some(OWNER),
+            Some(ORIGIN),
+            Some(json!({"revision":0,"text":"Review harmless command activity"})),
+        )
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        let detail = wait_for_detail(&client, RESEARCH_CHAT, |doc| {
+            doc["turns"][0]["state"] == "completed" && doc["turns"][0]["activityAvailable"] == true
+        })
+        .await;
+        assert_eq!(detail["turns"][0]["reply"], "Fixture done.");
+        let path = format!(
+            "/api/conversations/{}/turns/{}/activity",
+            turn["conversation"].as_str().unwrap(),
+            turn["id"].as_str().unwrap()
+        );
+        assert_eq!(
+            call(&client, Method::GET, &path, None, None, None)
                 .await
                 .unwrap()
-                .contains(r#"rel="icon" type="image/svg+xml" href="/favicon.svg""#)
+                .status(),
+            StatusCode::UNAUTHORIZED
         );
-    }
-    for path in [
-        RESEARCH_CHAT,
-        "/api/workspace",
-        "/api/conversations",
-        "/api/settings",
-        "/workspace.js",
-    ] {
-        let response = client
-            .get(format!("{origin}{path}"))
-            .header("X-Workspace-User", OWNER)
-            .header("Origin", ORIGIN)
-            .send()
+        let view: Value = call(&client, Method::GET, &path, Some(OWNER), None, None)
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let rows = view["activity"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row["status"], "completed");
+            assert_eq!(row["kind"], "execute");
+        }
+        assert!(view["toolOutput"].as_array().unwrap().is_empty());
+        assert!(!view.to_string().contains("fixture-unselected-output"));
+        let reported = rows.iter().find(|row| row["id"] == "reported").unwrap();
+        let unreported = rows.iter().find(|row| row["id"] == "unreported").unwrap();
+        if show_arguments == Some(true) {
+            assert_eq!(reported["commandPreview"], "available");
+            assert_eq!(reported["command"], COMMAND);
+            assert_eq!(reported["commandDisplay"], DISPLAY);
+            assert_eq!(unreported["commandPreview"], "unreported");
+            assert!(unreported["commandDisplay"].is_null());
+            assert!(unreported["command"].is_null());
+        } else {
+            assert_eq!(reported["commandPreview"], "hidden");
+            assert_eq!(unreported["commandPreview"], "hidden");
+            assert!(!view.to_string().contains(COMMAND));
+            assert!(!view.to_string().contains(DISPLAY));
+            assert!(!detail.to_string().contains(COMMAND));
+            assert!(!detail.to_string().contains(DISPLAY));
+            assert!(
+                rows.iter()
+                    .all(|row| row["command"].is_null() && row["commandDisplay"].is_null() && row["arguments"].is_null())
+            );
+        }
+        service.stop().await;
     }
+}
+
+#[tokio::test]
+async fn workspace_keeps_codex_native_tool_names_with_arguments_hidden() {
+    let mut f = Fixture::new();
+    f.manifest["agents"][0]["config"]["acp"] = json!({
+        "defaultBackend": "codex",
+        "backends": {"codex": {"command":"builtin:codex","args":[],
+            "env":{"CODEX_PATH":env!("CARGO_BIN_EXE_acp-fixture"),"ACP_CODEX_FIXTURE":"1"}}}
+    });
+    f.manifest["agents"][0]["config"]["toolMessages"] =
+        json!({"showArguments":false,"showOutputFor":[]});
+    fs::write(&f.config, f.manifest.to_string()).unwrap();
+    let (service, client) = f.start().await;
+    let turn: Value = call(
+        &client, Method::POST, RESEARCH_TURNS, Some(OWNER), Some(ORIGIN),
+        Some(json!({"revision":0,"text":"workspace-native-tools"})),
+    ).await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let chat = format!("/api/conversations/{}", turn["conversation"].as_str().unwrap());
+    let activity = format!("{chat}/turns/{}/activity", turn["id"].as_str().unwrap());
+    wait_for_detail(&client, &chat, |doc| doc["turns"][0]["state"] == "completed").await;
+    let recorded: Value = call(&client, Method::GET, &activity, Some(OWNER), None, None)
+        .await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let rows = recorded["activity"].as_array().unwrap();
+    assert_eq!(rows.len(), 5, "{recorded}");
+    let row = |id: &str| rows.iter().find(|row| row["id"] == id).unwrap();
+    assert_eq!(row("native-shell")["title"], "Command");
+    assert_eq!(row("native-shell")["kind"], "execute");
+    assert_eq!(row("native-shell")["commandPreview"], "hidden");
+    // Explicit native MCP identity must not acquire shell preview metadata,
+    // even when its name resembles the built-in command tool.
+    assert!(
+        rows.iter().filter(|row| row["id"] != "native-shell")
+            .all(|row| row["commandPreview"].is_null())
+    );
+    assert_eq!(row("native-read")["label"], "Reading");
+    assert_eq!(row("native-edit")["label"], "Editing");
+    assert_eq!(row("native-mcp")["title"], "exec_command");
+    assert_eq!(row("native-mcp")["kind"], "tool");
+    assert_eq!(row("native-mcp-read")["title"], "read");
+    assert_eq!(row("native-mcp-read")["kind"], "tool");
+    assert!(row("native-mcp-read")["label"].is_null());
+    assert!(rows.iter().all(|row| row["status"] == "completed"
+        && row["arguments"].is_null() && row["command"].is_null()));
+    let wire = recorded.to_string();
+    assert!(!wire.contains("fixture-private") && !wire.contains("/fixture/private"));
     service.stop().await;
 }
 
@@ -2693,6 +2683,122 @@ async fn workspace_native_team_activity_keeps_scoped_observations_only() {
     );
     assert_eq!(fs::read_to_string(&count).unwrap(), "9");
     service.stop().await;
+}
+
+#[tokio::test]
+async fn workspace_manual_login_survives_a_stale_manager_socket() {
+    use std::os::unix::{
+        fs::{FileTypeExt, MetadataExt},
+        net::{UnixListener, UnixStream},
+    };
+
+    let mut f = Fixture::new();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let manager = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    f.manifest["privateWorkspace"]["origin"] = json!(origin);
+    f.manifest["privateWorkspace"]["browserLogin"] = json!(true);
+    f.manifest["privateWorkspace"]["managerLoginOrigin"] =
+        json!(format!("http://{}", manager.local_addr().unwrap()));
+    fs::write(&f.config, f.manifest.to_string()).unwrap();
+    let issued = Command::new(BINARY)
+        .current_dir(f.root.path())
+        .env_clear()
+        .args(["workspace", "issue-key", "--directory"])
+        .arg(&f.dir)
+        .output()
+        .unwrap();
+    assert!(issued.status.success());
+    let key = std::str::from_utf8(&issued.stdout).unwrap().trim();
+
+    // An ordinary unclean stop leaves the pathname without a listening socket.
+    let socket = f.dir.join("manager-launch.sock");
+    drop(UnixListener::bind(&socket).unwrap());
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+    let original = fs::symlink_metadata(&socket).unwrap();
+    let assert_socket_unchanged = || {
+        let current = fs::symlink_metadata(&socket).unwrap();
+        assert!(current.file_type().is_socket());
+        assert_eq!(
+            (current.dev(), current.ino(), current.uid(), current.mode()),
+            (
+                original.dev(),
+                original.ino(),
+                original.uid(),
+                original.mode()
+            )
+        );
+        assert_eq!(
+            UnixStream::connect(&socket).unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionRefused
+        );
+    };
+    assert_socket_unchanged();
+
+    let log = f.root.path().join("startup.stderr");
+    let client = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    drop(listener);
+    let mut service = Service(
+        f.command("--serve")
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let mut ready = false;
+    for _ in 0..200 {
+        if service.0.try_wait().unwrap().is_some() {
+            break;
+        }
+        if client
+            .get(format!("{origin}/login"))
+            .send()
+            .await
+            .is_ok_and(|response| response.status() == StatusCode::OK)
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        ready,
+        "Workspace did not start with an unavailable Manager issuer: {}",
+        fs::read_to_string(&log).unwrap()
+    );
+    assert_socket_unchanged();
+    let login = client
+        .post(format!("{origin}/login"))
+        .header("Origin", &origin)
+        .form(&[("access_key", key)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::SEE_OTHER);
+    let cookie = login.headers()["set-cookie"].to_str().unwrap();
+    let workspace = client
+        .get(format!("{origin}/api/workspace"))
+        .header("Cookie", cookie.split(';').next().unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(workspace.status(), StatusCode::OK);
+    service.stop().await;
+    assert_socket_unchanged();
+
+    let stderr = fs::read_to_string(&log).unwrap();
+    assert!(stderr.contains("Workspace Manager sign-in unavailable"));
+    assert!(
+        stderr.contains("privateWorkspace.directory") && stderr.contains("manager-launch.sock")
+    );
+    assert!(stderr.contains("restart Messaging"));
+    assert!(!stderr.contains(f.dir.to_str().unwrap()));
+    assert!(!stderr.contains(key));
 }
 
 #[tokio::test]

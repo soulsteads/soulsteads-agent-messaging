@@ -74,6 +74,7 @@ qrcode = { version = "0.14", default-features = false, features = ["svg"], optio
 agent-client-protocol = { version = "3.3.0", features = ["stdio"] }
 futures = "0.3"
 tempfile = "3"
+toml = { version = "0.9", default-features = false, features = ["parse", "serde"] }
 
 [target.'cfg(unix)'.dependencies]
 rusqlite = { version = "0.40.2", features = ["bundled", "limits"] }

@@ -1,10 +1,11 @@
-use futures_util::{SinkExt, StreamExt};
+#![cfg(unix)]
 use serde_json::json;
 use std::{
+    fs,
+    os::unix::fs::DirBuilderExt,
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
-use tokio_tungstenite::tungstenite::Message;
 
 struct Server(Child);
 impl Drop for Server {
@@ -18,15 +19,21 @@ impl Drop for Server {
 async fn sigterm_gracefully_stops_serve_and_reaps_owned_acp_child() {
     let directory = tempfile::tempdir().unwrap();
     let child_pid = directory.path().join("owned-child.pid");
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    let config = directory.path().join("bridge.json");
-    std::fs::write(&config, json!({
-        "rateLimitSeconds":0,
-        "sessionStorePath":directory.path().join("store.json"),
-        "acp":{"command":env!("CARGO_BIN_EXE_acp-fixture"),"args":[],"env":{"ACP_FIXTURE_CHILD_PID":child_pid}},
-        "web":{"enabled":true,"host":"127.0.0.1","port":port,"allowedOrigins":["*"]}
+    let root = directory.path().canonicalize().unwrap();
+    let state = root.join("agents");
+    let workspace = root.join("workspace");
+    for path in [&state, &state.join("shutdown"), &workspace] {
+        fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+    }
+    let config = root.join("gateway.json");
+    const OWNER: &str = "fixture-owner";
+    const ORIGIN: &str = "https://workspace.example.org";
+    fs::write(&config, json!({
+        "stateDir":state,
+        "agents":[{"id":"shutdown","config":{"rateLimitSeconds":0,
+            "acp":{"command":env!("CARGO_BIN_EXE_acp-fixture"),"args":[],"env":{"ACP_FIXTURE_CHILD_PID":child_pid}}
+        }}],
+        "privateWorkspace":{"directory":workspace,"owner":OWNER,"origin":ORIGIN,"agents":["shutdown"]}
     }).to_string()).unwrap();
     let mut server = Server(
         Command::new(env!("CARGO_BIN_EXE_soulsteads-messaging"))
@@ -37,27 +44,33 @@ async fn sigterm_gracefully_stops_serve_and_reaps_owned_acp_child() {
             .spawn()
             .unwrap(),
     );
-    let address = format!("ws://127.0.0.1:{port}/ws?clientId=sigterm-test");
+    let client = reqwest::Client::builder()
+        .unix_socket(workspace.join("workspace.sock"))
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
-    let (mut socket, _) = loop {
-        match tokio_tungstenite::connect_async(&address).await {
-            Ok(connection) => break connection,
-            Err(error) if Instant::now() < deadline => {
-                let _ = error;
+    loop {
+        match client.get("http://workspace.example.org/api/workspace")
+            .header("X-Workspace-User", OWNER)
+            .send().await
+        {
+            Ok(response) => {
+                assert_eq!(response.status(), reqwest::StatusCode::OK);
+                break;
+            }
+            Err(_) if Instant::now() < deadline => {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            Err(error) => panic!("serve did not accept loopback WebSocket: {error}"),
+            Err(error) => panic!("serve did not accept owner Workspace requests: {error}"),
         }
-    };
-    let _ = socket.next().await;
-    socket
-        .send(Message::Text(
-            json!({"type":"message","text":"shutdown probe"})
-                .to_string()
-                .into(),
-        ))
-        .await
-        .unwrap();
+    }
+    let accepted = client.post("http://workspace.example.org/api/agents/shutdown/chat/turns")
+        .header("X-Workspace-User", OWNER)
+        .header("Origin", ORIGIN)
+        .json(&json!({"text":"shutdown probe","revision":0}))
+        .send().await.unwrap();
+    assert_eq!(accepted.status(), reqwest::StatusCode::ACCEPTED);
     let deadline = Instant::now() + Duration::from_secs(5);
     while !child_pid.exists() && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -90,7 +103,6 @@ async fn sigterm_gracefully_stops_serve_and_reaps_owned_acp_child() {
         Some(0),
         "SIGTERM should be a successful service stop"
     );
-    drop(socket);
     let deadline = Instant::now() + Duration::from_secs(2);
     while unsafe { libc::kill(owned_pid, 0) } == 0 && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
