@@ -6,13 +6,14 @@
   const chats = document.querySelector('#workspace');
   const notice = document.querySelector('#configuration-status');
   const refresh = document.querySelector('#configuration-refresh');
+  const back = document.querySelector('#configuration-back');
   const endpoint = '/api/configuration';
   const connectorLabels = new Map([
     ['telegram', 'Telegram'], ['matrix', 'Matrix'], ['mattermost', 'Mattermost'], ['web', 'Web chat'],
     ['slack', 'Slack'], ['discord', 'Discord'], ['whatsapp', 'WhatsApp'],
   ]);
   const request = (method = 'GET', body) => api(endpoint, method, body);
-  let model, busy = false, stale = false, attempted = false;
+  let model, busy = false, saving = false, stale = false, attempted = false;
   let forms = [], updateCards = [], selectedAgent, selectedConnector, selectedProfile;
   let requiredTarget, activeLoad;
   function retireLoad() {
@@ -30,6 +31,9 @@
   function sync() {
     container.setAttribute('aria-busy', String(busy));
     refresh.disabled = busy || state.locked;
+    // A configuration write owns its current form until it settles. Reads
+    // can be retired when leaving the panel; writes must not be abandoned.
+    back.disabled = saving || state.locked;
     for (const control of container.querySelectorAll('[data-configuration-navigation]')) control.disabled = busy || state.locked;
     for (const update of updateCards) update();
     for (const form of forms) {
@@ -94,7 +98,7 @@
       event.preventDefault();
       const edits = changes();
       if (state.locked || busy || stale || !Object.keys(edits).length || !element.reportValidity()) return;
-      busy = true;
+      busy = saving = true;
       result.textContent = 'Saving…';
       sync();
       try {
@@ -115,7 +119,7 @@
           result.textContent = 'Could not save. Your edits are still here. Check the values or ask the host administrator.';
         }
       } finally {
-        busy = false;
+        busy = saving = false;
         sync();
       }
     });
@@ -517,7 +521,8 @@
       if (!(await load()) || state.locked || !model) return;
       container.querySelector('#configuration-backend-profile')?.focus();
     });
-    document.querySelector('#configuration-back').addEventListener('click', () => {
+    back.addEventListener('click', () => {
+      if (saving || state.locked) return;
       if (requiredTarget) {
         captureDrafts();
         retireLoad();

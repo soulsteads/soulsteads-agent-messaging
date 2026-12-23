@@ -416,11 +416,51 @@ try {
   const savePreset = mobile.panel.locator('form').filter({has:presetField})
     .getByRole('button',{name:'Save changes',exact:true});
   assert.equal(await savePreset.count(),1,'Expected one Save button in the provider preset form');
-  const [presetSaved] = await Promise.all([
-    mobile.page.waitForResponse(r=>r.request().method()==='PATCH' && new URL(r.url()).pathname===api),
-    savePreset.click(),
-  ]);
-  assert.equal(presetSaved.status(),200);
+  // A scoped save must retain ownership of its form until the write settles.
+  // Unlike a GET, the PATCH cannot be retired or abandoned by Back to chats.
+  const saveHeld = Promise.withResolvers(), releaseSave = Promise.withResolvers(), saveDone = Promise.withResolvers();
+  let saveCount = 0;
+  const holdPresetSave = async route => {
+    if (route.request().method() !== 'PATCH') return route.fallback();
+    saveCount++;
+    try {
+      const response = await route.fetch({timeout:8000});
+      saveHeld.resolve();
+      await releaseSave.promise;
+      await route.fulfill({response});
+    } catch (error) {
+      saveHeld.reject(error);
+    } finally {
+      saveDone.resolve();
+    }
+  };
+  await mobile.page.route(configRoute, holdPresetSave);
+  const backDuringSave = mobile.panel.getByRole('button',{name:'Back to chats'});
+  try {
+    const response = mobile.page.waitForResponse(r=>r.request().method()==='PATCH' && new URL(r.url()).pathname===api);
+    await savePreset.click();
+    await saveHeld.promise;
+    assert.equal(await backDuringSave.isDisabled(),true,'Pending PATCH keeps the editor in place');
+    assert.equal(await mobile.panel.getByText('Saving…',{exact:true}).isVisible(),true);
+    assert.equal(await mobile.page.locator('#workspace').isVisible(),false);
+    assert.equal(await savePreset.isDisabled(),true,'Cannot dispatch another save');
+    releaseSave.resolve();
+    assert.equal((await response).status(),200);
+    await mobile.panel.getByText('Saved. Restart the service to apply.',{exact:true}).waitFor();
+    assert.equal(await backDuringSave.isEnabled(),true,'Navigation restored after write settles');
+    assert.equal(saveCount,1);
+  } finally {
+    releaseSave.resolve();
+    if (saveCount) await saveDone.promise;
+    await mobile.page.unroute(configRoute, holdPresetSave);
+  }
+  // The ordinary panel must be usable immediately after leaving the saved scope.
+  await backDuringSave.click();
+  await mobile.entry.click();
+  const ordinaryPicker = mobile.panel.getByLabel('Agent',{exact:true});
+  await ordinaryPicker.waitFor();
+  assert.equal(await ordinaryPicker.inputValue(),'research');
+  assert.ok(await mobile.panel.locator('form').count() > 0,'Ordinary configuration has editable forms');
   assert.equal((await mobile.context.request.patch(api,{headers:{Origin:origin},data:providerForm})).status(),409);
   const build = (await persisted()).agents[1].config.acp;
   const nextProvider = build.backends.soulsteads;
