@@ -83,6 +83,12 @@ enum WorkspaceCommand {
         #[arg(long, conflicts_with = "prepare")]
         foreground: bool,
     },
+    /// Inspect saved connector requirements without exposing tokens or starting clients.
+    Connectors {
+        /// Emit structured, non-secret setup metadata.
+        #[arg(long)]
+        json: bool,
+    },
     /// Generate a private browser access key while the gateway is stopped.
     IssueKey {
         /// Existing absolute privateWorkspace.directory (owned by you, mode 0700).
@@ -1261,6 +1267,64 @@ async fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
                 eprintln!("Workspace setup: {error}");
                 error
             })
+        }
+        #[cfg(unix)]
+        Command::Workspace {
+            command: WorkspaceCommand::Connectors { json },
+        } => {
+            let path = config.context("workspace connectors requires --config PATH")?;
+            let path = std::env::current_dir()?.join(path);
+            let status = soulsteads_messaging::workspace::ConfigurationEditor::inspect_connectors(
+                &path, std::env::vars().collect(),
+            ).map_err(|_| {
+                eprintln!("Connector setup: use a valid owner-only gateway manifest (0600) in a private directory (0700). Run --check-config for validation.");
+                anyhow::anyhow!("Connector setup unavailable")
+            })?;
+            if json {
+                println!("{status}");
+            } else {
+                println!(
+                    "Saved connector configuration (connection not tested; changes require service restart)."
+                );
+                for agent in status["agents"].as_array().into_iter().flatten() {
+                    println!("Agent: {}", agent["id"].as_str().unwrap_or_default());
+                    for connector in agent["connectors"].as_array().into_iter().flatten() {
+                        println!(
+                            "  {}: {}",
+                            connector["id"].as_str().unwrap_or_default(),
+                            if connector.get("unavailable").is_some() {
+                                "unavailable"
+                            } else if connector["id"] == "web" {
+                                "built in"
+                            } else if connector["enabledInConfig"] == true {
+                                "enabled in saved configuration"
+                            } else {
+                                "disabled in saved configuration"
+                            }
+                        );
+                        for requirement in connector["credentialRequirements"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                        {
+                            println!(
+                                "    {}: {}",
+                                requirement["label"].as_str().unwrap_or_default(),
+                                if requirement["configured"] == true {
+                                    "configured"
+                                } else {
+                                    "missing"
+                                }
+                            );
+                        }
+                        println!(
+                            "    {}",
+                            connector["setupGuidance"].as_str().unwrap_or_default()
+                        );
+                    }
+                }
+            }
+            Ok(())
         }
         #[cfg(unix)]
         Command::Workspace {

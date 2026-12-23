@@ -187,6 +187,23 @@ the interactive console still require a single-agent configuration.
   `agentMessaging` are not available in this mode. Keep using a single-agent
   configuration if you need one of those features. Stop/restart the shared process to apply configuration changes.
 
+### Inspect chat connector setup from the CLI and Workspace
+
+For an existing private gateway manifest, use the same owner-only file that the service uses:
+
+```sh
+soulsteads-messaging workspace connectors --config /absolute/private/gateway.json
+```
+
+Add `--json` for the saved configuration status of each enrolled agent. The
+Workspace connector cards and CLI identify required credentials individually
+(including Slack's two tokens), without revealing credential values or testing
+connections. WhatsApp uses account pairing instead of an API key. The browser
+Workspace has its own access key. This is a read-only saved-configuration
+inspection, not a live connection check or a configuration writer. Existing
+Workspace edits are still staged until restart; live credential setup and
+per-connector apply are tracked in [#274](https://github.com/soulsteads/soulsteads-agent-messaging/issues/274).
+
 ### Inspect and validate settings locally
 
 ```sh

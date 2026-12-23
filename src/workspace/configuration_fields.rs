@@ -89,6 +89,43 @@ fn fields(id: &str) -> Option<(&'static [Field], &'static [&'static str])> {
     })
 }
 
+fn credential_label(key: &str) -> &'static str {
+    match key {
+        "token" => "Bot token",
+        "accessToken" => "Access token",
+        "botToken" => "Bot token",
+        "appToken" => "App-level token",
+        _ => "Credential",
+    }
+}
+
+fn setup_guidance(id: &str) -> &'static str {
+    match id {
+        "telegram" => {
+            "Create or select a Telegram bot and enroll its bot token on the host. Set the allowed users before enabling."
+        }
+        "matrix" => {
+            "Enroll the Matrix homeserver, bot account, and access token on the host. Review allowed users and rooms before enabling."
+        }
+        "mattermost" => {
+            "Enroll the Mattermost server URL and bot token on the host. Review allowed users before enabling."
+        }
+        "slack" => {
+            "Enroll both the bot token and app-level Socket Mode token on the host. Review allowed users before enabling."
+        }
+        "discord" => {
+            "Enroll the Discord bot token on the host. Review allowed users before enabling."
+        }
+        "whatsapp" => {
+            "WhatsApp uses account pairing, not an API key. Pair on the host after enabling; this screen cannot verify pairing."
+        }
+        "web" => {
+            "This is the private browser Workspace, not an external bot. Its access key is managed separately."
+        }
+        _ => "Review the connector setup on the host.",
+    }
+}
+
 fn at<'a>(obj: &'a Value, key: &str) -> Option<&'a Value> {
     key.split('.').try_fold(obj, |value, part| value.get(part))
 }
@@ -140,7 +177,7 @@ pub(super) fn connector_cards(raw: &Value, effective: &Value) -> Value {
     ] {
         let Some((fields, credential)) = fields(id) else {
             result.push(
-                json!({"id":id,"unavailable":"This build does not include WhatsApp support."}),
+                json!({"id":id,"unavailable":"This build does not include WhatsApp support.","setupGuidance":setup_guidance(id),"connectionVerified":false}),
             );
             continue;
         };
@@ -164,14 +201,22 @@ pub(super) fn connector_cards(raw: &Value, effective: &Value) -> Value {
                 json!({"key":key,"label":label,"kind":kind,"value":value})
             })
             .collect();
-        let mut card = json!({"id":id,"fields":settings});
+        let mut card = json!({"id":id,"fields":settings,"setupGuidance":setup_guidance(id),
+            "connectionVerified":false});
         if !credential.is_empty() {
-            card["credentialConfigured"] = json!(credential.iter().all(|key| {
-                effective[id]
-                    .get(*key)
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.trim().is_empty())
-            }));
+            let requirements: Vec<_> = credential
+                .iter()
+                .map(|key| {
+                    let configured = effective[id]
+                        .get(*key)
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty() && !s.contains("{env:"));
+                    json!({"key":key,"label":credential_label(key),"configured":configured})
+                })
+                .collect();
+            card["credentialConfigured"] =
+                json!(requirements.iter().all(|item| item["configured"] == true));
+            card["credentialRequirements"] = json!(requirements);
         }
         result.push(card);
     }
@@ -283,6 +328,31 @@ mod tests {
         );
         assert_eq!(raw["telegram"], before["telegram"]);
         assert_eq!(raw["acp"], before["acp"]);
+    }
+
+    #[test]
+    fn slack_reports_individual_credential_presence_without_values() {
+        let raw =
+            json!({"slack":{"botToken":"synthetic-private-bot","appToken":"{env:PRIVATE_APP}"}});
+        let effective = crate::config::normalize(raw.clone(), &Default::default()).unwrap();
+        let cards = connector_cards(&raw, &effective);
+        let slack = cards
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "slack")
+            .unwrap();
+        assert_eq!(slack["credentialConfigured"], false);
+        assert_eq!(slack["connectionVerified"], false);
+        assert_eq!(
+            slack["credentialRequirements"],
+            json!([
+                {"key":"botToken","label":"Bot token","configured":true},
+                {"key":"appToken","label":"App-level token","configured":false}
+            ])
+        );
+        assert!(!cards.to_string().contains("synthetic-private-bot"));
+        assert!(!cards.to_string().contains("PRIVATE_APP"));
     }
 
     #[test]

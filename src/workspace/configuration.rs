@@ -94,6 +94,47 @@ impl ConfigurationEditor {
         Ok(())
     }
 
+    /// Read only the saved connector setup metadata for a locally owned gateway.
+    /// Never acquires the editor writer lock, creates clients, or returns secrets.
+    pub fn inspect_connectors(path: &Path, environment: BTreeMap<String, String>) -> Result<Value> {
+        Self::validate_manifest_path(path)?;
+        let parent = path
+            .parent()
+            .context("Gateway manifest path has no directory")?;
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("Gateway manifest needs a UTF-8 filename")?;
+        let bytes =
+            Disk::read_snapshot(parent, name, LIMIT)?.context("Gateway manifest is missing")?;
+        let raw = crate::settings::parse_object(std::str::from_utf8(&bytes)?)
+            .map_err(|_| anyhow::anyhow!("Invalid gateway manifest"))?;
+        let cwd = std::env::current_dir()?;
+        let environment = crate::config::settings_environment(&cwd, environment)?;
+        let gateway = Gateway::load(raw.clone(), &environment)
+            .map_err(|_| anyhow::anyhow!("Invalid gateway manifest; run --check-config"))?;
+        let workspace = gateway
+            .workspace
+            .context("Private Workspace is not configured")?;
+        let agents: Vec<_> = gateway.agents.into_iter().filter(|agent| workspace.includes(&agent.id))
+            .filter_map(|agent| {
+                let row = raw["agents"].as_array()?.iter().find(|row| row["id"].as_str() == Some(&agent.id))?;
+                let cards = configuration_fields::connector_cards(&row["config"], &agent.config);
+                let connectors: Vec<_> = cards.as_array()?.iter().map(|card| {
+                    let enabled = agent.config[card["id"].as_str().unwrap_or_default()]["enabled"] == true;
+                    let mut result = json!({"id":card["id"],"enabledInConfig":enabled,"setupGuidance":card["setupGuidance"],"connectionVerified":false});
+                    for key in ["unavailable", "credentialConfigured", "credentialRequirements"] {
+                        if let Some(value) = card.get(key) { result[key] = value.clone(); }
+                    }
+                    result
+                }).collect();
+                Some(json!({"id":agent.id,"connectors":connectors}))
+            }).collect();
+        Ok(
+            json!({"source":"saved_manifest","connectionVerified":false,"liveApplySupported":false,"agents":agents}),
+        )
+    }
+
     pub fn open(
         path: &Path,
         workspace: &Config,
