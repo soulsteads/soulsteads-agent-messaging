@@ -605,3 +605,22 @@ CI runs `node tests/fixtures/browser-workspace.mjs` with Playwright and Chromium
    terminal result still appears. Verify issue-only completion for a goal
    without configured artifacts and ensure the view omits another worker's
    submission and reviewer.
+
+## Open from Agent Manager with Vault
+
+On a trusted machine where both services run as the same OS user, build versions of
+Messaging and Agent Manager that support the private launch handoff. Set
+`privateWorkspace.managerLoginOrigin` in the Messaging manifest to the
+exact direct loopback origin of Agent Manager (for example `http://127.0.0.1:7310`).
+Keep the Workspace in direct loopback mode with `browserLogin: true` on a distinct
+port. Restart Messaging so it creates `manager-launch.sock` in the owner-only
+Workspace directory. This setting is optional; HTTPS proxy mode does not support it.
+
+In Agent Manager, save the Workspace operator key as an API secret in Vault
+and bind that credential and the absolute socket path to the enrolled local Messaging
+Workspace application (`vault_launch.product = "messaging"`). Bind the dashboard root
+`/`, not an embedded chat widget. Unlock Vault in Agent Manager and use the
+application's Open link. Manager sends the key to the owner-only socket, and the
+browser uses a short-lived, one-use ticket to create the ordinary Workspace session.
+Neither the key nor ticket is put in a URL. Normal Workspace sign-in and sign-out
+continue to work. Remote hosts and cross-host browser access are not supported.

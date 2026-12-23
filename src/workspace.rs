@@ -40,6 +40,8 @@ pub struct Config {
     pub(crate) tool_approvals: bool,
     #[serde(default, rename = "browserLogin")]
     browser_login: bool,
+    #[serde(default, rename = "managerLoginOrigin")]
+    manager_login_origin: Option<String>,
     #[serde(
         default,
         rename = "configurationEditor",
@@ -81,6 +83,33 @@ fn optional_configuration_editor<'de, D: serde::Deserializer<'de>>(
 }
 
 impl Config {
+    #[cfg(unix)]
+    fn manager_login_socket(&self) -> PathBuf {
+        self.directory.join("manager-launch.sock")
+    }
+
+    fn validate_manager_login(&self, address: Option<SocketAddrV4>) -> Result<()> {
+        let Some(origin) = &self.manager_login_origin else {
+            return Ok(());
+        };
+        let url = url::Url::parse(origin).context("Invalid Workspace Manager login origin")?;
+        ensure!(
+            self.browser_login
+                && address.is_some()
+                && url.origin().ascii_serialization() == *origin
+                && url.scheme() == "http"
+                && url.host() == Some(url::Host::Ipv4(Ipv4Addr::LOCALHOST))
+                && url
+                    .port()
+                    .is_some_and(|p| p >= 1024 && Some(p) != address.map(|a| a.port())),
+            "Workspace Manager login requires a distinct direct loopback HTTP Manager origin"
+        );
+        #[cfg(unix)]
+        std::os::unix::net::SocketAddr::from_pathname(self.manager_login_socket())
+            .map_err(|_| anyhow::anyhow!("Workspace Manager login socket path is too long"))?;
+        Ok(())
+    }
+
     pub fn configuration_editor_required(&self) -> bool {
         self.configuration_editor == Some(true)
     }
@@ -218,6 +247,7 @@ impl Config {
                 "privateWorkspace.origin must be an exact HTTPS origin or http://127.0.0.1:PORT"
             ),
         };
+        self.validate_manager_login(address)?;
         validate_private_directory(&self.directory)?;
         #[cfg(unix)]
         if address.is_none() {
