@@ -35,6 +35,11 @@ try {
   assert.ok(!(JSON.stringify(result).includes(input.token)),'The response must omit the credential');
   await page.getByText('Replacement saved and selected.',{exact:false}).waitFor();
   assert.ok((await token.inputValue())==='','Completed input must be cleared');
+  // The saved manifest changed, but the verified live handoff is not a
+  // pending restart. Require a fresh read even if the new poll finished early.
+  await page.getByRole('button',{name:'Reload configuration',exact:true}).click();
+  await page.getByText('Saved configuration differs from service startup. Changes explicitly applied live do not require a restart; other saved changes still do.',{exact:true}).waitFor();
+  assert.equal(await page.getByText('Saved changes are waiting for a service restart.',{exact:true}).count(),0);
   const verified = page.getByText('The running Telegram consumer has verified a polling response.',{exact:true});
   for(let i=0;i<20 && !await verified.isVisible();i++){
     await page.getByRole('button',{name:'Reload configuration',exact:true}).click();
