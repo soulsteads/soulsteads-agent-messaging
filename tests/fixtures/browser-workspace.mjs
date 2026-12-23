@@ -1282,6 +1282,7 @@ try {
   assert.equal(await activity.evaluate(el => el.getAnimations({subtree: true}).length), 0);
   assert.equal((await guest.request.post(`${controls}/turns/${running.turns.at(-1).id}/cancel`, {headers: {Origin: origin}})).status(), 401);
   assert.equal(await mobile.getByRole('button', {name: 'Stop generation'}).isVisible(), true);
+  if (polishScreenshots) await mobile.screenshot({path:join(polishScreenshots,'composer-stop-mobile.png'),animations:'disabled'});
   const mobileMessage = mobile.getByLabel('Message', {exact: true});
   await mobileMessage.fill('/status');
   await mobileMessage.press('Enter');
@@ -1503,7 +1504,6 @@ try {
   const shortHistory = mobile.locator('.transcript-scroll');
   const shortStop = mobile.getByRole('button', {name: 'Stop generation'});
   const shortMessage = mobile.getByRole('textbox', {name: 'Message', exact: true});
-  const shortSend = mobile.getByRole('button', {name: 'Send message'});
   const controlInView = locator => locator.evaluate(element => {
     const box = element.getBoundingClientRect();
     return box.top >= -1 && box.bottom <= innerHeight + 1;
@@ -1519,12 +1519,12 @@ try {
       assert.equal(await controlInView(decision), true, `${label} scrolls into view on focus`);
     }
     await mobile.keyboard.press('Tab');
-    assert.equal(await shortStop.evaluate(element => document.activeElement === element), true);
-    assert.equal(await controlInView(shortStop), true, 'Tab brings Stop into view');
-    await mobile.keyboard.press('Tab');
     assert.equal(await shortMessage.evaluate(element => document.activeElement === element), true);
     assert.equal(await controlInView(shortMessage), true, 'Tab brings the composer into view');
-    assert.equal(await controlInView(shortSend), true, 'The disabled Send stays beside the input');
+    await mobile.keyboard.press('Tab');
+    assert.equal(await shortStop.evaluate(element => document.activeElement === element), true);
+    assert.equal(await controlInView(shortStop), true, 'The single composer Stop stays beside the input');
+    assert.equal(await mobile.getByRole('button',{name:'Send message'}).count(),0,'Send becomes Stop rather than rendering a second button');
   }
   await conversationsButton.click();
   await mobile.setViewportSize({width: 375, height: 812});
@@ -1806,6 +1806,12 @@ try {
   const pendingBuild = await waitFor(readBuild, row =>
     row.turns.at(-1)?.state === 'running' && row.progress?.text?.includes(completionPrompt), gateway);
   const pendingTurn = pendingBuild.turns.at(-1);
+  const draftWhileRunning = 'Keep my next message while stopping';
+  const runningComposer = mobile.getByRole('textbox',{name:'Message',exact:true});
+  await runningComposer.fill(draftWhileRunning);
+  await runningComposer.press('Enter');
+  assert.equal(await runningComposer.inputValue(),draftWhileRunning,'Enter in an ordinary draft must not stop or send');
+  assert.equal(await mobile.locator('#send').getAttribute('aria-label'),'Stop generation');
   const cancelPath = `/api/conversations/${pendingBuild.id}/turns/${pendingTurn.id}/cancel`;
   const stopAck = mobile.waitForResponse(response => new URL(response.url()).pathname === cancelPath
     && response.request().method() === 'POST');
@@ -1819,6 +1825,26 @@ try {
   assert.equal(finishedBuild.turns.at(-1).state, 'completed');
   assert.equal(finishedBuild.revision, pendingBuild.revision);
   assert.deepEqual(turnWrites, [`${buildPath}/turns`, cancelPath], 'No turn is replayed during cancellation settlement');
+  assert.equal(await runningComposer.inputValue(),draftWhileRunning,'Stopping must preserve the next unsent draft');
+  assert.equal(await mobile.locator('#send').getAttribute('aria-label'),'Send message');
+  await runningComposer.fill('');
+  // A turn can finish on another device while the user is pressing Stop.
+  // Releasing the held press must not turn it into an unintended Send.
+  await runningComposer.fill(completionPrompt);
+  await mobile.getByRole('button',{name:'Send message'}).click();
+  const nextRunning=await waitFor(readBuild,row=>row.turns.at(-1)?.id!==pendingTurn.id && row.turns.at(-1)?.state==='running',gateway);
+  await mobile.getByRole('button',{name:'Stop generation'}).waitFor();
+  const retainedNext='Draft retained across a stale stop press';
+  await runningComposer.fill(retainedNext);
+  await mobile.locator('#send').dispatchEvent('pointerdown',{button:0});
+  const externalCancel=`/api/conversations/${nextRunning.id}/turns/${nextRunning.turns.at(-1).id}/cancel`;
+  assert.equal((await narrow.request.post(externalCancel,{headers:{Origin:origin}})).status(),202);
+  await mobile.getByRole('button',{name:'Send message'}).waitFor();
+  const beforeStaleClick=turnWrites.length;
+  assert.equal(await mobile.locator('#send').evaluate(button=>button.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true}))),false);
+  assert.equal(turnWrites.length,beforeStaleClick,'A stale Stop press cannot submit the next draft');
+  assert.equal(await runningComposer.inputValue(),retainedNext);
+  await runningComposer.fill('');
   mobile.off('request', trackTurnWrite);
   const [mobileSession] = await narrow.cookies();
   assert.equal((await narrow.request.post('/logout', {headers: {Origin: 'https://other.example'}})).status(), 403);
