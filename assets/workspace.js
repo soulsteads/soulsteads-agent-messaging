@@ -9,7 +9,7 @@ const state = {
   directChanged: false,
   activityKey: '', activityTurn: '', approvalKey: '', submittedApprovals: new Map(), liveUnavailable: false, streamText: '',
   history: historyWindow(null, null), latestTurns: [], pastActivity: new Map(),
-  commandsDismissed: false, statusNotice: null, pollValidator: null,
+  commandsDismissed: false, commandsFromLauncher: false, statusNotice: null, pollValidator: null,
   draftFiles: [],
   homePreview: null,
   homePreviewRequest: null,
@@ -1698,6 +1698,7 @@ function clearDraft() {
   $('message').value = '';
   $('images').value = '';
   state.draftFiles = [];
+  state.commandsFromLauncher = false;
   syncDraftWarning();
   drawCommands();
 }
@@ -2061,6 +2062,7 @@ function drawAttachments() {
 
 $('images').addEventListener('change', () => {
   state.draftFiles = [...$('images').files];
+  if (state.commandsFromLauncher) dismissCommands();
   drawAttachments();
 });
 
@@ -2150,19 +2152,26 @@ function syncCommandLauncher() {
 $('command-launcher').addEventListener('click', () => {
   if ($('command-launcher').disabled) return;
   if (!$('workspace-commands').hidden) {
-    state.commandsDismissed = true;
-    drawCommands();
+    dismissCommands();
     return;
   }
   const input = $('message');
-  if (!input.value.trim()) input.value = '/';
-  updateCommandInput();
+  // The launcher is a view state, not a character in the unsent draft.
+  state.commandsFromLauncher = !input.value.trim();
+  state.commandsDismissed = false;
+  drawCommands();
   input.focus({preventScroll: true});
-  input.setSelectionRange(input.value.length, input.value.length);
 });
 
+function dismissCommands() {
+  state.commandsFromLauncher = false;
+  state.commandsDismissed = true;
+  drawCommands();
+}
+
 function drawCommands() {
-  const value = $('message').value.trim().toLowerCase();
+  const input = $('message').value.trim().toLowerCase();
+  const value = !input && state.commandsFromLauncher ? '/' : input;
   const show = !state.commandsDismissed && /^\/[a-z_-]*$/.test(value);
   let found = false;
   for (const button of $('command-options').children) {
@@ -2175,6 +2184,7 @@ function drawCommands() {
 
 function updateCommandInput() {
   syncDraftWarning();
+  state.commandsFromLauncher = false;
   state.commandsDismissed = false;
   drawCommands();
   syncSend();
@@ -2297,8 +2307,7 @@ $('message').addEventListener('compositionend', updateCommandInput);
 $('message').addEventListener('focus', drawCommands);
 $('prompt').addEventListener('focusout', event => {
   if (event.relatedTarget && !$('prompt').contains(event.relatedTarget)) {
-    state.commandsDismissed = true;
-    drawCommands();
+    dismissCommands();
   }
 });
 $('prompt').addEventListener('keydown', event => {
@@ -2309,8 +2318,7 @@ $('prompt').addEventListener('keydown', event => {
   if (!$('workspace-commands').hidden) {
     if (event.key === 'Escape') {
       event.preventDefault();
-      state.commandsDismissed = true;
-      drawCommands();
+      dismissCommands();
       input.focus();
       return;
     }
