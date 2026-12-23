@@ -763,6 +763,10 @@ impl Workspace {
                     .layer(DefaultBodyLimit::max(32 * 1024)),
             )
             .route(
+                "/api/configuration/live-status",
+                get(gateway_live_connector_status),
+            )
+            .route(
                 "/api/configuration/test-telegram",
                 post(test_telegram_configuration).layer(DefaultBodyLimit::max(4096)),
             )
@@ -1256,6 +1260,37 @@ async fn gateway_configuration(State(app): State<App>) -> Api<Json<Value>> {
     decorate_connector_health(&app, &mut value);
     decorate_telegram_controls(&app, &mut value);
     Ok(Json(value))
+}
+
+/// Read only the process-local observations. Recheck the same owner and
+/// enrollment through the configuration editor; no provider call or edit.
+async fn gateway_live_connector_status(State(app): State<App>) -> Api<Json<Value>> {
+    let editor = app.editor.clone().ok_or(EDITOR_DISABLED)?;
+    let mut value = tokio::task::spawn_blocking(move || editor.get())
+        .await
+        .map_err(|_| STORAGE)?
+        .map_err(configuration_failure)?;
+    decorate_connector_health(&app, &mut value);
+    decorate_telegram_controls(&app, &mut value);
+    let agents: Vec<_> = value["agents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|agent| {
+            let connectors: Vec<_> = agent["connectors"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|connector| json!({"id":connector["id"],"liveStatus":connector["liveStatus"]}))
+                .collect();
+            let mut row = json!({"id":agent["id"],"connectors":connectors});
+            if let Some(control) = agent.get("telegramLiveApply") {
+                row["telegramLiveApply"] = control.clone();
+            }
+            row
+        })
+        .collect();
+    Ok(Json(json!({"revision":value["revision"],"agents":agents})))
 }
 
 #[derive(serde::Deserialize)]

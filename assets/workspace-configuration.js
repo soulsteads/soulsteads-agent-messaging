@@ -15,7 +15,8 @@
   const request = (method = 'GET', body) => api(endpoint, method, body);
   let model, busy = false, saving = false, stale = false, attempted = false;
   let forms = [], updateCards = [], selectedAgent, selectedConnector, selectedProfile;
-  let requiredTarget, activeLoad;
+  let requiredTarget, activeLoad, liveRead;
+  let liveReceivedAt = performance.now();
   function retireLoad() {
     if (!activeLoad) return;
     activeLoad = undefined;
@@ -105,6 +106,7 @@
         const next = await request('PATCH', {revision: model.revision, ...makeBody(edits)});
         if (state.locked) return;
         model = next;
+        liveReceivedAt = performance.now();
         for (const f of fields) baseline.set(f.key, f.read());
         retained.delete(key);
         result.textContent = 'Saved. Restart the service to apply.';
@@ -135,15 +137,62 @@
   };
   const collectDrafts = () => new Map(forms.map(form => [form.key, form.changes()])
     .filter(([, edits]) => Object.keys(edits).length));
+  // Use the server's monotonic observation age plus elapsed browser time;
+  // do not compare clocks. A cached green indicator must expire.
+  function observedLive(connector) {
+    const source = connector.liveStatus || {};
+    const age = typeof source.ageSeconds === 'number'
+      ? source.ageSeconds + Math.max(0, (performance.now()-liveReceivedAt)/1000) : undefined;
+    const expired = source.state==='connected' && (age===undefined || age>120);
+    return {...source, age, state:expired?'unverified':source.state,
+      connectionVerified:!expired && source.connectionVerified===true};
+  }
+  async function refreshConnectorHealth() {
+    if (!model || panel.hidden || document.hidden || state.locked || busy || liveRead) return;
+    const captured = model;
+    const read = liveRead = {};
+    try {
+      const snapshot = await api(endpoint+'/live-status');
+      if (liveRead!==read || captured!==model || panel.hidden || state.locked || busy) return;
+      // Status-only reads never change the saved manifest revision or a draft.
+      // If it changed on the host, make the next write require explicit reload.
+      if (snapshot.revision !== model.revision) {
+        stale = true;
+        statusText('Saved configuration changed. Reload before saving; your edits are retained.');
+      }
+      for (const agent of model.agents) {
+        const current = snapshot.agents?.find(row=>row.id===agent.id);
+        for (const connector of agent.connectors) {
+          connector.liveStatus = current?.connectors?.find(row=>row.id===connector.id)?.liveStatus || {state:'unknown',connectionVerified:false};
+        }
+        if (agent.telegramLiveApply) {
+          if (current?.telegramLiveApply) Object.assign(agent.telegramLiveApply,current.telegramLiveApply,{unavailable:false});
+          else agent.telegramLiveApply.unavailable = true;
+        }
+      }
+      liveReceivedAt = performance.now();
+      sync();
+    } catch {
+      if (liveRead!==read || captured!==model || panel.hidden || state.locked || busy) return;
+      for (const agent of model.agents) {
+        for (const connector of agent.connectors)
+          connector.liveStatus={state:'unknown',connectionVerified:false};
+        if (agent.telegramLiveApply) agent.telegramLiveApply.unavailable=true;
+      }
+      sync();
+    } finally {
+      if (liveRead===read) liveRead=undefined;
+    }
+  }
   function connectorStatus(connector) {
     if (connector.unavailable || !connector.fields?.length) return ['Unavailable', 'muted'];
     if (connector.id === 'web') return ['Built in', 'ready'];
     if (!connector.setupConfigured) return ['Needs setup', 'attention'];
-    if (connector.usesPairing && !connector.liveStatus?.connectionVerified) return ['Pairing check', 'muted'];
+    if (connector.usesPairing && !observedLive(connector).connectionVerified) return ['Pairing check', 'muted'];
     return ['Configured', 'ready'];
   }
   function connectionStatus(connector) {
-    const live = connector.liveStatus;
+    const live = observedLive(connector);
     const enabled = connector.fields?.find(field => field.key === 'enabled')?.value;
     const saved = connector.id === 'web' ? 'Built in' : enabled ? 'Enabled' : 'Off';
     const labels = {
@@ -153,14 +202,14 @@
       unverified:'Last connection check is stale', unknown:'Unknown',
       workspace_available:'Available',
     };
-    return 'Saved: ' + saved + ' · Live: ' + (labels[live?.state] || 'Not checked');
+    return 'Saved: ' + saved + ' · Live: ' + (labels[live?.state] || 'Not checked') + (live.age===undefined ? '' : ' · Observed '+Math.floor(live.age)+'s ago');
   }
   function liveDetail(connector) {
-    const live = connector.liveStatus;
+    const live = observedLive(connector);
     const verified = live?.connectionVerified
       ? (connector.id === 'web' ? 'This signed-in Workspace is available. Model delivery is separate.' : 'The running transport acknowledged a connection. Message delivery is not verified by this status.')
       : 'A saved configuration is not proof that the running connection works.';
-    return connectionStatus(connector) + '. ' + verified + ' Reload configuration for the latest observed state.';
+    return connectionStatus(connector) + '. ' + verified + ' Connection status refreshes while this panel is open.';
   }
   // Original service marks, bundled locally. See docs/CONNECTOR-LOGOS.md.
   const connectorLogos = Object.freeze({
@@ -229,7 +278,8 @@
         chip.textContent = text;
         chip.dataset.tone = tone;
         live.textContent = connectionStatus(current);
-        live.dataset.tone = current.liveStatus?.connectionVerified ? 'ready' : ['degraded','reconnecting','unverified'].includes(current.liveStatus?.state) ? 'attention' : 'muted';
+        const observed = observedLive(current);
+        live.dataset.tone = observed.connectionVerified ? 'ready' : ['degraded','reconnecting','unverified'].includes(observed.state) ? 'attention' : 'muted';
       });
       cards.append(card);
     }
@@ -499,8 +549,10 @@
         const connection = agent.telegramLiveApply;
         const summary = node('p');
         const updateConnectionSummary = () => {
-          summary.textContent = connection.degraded
-            ? 'Telegram polling stopped after repeated failures. Other chat connections remain running. Check the saved token and ask the host operator to recover this connector; live apply is unavailable because its last cursor may be uncertain.'
+          summary.textContent = connection.unavailable
+            ? 'The enrolled live connector is unavailable. Reload configuration.'
+            : connection.degraded
+              ? 'Telegram polling stopped after repeated failures. Other chat connections remain running. Check the saved token and ask the host operator to recover this connector; live apply is unavailable because its last cursor may be uncertain.'
             : connection.pending
               ? 'A live Telegram change is still settling.'
               : connection.pollingVerified
@@ -518,10 +570,10 @@
         card.append(summary,help,apply,result);
         updateCards.push(() => {
           updateConnectionSummary();
-          apply.disabled = busy || stale || state.locked || connection.pending || connection.degraded;
+          apply.disabled = busy || stale || state.locked || connection.pending || connection.degraded || connection.unavailable;
         });
         apply.addEventListener('click',async () => {
-          if (busy || stale || state.locked || connection.pending || connection.degraded) return;
+          if (busy || stale || state.locked || connection.pending || connection.degraded || connection.unavailable) return;
           busy = saving = true;
           result.textContent = 'Verifying the saved token and waiting for an idle connector…';
           sync();
@@ -633,6 +685,7 @@
       const next = await request();
       if (state.locked || activeLoad !== owner) return false;
       model = next;
+      liveReceivedAt = performance.now();
       stale = false;
       if (!render(drafts)) {
         if (!target && !model.agents.length) statusText('No agents are available to configure.');
@@ -667,6 +720,7 @@
       if (state.locked) return;
       openPanel();
       if (!attempted) void load();
+      else void refreshConnectorHealth();
     });
     document.addEventListener('workspace-configuration-request', async event => {
       const {agent, backend, option} = event.detail ?? {};
@@ -712,14 +766,18 @@
         attempted = false;
       }
       panel.hidden = true;
+      liveRead=undefined;
       chats.inert = false;
       entry.setAttribute('aria-pressed', 'false');
       window.scrollTo(0, 0);
       entry.focus();
     });
     refresh.addEventListener('click', () => { if (!panel.hidden) void load(); });
+    setInterval(() => { if (!panel.hidden && !state.locked && !busy && model) for (const update of updateCards) update(); },1000);
+    setInterval(() => { void refreshConnectorHealth(); },10000);
     document.addEventListener('workspace-access-cleared', () => {
       retireLoad();
+      liveRead=undefined;
       model = undefined;
       requiredTarget = undefined;
       selectedConnector = selectedAgent = selectedProfile = undefined;
