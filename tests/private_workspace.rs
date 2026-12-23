@@ -2342,6 +2342,138 @@ async fn workspace_script_loads_the_shared_message_renderer_first() {
 }
 
 #[tokio::test]
+async fn owner_backend_choice_creates_distinct_chat_and_never_falls_back() {
+    let f = Fixture::new();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let old_audit = f.root.path().join("old-fixture-audit");
+    let new_audit = f.root.path().join("new-fixture-audit");
+    let mut manifest = f.manifest.clone();
+    manifest["privateWorkspace"]["origin"] = json!(origin);
+    manifest["privateWorkspace"]["browserLogin"] = json!(true);
+    manifest["privateWorkspace"]["backendChoices"] = json!({"research":["opencode","codex","pi"]});
+    manifest["agents"][0]["config"]["acp"] = json!({
+        "defaultBackend":"opencode", "command":env!("CARGO_BIN_EXE_acp-fixture"), "args":["--echo-prompt"],
+        "backends":{
+            "opencode":{"command":env!("CARGO_BIN_EXE_acp-fixture"),"args":["--echo-prompt"],"env":{"ACP_FIXTURE_PROVIDER_AUDIT":old_audit}},
+            "codex":{"command":env!("CARGO_BIN_EXE_acp-fixture"),"args":["--echo-prompt"],"env":{"ACP_FIXTURE_PROVIDER_AUDIT":new_audit}},
+            "pi":{"command":f.root.path().join("missing-backend-fixture"),"args":[]}
+        }
+    });
+    fs::write(&f.config, manifest.to_string()).unwrap();
+    let key = Command::new(BINARY).env_clear()
+        .args(["workspace", "issue-key", "--directory"]).arg(&f.dir).output().unwrap();
+    assert!(key.status.success());
+    let key = std::str::from_utf8(&key.stdout).unwrap().trim();
+    let client = Client::builder().redirect(reqwest::redirect::Policy::none()).no_proxy()
+        .timeout(Duration::from_secs(3)).build().unwrap();
+    drop(listener);
+    async fn start(f: &Fixture, client: &Client, origin: &str, key: &str) -> (Service, String) {
+        let mut service = Service(f.command("--serve").stdout(Stdio::null()).spawn().unwrap());
+        for _ in 0..100 {
+            assert!(service.0.try_wait().unwrap().is_none(), "gateway exited");
+            if client.get(format!("{origin}/login")).send().await.is_ok_and(|response| response.status() == StatusCode::OK) {
+                let login = client.post(format!("{origin}/login")).header("Origin", origin)
+                    .form(&[("access_key", key)]).send().await.unwrap();
+                assert_eq!(login.status(), StatusCode::SEE_OTHER);
+                return (service, login.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_owned());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("gateway did not start");
+    }
+    async fn get_chat(client: &Client, origin: &str, cookie: &str) -> Value {
+        client.get(format!("{origin}{RESEARCH_CHAT}")).header("Cookie",cookie).send().await.unwrap()
+            .error_for_status().unwrap().json().await.unwrap()
+    }
+    async fn wait_chat(client: &Client, origin: &str, cookie: &str, state: &str) -> Value {
+        for _ in 0..200 {
+            let chat = get_chat(client,origin,cookie).await;
+            if chat["turns"].as_array().unwrap().last().is_some_and(|turn| turn["state"] == state) {
+                return chat;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("chat did not reach {state}");
+    }
+    let (service,cookie) = start(&f,&client,&origin,key).await;
+    let snapshot = get_chat(&client,&origin,&cookie).await;
+    assert!(snapshot["id"].is_null());
+    assert_eq!(snapshot["executionContext"]["backend"],"opencode");
+    assert_eq!(snapshot["backendChoices"],json!([{"id":"opencode","available":true},{"id":"codex","available":true},{"id":"pi","available":false}]));
+    assert!(!snapshot.to_string().contains(old_audit.to_str().unwrap()));
+    assert!(!old_audit.exists() && !new_audit.exists());
+    let create = |cookie: &str, origin_header: &str, body: Value| client.post(format!("{origin}{RESEARCH_CHAT}/new"))
+        .header("Cookie",cookie).header("Origin",origin_header).json(&body);
+    let send = |cookie: &str, revision: Value, text: &str| client.post(format!("{origin}{RESEARCH_TURNS}"))
+        .header("Cookie",cookie).header("Origin",&origin).json(&json!({"revision":revision,"text":text}));
+    let first = json!({"conversation":null,"revision":0,"backend":"codex","archive_previous":false});
+    assert_eq!(create("",&origin,first.clone()).send().await.unwrap().status(),StatusCode::UNAUTHORIZED);
+    assert_eq!(create(&cookie,"https://other.invalid",first.clone()).send().await.unwrap().status(),StatusCode::FORBIDDEN);
+    let mut unknown = first.clone(); unknown["backend"] = json!("unknown");
+    assert_eq!(create(&cookie,&origin,unknown).send().await.unwrap().status(),StatusCode::UNPROCESSABLE_ENTITY);
+    let mut missing = first.clone(); missing["backend"] = json!("pi");
+    assert_eq!(create(&cookie,&origin,missing).send().await.unwrap().status(),StatusCode::FAILED_DEPENDENCY);
+    let mut forbidden_field = first.clone(); forbidden_field["command"] = json!("unapproved");
+    assert_eq!(create(&cookie,&origin,forbidden_field).send().await.unwrap().status(),StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(get_chat(&client,&origin,&cookie).await["revision"],0);
+    assert_eq!(send(&cookie,json!(0),"Original prompt").send().await.unwrap().status(),StatusCode::ACCEPTED);
+    let first_chat = wait_chat(&client,&origin,&cookie,"completed").await;
+    let old_id = first_chat["id"].clone();
+    assert!(old_audit.exists() && !new_audit.exists());
+    let old_reply = first_chat["turns"][0]["reply"].clone();
+    assert_eq!(send(&cookie,first_chat["revision"].clone(),"Hold for cancellation").send().await.unwrap().status(),StatusCode::ACCEPTED);
+    let running = wait_chat(&client,&origin,&cookie,"running").await;
+    let proposed = json!({"conversation":old_id,"revision":running["revision"],"backend":"codex","archive_previous":true});
+    assert_eq!(create(&cookie,&origin,proposed.clone()).send().await.unwrap().status(),StatusCode::CONFLICT);
+    let cancel = format!("{origin}/api/conversations/{}/turns/{}/cancel",old_id.as_str().unwrap(),running["turns"][1]["id"].as_str().unwrap());
+    client.post(cancel).header("Origin",&origin).header("Cookie",&cookie).send().await.unwrap().error_for_status().unwrap();
+    let prior = wait_chat(&client,&origin,&cookie,"cancelled").await;
+    let selection = json!({"conversation":old_id,"revision":prior["revision"],"backend":"codex","archive_previous":true});
+    let mut unconfirmed = selection.clone(); unconfirmed["archive_previous"] = json!(false);
+    assert_eq!(create(&cookie,&origin,unconfirmed).send().await.unwrap().status(),StatusCode::CONFLICT);
+    let responses = tokio::join!(create(&cookie,&origin,selection.clone()).send(),create(&cookie,&origin,selection.clone()).send());
+    let mut statuses = vec![responses.0.unwrap().status(), responses.1.unwrap().status()];
+    statuses.sort(); assert_eq!(statuses,[StatusCode::OK,StatusCode::CONFLICT]);
+    let active = get_chat(&client,&origin,&cookie).await;
+    assert_ne!(active["id"],old_id);
+    assert_eq!(active["selectedBackend"],"codex");
+    assert_eq!(active["executionContext"]["backend"],"codex");
+    assert_eq!(active["revision"], prior["revision"].as_u64().unwrap()+1);
+    assert_eq!(active["turns"],json!([]));
+    assert!(!new_audit.exists(), "selecting a backend started a provider process");
+    assert_eq!(send(&cookie,prior["revision"].clone(),"Stale tab").send().await.unwrap().status(),StatusCode::CONFLICT);
+    assert_eq!(send(&cookie,active["revision"].clone(),"Selected prompt").send().await.unwrap().status(),StatusCode::ACCEPTED);
+    let selected = wait_chat(&client,&origin,&cookie,"completed").await;
+    assert!(new_audit.exists());
+    let old_url = format!("{origin}/api/conversations/{}",old_id.as_str().unwrap());
+    let old:Value = client.get(&old_url).header("Cookie",&cookie).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(old["archived"],true);
+    assert_eq!(old["turns"][0]["reply"],old_reply);
+    service.stop().await;
+    let (service,cookie) = start(&f,&client,&origin,key).await;
+    let retained = get_chat(&client,&origin,&cookie).await;
+    assert_eq!(retained["id"],selected["id"]);
+    assert_eq!(retained["selectedBackend"],"codex");
+    assert_eq!(retained["turns"],selected["turns"]);
+    service.stop().await;
+    manifest["privateWorkspace"]["backendChoices"] = json!({"research":["opencode"]});
+    fs::write(&f.config, manifest.to_string()).unwrap();
+    let count_before = fs::read(&new_audit).unwrap();
+    let old_count = fs::read(&old_audit).unwrap();
+    let (service,cookie) = start(&f,&client,&origin,key).await;
+    let revoked = get_chat(&client,&origin,&cookie).await;
+    assert_eq!(revoked["executionContext"]["backendChoiceUnavailable"],true);
+    assert_eq!(send(&cookie,revoked["revision"].clone(),"Must not send").send().await.unwrap().status(),StatusCode::FAILED_DEPENDENCY);
+    assert_eq!(get_chat(&client,&origin,&cookie).await["revision"],revoked["revision"]);
+    assert_eq!(fs::read(&new_audit).unwrap(), count_before);
+    assert_eq!(fs::read(&old_audit).unwrap(), old_count, "revoked choice fell back to default");
+    let old:Value = client.get(old_url).header("Cookie",&cookie).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(old["turns"][0]["reply"],old_reply);
+    service.stop().await;
+}
+
+#[tokio::test]
 async fn missing_absolute_backend_rejects_workspace_send_before_admission() {
     let f = Fixture::new();
     let missing = f.root.path().join("private-fixture-backend");

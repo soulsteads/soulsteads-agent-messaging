@@ -11,6 +11,7 @@ fn fixture() -> (tempfile::TempDir, Workspace) {
         owner: "fixture-owner".into(),
         origin: "https://workspace.example.org".into(),
         agents: vec![],
+        backend_choices: Default::default(),
         tool_approvals: false,
         browser_login: false,
         configuration_editor: None,
@@ -195,6 +196,7 @@ async fn terminal_result_survives_a_transient_journal_write_failure() {
             revision: 2,
             creation: None,
             home_link: None,
+            backend: None,
         });
         tx.insert(&Turn {
             id: turn,
@@ -244,10 +246,10 @@ async fn admission_with_lost_commit_ack_does_not_duplicate_turn_or_conversation(
             &core,
             "fixture".into(),
             Value::Null,
-            |_, _| image_budget(crate::backend::Transport::Acp),
+            |_, _, _| image_budget(crate::backend::Transport::Acp),
             turn,
             input(),
-            |_, _| Ok(()),
+            |_, _, _| Ok(()),
         )
     };
     core.write_fault.store(2, Ordering::SeqCst);
@@ -295,6 +297,7 @@ async fn workspace_native_binding_publication_checks_the_owning_turn_and_commit(
                 revision: 2,
                 creation: None,
                 home_link: Some(initial),
+                backend: None,
             });
             tx.insert(&Turn {
                 id: turn,
@@ -357,6 +360,7 @@ async fn journal_recovers_abandoned_turns_after_write_failures() {
             owner: "fixture-owner".into(),
             origin: "https://workspace.example.org".into(),
             agents: vec![],
+            backend_choices: Default::default(),
             tool_approvals: false,
             browser_login: false,
             configuration_editor: None,
@@ -389,6 +393,7 @@ async fn journal_recovers_abandoned_turns_after_write_failures() {
                     revision: 2,
                     creation: None,
                     home_link: None,
+                    backend: None,
                 });
                 tx.insert(&Turn {
                     id: turn,

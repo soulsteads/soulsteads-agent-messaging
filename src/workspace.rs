@@ -4,6 +4,7 @@ use crate::{gateway::Agent, private_journal::Disk};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{
+    collections::BTreeMap,
     net::{Ipv4Addr, SocketAddrV4},
     path::{Path, PathBuf},
 };
@@ -33,6 +34,8 @@ pub struct Config {
     owner: String,
     origin: String,
     agents: Vec<String>,
+    #[serde(default, rename = "backendChoices")]
+    backend_choices: BTreeMap<String, Vec<String>>,
     #[serde(default, rename = "toolApprovals")]
     pub(crate) tool_approvals: bool,
     #[serde(default, rename = "browserLogin")]
@@ -173,6 +176,14 @@ impl Config {
         self.agents.iter().any(|agent| agent == id)
     }
 
+    fn approved_backend_choices(&self, agent: &str) -> &[String] {
+        self.backend_choices.get(agent).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    fn approves_backend(&self, agent: &str, backend: &str) -> bool {
+        self.approved_backend_choices(agent).iter().any(|id| id == backend)
+    }
+
     fn goal_status(&self, agent: &str) -> Option<&GoalStatusConfig> {
         self.goal_status
             .as_ref()
@@ -265,6 +276,22 @@ impl Config {
                     && !denied.contains(&self.owner),
                 "Workspace owner must meet the selected agent's Web admission settings"
             );
+        }
+        if !self.backend_choices.is_empty() {
+            ensure!(self.browser_login && http_port.is_some() && !self.network.enabled,
+                "Workspace backend choices require authenticated direct loopback without Agent Network");
+            for (id, choices) in &self.backend_choices {
+                let agent = agents.iter().find(|agent| &agent.id == id && self.includes(id))
+                    .context("Workspace backend choices must name an enabled agent")?;
+                ensure!(agent.home_link.is_none() && self.goal_status(id).is_none()
+                    && agent.config["agentMessaging"]["enabled"] != true,
+                    "Workspace backend choices require a direct agent without linked Home, goal status or peer enrollment");
+                ensure!(!choices.is_empty() && choices.len() <= 6 && choices.iter().enumerate().all(|(index, backend)| {
+                    matches!(backend.as_str(), "opencode" | "codex" | "claude" | "pi" | "copilot" | "soulsteads")
+                        && !choices[..index].contains(backend)
+                        && (agent.config["acp"]["backends"][backend].is_object() || backend == "opencode")
+                }), "Workspace backend choices must list distinct configured backend IDs");
+            }
         }
         if let Some(goal) = &self.goal_status {
             let agent = agents

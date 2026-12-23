@@ -90,8 +90,20 @@
               <svg aria-hidden="true" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg>
             </summary>
             <button id="reload" type="button">Refresh chat</button>
+            <button id="new-backend-chat" type="button" hidden>Start a new backend chat</button>
           </details>
         </header>
+        <dialog id="backend-chat-preview" aria-labelledby="backend-chat-heading">
+          <div class="home-preview-header">
+            <h3 id="backend-chat-heading">Start a new chat</h3>
+            <button id="backend-chat-close" type="button" autofocus>Close</button>
+          </div>
+          <p id="backend-chat-explanation"></p>
+          <label for="backend-chat-choice">Host-approved backend</label>
+          <select id="backend-chat-choice"></select>
+          <p>Availability checks do not sign in or contact a model. The new chat uses the selected backend; existing history is not redirected.</p>
+          <button id="backend-chat-start" type="button" class="primary">Start new chat</button>
+        </dialog>
         <dialog id="launch-preview" aria-labelledby="launch-heading">
           <div class="home-preview-header">
             <h3 id="launch-heading">Choose how to work</h3>
@@ -249,6 +261,7 @@
               <div class="sr-only">
                 <p id="recipient"></p>
               </div>
+              <p id="backend-choice-notice" class="draft-conflict" role="status" hidden>This chat's backend is unavailable. Restore the approved configuration or start a new approved chat; history is retained.</p>
               <div id="chat-connection" class="draft-conflict sr-only">
                 <p id="chat-connection-status" role="status"></p>
                 <button id="retry-chat-connection" type="button" hidden>Retry connection</button>

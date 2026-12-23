@@ -23,7 +23,7 @@ use crate::{
     },
     store::{Entry, Store},
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -1121,8 +1121,16 @@ impl Bridge {
         &self,
         conversation: Option<uuid::Uuid>,
         selection: Option<&crate::home_link::WorkspaceHomeLink>,
+        approved_backend: Option<&str>,
     ) -> Result<String> {
         use crate::home_link::{DETACHED, HomeState, LINKED};
+        if let Some(backend) = approved_backend {
+            // The private Workspace journal owns this explicit selection; do
+            // not read, mutate or fall back to the independent native selector.
+            ensure!(selection.is_none() && self.home_link.is_none(), "Incompatible explicit Workspace backend binding");
+            self.backend_config(backend)?;
+            return Ok(backend.to_owned());
+        }
         if let Some(selection) = selection {
             return Ok(if selection.state == HomeState::Active {
                 LINKED
@@ -1261,14 +1269,20 @@ impl Bridge {
     }
 
     #[cfg(unix)]
+    pub(crate) fn workspace_backend_choice_available(&self, backend: &str) -> bool {
+        self.home_link.is_none() && self.backend_switch_status(backend).is_ok()
+    }
+
+    #[cfg(unix)]
     pub(crate) fn workspace_admit_backend(
         &self,
         owner: &str,
         conversation: Option<uuid::Uuid>,
         selection: Option<&crate::home_link::WorkspaceHomeLink>,
+        approved_backend: Option<&str>,
     ) -> Result<String> {
         use crate::home_link::{DETACHED, HomeBinding, HomeState, LINKED, LinkFailure};
-        let backend = self.workspace_backend(conversation, selection)?;
+        let backend = self.workspace_backend(conversation, selection, approved_backend)?;
         if let Some(selection) = selection {
             if selection.binding == HomeBinding::Missing {
                 bail!(LinkFailure::Binding);
@@ -1311,8 +1325,9 @@ impl Bridge {
         &self,
         conversation: Option<uuid::Uuid>,
         selection: Option<&crate::home_link::WorkspaceHomeLink>,
+        approved_backend: Option<&str>,
     ) -> Result<crate::backend::Transport> {
-        let backend = self.workspace_backend(conversation, selection)?;
+        let backend = self.workspace_backend(conversation, selection, approved_backend)?;
         self.workspace_backend_transport(&backend)
     }
 
@@ -1333,9 +1348,10 @@ impl Bridge {
         &self,
         conversation: Option<uuid::Uuid>,
         selection: Option<&crate::home_link::WorkspaceHomeLink>,
+        approved_backend: Option<&str>,
     ) -> Result<WorkspaceExecution> {
         use crate::home_link::{DETACHED, HomeBinding, HomeState};
-        let backend = self.workspace_backend(conversation, selection)?;
+        let backend = self.workspace_backend(conversation, selection, approved_backend)?;
         let transport = self.workspace_backend_transport(&backend)?;
         let configured_home = self.agent_home(&backend)?;
         let owner = self
@@ -1779,6 +1795,7 @@ impl Bridge {
         text: &str,
         images: Vec<Value>,
         home: Option<WorkspaceHomeTurn<'_>>,
+        approved_backend: Option<&str>,
         goal_status: Option<crate::goal_status::Status>,
         recovery_opted_in: bool,
         control: (
@@ -1814,6 +1831,7 @@ impl Bridge {
             owner,
             Some(conversation_id),
             home.as_ref().map(|turn| &turn.selection),
+            approved_backend,
         )?;
         let linked = home.is_some();
         let workspace_teams = !linked && backend == "soulsteads";
