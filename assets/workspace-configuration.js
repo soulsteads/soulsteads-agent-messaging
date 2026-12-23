@@ -152,6 +152,7 @@
   function connectorMark(id) {
     const logo = Object.hasOwn(connectorLogos, id) ? connectorLogos[id] : undefined;
     const mark = node('span', logo ? undefined : summaries[id]?.[0] || '•');
+    mark.className = 'connector-mark';
     if (logo) {
       const img = node('img');
       img.alt = '';
@@ -159,7 +160,6 @@
       mark.append(img);
       mark.classList.add('connector-logo');
     }
-    mark.className = 'connector-mark';
     mark.dataset.connector = id;
     mark.setAttribute('aria-hidden', 'true');
     return mark;
