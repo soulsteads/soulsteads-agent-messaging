@@ -741,7 +741,7 @@ async fn grouped_matrix_updates_one_repeated_tool_notice() {
             "env":{"TERMINAL_UPDATES":updates.to_string()}});
         let supplied = json!({
             "rateLimitSeconds":0,"sessionStorePath":dir.path().join("store.json"),
-            "toolMessages":{"showArguments":show_arguments},
+            "toolMessages":{"showArguments":show_arguments,"showCommandPreview":true},
             "matrix":{"respondToAllMessages":true,"allowedUsers":["@human:local"],"showFullPaths":full_paths},
             "acp":{"defaultBackend":"codex","backends":{"codex":command}}
         });
