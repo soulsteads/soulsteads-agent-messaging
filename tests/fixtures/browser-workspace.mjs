@@ -21,6 +21,7 @@ let accessKey;
 const proxyMode = process.env.SOULSTEADS_WORKSPACE_TEST_HTTPS === '1';
 const host = proxyMode ? 'localhost' : '127.0.0.1';
 const manifest = join(root, 'gateway.json');
+const polishScreenshots = process.env.SOULSTEADS_CHAT_POLISH_CAPTURE_DIR;
 
 function run(file, args, options = {}) {
   return execFileSync(file, args, {cwd: root, timeout: 10000, stdio: 'pipe', ...options});
@@ -708,6 +709,18 @@ try {
   await commandLauncher.click();
   assert.equal(await commands.isVisible(), true);
   assert.equal(await commandLauncher.getAttribute('aria-expanded'), 'true');
+  assert.equal(await page.evaluate(() => {
+    const rows=[...document.querySelectorAll('#command-options button:not([hidden])')];
+    if (innerWidth < 880 || matchMedia('(pointer: coarse)').matches) return true;
+    const bounds=rows.map(row=>row.getBoundingClientRect());
+    const send=document.querySelector('#send').getBoundingClientRect();
+    return bounds.every((row,index)=>row.height<=36 && (!index || row.top-bounds[index-1].bottom<=1))
+      && send.height<=40 && document.querySelector('.sidebar-shell').getBoundingClientRect().width<=222;
+  }),true,'Desktop commands, action buttons and sidebar should be compact');
+  if (polishScreenshots) {
+    await mkdir(polishScreenshots,{recursive:true});
+    await page.screenshot({path:join(polishScreenshots,'commands-desktop.png'),animations:'disabled'});
+  }
   assert.equal(await message.inputValue(), '', 'Opening the command launcher must not insert draft text');
   await message.press('Escape');
   assert.equal(await commandLauncher.getAttribute('aria-expanded'), 'false');
@@ -792,7 +805,6 @@ try {
   await page.waitForFunction(() => document.querySelector('#image-previews img')?.naturalWidth === 1);
   assert.equal(await previews.getByRole('button', {name:'Remove pixel.png', exact:true}).isVisible(),true);
   assert.equal(await previews.getByText('extra.png',{exact:true}).count(),0);
-  const polishScreenshots = process.env.SOULSTEADS_CHAT_POLISH_CAPTURE_DIR;
   if (polishScreenshots) {
     await mkdir(polishScreenshots,{recursive:true});
     await page.screenshot({path:join(polishScreenshots,'composer-desktop.png'),animations:'disabled'});
@@ -1187,6 +1199,10 @@ try {
     await launcher.click();
     assert.equal(await composer.inputValue(),'');
     const palette = await mobile.getByRole('group', {name: 'Workspace commands'}).boundingBox();
+    assert.equal(await mobile.evaluate(()=>{
+      const rows=[...document.querySelectorAll('#command-options button:not([hidden])')].map(row=>row.getBoundingClientRect());
+      return rows.every((row,index)=>!index || row.top-rows[index-1].bottom<=1);
+    }),true,'Command list must not add blank rows between options');
     assert.ok(palette && palette.x >= 0 && palette.x + palette.width <= viewport.width,
       `The command menu should fit the ${viewport.width}px viewport`);
     if (polishScreenshots && [411,749].includes(viewport.width)) {
