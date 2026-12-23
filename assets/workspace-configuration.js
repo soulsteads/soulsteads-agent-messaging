@@ -497,7 +497,7 @@
       if (!attempted) void load();
     });
     document.addEventListener('workspace-configuration-request', async event => {
-      const {agent, backend} = event.detail ?? {};
+      const {agent, backend, preset} = event.detail ?? {};
       if (state.locked || entry.hidden || !state.agents.includes(agent)) return;
       // Capture unsaved edits before changing the scoped selection. The same
       // authenticated, revision-checked editor performs all writes separately.
@@ -519,7 +519,12 @@
       // Fetch a fresh revision before allowing configuration edits for the
       // selected chat agent, even if another agent's editor was already open.
       if (!(await load()) || state.locked || !model) return;
-      container.querySelector('#configuration-backend-profile')?.focus();
+      // Only focus the enrolled preset selector if the owner requested the
+      // model/endpoint shortcut and the reviewed target actually exposes it.
+      const target = preset === true && backend === 'soulsteads'
+        ? container.querySelector('select[aria-label="Endpoint and model preset"]')
+        : undefined;
+      (target ?? container.querySelector('#configuration-backend-profile'))?.focus();
     });
     back.addEventListener('click', () => {
       if (saving || state.locked) return;

@@ -723,7 +723,7 @@ try {
   await says(page, '#status', 'Usage: /bridge-config [backend]. Do not enter credentials in chat.');
   assert.equal((await readChat()).id, null);
   if (await page.locator('#open-configuration').count() === 0) {
-    await message.fill('/bridge-config soulsteads');
+    await message.fill('/bridge-config soulsteads model');
     await send.click();
     await says(page, '#status', 'Configuration editing is disabled by the host.');
     assert.equal((await readChat()).id, null);

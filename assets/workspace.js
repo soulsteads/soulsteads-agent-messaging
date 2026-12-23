@@ -2054,10 +2054,12 @@ function workspaceCommand(text) {
   if (['/bridge-config', '/bridge_config'].includes(tokens[0])) {
     const backend = tokens[1];
     const allowed = ['opencode', 'codex', 'claude', 'pi', 'copilot', 'soulsteads'];
+    const preset = tokens.length === 3 && backend === 'soulsteads' && ['model', 'endpoint'].includes(tokens[2]);
     return {
       ...workspaceCommands.find(command => command.name === '/bridge-config'),
-      backend: tokens.length === 2 && allowed.includes(backend) ? backend : undefined,
-      invalid: tokens.length > 2 || (tokens.length === 2 && ![...allowed, 'status', 'list'].includes(backend))
+      backend: (tokens.length === 2 || preset) && allowed.includes(backend) ? backend : undefined,
+      preset,
+      invalid: (tokens.length > 2 && !preset) || (tokens.length === 2 && ![...allowed, 'status', 'list'].includes(backend))
     };
   }
   return workspaceCommands.find(command => command.name === value || command.alias === value);
@@ -2103,7 +2105,7 @@ function runWorkspaceCommand(command) {
     // Navigate within the signed-in owner UI only. No prompt, mutation,
     // credential, endpoint URL or native launcher is sent by this command.
     document.dispatchEvent(new CustomEvent('workspace-configuration-request', {
-      detail: {agent: draftAgent(), backend: command.backend}
+      detail: {agent: draftAgent(), backend: command.backend, preset: command.preset === true}
     }));
     return;
   }

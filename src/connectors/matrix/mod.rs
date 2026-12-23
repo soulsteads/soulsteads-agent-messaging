@@ -295,6 +295,33 @@ fn native_activity_notice(event: &Value) -> Option<Value> {
     }))
 }
 
+// Keep the plain fallback and the structured list in the Matrix HTML
+// representation. Some clients collapse paragraph whitespace in notices.
+fn configuration_menu_notice(text: &str) -> RoomMessageEventContent {
+    let plain = text.replace("**", "").replace('`', "");
+    // Like native tool activity, this is bridge-owned presentation, not
+    // agent-generated prose. Clients that ignore HTML use the plain list.
+    RoomMessageEventContent::notice_html(plain, crate::tools::markdown(text))
+}
+
+#[cfg(test)]
+mod configuration_menu_tests {
+    use super::*;
+
+    #[test]
+    fn preserves_menu_list_in_matrix_wire_markup_and_plain_fallback() {
+        let text = "**Configure pi**\n\n- **Model** — `/bridge-config pi model`\n- **Endpoint** — `/bridge-config pi endpoint`";
+        let formatted = serde_json::to_value(configuration_menu_notice(text)).unwrap();
+        assert_eq!(formatted["msgtype"], "m.notice");
+        assert_eq!(formatted["format"], "org.matrix.custom.html");
+        let rich = formatted["formatted_body"].as_str().unwrap();
+        assert_eq!(rich.matches("<li>").count(), 2, "{rich}");
+        assert!(rich.contains("<code>/bridge-config pi model</code>"), "{rich}");
+        assert!(rich.contains("<code>/bridge-config pi endpoint</code>"), "{rich}");
+        assert_eq!(formatted["body"], "Configure pi\n\n- Model — /bridge-config pi model\n- Endpoint — /bridge-config pi endpoint");
+    }
+}
+
 #[cfg(test)]
 mod native_activity_tests {
     use super::*;
@@ -757,7 +784,11 @@ impl Sink for MatrixSink {
                 .unwrap_or("");
             if !text.is_empty() {
                 let content = if kind == "notice" {
-                    RoomMessageEventContent::notice_plain(text)
+                    if event["configurationMenu"] == true {
+                        configuration_menu_notice(text)
+                    } else {
+                        RoomMessageEventContent::notice_plain(text)
+                    }
                 } else if self.html {
                     RoomMessageEventContent::text_html(text, crate::tools::markdown(text))
                 } else {

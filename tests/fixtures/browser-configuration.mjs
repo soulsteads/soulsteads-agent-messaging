@@ -293,7 +293,7 @@ try {
     await mobile.page.waitForFunction(() => !document.querySelector('#configuration-refresh').disabled);
     assert.equal(await mobile.panel.locator('form').count(),0,'No editable fallback form');
   };
-  await mobile.page.getByLabel('Message',{exact:true}).fill('/bridge-config soulsteads');
+  await mobile.page.getByLabel('Message',{exact:true}).fill('/bridge-config soulsteads endpoint');
   await mobile.page.getByRole('button',{name:'Send message'}).click();
   const missingAgent = /This agent is no longer available for configuration/;
   const missingBackend = /The requested backend is unavailable for this agent/;
@@ -383,9 +383,10 @@ try {
     await mobile.page.unroute(configRoute, holdConfigurationRead);
   }
   await mobile.panel.getByRole('button',{name:'Back to chats'}).click();
-  await mobile.page.getByLabel('Message',{exact:true}).fill('/bridge-config soulsteads');
+  await mobile.page.getByLabel('Message',{exact:true}).fill('/bridge-config soulsteads model');
   await mobile.page.getByRole('button',{name:'Send message'}).click();
   await mobile.panel.getByRole('heading',{name:'Native Harness provider',exact:true}).waitFor();
+  await mobile.page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Endpoint and model preset');
   assert.equal(await mobile.panel.getByLabel('Agent',{exact:true}).inputValue(),'build');
   assert.equal(JSON.stringify(await persisted()),beforeSlash,'Slash command cannot save configuration itself');
   assert.deepEqual(writes,[],'Slash command is a local owner navigation, not a prompt or mutation');

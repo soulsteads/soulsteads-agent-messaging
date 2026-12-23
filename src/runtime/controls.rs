@@ -310,7 +310,7 @@ pub(super) fn matrix_query(command: &str) -> bool {
 }
 pub(super) const MATRIX_COMMAND_MENU: &str = "Matrix commands:
 - /backend [name] - Show or switch this thread’s backend; histories remain separate
-- /bridge-config [backend] - Show Messaging configuration status and setup guidance
+- /bridge-config [backend] - Choose a backend and configuration option
 - /help - Show this quick reference
 - /status - Show bridge and session status
 - /model [provider/model] - Show or switch the session model

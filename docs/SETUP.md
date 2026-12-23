@@ -301,9 +301,10 @@ is not an OS sandbox or general ACP/editor/platform certification.
 
 ## Pi custom provider keys
 
-If Pi works directly but Messaging reports `No API key found for the selected
-model`, the gateway may be missing the scoped variable. There are two separate
-references:
+If Pi works directly but Messaging reports a prompt or generation failure, use
+`/bridge-config pi auth` to check its credential setup. For custom providers,
+the gateway may be missing a scoped variable; this is one possible cause, not
+a diagnosis from a generic ACP error. There are two separate references:
 
 1. In the Pi profile's `models.json`, set the custom provider's `apiKey` to
    `"$PROVIDER_API_KEY"` (or `"${PROVIDER_API_KEY}"`). This tells Pi to read the
@@ -561,7 +562,15 @@ In the authenticated Private Workspace, type `/bridge-config [backend]` to open 
 
 In a supported chat connector, address the bot with `/backend list` to see the selected backend, configured launchers, and known unavailable choices. The list doesn't start an adapter or verify that it can sign in. To switch for that conversation, send `/backend <name>` using the connector's normal addressing rules.
 
-Use `/bridge-config` (Telegram menu: `/bridge_config`) for Messaging-owned backend status and setup guidance. Optionally supply a supported backend name, such as `/bridge-config soulsteads`. It does not launch agents, test credentials, change settings, or reopen saved sessions. To select a host-enrolled native Harness endpoint/model preset, use the authenticated Private Workspace Configuration where available; other launcher and credential settings remain host-managed. Never enter API keys in chat. Failed requests identify the backend, known failure stage, and safe protocol error category/code when available; arbitrary backend error messages are not forwarded to rooms.
+Use `/bridge-config` (Telegram menu: `/bridge_config`) to see all six backends and their launcher status. Choose a backend, such as `/bridge-config pi`, then one of the listed options:
+
+- `/bridge-config pi model` — default model and session model selection.
+- `/bridge-config pi endpoint` — provider endpoint setup.
+- `/bridge-config pi auth` — sign-in and API key setup.
+- `/bridge-config pi launcher` — executable and workspace setup.
+- `/bridge-config pi status` — specific launcher configuration diagnostics.
+
+Matrix sends a structured list with a plain-text fallback. These commands navigate read-only setup guidance; they do not launch agents, test credentials, change settings, or reopen saved sessions. Configured launcher status does not verify an LLM or provider connection. For an actual native Harness endpoint/model change, enter `/bridge-config soulsteads model` or `/bridge-config soulsteads endpoint` in the authenticated Private Workspace chat and select/save a host-enrolled preset; other launcher and credential settings remain host-managed. Never enter API keys in chat. Failed requests identify the backend, known failure stage, and safe protocol error category/code when available; arbitrary backend error messages are not forwarded to rooms.
 
 Pi must be available on the service's PATH or configured with the absolute executable path in `acp.backends.pi.env.PI_PATH`. The Soulsteads harness uses its own installed ACP launcher configured under `acp.backends.soulsteads`.
 
