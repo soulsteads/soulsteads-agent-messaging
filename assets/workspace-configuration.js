@@ -391,6 +391,19 @@
         info.className = 'connector-instructions';
         card.append(info);
       }
+      if (current.setupGuidance) {
+        const guidance = node('p', current.setupGuidance);
+        guidance.className = 'connector-instructions';
+        card.append(guidance);
+      }
+      if (Array.isArray(current.credentialRequirements) && current.credentialRequirements.length) {
+        const requirements = node('ul');
+        requirements.setAttribute('aria-label', 'Credential requirements');
+        for (const requirement of current.credentialRequirements) {
+          requirements.append(node('li', requirement.label + ': ' + (requirement.configured ? 'Configured' : 'Missing')));
+        }
+        card.append(requirements);
+      }
       for (const field of current.fields.filter(field => field.hostManaged)) {
         const info = node('p', field.label + ' is managed on the host.');
         info.className = 'connector-instructions';
