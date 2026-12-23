@@ -317,6 +317,7 @@ pub(super) const MATRIX_COMMAND_MENU: &str = "Matrix commands:
 - /effort [status|list|value] - Show or select advertised reasoning effort
 - /mode [status|list|value] - Show or select advertised session mode
 - /cancel - Request cancellation in this thread
+- /steer <text> - Queue a correction for an active Soulsteads Harness run
 - /compact - Compact the current backend conversation
 - /commands - Show this menu; add all [page] to browse backend commands
 - /clear - Reset this binding and request deletion of current session history

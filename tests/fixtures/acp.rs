@@ -89,10 +89,68 @@ fn echo_prompt() {
         }
     }
 }
+fn matrix_steering_fixture() {
+    use std::sync::{Arc, Mutex};
+    let log = std::path::PathBuf::from(std::env::var_os("ACP_STEERING_FIXTURE").unwrap());
+    let sequence = Arc::new(Mutex::new(0usize));
+    let mut prompt_count = 0;
+    for line in io::stdin().lock().lines() {
+        let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let id = &request["id"];
+        let params = &request["params"];
+        if id.is_null() {
+            continue;
+        }
+        let result = match request["method"].as_str() {
+            Some("initialize") => json!({"protocolVersion": 1, "agentCapabilities": {"_meta": {"soulsteads/steer": {"version": 1, "maxBytes": 8192}}}}),
+            Some("session/new") => json!({"sessionId": "steer-fixture"}),
+            Some("session/prompt") => {
+                prompt_count += 1;
+                let prompt = prompt_count;
+                let id = id.clone();
+                let sequence = sequence.clone();
+                let started = log.with_extension(format!("start{prompt}"));
+                let release = log.with_extension(format!("release{prompt}"));
+                *sequence.lock().unwrap() = prompt;
+                std::fs::write(started, params["prompt"][0]["text"].as_str().unwrap()).unwrap();
+                std::thread::spawn(move || {
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    while !release.exists() && std::time::Instant::now() < until {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    *sequence.lock().unwrap() = 0;
+                    update("steer-fixture", "agent_message_chunk", json!({"type":"text","text":"Done"}));
+                    send(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}));
+                });
+                continue;
+            }
+            Some("_soulsteads/steer-status") => {
+                let prompt = *sequence.lock().unwrap();
+                if prompt == 0 {
+                    json!({"sessionId":"steer-fixture","state":"idle"})
+                } else {
+                    let run = uuid::Uuid::from_u128(prompt as u128);
+                    json!({"sessionId":"steer-fixture","state":"active","runId":run})
+                }
+            }
+            Some("_soulsteads/steer") => {
+                let mut entries = std::fs::OpenOptions::new().append(true).create(true).open(&log).unwrap();
+                writeln!(entries, "{params}").unwrap();
+                json!({"sessionId":params["sessionId"],"runId":params["runId"],"followupId":params["followupId"],"state":"queued"})
+            }
+            _ => json!({}),
+        };
+        send(json!({"jsonrpc":"2.0","id":id,"result":result}));
+    }
+}
+
 fn main() {
     if let Some(path) = std::env::var_os("ACP_FIXTURE_PROVIDER_AUDIT") {
         let mut audit = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
         writeln!(audit, "{}", std::env::var("HARNESS_BASE_URL").unwrap_or_default()).unwrap();
+    }
+    if std::env::var_os("ACP_STEERING_FIXTURE").is_some() {
+        return matrix_steering_fixture();
     }
     if std::env::args().nth(1).as_deref() == Some("--reviewed-codex-fixture") {
         return codex_app_server::run_reviewed();

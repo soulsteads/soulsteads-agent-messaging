@@ -8,7 +8,10 @@ use super::{
     sessions::{BackendReplyDelivery, BackendSwitchIssue, StoredBackendMismatch},
     telegram_approval_control,
 };
-use crate::config::{boolean, string, strings};
+use crate::{
+    backend::Client,
+    config::{boolean, string, strings},
+};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use std::{
@@ -185,6 +188,7 @@ impl Bridge {
                 word.eq_ignore_ascii_case("!approve") || word.eq_ignore_ascii_case("!deny")
             })
             && approval_uuid(trimmed).is_some();
+        let mut removed_matrix_id = false;
         let query = if question_control || approval_alias || telegram_approval_control(&event) {
             Some(trimmed.to_owned())
         } else if !trigger.is_empty() && trimmed.starts_with(trigger) {
@@ -193,6 +197,7 @@ impl Bridge {
             && !matrix_user_id.is_empty()
             && trimmed.contains(&matrix_user_id)
         {
+            removed_matrix_id = true;
             Some(trimmed.replacen(&matrix_user_id, "", 1).trim().to_owned())
         } else if event.platform == "matrix"
             && let Some(query) = crate::core::name_query(trimmed, string(&self.config, "botName"))
@@ -235,6 +240,24 @@ impl Bridge {
         if query.is_empty() && event.images.is_empty() && !file_input {
             return Ok(());
         }
+        // Classify corrections from the normalized caption before replacing it
+        // with the attachment placeholder. Other file captions remain queries.
+        let steer = (event.platform == "matrix")
+            .then(|| query.split_once(char::is_whitespace).unwrap_or((&query, "")))
+            .filter(|(command, _)| command.eq_ignore_ascii_case("/steer"))
+            .map(|(_, text)| {
+                // Recover a literal in-body ID only when ID normalization ran.
+                // An explicit trigger's normalized argument stays authoritative.
+                let (raw_command, raw_text) = trimmed
+                    .split_once(char::is_whitespace)
+                    .unwrap_or((trimmed, ""));
+                let correction = if removed_matrix_id && raw_command.eq_ignore_ascii_case("/steer") {
+                    raw_text
+                } else {
+                    text
+                };
+                correction.trim().to_owned()
+            });
         // Files are ordinary queries, never slash controls, even when captioned /reset.
         let file_caption = (file_input
             && matches!(event.platform.as_str(), "slack" | "mattermost"))
@@ -296,6 +319,49 @@ impl Bridge {
             return sink
                 .emit(json!({"type":"notice","text":"An agent request is already running. Please wait."}))
                 .await;
+        }
+        if let Some(correction) = steer {
+            if correction.is_empty() || file_input || !event.images.is_empty() {
+                return sink.emit(json!({"type":"notice","text":"Usage: /steer <correction text> (no attachments)."})).await;
+            }
+            if !boolean(&self.config["matrix"], "threadIsolation") || event.thread.is_empty() {
+                return sink.emit(json!({"type":"notice","text":"Steering requires an isolated Matrix thread."})).await;
+            }
+            // Capture the active owner and the exact dispatched ACP prompt before
+            // yielding for cooldown or Matrix receipt I/O. Don't wait for a
+            // busy state lock and accidentally bind to a later prompt.
+            let target = conversation.try_lock().ok().and_then(|state| {
+                let admission = conversation.matrix_admission.lock().unwrap();
+                let owner = admission.turn.as_ref()?;
+                if owner.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                    return None;
+                }
+                let Some(Client::Acp(client)) = &state.client else {
+                    return None;
+                };
+                if state.backend != "soulsteads" {
+                    return None;
+                }
+                Some((owner.clone(), client.clone(), client.steer_generation()?))
+            });
+            let Some((owner, client, generation)) = target else {
+                return sink.emit(json!({"type":"notice","text":"No active Soulsteads Harness run in this Matrix thread."})).await;
+            };
+            if !self.take_rate(&event, sink).await? {
+                return Ok(());
+            }
+            if !event.id.is_empty() {
+                matrix_read(sink, &event.id).await;
+            }
+            let still_owned = !owner.cancelled.load(std::sync::atomic::Ordering::SeqCst)
+                && conversation.matrix_admission.lock().unwrap().turn.as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &owner));
+            let text = if still_owned {
+                client.steer(&correction, generation).await
+            } else {
+                "No active Soulsteads Harness run in this Matrix thread.".to_owned()
+            };
+            return sink.emit(json!({"type":"notice","text":text})).await;
         }
         let command = event
             .text

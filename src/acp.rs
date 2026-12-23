@@ -258,11 +258,14 @@ fn replace_config_options(state: &mut State, options: Vec<Value>) {
 struct SerialFollowups {
     enabled: bool,
     accepting: bool,
+    generation: u64,
+    active_generation: Option<u64>,
     pending: VecDeque<String>,
 }
 impl SerialFollowups {
     fn discard(&mut self) {
         self.accepting = false;
+        self.active_generation = None;
         self.pending.clear();
     }
 }
@@ -727,14 +730,97 @@ impl Client {
     pub fn queues_followups(&self) -> bool {
         self.inner.serial_followups.lock().unwrap().enabled
     }
+    pub(crate) fn steer_generation(&self) -> Option<u64> {
+        let queue = self.inner.serial_followups.lock().unwrap();
+        if queue.enabled && queue.accepting {
+            queue.active_generation
+        } else {
+            None
+        }
+    }
+
+    pub(crate) async fn steer(&self, text: &str, generation: u64) -> String {
+        const NO_RUN: &str = "No active Harness run in this Matrix thread.";
+        const LOOKUP_FAILED: &str =
+            "Could not verify the active Harness run. No correction was submitted.";
+        let (session, limit) = {
+            let state = self.inner.state.lock().await;
+            let cap = &state.capabilities["_meta"]["soulsteads/steer"];
+            let limit = cap["maxBytes"].as_u64().unwrap_or(0).min(8192);
+            if cap["version"] != 1 || limit == 0 {
+                return "This Harness connection does not advertise steering support.".to_owned();
+            }
+            (state.session.clone(), limit)
+        };
+        if text.trim().is_empty() || text.len() as u64 > limit {
+            return "Correction is blank or exceeds the Harness steering limit.".to_owned();
+        }
+        if self.steer_generation() != Some(generation) {
+            return NO_RUN.to_owned();
+        }
+        let Some(session) = session else {
+            return NO_RUN.to_owned();
+        };
+        let target = tokio::time::timeout(
+            Duration::from_secs(3),
+            self.request("_soulsteads/steer-status", json!({"sessionId":session})),
+        )
+        .await;
+        let Ok(Ok(target)) = target else {
+            return LOOKUP_FAILED.to_owned();
+        };
+        if target["sessionId"] != session {
+            return LOOKUP_FAILED.to_owned();
+        }
+        if target["state"] == "idle" {
+            return NO_RUN.to_owned();
+        }
+        let Some(run) = target["runId"]
+            .as_str()
+            .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+        else {
+            return LOOKUP_FAILED.to_owned();
+        };
+        if target["state"] != "active" {
+            return LOOKUP_FAILED.to_owned();
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let acknowledged = tokio::time::timeout(
+            Duration::from_secs(3),
+            self.request_controlled(
+                "_soulsteads/steer",
+                json!({"sessionId":session,"runId":run,"followupId":id,"text":text}),
+                None,
+                Some(generation),
+            ),
+        )
+        .await;
+        match acknowledged {
+            Ok(Ok(value))
+                if value["sessionId"] == session
+                    && value["runId"] == run
+                    && value["followupId"] == id
+                    && value["state"] == "queued" =>
+            {
+                format!(
+                    "Correction queued (ID: {id}). It has not been confirmed applied. A Harness operator can check its status using this ID and the original session ID."
+                )
+            }
+            _ => {
+                "Harness did not confirm the correction. It was not retried or sent as a new prompt.".to_owned()
+            }
+        }
+    }
+
     pub async fn request(&self, method: &str, params: Value) -> Result<Value> {
-        self.request_controlled(method, params, None).await
+        self.request_controlled(method, params, None, None).await
     }
     async fn request_controlled(
         &self,
         method: &str,
         params: Value,
         control: Option<&crate::backend::PromptControl>,
+        steer_generation: Option<u64>,
     ) -> Result<Value> {
         if self.inner.closed.load(Ordering::SeqCst) {
             bail!(
@@ -774,15 +860,29 @@ impl Client {
             .get()
             .context("ACP SDK connection unavailable")?;
         let mut stopped = self.inner.stop.subscribe();
-        let response = {
+        struct PromptGeneration<'a>(&'a Inner, u64);
+        impl Drop for PromptGeneration<'_> {
+            fn drop(&mut self) {
+                let mut queue = self.0.serial_followups.lock().unwrap();
+                if queue.active_generation == Some(self.1) {
+                    queue.active_generation = None;
+                }
+            }
+        }
+        let (response, _prompt_generation) = {
             // Admission and cancellation share this lock. Once handed to the
             // SDK a prompt has unknown effects and is never retried.
-            let queue = self.inner.serial_followups.lock().unwrap();
+            let mut queue = self.inner.serial_followups.lock().unwrap();
+            if steer_generation
+                .is_some_and(|expected| !queue.accepting || queue.active_generation != Some(expected))
+            {
+                bail!("ACP correction target is no longer active");
+            }
             if method == "session/prompt" && queue.enabled && !queue.accepting {
                 bail!("ACP queued work discarded; prompt was not submitted");
             }
             let request = protocol_request(method, params)?;
-            crate::backend::PromptControl::dispatch(control, || {
+            let response = crate::backend::PromptControl::dispatch(control, || {
                 if let Some(goal) = goal {
                     *self.inner.goal_prompt.lock().unwrap() = Some(goal_status::Active {
                         session: goal.session.clone(),
@@ -790,7 +890,15 @@ impl Client {
                     });
                 }
                 connection.send_request(request).block_task()
-            })?
+            })?;
+            let generation = if method == "session/prompt" && queue.enabled {
+                queue.generation = queue.generation.wrapping_add(1);
+                queue.active_generation = Some(queue.generation);
+                Some(PromptGeneration(&self.inner, queue.generation))
+            } else {
+                None
+            };
+            (response, generation)
         };
         let operation = async {
             tokio::select! {
@@ -872,6 +980,7 @@ impl Client {
                 "session/prompt",
                 json!({"sessionId":session,"prompt":content}),
                 control,
+                None,
             )
             .await;
         if self.queues_followups() {
