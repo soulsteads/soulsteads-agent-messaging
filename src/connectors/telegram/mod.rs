@@ -46,8 +46,59 @@ fn observe_reply(stage: &'static str) {
         observe(scope, stage);
     }
 }
-use std::sync::Arc;
-use tokio::sync::{Semaphore, watch};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+
+// Internal idle-only retirement probe. Not exposed to configuration or chat.
+// The receiver belongs to the poller; a future supervisor must bind the
+// checkpoint to the verified provider identity and await task termination.
+// An update is acknowledged by a later polling offset, so returning the
+// cursor does not itself acknowledge or replay anything.
+#[derive(Debug, PartialEq, Eq)]
+enum Retirement {
+    Busy,
+    Uncertain,
+    Unsupported,
+    Idle { next_offset: i64 },
+}
+struct RetirementRequest {
+    /// Acknowledges acceptance at an idle boundary, not retirement itself.
+    prepared: oneshot::Sender<()>,
+    response: oneshot::Sender<Retirement>,
+}
+type RetirementRequests = mpsc::Receiver<RetirementRequest>;
+
+async fn next_retirement(requests: &mut Option<RetirementRequests>) -> Option<RetirementRequest> {
+    match requests {
+        Some(requests) => requests.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn reap_updates(tasks: &mut tokio::task::JoinSet<()>, uncertain: &AtomicBool) {
+    while let Some(result) = tasks.try_join_next() {
+        if result.is_err() {
+            uncertain.store(true, Ordering::Release);
+        }
+    }
+}
+
+fn retirement_decision(supported: bool, idle: bool, uncertain: bool, offset: i64) -> Retirement {
+    if !supported {
+        Retirement::Unsupported
+    } else if !idle {
+        Retirement::Busy
+    } else if uncertain {
+        Retirement::Uncertain
+    } else {
+        Retirement::Idle {
+            next_offset: offset,
+        }
+    }
+}
 
 pub(crate) async fn poll(
     platform: Platform,
@@ -65,7 +116,7 @@ pub(crate) async fn poll(
     let notice_platform = platform.clone();
     let notice_bridge = bridge.clone();
     tokio::select! {
-        result = poll_updates(platform, bridge, shutdown, capacity, tasks, reviews) => result,
+        result = poll_updates(platform, bridge, shutdown, capacity, tasks, reviews, None) => result,
         _ = async {
             match notices {
                 Some(reviews) => reviews.notices(&notice_platform, &notice_bridge, notice_shutdown).await,
@@ -82,6 +133,7 @@ async fn poll_updates(
     capacity: &Arc<Semaphore>,
     tasks: &mut tokio::task::JoinSet<()>,
     reviews: Option<Arc<skill_reviews::SkillReviews>>,
+    mut retirement: Option<RetirementRequests>,
 ) -> Result<()> {
     // Keep one bounded lane for approvals so 64 permission-waiting
     // prompts cannot prevent their own approval or denial.
@@ -119,13 +171,62 @@ async fn poll_updates(
         }
     }
     let mut failures = 0u32;
+    let uncertain = Arc::new(AtomicBool::new(false));
+    // Do not retire a poller with untracked auxiliary activity or a destructive
+    // startup policy. Future handoff support must explicitly handle these modes.
+    let retire_supported = reviews.is_none() && menu_queue.is_none() && !drop_pending;
     // One random scope per poller lifetime; never derive it from bot credentials or IDs.
     let connector_id = uuid::Uuid::new_v4();
     'telegram: loop {
         if *shutdown.borrow() {
             break;
         }
-        let updates = tokio::select! { _=shutdown.changed()=>break, updates=platform.api("POST","getUpdates",json!({"offset":offset,"timeout":30,"allowed_updates":["message"]}))=>updates };
+        reap_updates(tasks, &uncertain);
+        let updates = {
+            let poll = platform.api(
+                "POST",
+                "getUpdates",
+                json!({"offset":offset,"timeout":30,"allowed_updates":["message"]}),
+            );
+            tokio::pin!(poll);
+            let mut pending_retirement: Option<oneshot::Sender<Retirement>> = None;
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => break 'telegram,
+                    request = next_retirement(&mut retirement) => {
+                        let Some(RetirementRequest { prepared, response: reply }) = request else { retirement = None; continue; };
+                        if pending_retirement.as_ref().is_some_and(oneshot::Sender::is_closed) {
+                            pending_retirement = None;
+                        }
+                        reap_updates(tasks, &uncertain);
+                        let decision = retirement_decision(retire_supported, tasks.is_empty() && pending_retirement.is_none(), uncertain.load(Ordering::Acquire), offset);
+                        if matches!(decision, Retirement::Idle { .. }) {
+                            // Do not cancel a live long poll. Its completion is
+                            // the only local evidence that no request remains in flight.
+                            if !reply.is_closed() && prepared.send(()).is_ok() {
+                                pending_retirement = Some(reply);
+                            }
+                        } else {
+                            let _ = reply.send(decision);
+                        }
+                    },
+                    updates = &mut poll => {
+                        if let Some(reply) = pending_retirement.take() {
+                            // Do not claim any newly returned updates. Telegram
+                            // confirms an update only on a higher offset; the
+                            // next generation must resume from this exact cursor.
+                            let decision = if updates.as_ref().is_ok_and(serde_json::Value::is_array) {
+                                Retirement::Idle { next_offset: offset }
+                            } else { Retirement::Uncertain };
+                            let idle = matches!(decision, Retirement::Idle { .. });
+                            if reply.send(decision).is_ok() && idle { break 'telegram; }
+                            // Refusal or canceled request: process the original batch normally.
+                        }
+                        break updates;
+                    },
+                }
+            }
+        };
         match updates {
             Ok(updates) => {
                 failures = 0;
@@ -208,6 +309,7 @@ async fn poll_updates(
                     let bridge = bridge.clone();
                     let update = update.clone();
                     let menu_queue = menu_queue.clone();
+                    let uncertain = uncertain.clone();
                     tasks.spawn(RECEIPT_SCOPE.scope(scope, async move {
                         let _permit = permit;
                         let event = match platform.prepare(&bridge, &update).await {
@@ -217,6 +319,7 @@ async fn poll_updates(
                                 return;
                             }
                             Err(_) => {
+                                uncertain.store(true, Ordering::Release);
                                 observe(scope, "prepare_failed");
                                 return;
                             }
@@ -234,6 +337,9 @@ async fn poll_updates(
                                 "threadIsolation",
                             ));
                         let result = bridge.handle(event, &sink).await;
+                        if result.is_err() {
+                            uncertain.store(true, Ordering::Release);
+                        }
                         observe(
                             scope,
                             if result.is_ok() {
@@ -254,7 +360,254 @@ async fn poll_updates(
                 tokio::select! { _=shutdown.changed()=>break, _=tokio::time::sleep(delay)=>{} }
             }
         }
-        while tasks.try_join_next().is_some() {}
+        reap_updates(tasks, &uncertain);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod retirement_tests {
+    use super::*;
+    use axum::{
+        Json, Router,
+        extract::{Request, State},
+        routing::any,
+    };
+    use std::{
+        collections::BTreeMap, future::IntoFuture, sync::atomic::AtomicUsize, time::Duration,
+    };
+    use tokio::sync::Notify;
+
+    #[derive(Clone, Default)]
+    struct Fixture {
+        polls: Arc<AtomicUsize>,
+        last_offset: Arc<std::sync::Mutex<i64>>,
+        waiting: Arc<Notify>,
+        release_poll: Arc<Notify>,
+    }
+
+    async fn endpoint(State(fixture): State<Fixture>, request: Request) -> Json<serde_json::Value> {
+        let path = request.uri().path().to_owned();
+        let bytes = axum::body::to_bytes(request.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        let result = if path.ends_with("deleteWebhook") {
+            assert_eq!(body["drop_pending_updates"], false);
+            json!(true)
+        } else if path.ends_with("getUpdates") {
+            *fixture.last_offset.lock().unwrap() = body["offset"].as_i64().unwrap_or_default();
+            if fixture.polls.fetch_add(1, Ordering::SeqCst) == 0 {
+                // A deliberately ineligible update: no model or media is contacted.
+                json!([{ "update_id": 42, "message": { "message_id":42,"chat":{"id":9,"type":"private"},"from":{"id":8},"text":"fixture" } }])
+            } else {
+                fixture.waiting.notify_one();
+                fixture.release_poll.notified().await;
+                // Unclaimed batch; retirement must preserve offset 43, not 44.
+                json!([{ "update_id": 43, "message": { "message_id":43,"chat":{"id":9,"type":"private"},"from":{"id":8},"text":"not claimed" } }])
+            }
+        } else {
+            panic!("unexpected fake provider operation")
+        };
+        Json(json!({"ok":true,"result":result}))
+    }
+
+    async fn request(tx: &mpsc::Sender<RetirementRequest>) -> Retirement {
+        let (reply, response) = oneshot::channel();
+        let (prepared, _prepared) = oneshot::channel();
+        tx.send(RetirementRequest {
+            prepared,
+            response: reply,
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), response)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn untracked_activity_or_uncertainty_never_yields_a_cursor() {
+        assert_eq!(
+            retirement_decision(false, true, false, 43),
+            Retirement::Unsupported
+        );
+        assert_eq!(
+            retirement_decision(true, true, true, 43),
+            Retirement::Uncertain
+        );
+        assert_eq!(
+            retirement_decision(true, false, false, 43),
+            Retirement::Busy
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_retirement_refuses_active_work_and_preserves_next_cursor() {
+        let fixture = Fixture::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(
+            axum::serve(
+                listener,
+                Router::new()
+                    .fallback(any(endpoint))
+                    .with_state(fixture.clone()),
+            )
+            .into_future(),
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let config = crate::config::load(&json!({"telegram":{"allowedUsers":["7"]},"sessionStorePath":directory.path().join("sessions.json")}).to_string(), &BTreeMap::new()).unwrap();
+        let bridge = Arc::new(
+            Bridge::new(config, BTreeMap::new(), directory.path().join("sessions")).unwrap(),
+        );
+        let platform = Platform::new("telegram", &base, "fixture", "99", "bridge");
+        let (_stop, mut shutdown) = watch::channel(false);
+        let (tx, rx) = mpsc::channel(1);
+        let (settle, held) = oneshot::channel();
+        let mut tasks = tokio::task::JoinSet::new();
+        // Simulate one existing update handler awaiting settlement; the actual
+        // loop must not cancel this handler or its current provider poll.
+        tasks.spawn(async move {
+            held.await.unwrap();
+        });
+        let runner = tokio::spawn(async move {
+            let result = poll_updates(
+                platform,
+                bridge,
+                &mut shutdown,
+                &Arc::new(Semaphore::new(64)),
+                &mut tasks,
+                None,
+                Some(rx),
+            )
+            .await;
+            assert!(tasks.is_empty());
+            result
+        });
+        tokio::time::timeout(Duration::from_secs(2), fixture.waiting.notified())
+            .await
+            .unwrap();
+        assert_eq!(*fixture.last_offset.lock().unwrap(), 43);
+        assert_eq!(request(&tx).await, Retirement::Busy);
+        assert_eq!(
+            fixture.polls.load(Ordering::SeqCst),
+            2,
+            "busy refusal keeps the existing poll"
+        );
+        settle.send(()).unwrap();
+        // A task may settle between requests; until reaped, Busy is honest.
+        let decision = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let (reply, mut response) = oneshot::channel();
+                let (prepared, accepted) = oneshot::channel();
+                tx.send(RetirementRequest {
+                    prepared,
+                    response: reply,
+                })
+                .await
+                .unwrap();
+                if accepted.await.is_ok() {
+                    // Explicit admission at idle is not a completion receipt.
+                    assert!(matches!(
+                        response.try_recv(),
+                        Err(oneshot::error::TryRecvError::Empty)
+                    ));
+                    fixture.release_poll.notify_one();
+                    break response.await.unwrap();
+                }
+                assert_eq!(response.await.unwrap(), Retirement::Busy);
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(decision, Retirement::Idle { next_offset: 43 });
+        tokio::time::timeout(Duration::from_secs(2), runner)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(fixture.polls.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn canceled_idle_retirement_keeps_processing_the_original_poll() {
+        let fixture = Fixture::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(
+            axum::serve(
+                listener,
+                Router::new()
+                    .fallback(any(endpoint))
+                    .with_state(fixture.clone()),
+            )
+            .into_future(),
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let config = crate::config::load(&json!({"telegram":{"allowedUsers":["7"]},"sessionStorePath":directory.path().join("sessions.json")}).to_string(), &BTreeMap::new()).unwrap();
+        let bridge = Arc::new(
+            Bridge::new(config, BTreeMap::new(), directory.path().join("sessions")).unwrap(),
+        );
+        let platform = Platform::new("telegram", &base, "fixture", "99", "bridge");
+        let (stop, mut shutdown) = watch::channel(false);
+        let (tx, rx) = mpsc::channel(1);
+        let runner = tokio::spawn(async move {
+            let mut tasks = tokio::task::JoinSet::new();
+            poll_updates(
+                platform,
+                bridge,
+                &mut shutdown,
+                &Arc::new(Semaphore::new(64)),
+                &mut tasks,
+                None,
+                Some(rx),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), fixture.waiting.notified())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let (reply, response) = oneshot::channel();
+                let (prepared, accepted) = oneshot::channel();
+                tx.send(RetirementRequest {
+                    prepared,
+                    response: reply,
+                })
+                .await
+                .unwrap();
+                if accepted.await.is_ok() {
+                    // Cancel the operator request while the real poll is still pending.
+                    drop(response);
+                    fixture.release_poll.notify_one();
+                    break;
+                }
+                assert_eq!(response.await.unwrap(), Retirement::Busy);
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), fixture.waiting.notified())
+            .await
+            .unwrap();
+        assert_eq!(fixture.polls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            *fixture.last_offset.lock().unwrap(),
+            44,
+            "canceled retirement did not discard the returned batch"
+        );
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), runner)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        server.abort();
+    }
 }
