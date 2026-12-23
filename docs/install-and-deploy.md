@@ -48,6 +48,16 @@ The installer prints the exact CLI path; follow the printed `export PATH`
 command when needed. It does not edit shell startup files. See the [Private Workspace guide](../docs/PRIVATE-WORKSPACE.md#quickstart-private-browser-no-chat-bot)
 for sign-in and setup without systemd.
 
+### Upgrade a service that uses a launch wrapper
+
+Before replacing a systemd service binary, check the unit's effective `ExecStart`, including any drop-ins. If it points to a launch wrapper, keep that wrapper and switch only the executable it invokes. Do not recreate `ExecStart` from the running Messaging process's command line: after the wrapper calls `exec`, the process command line no longer shows how the wrapper loaded credentials or set up the runtime.
+
+While the current service is running, use the candidate binary's `--check-config --config /path/to/gateway.json` for lock-free configuration validation. It does not check startup readiness. On builds that support `--check-startup`, run that check against a disposable manifest with separate state, or check the production manifest during a planned stop. Startup preflight takes the gateway's state lock, so it cannot check the production manifest while the incumbent holds that lock.
+
+Use the **same environment setup, service account, and working directory** that the unit will use. A check launched from an interactive shell or run with the old daemon's environment does not validate a changed `ExecStart`. For standalone Discord services, preserve the existing source of `DISCORD_BOT_TOKEN`. For a named gateway, preserve each agent's configured `discord.botToken` secret reference (for example, `{env:NAME}`) and the environment value it resolves to. Do not put the token in an argument or print it during validation.
+
+Keep the previous wrapper and binary available for rollback. After restarting, verify the service stays active on the candidate binary and that the connector actually connects. The offline startup check does not connect to Discord or verify that the token is accepted there.
+
 ## More documentation
 
 - **Operate:** [Manual user service](../docs/MANUAL-SERVICE.md) · [Multi-agent gateway](../docs/SETUP.md#run-multiple-agents-in-one-gateway) · [Configuration defaults](../src/defaults.json) · [Environment variables](../.env.example)
