@@ -560,6 +560,10 @@ may run without another prompt.
 
 In the authenticated Private Workspace, type `/bridge-config [backend]` to open the selected chat agent's real Configuration editor and backend profile. A host must enable Workspace configuration editing. Selecting and saving an enrolled native Harness endpoint/model preset is an explicit separate action; no slash command launches a provider, saves credentials, or changes an existing session. In ordinary chat connectors the command shows read-only setup guidance and points to that owner workflow.
 
+Workspace's `/` menu includes `/backend`. Type `/backend status` to inspect the current chat's binding, `/backend list` to open the host-approved backend choices, or `/backend <name>` to preselect a choice in the same confirmation dialog. **Start new chat** is a separate confirmation: the previous chat becomes read-only history, its original backend and native session are retained, and the selected backend is not launched until a subsequent prompt. If choices are unavailable or not enrolled, contact the host operator. Workspace does not switch a live session's model, delete history, compact a session, or restart a service via slash commands. Reserved connector controls display guidance instead of being forwarded to the model. Unknown native slash commands can still be sent as prompts.
+
+`/bridge-config <backend> model` focuses the Model ID field for ordinary configurable backends, or the host-approved endpoint/model preset when enrolled for Soulsteads. Save changes and restart separately to apply new-session defaults. Provider settings, credentials, and arbitrary launcher paths remain host-managed.
+
 In a supported chat connector, address the bot with `/backend list` to see the selected backend, configured launchers, and known unavailable choices. The list doesn't start an adapter or verify that it can sign in. To switch for that conversation, send `/backend <name>` using the connector's normal addressing rules.
 
 Use `/bridge-config` (Telegram menu: `/bridge_config`) to see all six backends and their launcher status. Choose a backend, such as `/bridge-config pi`, then one of the listed options:

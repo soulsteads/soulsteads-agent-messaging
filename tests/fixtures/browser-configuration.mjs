@@ -246,6 +246,24 @@ try {
   // Native provider selection is independently scoped, not a backend switch.
   // No browser-entered URL, env, config path, or credential is accepted.
   await mobile.panel.getByRole('button',{name:'Back to chats'}).click();
+  const beforeModelSlash = JSON.stringify(await persisted());
+  const modelWrites = [];
+  const observeModelSlash = request => {
+    if (['POST','PATCH'].includes(request.method())) modelWrites.push(new URL(request.url()).pathname);
+  };
+  mobile.page.on('request',observeModelSlash);
+  await mobile.page.locator('#detail-heading').filter({hasText:'research'}).waitFor();
+  await mobile.page.getByLabel('Message',{exact:true}).fill('/bridge-config copilot model');
+  await mobile.page.getByRole('button',{name:'Send message'}).click();
+  await mobile.panel.getByLabel('Model ID',{exact:true}).waitFor();
+  await mobile.page.waitForFunction(() => document.activeElement?.dataset.configurationSessionDefault === 'model');
+  assert.equal(await mobile.panel.getByLabel('Agent',{exact:true}).inputValue(),'research');
+  assert.equal(await mobile.panel.getByLabel('Backend profile',{exact:true}).inputValue(),'copilot');
+  assert.equal(await mobile.panel.getByLabel('Model ID',{exact:true}).inputValue(),'provider/model-two');
+  assert.equal(JSON.stringify(await persisted()),beforeModelSlash);
+  assert.deepEqual(modelWrites,[],'Non-Harness model shortcut only opens the scoped editor');
+  mobile.page.off('request',observeModelSlash);
+  await mobile.panel.getByRole('button',{name:'Back to chats'}).click();
   const agentsMenu = mobile.page.getByRole('button',{name:'Agents',exact:true});
   await agentsMenu.waitFor({state:'visible'});
   if (await agentsMenu.getAttribute('aria-expanded') === 'false') await agentsMenu.click();

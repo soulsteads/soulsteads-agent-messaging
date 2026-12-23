@@ -44,6 +44,10 @@ async function openChoice(page) {
   await page.locator('#thread-options summary').click();
   await page.getByRole('button',{name:'Start a new backend chat',exact:true}).click();
 }
+async function slash(page, text) {
+  await page.getByLabel('Message',{exact:true}).fill(text);
+  await page.getByRole('button',{name:'Send message'}).click();
+}
 async function waitReply(view, prompt) {
   await view.page.getByLabel('Message',{exact:true}).fill(prompt);
   const receipt = view.page.waitForResponse(response=>response.request().method()==='POST' && new URL(response.url()).pathname===`${chat}/turns`);
@@ -66,8 +70,9 @@ try {
     defaultBackend:'opencode',command:fixture,args:['--echo-prompt'],backends:{
       opencode:{command:fixture,args:['--echo-prompt'],env:{ACP_FIXTURE_PROVIDER_AUDIT:oldAudit}},
       codex:{command:fixture,args:['--echo-prompt'],env:{ACP_FIXTURE_PROVIDER_AUDIT:newAudit}},
+      pi:{command:join(root,'missing-backend'),args:[]},
     },
-  }}}],privateWorkspace:{directory:join(root,'work'),owner:'fixture-owner',origin,browserLogin:true,agents:['local'],backendChoices:{local:['opencode','codex']}}};
+  }}}],privateWorkspace:{directory:join(root,'work'),owner:'fixture-owner',origin,browserLogin:true,agents:['local'],backendChoices:{local:['opencode','codex','pi']}}};
   await writeFile(manifest,JSON.stringify(source),{mode:0o600});
   const accessKey=execFileSync(binary,['workspace','issue-key','--directory',join(root,'work')],{cwd:root,env:{}}).toString().trim();
   browser=await chromium.launch(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE ? {executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE} : {});
@@ -84,6 +89,37 @@ try {
   const desktop=await signIn(accessKey,{width:1280,height:800});
   assert.equal(await exists(oldAudit),false);
   assert.equal(await exists(newAudit),false);
+  const writes=[];
+  const recordWrite=request=>{if(request.method()==='POST') writes.push(new URL(request.url()).pathname);};
+  desktop.page.on('request',recordWrite);
+  const dialog=desktop.page.locator('#backend-chat-preview');
+  await slash(desktop.page,'/backend status');
+  await desktop.page.getByText(/Backend: opencode\./).waitFor();
+  await slash(desktop.page,'/BACKEND list');
+  await dialog.waitFor();
+  assert.equal(await dialog.getByLabel('Host-approved backend').inputValue(),'opencode');
+  assert.equal(await dialog.locator('option[value="pi"]').isDisabled(),true);
+  await dialog.getByRole('button',{name:'Close',exact:true}).click();
+  await slash(desktop.page,'/backend pi');
+  await desktop.page.getByText(/not available among this agent/).waitFor();
+  assert.equal(await dialog.isVisible(),false);
+  await slash(desktop.page,'/backend fixture-private-value');
+  await desktop.page.getByText(/Usage: \/backend/).waitFor();
+  assert.equal(await desktop.page.locator('#status').textContent().then(s=>s.includes('fixture-private-value')),false);
+  await slash(desktop.page,'/model provider/model');
+  await desktop.page.getByText(/Changing or listing a live session/).waitFor();
+  await slash(desktop.page,'/clear');
+  await desktop.page.getByText(/does not delete or reset chat history/).waitFor();
+  await desktop.page.getByLabel('Message',{exact:true}).fill('/back');
+  await desktop.page.getByRole('group',{name:'Workspace commands'}).getByRole('button',{name:/\/backend/}).click();
+  await dialog.waitFor();
+  await dialog.getByRole('button',{name:'Close',exact:true}).click();
+  assert.deepEqual(writes,[], 'Local slash commands never POST a turn or change a chat');
+  assert.deepEqual((await (await desktop.context.request.get(chat)).json()).turns,[]);
+  assert.equal((await (await desktop.context.request.get(chat)).json()).id,null);
+  assert.equal(await exists(oldAudit),false);
+  assert.equal(await exists(newAudit),false);
+  desktop.page.off('request',recordWrite);
   const old=await waitReply(desktop,'Original backend browser prompt');
   assert.equal(await exists(oldAudit),true);
   assert.equal(await exists(newAudit),false);
@@ -92,18 +128,18 @@ try {
   assert.equal(await desktop.page.getByLabel('Message',{exact:true}).inputValue(),'Keep this draft');
   assert.equal(await desktop.page.locator('#backend-chat-preview').isVisible(),false);
   await desktop.page.getByLabel('Message',{exact:true}).fill('');
-  await openChoice(desktop.page);
-  const dialog=desktop.page.locator('#backend-chat-preview');
+  await slash(desktop.page,'/backend codex');
   await dialog.waitFor();
+  assert.equal(await dialog.getByLabel('Host-approved backend').inputValue(),'codex');
   assert.match(await dialog.locator('#backend-chat-explanation').textContent(),/read-only history/);
   const mobile=await signIn(accessKey,{width:390,height:844});
   await waitReply(mobile,'Another device extends the original chat');
   await desktop.page.waitForFunction(()=>document.getElementById('backend-chat-start').disabled);
   assert.match(await dialog.locator('#backend-chat-explanation').textContent(),/chat changed/);
   await dialog.getByRole('button',{name:'Close',exact:true}).click();
-  await openChoice(desktop.page);
+  await slash(desktop.page,'/backend codex');
   await dialog.waitFor();
-  await dialog.getByLabel('Host-approved backend').selectOption('codex');
+  assert.equal(await dialog.getByLabel('Host-approved backend').inputValue(),'codex');
   const receipt=desktop.page.waitForResponse(response=>response.request().method()==='POST' && new URL(response.url()).pathname===`${chat}/new`);
   await dialog.getByRole('button',{name:'Start new chat',exact:true}).click();
   assert.equal((await receipt).status(),200);
@@ -118,7 +154,7 @@ try {
   // Reopening the current direct chat explicitly after another tab archived it.
   await mobile.page.goto('/');
   await mobile.page.getByLabel('Message',{exact:true}).waitFor();
-  await openChoice(mobile.page);
+  await slash(mobile.page,'/backend list');
   const mobileDialog=mobile.page.locator('#backend-chat-preview');
   await mobileDialog.waitFor();
   assert.ok(await mobileDialog.evaluate(el=>el.getBoundingClientRect().width<=innerWidth && el.getBoundingClientRect().height<=innerHeight));
