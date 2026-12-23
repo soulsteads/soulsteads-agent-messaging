@@ -564,6 +564,8 @@ Workspace's `/` menu includes `/backend`. Type `/backend status` to inspect the 
 
 `/bridge-config <backend> model` focuses the Model ID field for ordinary configurable backends, or the host-approved endpoint/model preset when enrolled for Soulsteads. Save changes and restart separately to apply new-session defaults. Provider settings, credentials, and arbitrary launcher paths remain host-managed.
 
+`/bridge-config <backend> status` reports launcher status for that backend if it is a host-approved choice for the current Workspace chat. It does not select the backend, open the editor, or verify that the backend can sign in or use a model. Use `/backend status` for the current chat's binding instead.
+
 In a supported chat connector, address the bot with `/backend list` to see the selected backend, configured launchers, and known unavailable choices. The list doesn't start an adapter or verify that it can sign in. To switch for that conversation, send `/backend <name>` using the connector's normal addressing rules.
 
 Use `/bridge-config` (Telegram menu: `/bridge_config`) to see all six backends and their launcher status. Choose a backend, such as `/bridge-config pi`, then one of the listed options:

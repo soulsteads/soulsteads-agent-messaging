@@ -1339,7 +1339,10 @@ async fn chat(
         if home.is_none() {
             let choices = config.approved_backend_choices(&agent);
             if !choices.is_empty() {
-                value["backendChoices"] = json!(choices.iter().map(|id| json!({"id":id,"available":bridge.workspace_backend_choice_available(id)})).collect::<Vec<_>>());
+                value["backendChoices"] = json!(choices.iter().map(|id| {
+                    let (available, launcher_status) = bridge.workspace_backend_choice_status(id);
+                    json!({"id": id, "available": available, "launcherStatus": launcher_status})
+                }).collect::<Vec<_>>());
             }
         }
         if let Some(backend) = backend && (!config.approves_backend(&agent, backend)

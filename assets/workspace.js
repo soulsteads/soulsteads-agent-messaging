@@ -2166,7 +2166,17 @@ function runWorkspaceCommand(command) {
       return;
     }
     if (command.option === 'status') {
-      status('Use /backend status for the current chat, or /backend list for host-approved choices. Configured launcher status does not verify an account or model.');
+      const backend = command.backend;
+      const choice = state.selected?.backendChoices?.find(choice => choice.id === backend);
+      if (state.chatReadFailure || state.directChanged || state.writeUnconfirmed) {
+        status('The current chat could not be confirmed. Refresh it before checking a backend.');
+      } else if (!choice) {
+        status(`${backend}: launcher status is not available among this chat’s host-approved backend choices.`);
+      } else if (!choice.launcherStatus) {
+        status(`${backend}: launcher status is unknown. Refresh the chat or ask the Messaging operator.`);
+      } else {
+        status(`${backend}: ${choice.launcherStatus}. Launcher status does not verify an account or model.`);
+      }
       input.focus();
       return;
     }

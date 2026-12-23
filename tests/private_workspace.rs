@@ -2401,7 +2401,11 @@ async fn owner_backend_choice_creates_distinct_chat_and_never_falls_back() {
     let snapshot = get_chat(&client,&origin,&cookie).await;
     assert!(snapshot["id"].is_null());
     assert_eq!(snapshot["executionContext"]["backend"],"opencode");
-    assert_eq!(snapshot["backendChoices"],json!([{"id":"opencode","available":true},{"id":"codex","available":true},{"id":"pi","available":false}]));
+    assert_eq!(snapshot["backendChoices"], json!([
+        {"id":"opencode","available":true,"launcherStatus":"launcher configured"},
+        {"id":"codex","available":true,"launcherStatus":"launcher configured"},
+        {"id":"pi","available":false,"launcherStatus":"launcher unavailable"},
+    ]));
     assert!(!snapshot.to_string().contains(old_audit.to_str().unwrap()));
     assert!(!old_audit.exists() && !new_audit.exists());
     let create = |cookie: &str, origin_header: &str, body: Value| client.post(format!("{origin}{RESEARCH_CHAT}/new"))

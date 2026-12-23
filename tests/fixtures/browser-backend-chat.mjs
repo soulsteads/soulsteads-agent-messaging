@@ -95,6 +95,20 @@ try {
   const dialog=desktop.page.locator('#backend-chat-preview');
   await slash(desktop.page,'/backend status');
   await desktop.page.getByText(/Backend: opencode\./).waitFor();
+  const beforeStatus = await (await desktop.context.request.get(chat)).json();
+  await slash(desktop.page,'/bridge-config pi status');
+  assert.equal(await desktop.page.locator('#status').textContent(),
+    'pi: launcher unavailable. Launcher status does not verify an account or model.');
+  await slash(desktop.page,'/bridge_config codex status');
+  assert.equal(await desktop.page.locator('#status').textContent(),
+    'codex: launcher configured. Launcher status does not verify an account or model.');
+  await slash(desktop.page,'/bridge-config claude status');
+  assert.equal(await desktop.page.locator('#status').textContent(),
+    'claude: launcher status is not available among this chat’s host-approved backend choices.');
+  assert.deepEqual(await (await desktop.context.request.get(chat)).json(), beforeStatus);
+  assert.deepEqual(writes, [], 'Backend status is read-only');
+  assert.equal(await exists(oldAudit),false);
+  assert.equal(await exists(newAudit),false);
   await slash(desktop.page,'/BACKEND list');
   await dialog.waitFor();
   assert.equal(await dialog.getByLabel('Host-approved backend').inputValue(),'opencode');
