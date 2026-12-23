@@ -21,6 +21,7 @@ let accessKey;
 const proxyMode = process.env.SOULSTEADS_WORKSPACE_TEST_HTTPS === '1';
 const host = proxyMode ? 'localhost' : '127.0.0.1';
 const manifest = join(root, 'gateway.json');
+const polishScreenshots = process.env.SOULSTEADS_CHAT_POLISH_CAPTURE_DIR;
 
 function run(file, args, options = {}) {
   return execFileSync(file, args, {cwd: root, timeout: 10000, stdio: 'pipe', ...options});
@@ -701,6 +702,31 @@ try {
   page.off('request', countOutagePosts);
 
   const commands = page.getByRole('group', {name: 'Workspace commands'});
+  const commandLauncher = page.getByRole('button', {name: 'Workspace commands', exact: true});
+  assert.equal(await commandLauncher.isEnabled(), false, 'An ordinary unsent draft must not be overwritten by the launcher');
+  assert.equal(await message.inputValue(), 'Unsent while disconnected and still editing');
+  await message.fill('');
+  await commandLauncher.click();
+  assert.equal(await commands.isVisible(), true);
+  assert.equal(await commandLauncher.getAttribute('aria-expanded'), 'true');
+  assert.equal(await page.evaluate(() => {
+    const rows=[...document.querySelectorAll('#command-options button:not([hidden])')];
+    if (innerWidth < 880 || matchMedia('(pointer: coarse)').matches) return true;
+    const bounds=rows.map(row=>row.getBoundingClientRect());
+    const send=document.querySelector('#send').getBoundingClientRect();
+    return bounds.every((row,index)=>row.height<=36 && (!index || row.top-bounds[index-1].bottom<=1))
+      && send.height<=40 && document.querySelector('.sidebar-shell').getBoundingClientRect().width<=222;
+  }),true,'Desktop commands, action buttons and sidebar should be compact');
+  if (polishScreenshots) {
+    await mkdir(polishScreenshots,{recursive:true});
+    await page.screenshot({path:join(polishScreenshots,'commands-desktop.png'),animations:'disabled'});
+  }
+  assert.equal(await message.inputValue(), '', 'Opening the command launcher must not insert draft text');
+  await message.press('Escape');
+  assert.equal(await commandLauncher.getAttribute('aria-expanded'), 'false');
+  assert.equal(await message.inputValue(), '');
+  assert.equal((await readChat()).id, null, 'The launcher must not send a prompt');
+  await message.fill('');
   await message.fill('/');
   assert.equal(await commands.isVisible(), true, 'Typing / should reveal workspace commands');
   await message.press('Escape');
@@ -769,8 +795,20 @@ try {
   const attachment = {name: 'pixel.png', mimeType: 'image/png', buffer: Buffer.from(data, 'base64')};
   const chooser = page.waitForEvent('filechooser');
   await page.getByLabel('Attach images').click();
-  await (await chooser).setFiles(attachment);
+  await (await chooser).setFiles([attachment, {...attachment, name:'extra.png'}]);
   await says(page, '#image-selection', 'pixel.png');
+  const previews = page.getByRole('list', {name:'Selected images'});
+  await previews.getByRole('button', {name:'Remove extra.png', exact:true}).click();
+  assert.equal(await previews.getByRole('listitem').count(),1);
+  assert.equal(await message.inputValue(),firstMessage);
+  assert.equal(await commandLauncher.isEnabled(),false);
+  await page.waitForFunction(() => document.querySelector('#image-previews img')?.naturalWidth === 1);
+  assert.equal(await previews.getByRole('button', {name:'Remove pixel.png', exact:true}).isVisible(),true);
+  assert.equal(await previews.getByText('extra.png',{exact:true}).count(),0);
+  if (polishScreenshots) {
+    await mkdir(polishScreenshots,{recursive:true});
+    await page.screenshot({path:join(polishScreenshots,'composer-desktop.png'),animations:'disabled'});
+  }
   await page.getByRole('button', {name: 'Clear attachments'}).click();
   assert.equal(await page.locator('#image-selection').isVisible(), false);
   assert.equal(await message.inputValue(), firstMessage);
@@ -1153,13 +1191,23 @@ try {
   await says(mobile, '#transcript', transcript.turns[0].reply);
   assert.equal(await mobile.getByRole('searchbox').isVisible(), false, 'Opening a thread should collapse the mobile sidebar');
   assert.equal(await mobile.getByRole('button', {name: 'Agents', exact: true}).getAttribute('aria-expanded'), 'false');
-  for (const viewport of [{width: 320, height: 660}, {width: 375, height: 812}]) {
+  for (const viewport of [{width: 320, height: 660}, {width: 375, height: 812}, {width: 411, height: 814}, {width: 749, height: 654}]) {
     await mobile.setViewportSize(viewport);
     const composer = mobile.getByLabel('Message', {exact: true});
-    await composer.fill('/');
+    await composer.fill('');
+    const launcher = mobile.getByRole('button', {name:'Workspace commands',exact:true});
+    await launcher.click();
+    assert.equal(await composer.inputValue(),'');
     const palette = await mobile.getByRole('group', {name: 'Workspace commands'}).boundingBox();
+    assert.equal(await mobile.evaluate(()=>{
+      const rows=[...document.querySelectorAll('#command-options button:not([hidden])')].map(row=>row.getBoundingClientRect());
+      return rows.every((row,index)=>!index || row.top-rows[index-1].bottom<=1);
+    }),true,'Command list must not add blank rows between options');
     assert.ok(palette && palette.x >= 0 && palette.x + palette.width <= viewport.width,
       `The command menu should fit the ${viewport.width}px viewport`);
+    if (polishScreenshots && [411,749].includes(viewport.width)) {
+      await mobile.screenshot({path:join(polishScreenshots,`commands-${viewport.width}x${viewport.height}.png`),animations:'disabled'});
+    }
     await composer.press('Escape');
     await composer.fill('');
     assert.equal(await mobile.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
@@ -1234,6 +1282,9 @@ try {
   assert.equal(await activity.evaluate(el => el.getAnimations({subtree: true}).length), 0);
   assert.equal((await guest.request.post(`${controls}/turns/${running.turns.at(-1).id}/cancel`, {headers: {Origin: origin}})).status(), 401);
   assert.equal(await mobile.getByRole('button', {name: 'Stop generation'}).isVisible(), true);
+  assert.equal(await mobile.locator('#send-icon').isVisible(),false,'Stop hides the send arrow');
+  assert.equal(await mobile.locator('#stop-icon').isVisible(),true,'Stop shows the square icon');
+  if (polishScreenshots) await mobile.screenshot({path:join(polishScreenshots,'composer-stop-mobile.png'),animations:'disabled'});
   const mobileMessage = mobile.getByLabel('Message', {exact: true});
   await mobileMessage.fill('/status');
   await mobileMessage.press('Enter');
@@ -1455,7 +1506,6 @@ try {
   const shortHistory = mobile.locator('.transcript-scroll');
   const shortStop = mobile.getByRole('button', {name: 'Stop generation'});
   const shortMessage = mobile.getByRole('textbox', {name: 'Message', exact: true});
-  const shortSend = mobile.getByRole('button', {name: 'Send message'});
   const controlInView = locator => locator.evaluate(element => {
     const box = element.getBoundingClientRect();
     return box.top >= -1 && box.bottom <= innerHeight + 1;
@@ -1471,12 +1521,12 @@ try {
       assert.equal(await controlInView(decision), true, `${label} scrolls into view on focus`);
     }
     await mobile.keyboard.press('Tab');
-    assert.equal(await shortStop.evaluate(element => document.activeElement === element), true);
-    assert.equal(await controlInView(shortStop), true, 'Tab brings Stop into view');
-    await mobile.keyboard.press('Tab');
     assert.equal(await shortMessage.evaluate(element => document.activeElement === element), true);
     assert.equal(await controlInView(shortMessage), true, 'Tab brings the composer into view');
-    assert.equal(await controlInView(shortSend), true, 'The disabled Send stays beside the input');
+    await mobile.keyboard.press('Tab');
+    assert.equal(await shortStop.evaluate(element => document.activeElement === element), true);
+    assert.equal(await controlInView(shortStop), true, 'The single composer Stop stays beside the input');
+    assert.equal(await mobile.getByRole('button',{name:'Send message'}).count(),0,'Send becomes Stop rather than rendering a second button');
   }
   await conversationsButton.click();
   await mobile.setViewportSize({width: 375, height: 812});
@@ -1758,6 +1808,12 @@ try {
   const pendingBuild = await waitFor(readBuild, row =>
     row.turns.at(-1)?.state === 'running' && row.progress?.text?.includes(completionPrompt), gateway);
   const pendingTurn = pendingBuild.turns.at(-1);
+  const draftWhileRunning = 'Keep my next message while stopping';
+  const runningComposer = mobile.getByRole('textbox',{name:'Message',exact:true});
+  await runningComposer.fill(draftWhileRunning);
+  await runningComposer.press('Enter');
+  assert.equal(await runningComposer.inputValue(),draftWhileRunning,'Enter in an ordinary draft must not stop or send');
+  assert.equal(await mobile.locator('#send').getAttribute('aria-label'),'Stop generation');
   const cancelPath = `/api/conversations/${pendingBuild.id}/turns/${pendingTurn.id}/cancel`;
   const stopAck = mobile.waitForResponse(response => new URL(response.url()).pathname === cancelPath
     && response.request().method() === 'POST');
@@ -1771,6 +1827,61 @@ try {
   assert.equal(finishedBuild.turns.at(-1).state, 'completed');
   assert.equal(finishedBuild.revision, pendingBuild.revision);
   assert.deepEqual(turnWrites, [`${buildPath}/turns`, cancelPath], 'No turn is replayed during cancellation settlement');
+  assert.equal(await runningComposer.inputValue(),draftWhileRunning,'Stopping must preserve the next unsent draft');
+  assert.equal(await mobile.locator('#send').getAttribute('aria-label'),'Send message');
+  assert.equal(await mobile.locator('#send-icon').isVisible(),true,'Settling restores the send arrow');
+  assert.equal(await mobile.locator('#stop-icon').isVisible(),false,'Settling hides the square icon');
+  await runningComposer.fill('');
+  // A turn can finish on another device while the user is pressing Stop.
+  // Releasing the held press must not turn it into an unintended Send.
+  await runningComposer.fill(completionPrompt);
+  await mobile.getByRole('button',{name:'Send message'}).click();
+  const nextRunning=await waitFor(readBuild,row=>row.turns.at(-1)?.id!==pendingTurn.id && row.turns.at(-1)?.state==='running',gateway);
+  await mobile.getByRole('button',{name:'Stop generation'}).waitFor();
+  const retainedNext='Draft retained across a stale stop press';
+  await runningComposer.fill(retainedNext);
+  await mobile.locator('#send').dispatchEvent('pointerdown',{button:0});
+  const externalCancel=`/api/conversations/${nextRunning.id}/turns/${nextRunning.turns.at(-1).id}/cancel`;
+  assert.equal((await narrow.request.post(externalCancel,{headers:{Origin:origin}})).status(),202);
+  await mobile.getByRole('button',{name:'Send message'}).waitFor();
+  const beforeStaleClick=turnWrites.length;
+  assert.equal(await mobile.locator('#send').evaluate(button=>button.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true}))),false);
+  assert.equal(turnWrites.length,beforeStaleClick,'A stale Stop press cannot submit the next draft');
+  assert.equal(await runningComposer.inputValue(),retainedNext);
+  await runningComposer.fill('');
+  // Real keyboard activation: hold Space on Stop until the separate owner
+  // request settles the turn, then release. It must not submit the draft.
+  await runningComposer.fill(completionPrompt);
+  await mobile.locator('#send').focus();
+  await mobile.keyboard.press('Enter');
+  const keyboardRunning=await waitFor(readBuild,row=>row.turns.at(-1)?.id!==nextRunning.turns.at(-1).id && row.turns.at(-1)?.state==='running',gateway);
+  await mobile.getByRole('button',{name:'Stop generation'}).waitFor();
+  const keyboardDraft='Draft retained across held Space';
+  await runningComposer.fill(keyboardDraft);
+  await mobile.locator('#send').focus();
+  await mobile.keyboard.down('Space');
+  const keyboardCancel=`/api/conversations/${keyboardRunning.id}/turns/${keyboardRunning.turns.at(-1).id}/cancel`;
+  assert.equal((await narrow.request.post(keyboardCancel,{headers:{Origin:origin}})).status(),202);
+  await mobile.getByRole('button',{name:'Send message'}).waitFor();
+  const beforeRelease=turnWrites.length;
+  await mobile.keyboard.up('Space');
+  await mobile.waitForTimeout(250);
+  assert.equal(turnWrites.length,beforeRelease,'Held Space on Stop must not send a draft after external settlement');
+  assert.equal(await runningComposer.inputValue(),keyboardDraft);
+  // Positive control: the same focused button still submits with keyboard.
+  await runningComposer.fill(completionPrompt);
+  await mobile.locator('#send').focus();
+  await mobile.keyboard.press('Space');
+  const positiveKeyboard=await waitFor(readBuild,row=>row.turns.at(-1)?.id!==keyboardRunning.turns.at(-1).id && row.turns.at(-1)?.state==='running',gateway);
+  await mobile.getByRole('button',{name:'Stop generation'}).waitFor();
+  const positiveCancel=`/api/conversations/${positiveKeyboard.id}/turns/${positiveKeyboard.turns.at(-1).id}/cancel`;
+  const positiveAck=mobile.waitForResponse(response=>new URL(response.url()).pathname===positiveCancel&&response.request().method()==='POST');
+  await mobile.locator('#send').focus();
+  await mobile.keyboard.press('Space');
+  assert.equal((await positiveAck).status(),202);
+  await mobile.getByRole('button',{name:'Send message'}).waitFor();
+  console.log('Real Space down/settlement/up regression and keyboard Send/Stop positive controls passed.');
+  await runningComposer.fill('');
   mobile.off('request', trackTurnWrite);
   const [mobileSession] = await narrow.cookies();
   assert.equal((await narrow.request.post('/logout', {headers: {Origin: 'https://other.example'}})).status(), 403);
@@ -1836,6 +1947,67 @@ try {
   assert.equal((await narrow.request.get('/api/workspace')).status(), 200);
   assert.deepEqual(errors, []);
   await assertHomePreview(origin);
+  // Touch emulation and shortened CSS viewports are not a physical IME test.
+  // Use the real service and a synthetic image to prove a purely visual menu
+  // cannot leave text that prevents an image-only message from being admitted.
+  const touch = await browser.newContext({baseURL:origin, ignoreHTTPSErrors:proxyMode,
+    viewport:{width:411,height:814}, isMobile:true, hasTouch:true});
+  touch.setDefaultTimeout(7500);
+  try {
+    const phone = await touch.newPage();
+    await phone.goto('/');
+    assert.equal((await signIn(phone)).status(),303);
+    const composer = phone.getByRole('textbox',{name:'Message',exact:true});
+    const sidebar = phone.getByRole('button',{name:'Agents',exact:true});
+    const research = phone.getByRole('button',{name:'research',exact:true});
+    await composer.waitFor();
+    if (!(await research.isVisible())) await sidebar.tap();
+    await research.tap();
+    await says(phone,'#detail-heading','research');
+    assert.equal(await phone.evaluate(()=>matchMedia('(pointer: coarse)').matches),true);
+    const launcher = phone.getByRole('button',{name:'Workspace commands',exact:true});
+    const palette = phone.getByRole('group',{name:'Workspace commands'});
+    const writes = [];
+    phone.on('request',request=>{
+      if (request.method()==='POST' && new URL(request.url()).pathname==='/api/agents/research/chat/turns') writes.push(request.postDataJSON());
+    });
+    for (const [viewport, dismiss] of [[{width:411,height:430},'tap'],[{width:749,height:400},'escape']]) {
+      await phone.setViewportSize(viewport);
+      assert.equal(await composer.inputValue(),'');
+      await launcher.tap();
+      assert.equal(await composer.inputValue(),'');
+      assert.equal(await palette.isVisible(),true);
+      assert.equal(await palette.locator('button').first().evaluate(button=>{
+        const rect=button.getBoundingClientRect(), v=window.visualViewport;
+        return rect.left>=0 && rect.right<=innerWidth && rect.top>=v.offsetTop
+          && rect.bottom<=v.offsetTop+v.height+1;
+      }),true,'The first command remains in the shortened visible viewport');
+      if (dismiss==='tap') await launcher.tap();
+      else await composer.press('Escape');
+      assert.equal(await palette.isVisible(),false);
+      assert.equal(await composer.inputValue(),'');
+      await phone.getByLabel('Attach images').setInputFiles(attachment);
+      const before = writes.length;
+      const admitted = phone.waitForResponse(response=>response.request().method()==='POST' && new URL(response.url()).pathname==='/api/agents/research/chat/turns');
+      await phone.getByRole('button',{name:'Send message',exact:true}).tap();
+      assert.equal((await admitted).status(),202);
+      assert.equal(writes.length,before+1);
+      assert.equal(writes.at(-1).text,'');
+      assert.equal(writes.at(-1).images.length,1);
+      await waitFor(async()=>(await touch.request.get('/api/agents/research/chat')).json(),
+        row=>row.turns.at(-1)?.state==='completed' && row.turns.at(-1)?.attachments===1,gateway);
+      await phone.getByRole('button',{name:'Stop generation'}).waitFor({state:'hidden'});
+      assert.equal(await composer.inputValue(),'');
+      assert.equal(await phone.locator('#image-selection').isVisible(),false);
+    }
+    assert.equal(writes.length,2,'Each dismissal permits exactly one image-only message');
+    await composer.fill('/');
+    await composer.press('Escape');
+    assert.equal(await composer.inputValue(),'/', 'A manually typed slash is still a real command draft');
+    await composer.fill('');
+  } finally {
+    await touch.close();
+  }
   // Keep a stale open tab across a real gateway restart that removes its agent.
   const removedContext = await browser.newContext({baseURL: origin, ignoreHTTPSErrors: proxyMode});
   removedContext.setDefaultTimeout(7500);

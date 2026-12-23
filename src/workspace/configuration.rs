@@ -26,6 +26,8 @@ pub struct ConfigurationEditor {
     disk: Mutex<Disk>,
     owner: String,
     origin: String,
+    telegram_live_apply: bool,
+    telegram_credential_write: bool,
     agents: Vec<String>,
     harness_provider_scopes: BTreeMap<String, Value>,
     environment: BTreeMap<String, String>,
@@ -123,7 +125,7 @@ impl ConfigurationEditor {
                 let connectors: Vec<_> = cards.as_array()?.iter().map(|card| {
                     let enabled = agent.config[card["id"].as_str().unwrap_or_default()]["enabled"] == true;
                     let mut result = json!({"id":card["id"],"enabledInConfig":enabled,"setupGuidance":card["setupGuidance"],"connectionVerified":false});
-                    for key in ["unavailable", "credentialConfigured", "credentialRequirements"] {
+                    for key in ["unavailable", "credentialConfigured", "credentialRequirements", "setupConfigured", "setupRequirements", "usesPairing", "liveStatus"] {
                         if let Some(value) = card.get(key) { result[key] = value.clone(); }
                     }
                     result
@@ -133,6 +135,511 @@ impl ConfigurationEditor {
         Ok(
             json!({"source":"saved_manifest","connectionVerified":false,"liveApplySupported":false,"agents":agents}),
         )
+    }
+
+    /// The optional live CLI view uses the same enrolled owner API as
+    /// Workspace. It never probes providers, emits credentials or sends a
+    /// second person's session cookie. Without an access key, inspect remains
+    /// a strictly offline saved-manifest view.
+    pub async fn inspect_live_connectors(
+        path: &Path,
+        environment: BTreeMap<String, String>,
+        access_key: &str,
+    ) -> Result<Value> {
+        Self::validate_manifest_path(path)?;
+        ensure!(
+            !access_key.trim().is_empty() && access_key.len() <= 4096,
+            "Expected Workspace access key on private input"
+        );
+        let parent = path.parent().context("Missing manifest directory")?;
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("Invalid manifest filename")?;
+        let bytes =
+            Disk::read_snapshot(parent, name, LIMIT)?.context("Gateway manifest is missing")?;
+        let raw = crate::settings::parse_object(std::str::from_utf8(&bytes)?)
+            .map_err(|_| anyhow::anyhow!("Invalid gateway manifest"))?;
+        let mut saved = Self::inspect_connectors(path, environment.clone())?;
+        let env = crate::config::settings_environment(&std::env::current_dir()?, environment)?;
+        let gateway =
+            Gateway::load(raw, &env).map_err(|_| anyhow::anyhow!("Invalid gateway manifest"))?;
+        let workspace = gateway
+            .workspace
+            .context("Private Workspace is not configured")?;
+        ensure!(
+            workspace.configuration_editor_enabled()?,
+            "Live connector status requires the authenticated loopback Configuration editor"
+        );
+        ensure!(
+            Disk::read_snapshot(parent, name, LIMIT)?.as_deref() == Some(bytes.as_slice()),
+            "Gateway manifest changed; reload and retry"
+        );
+        let origin = &workspace.origin;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(10))
+            .build()?;
+        let login = client
+            .post(format!("{origin}/login"))
+            .header("origin", origin)
+            .form(&[("access_key", access_key)])
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("Cannot reach authenticated local Workspace"))?;
+        ensure!(
+            login.status() == reqwest::StatusCode::SEE_OTHER,
+            "Workspace sign-in failed"
+        );
+        let cookie = login
+            .headers()
+            .get("set-cookie")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .filter(|v| v.contains('='))
+            .context("Workspace sign-in returned no session")?
+            .to_owned();
+        let result = async {
+            let response = client.get(format!("{origin}/api/configuration")).header("cookie",&cookie)
+                .send().await.map_err(|_|anyhow::anyhow!("Cannot read running connector status"))?;
+            ensure!(response.status().is_success(),"Running connector status unavailable");
+            let live: Value = response.json().await.map_err(|_|anyhow::anyhow!("Invalid connector status"))?;
+            ensure!(Disk::read_snapshot(parent,name,LIMIT)?.as_deref()==Some(bytes.as_slice()),"Gateway manifest changed; reload and retry");
+            for agent in saved["agents"].as_array_mut().into_iter().flatten() {
+                let Some(row)=live["agents"].as_array().into_iter().flatten().find(|row|row["id"]==agent["id"]) else { continue; };
+                for connector in agent["connectors"].as_array_mut().into_iter().flatten() {
+                    let Some(other)=row["connectors"].as_array().into_iter().flatten().find(|other|other["id"]==connector["id"]) else { continue; };
+                    let source=&other["liveStatus"];
+                    let state=source["state"].as_str().filter(|state| ["starting","connected","reconnecting","degraded","awaiting_connection","stopped","not_running","unknown","unverified","workspace_available"].contains(state)).unwrap_or("unknown");
+                    let verified=matches!(state,"connected"|"workspace_available") && source["connectionVerified"]==true;
+                    connector["connectionVerified"]=json!(verified);
+                    connector["liveStatus"]=json!({"state":state,"connectionVerified":verified,"ageSeconds":source["ageSeconds"].as_u64()});
+                }
+            }
+            saved["source"]=json!("saved_manifest_and_running_workspace");
+            if let Some(root)=saved.as_object_mut() { root.remove("connectionVerified"); }
+            saved["liveStatusAvailable"]=json!(true);
+            Ok(saved)
+        }.await;
+        let _ = client
+            .post(format!("{origin}/logout"))
+            .header("cookie", &cookie)
+            .header("origin", origin)
+            .timeout(std::time::Duration::from_secs(3))
+            .send()
+            .await;
+        result
+    }
+
+    /// Probe the saved credential for one locally owned Workspace agent.
+    /// No new credential is accepted and the manifest is never modified.
+    pub async fn test_saved_telegram(
+        path: &Path,
+        environment: BTreeMap<String, String>,
+        agent: &str,
+    ) -> Result<crate::connectors::http::TelegramReadiness> {
+        Self::validate_manifest_path(path)?;
+        let parent = path
+            .parent()
+            .context("Gateway manifest path has no directory")?;
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("Invalid manifest filename")?;
+        let bytes =
+            Disk::read_snapshot(parent, name, LIMIT)?.context("Gateway manifest is missing")?;
+        let raw = crate::settings::parse_object(std::str::from_utf8(&bytes)?)
+            .map_err(|_| anyhow::anyhow!("Invalid gateway manifest"))?;
+        let environment =
+            crate::config::settings_environment(&std::env::current_dir()?, environment)?;
+        let gateway = Gateway::load(raw, &environment)
+            .map_err(|_| anyhow::anyhow!("Invalid gateway manifest; run --check-config"))?;
+        let workspace = gateway
+            .workspace
+            .as_ref()
+            .context("Private Workspace is not configured")?;
+        ensure!(workspace.includes(agent), "Agent is not in this Workspace");
+        let config = gateway
+            .agents
+            .iter()
+            .find(|entry| entry.id == agent)
+            .context("Unknown Workspace agent")?;
+        let status = crate::connectors::http::test_telegram_readiness(crate::config::string(
+            &config.config["telegram"],
+            "token",
+        ))
+        .await;
+        // The result describes one snapshot, not newer configuration.
+        ensure!(
+            Disk::read_snapshot(parent, name, LIMIT)?.as_deref() == Some(bytes.as_slice()),
+            "Gateway manifest changed during test. Reload and retry."
+        );
+        Ok(status)
+    }
+
+    pub(super) fn telegram_probe_token(
+        &self,
+        agent: &str,
+        expected: &str,
+    ) -> std::result::Result<String, Failure> {
+        let disk = self.disk.lock().map_err(|_| Failure::Unavailable)?;
+        let (bytes, raw) = self.read(&disk)?;
+        if revision(self.nonce, &bytes) != expected {
+            return Err(Failure::Changed);
+        }
+        if !self.agents.iter().any(|id| id == agent) {
+            return Err(Failure::UnknownAgent);
+        }
+        let gateway = Gateway::load(raw, &self.environment).map_err(|_| Failure::InvalidGateway)?;
+        let config = gateway
+            .agents
+            .iter()
+            .find(|entry| entry.id == agent)
+            .ok_or(Failure::UnknownAgent)?;
+        Ok(crate::config::string(&config.config["telegram"], "token").to_owned())
+    }
+
+    /// CLI uses precisely the same signed-in owner API as the browser. Never
+    /// opens the writer lock, accepts a provider URL, or sends a token in argv.
+    pub async fn apply_saved_telegram_cli(
+        path: &Path,
+        environment: BTreeMap<String, String>,
+        agent: &str,
+        access_key: &str,
+    ) -> Result<Value> {
+        Self::telegram_cli_operation(path, environment, agent, access_key, None).await
+    }
+    pub async fn rotate_telegram_cli(
+        path: &Path,
+        environment: BTreeMap<String, String>,
+        agent: &str,
+        access_key: &str,
+        token: &str,
+    ) -> Result<Value> {
+        ensure!(
+            crate::connectors::http::valid_telegram_token(token),
+            "Invalid replacement Telegram token"
+        );
+        Self::telegram_cli_operation(path, environment, agent, access_key, Some(token)).await
+    }
+    async fn telegram_cli_operation(
+        path: &Path,
+        environment: BTreeMap<String, String>,
+        agent: &str,
+        access_key: &str,
+        replacement: Option<&str>,
+    ) -> Result<Value> {
+        Self::validate_manifest_path(path)?;
+        let parent = path.parent().context("Missing manifest directory")?;
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("Invalid manifest name")?;
+        let bytes =
+            Disk::read_snapshot(parent, name, LIMIT)?.context("Gateway manifest is missing")?;
+        let raw = crate::settings::parse_object(std::str::from_utf8(&bytes)?)
+            .map_err(|_| anyhow::anyhow!("Invalid gateway manifest"))?;
+        let environment =
+            crate::config::settings_environment(&std::env::current_dir()?, environment)?;
+        let gateway = Gateway::load(raw, &environment)
+            .map_err(|_| anyhow::anyhow!("Invalid gateway manifest; run --check-config"))?;
+        let workspace = gateway
+            .workspace
+            .context("Private Workspace is not configured")?;
+        ensure!(
+            workspace.telegram_live_apply_enabled()? && workspace.includes(agent),
+            "Live Telegram apply is not enrolled for this agent"
+        );
+        ensure!(
+            replacement.is_none() || workspace.telegram_credential_write_enabled()?,
+            "Telegram credential rotation is not enrolled for this Workspace"
+        );
+        ensure!(
+            !access_key.trim().is_empty() && access_key.len() <= 4096,
+            "Expected Workspace access key on private input"
+        );
+        let origin = &workspace.origin;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(90))
+            .build()?;
+        let login = client
+            .post(format!("{origin}/login"))
+            .header("origin", origin)
+            .form(&[("access_key", access_key)])
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("Cannot reach the authenticated local Workspace"))?;
+        ensure!(
+            login.status() == reqwest::StatusCode::SEE_OTHER,
+            "Workspace sign-in failed"
+        );
+        let cookie = login
+            .headers()
+            .get("set-cookie")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .filter(|v| v.contains('='))
+            .context("Workspace sign-in returned no session")?
+            .to_owned();
+        let outcome = async {
+            let response = client
+                .get(format!("{origin}/api/configuration"))
+                .header("cookie", &cookie)
+                .send()
+                .await
+                .map_err(|_| anyhow::anyhow!("Cannot read live configuration"))?;
+            ensure!(
+                response.status().is_success(),
+                "Could not read live configuration"
+            );
+            let state: Value = response
+                .json()
+                .await
+                .map_err(|_| anyhow::anyhow!("Invalid configuration status"))?;
+            ensure!(
+                state["agents"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|row| row["id"].as_str() == Some(agent)
+                        && row.get("telegramLiveApply").is_some()
+                        && (replacement.is_none() || row["telegramCredentialWriteAllowed"] == true)),
+                "No running Telegram live apply binding for this agent"
+            );
+            let revision = state["revision"]
+                .as_str()
+                .context("Invalid configuration revision")?;
+            let (route,body)=if let Some(token)=replacement {
+                ("rotate-telegram",json!({"agent":agent,"revision":revision,"token":token}))
+            } else {
+                ("apply-telegram",json!({"agent":agent,"revision":revision}))
+            };
+            let response = client
+                .post(format!("{origin}/api/configuration/{route}"))
+                .header("cookie", &cookie)
+                .header("origin", origin)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "Live apply outcome unconfirmed; check Workspace status before retrying"
+                    )
+                })?;
+            ensure!(
+                response.status().is_success(),
+                "Live apply refused; check saved configuration and enrollment"
+            );
+            let value: Value = response
+                .json()
+                .await
+                .map_err(|_| anyhow::anyhow!("Live apply outcome unavailable"))?;
+            // Do not return remote raw text or any unexpected response fields.
+            let outcome = value["outcome"]
+                .as_str()
+                .filter(|value| {
+                    [
+                        "busy",
+                        "stale",
+                        "unsupported",
+                        "candidate_unverified",
+                        "deferred",
+                        "starting",
+                        "persistence_failed",
+                        "persistence_uncertain",
+                        "unavailable",
+                    ]
+                    .contains(value)
+                })
+                .context("Unknown live apply outcome")?;
+            Ok(json!({"outcome":outcome,"connection":{
+                "pending":value["connection"]["pending"].as_bool().unwrap_or(true),
+                "retiring":value["connection"]["retiring"].as_bool().unwrap_or(false),
+                "pollingVerified":value["connection"]["pollingVerified"].as_bool().unwrap_or(false),
+                "degraded":value["connection"]["degraded"].as_bool().unwrap_or(false),
+                "credentialWriteUncertain":value["connection"]["credentialWriteUncertain"].as_bool().unwrap_or(false)
+            }}))
+        }
+        .await;
+        // This is the CLI-created session only, not the user's browser session.
+        let _ = client
+            .post(format!("{origin}/logout"))
+            .header("cookie", &cookie)
+            .header("origin", origin)
+            .timeout(std::time::Duration::from_secs(3))
+            .send()
+            .await;
+        outcome
+    }
+
+    // Never generalize an existing read-only editor into credential authority.
+    // The owner may apply a token already saved by the host, but no API input
+    // can write the token or change the running admission policy.
+    pub(super) fn telegram_apply_candidate(
+        &self,
+        agent: &str,
+        expected: &str,
+        runtime_policy: &Value,
+    ) -> std::result::Result<String, Failure> {
+        if !self.telegram_live_apply {
+            return Err(Failure::Unavailable);
+        }
+        let disk = self.disk.lock().map_err(|_| Failure::Unavailable)?;
+        let (bytes, raw) = self.read(&disk)?;
+        if raw["privateWorkspace"]["telegramLiveApply"] != true {
+            return Err(Failure::Unavailable);
+        }
+        if revision(self.nonce, &bytes) != expected {
+            return Err(Failure::Changed);
+        }
+        self.checked_telegram_policy(&raw, agent, runtime_policy)
+    }
+
+    fn checked_telegram_policy(
+        &self,
+        raw: &Value,
+        agent: &str,
+        runtime_policy: &Value,
+    ) -> std::result::Result<String, Failure> {
+        if !self.agents.iter().any(|id| id == agent) {
+            return Err(Failure::UnknownAgent);
+        }
+        let gateway =
+            Gateway::load(raw.clone(), &self.environment).map_err(|_| Failure::InvalidGateway)?;
+        let agent = gateway
+            .agents
+            .iter()
+            .find(|entry| entry.id == agent)
+            .ok_or(Failure::UnknownAgent)?;
+        let saved = &agent.config["telegram"];
+        if saved["enabled"] != true || runtime_policy["enabled"] != true {
+            return Err(Failure::InvalidField);
+        }
+        let mut saved_policy = saved.clone();
+        let mut running_policy = runtime_policy.clone();
+        saved_policy
+            .as_object_mut()
+            .ok_or(Failure::InvalidField)?
+            .remove("token");
+        running_policy
+            .as_object_mut()
+            .ok_or(Failure::InvalidField)?
+            .remove("token");
+        if saved_policy != running_policy {
+            return Err(Failure::InvalidField);
+        }
+        Ok(crate::config::string(saved, "token").to_owned())
+    }
+
+    fn credential_write_allowed(&self, raw: &Value, agent: &str) -> bool {
+        if !self.telegram_credential_write
+            || !self.telegram_live_apply
+            || raw["privateWorkspace"]["telegramCredentialWrite"] != true
+            || raw["privateWorkspace"]["telegramLiveApply"] != true
+            || !self.agents.iter().any(|id| id == agent)
+            || self
+                .environment
+                .get("TELEGRAM_BOT_TOKEN")
+                .is_some_and(|token| !token.is_empty())
+        {
+            return false;
+        }
+        // Never replace a host-managed environment reference or a missing token.
+        // Only a previously enrolled inline credential is writable in this slice.
+        raw["agents"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|row| row["id"].as_str() == Some(agent))
+            .is_some_and(|row| {
+                row["config"]["telegram"]["enabled"] == true
+                    && row["config"]["telegram"]["token"]
+                        .as_str()
+                        .is_some_and(crate::connectors::http::valid_telegram_token)
+            })
+    }
+
+    fn rotation_plan(
+        &self,
+        disk: &Disk,
+        agent: &str,
+        expected: &str,
+        runtime_policy: &Value,
+        token: &str,
+    ) -> std::result::Result<(Vec<u8>, Vec<u8>), Failure> {
+        let (bytes, mut raw) = self.read(disk)?;
+        if !self.credential_write_allowed(&raw, agent) {
+            return Err(Failure::Unavailable);
+        }
+        if revision(self.nonce, &bytes) != expected {
+            return Err(Failure::Changed);
+        }
+        if !crate::connectors::http::valid_telegram_token(token) {
+            return Err(Failure::InvalidField);
+        }
+        self.checked_telegram_policy(&raw, agent, runtime_policy)?;
+        let row = raw["agents"]
+            .as_array_mut()
+            .ok_or(Failure::InvalidGateway)?
+            .iter_mut()
+            .find(|row| row["id"].as_str() == Some(agent))
+            .ok_or(Failure::UnknownAgent)?;
+        row["config"]["telegram"]["token"] = json!(token);
+        if self.checked_telegram_policy(&raw, agent, runtime_policy)? != token {
+            return Err(Failure::InvalidField);
+        }
+        let mut candidate = serde_json::to_vec_pretty(&raw).map_err(|_| Failure::InvalidField)?;
+        candidate.push(b'\n');
+        if candidate.len() > LIMIT {
+            return Err(Failure::InvalidField);
+        }
+        Ok((bytes, candidate))
+    }
+
+    pub(super) fn validate_telegram_rotation(
+        &self,
+        agent: &str,
+        expected: &str,
+        policy: &Value,
+        token: &str,
+    ) -> std::result::Result<(), Failure> {
+        let disk = self.disk.lock().map_err(|_| Failure::Unavailable)?;
+        self.rotation_plan(&disk, agent, expected, policy, token)
+            .map(|_| ())
+    }
+
+    /// Called only by the verified idle handoff. Do not overwrite a host
+    /// edit or assume a failed fsync means rename did not happen.
+    pub(super) fn publish_telegram_rotation(
+        &self,
+        agent: &str,
+        expected: &str,
+        policy: &Value,
+        token: &str,
+    ) -> crate::connectors::http::CredentialPublication {
+        use crate::connectors::http::CredentialPublication::*;
+        let Ok(disk) = self.disk.lock() else {
+            return Unchanged;
+        };
+        let Ok((before, candidate)) = self.rotation_plan(&disk, agent, expected, policy, token)
+        else {
+            return Unchanged;
+        };
+        if disk.read().ok().flatten().as_deref() != Some(before.as_slice()) {
+            return Unchanged;
+        }
+        let _ = disk.write(&candidate, false);
+        if disk.confirm_pending_publication().is_err() {
+            return Uncertain;
+        }
+        match disk.read() {
+            Ok(Some(actual)) if actual == candidate => Committed,
+            Ok(Some(actual)) if actual == before => Unchanged,
+            _ => Uncertain,
+        }
     }
 
     pub fn open(
@@ -162,9 +669,12 @@ impl ConfigurationEditor {
         // when its host changes enrollment, credentials, or launch settings.
         let mut harness_provider_scopes = BTreeMap::new();
         for row in raw["agents"].as_array().into_iter().flatten() {
-            if let Some(id) = row["id"].as_str().filter(|id| workspace.agents.iter().any(|agent| agent.as_str() == *id))
+            if let Some(id) = row["id"]
+                .as_str()
+                .filter(|id| workspace.agents.iter().any(|agent| agent.as_str() == *id))
                 && row.get("homeLink").is_none_or(Value::is_null)
-                && let Some(scope) = Catalog::scope(&row["config"]["acp"]["backends"]["soulsteads"])?
+                && let Some(scope) =
+                    Catalog::scope(&row["config"]["acp"]["backends"]["soulsteads"])?
             {
                 harness_provider_scopes.insert(id.to_owned(), scope);
             }
@@ -173,6 +683,8 @@ impl ConfigurationEditor {
             disk: Mutex::new(disk),
             owner: workspace.owner.clone(),
             origin: workspace.origin.clone(),
+            telegram_live_apply: workspace.telegram_live_apply_enabled()?,
+            telegram_credential_write: workspace.telegram_credential_write_enabled()?,
             agents: workspace.agents.clone(),
             harness_provider_scopes,
             environment,
@@ -210,7 +722,10 @@ impl ConfigurationEditor {
     fn harness_catalog(&self, row: &Value, agent: &Agent) -> Option<Catalog> {
         // Phase one is confined to a dedicated Workspace-only non-linked agent.
         // Connector histories and local-agent collaboration cannot inherit a new endpoint.
-        if agent.home_link.is_some() || PLATFORMS.iter().any(|platform| agent.config[*platform]["enabled"] == true)
+        if agent.home_link.is_some()
+            || PLATFORMS
+                .iter()
+                .any(|platform| agent.config[*platform]["enabled"] == true)
             || agent.config["agentMessaging"]["tools"]["enabled"] == true
             || valid_backend(&agent.config, "soulsteads", &self.environment).is_err()
         {
@@ -260,9 +775,10 @@ impl ConfigurationEditor {
                 let selected = acp["defaultBackend"].as_str().unwrap_or("opencode");
                 let selected = BACKENDS.iter().any(|(id, _)| *id == selected).then_some(selected);
                 Some(json!({"id":agent.id, "connectors":configuration_fields::connector_cards(&raw_agent["config"], &agent.config),
-                    "backends":backends, "defaultBackend":selected}))
+                    "backends":backends, "defaultBackend":selected, "telegramCredentialWriteAllowed":self.credential_write_allowed(raw,&agent.id)}))
             }).collect();
         json!({"pendingRestart": revision != self.started, "revision":revision, "agents":agents,
+            "telegramLiveApplyEnrolled": self.telegram_live_apply && raw["privateWorkspace"]["telegramLiveApply"] == true,
             "agentNetwork":{"supported":cfg!(feature = "agent-network"),"settings":network}})
     }
 
@@ -315,13 +831,24 @@ impl ConfigurationEditor {
             return Err(Failure::UnknownAgent);
         }
         if matches!(&change, Change::HarnessProvider { .. }) {
-            let checked = Gateway::load(raw.clone(), &self.environment).map_err(|_| Failure::InvalidGateway)?;
-            let configured = checked.agents.iter().find(|entry| entry.id.as_str() == agent.as_str()).ok_or(Failure::UnknownAgent)?;
-            let row = raw["agents"].as_array().and_then(|rows| rows.iter().find(|row| row["id"].as_str() == Some(agent.as_str())))
+            let checked = Gateway::load(raw.clone(), &self.environment)
+                .map_err(|_| Failure::InvalidGateway)?;
+            let configured = checked
+                .agents
+                .iter()
+                .find(|entry| entry.id.as_str() == agent.as_str())
+                .ok_or(Failure::UnknownAgent)?;
+            let row = raw["agents"]
+                .as_array()
+                .and_then(|rows| {
+                    rows.iter()
+                        .find(|row| row["id"].as_str() == Some(agent.as_str()))
+                })
                 .ok_or(Failure::UnknownAgent)?;
             // The exact host enrollment is checked before mutating the raw manifest,
             // including all provider environment bindings other than the selected URL.
-            self.harness_catalog(row, configured).ok_or(Failure::InvalidField)?;
+            self.harness_catalog(row, configured)
+                .ok_or(Failure::InvalidField)?;
         }
         let row = raw["agents"]
             .as_array_mut()
@@ -513,13 +1040,240 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rotation_publication_requires_enrollment_and_confirms_durable_readback() {
+        use crate::connectors::http::CredentialPublication::*;
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for name in ["agents", "agents/build", "workspace"] {
+            let path = root.join(name);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut raw = json!({"stateDir":root.join("agents"),"agents":[{"id":"build","config":{
+            "telegram":{"enabled":true,"token":"123:old-fixture","allowedUsers":["7"]},"acp":{"command":"/bin/true"}
+        }}],"privateWorkspace":{"directory":root.join("workspace"),"owner":"fixture-owner","origin":"http://127.0.0.1:8787","browserLogin":true,"agents":["build"],"telegramLiveApply":true}});
+        let manifest = root.join("gateway.json");
+        let write =
+            |raw: &Value| std::fs::write(&manifest, serde_json::to_vec(raw).unwrap()).unwrap();
+        write(&raw);
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let env = BTreeMap::new();
+        let initial = Gateway::load(raw.clone(), &env).unwrap();
+        let policy = initial.agents[0].config["telegram"].clone();
+        let editor = ConfigurationEditor::open(
+            &manifest,
+            initial.workspace.as_ref().unwrap(),
+            env.clone(),
+            &raw,
+        )
+        .unwrap();
+        let revision = editor.get().unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            editor
+                .validate_telegram_rotation("build", &revision, &policy, "123:new-fixture")
+                .is_err()
+        );
+        raw["privateWorkspace"]["telegramCredentialWrite"] = true.into();
+        write(&raw);
+        let revision = editor.get().unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            editor
+                .validate_telegram_rotation("build", &revision, &policy, "123:new-fixture")
+                .is_err(),
+            "new grant must require startup enrollment"
+        );
+        drop(editor);
+        let enabled = Gateway::load(raw.clone(), &env).unwrap();
+        let editor =
+            ConfigurationEditor::open(&manifest, enabled.workspace.as_ref().unwrap(), env, &raw)
+                .unwrap();
+        let revision = editor.get().unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let old = std::fs::read(&manifest).unwrap();
+        assert!(
+            editor
+                .validate_telegram_rotation("build", &revision, &policy, "123:new-fixture")
+                .is_ok()
+        );
+        assert!(
+            editor
+                .validate_telegram_rotation("build", &revision, &policy, "invalid")
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&manifest).unwrap(), old);
+        assert_eq!(
+            editor.publish_telegram_rotation("build", "stale", &policy, "123:new-fixture"),
+            Unchanged
+        );
+        assert_eq!(std::fs::read(&manifest).unwrap(), old);
+        editor.disk.lock().unwrap().fail_next_directory_sync();
+        // Rename may already have occurred when directory sync fails. A
+        // subsequent confirmed fsync and exact readback is required for success.
+        assert_eq!(
+            editor.publish_telegram_rotation("build", &revision, &policy, "123:new-fixture"),
+            Committed
+        );
+        let new: Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        raw["agents"][0]["config"]["telegram"]["token"] = "123:new-fixture".into();
+        assert_eq!(new, raw);
+        assert!(
+            !editor
+                .get()
+                .unwrap()
+                .to_string()
+                .contains("123:new-fixture")
+        );
+        assert_eq!(
+            std::fs::metadata(&manifest).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let revision = editor.get().unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        raw["agents"][0]["config"]["telegram"]["token"] = "{env:PRIVATE_BOT}".into();
+        write(&raw);
+        assert_eq!(
+            editor.publish_telegram_rotation("build", &revision, &policy, "123:third-fixture"),
+            Unchanged
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&std::fs::read(&manifest).unwrap()).unwrap(),
+            raw
+        );
+    }
+
+    #[test]
+    fn live_telegram_saved_candidate_preserves_host_enrollment_and_admission_policy() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for name in ["agents", "agents/build", "workspace"] {
+            let path = root.join(name);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut raw = json!({"stateDir":root.join("agents"),"agents":[{"id":"build","config":{
+            "telegram":{"enabled":true,"token":"12345:old-fixture","allowedUsers":["123"]},
+            "acp":{"command":"/bin/true"}
+        }}],"privateWorkspace":{"directory":root.join("workspace"),"owner":"fixture-owner",
+            "origin":"http://127.0.0.1:8787","browserLogin":true,"agents":["build"]}});
+        let manifest = root.join("gateway.json");
+        let write = |raw: &Value| {
+            std::fs::write(&manifest, serde_json::to_vec_pretty(raw).unwrap()).unwrap()
+        };
+        write(&raw);
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let environment = BTreeMap::new();
+        let initial = Gateway::load(raw.clone(), &environment).unwrap();
+        let policy = initial.agents[0].config["telegram"].clone();
+        let editor = ConfigurationEditor::open(
+            &manifest,
+            initial.workspace.as_ref().unwrap(),
+            environment.clone(),
+            &raw,
+        )
+        .unwrap();
+        let revision = editor.get().unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(matches!(
+            editor.telegram_apply_candidate("build", &revision, &policy),
+            Err(Failure::Unavailable)
+        ));
+        raw["privateWorkspace"]["telegramLiveApply"] = true.into();
+        write(&raw);
+        let revision = editor.get().unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(matches!(
+            editor.telegram_apply_candidate("build", &revision, &policy),
+            Err(Failure::Unavailable)
+        ));
+        drop(editor);
+        let checked = Gateway::load(raw.clone(), &environment).unwrap();
+        let editor = ConfigurationEditor::open(
+            &manifest,
+            checked.workspace.as_ref().unwrap(),
+            environment,
+            &raw,
+        )
+        .unwrap();
+        let old_revision = editor.get().unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        raw["agents"][0]["config"]["telegram"]["token"] = "12345:new-fixture".into();
+        write(&raw);
+        let expected = editor.get().unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(matches!(
+            editor.telegram_apply_candidate("build", &old_revision, &policy),
+            Err(Failure::Changed)
+        ));
+        assert!(matches!(
+            editor.telegram_apply_candidate("other", &expected, &policy),
+            Err(Failure::UnknownAgent)
+        ));
+        let bytes = std::fs::read(&manifest).unwrap();
+        assert_eq!(
+            editor
+                .telegram_apply_candidate("build", &expected, &policy)
+                .unwrap(),
+            "12345:new-fixture"
+        );
+        assert_eq!(std::fs::read(&manifest).unwrap(), bytes);
+        raw["agents"][0]["config"]["telegram"]["allowedUsers"] = json!(["456"]);
+        write(&raw);
+        let changed = editor.get().unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(matches!(
+            editor.telegram_apply_candidate("build", &changed, &policy),
+            Err(Failure::InvalidField)
+        ));
+        raw["privateWorkspace"]["telegramLiveApply"] = false.into();
+        write(&raw);
+        let opted_out = editor.get().unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(matches!(
+            editor.telegram_apply_candidate("build", &opted_out, &policy),
+            Err(Failure::Unavailable)
+        ));
+    }
+
+    #[test]
     fn enrolled_provider_configuration_rejects_incompatible_manifest_without_writing() {
         use std::os::unix::fs::PermissionsExt;
 
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-        for name in ["agents", "agents/build", "workspace", "harness-cwd", "harness-home"] {
+        for name in [
+            "agents",
+            "agents/build",
+            "workspace",
+            "harness-cwd",
+            "harness-home",
+        ] {
             let path = root.join(name);
             std::fs::create_dir(&path).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -555,8 +1309,12 @@ mod tests {
 
         let checked = Gateway::load(raw.clone(), &environment).unwrap();
         let editor = ConfigurationEditor::open(
-            &manifest, checked.workspace.as_ref().unwrap(), environment.clone(), &raw
-        ).unwrap();
+            &manifest,
+            checked.workspace.as_ref().unwrap(),
+            environment.clone(),
+            &raw,
+        )
+        .unwrap();
         let before = editor.get().unwrap();
         let expected = before["revision"].as_str().unwrap().to_owned();
 
@@ -565,30 +1323,49 @@ mod tests {
         // Workspace-only provider invariant, not incomplete fixture settings.
         let mut ordinary = raw.clone();
         ordinary["agents"][0]["config"]["acp"]["backends"]["soulsteads"]
-            .as_object_mut().unwrap().remove("workspaceHarnessProvider");
+            .as_object_mut()
+            .unwrap()
+            .remove("workspaceHarnessProvider");
         ordinary["agents"][0]["config"]["telegram"]["enabled"] = true.into();
         Gateway::load(ordinary, &environment).unwrap();
 
         let values = json!({"enabled":true}).as_object().unwrap().clone();
         assert!(matches!(
             editor.save(Change::Connector {
-                revision: expected.clone(), agent: "build".into(),
-                connector: "telegram".into(), values,
+                revision: expected.clone(),
+                agent: "build".into(),
+                connector: "telegram".into(),
+                values,
             }),
             Err(Failure::InvalidGateway)
         ));
         assert_eq!(std::fs::read(&manifest).unwrap(), initial);
         assert_eq!(editor.get().unwrap()["revision"], expected);
-        assert_eq!(editor.get().unwrap()["agents"][0]["backends"]
-            .as_array().unwrap().iter().find(|backend| backend["id"] == "soulsteads")
-            .unwrap()["harnessProvider"]["selected"], "local");
+        assert_eq!(
+            editor.get().unwrap()["agents"][0]["backends"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|backend| backend["id"] == "soulsteads")
+                .unwrap()["harnessProvider"]["selected"],
+            "local"
+        );
 
         // An allowed, Workspace-local setting still saves normally.
-        let settings = json!({"attachments.enabled":true}).as_object().unwrap().clone();
-        assert!(editor.save(Change::Connector {
-            revision: expected, agent: "build".into(),
-            connector: "web".into(), values: settings,
-        }).is_ok());
+        let settings = json!({"attachments.enabled":true})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert!(
+            editor
+                .save(Change::Connector {
+                    revision: expected,
+                    agent: "build".into(),
+                    connector: "web".into(),
+                    values: settings,
+                })
+                .is_ok()
+        );
     }
 
     #[test]

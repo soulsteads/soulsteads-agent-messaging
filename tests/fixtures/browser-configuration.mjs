@@ -58,10 +58,14 @@ async function visit(viewport, accessKey) {
   const {context,page,errors} = await signIn(viewport, accessKey);
   const panel = page.locator('#workspace-configuration');
   const entry = page.getByRole('button',{name:'Configuration',exact:true});
+  const externalRequests = [];
+  page.on('request', request => {
+    if (/^https?:/.test(request.url()) && new URL(request.url()).origin !== origin) externalRequests.push(request.url());
+  });
   await entry.click();
   await panel.getByRole('heading',{name:'Connectors',exact:true}).waitFor();
   assert.equal(await page.locator('#workspace').isVisible(),false,'Settings replaces the chat canvas, not the sidebar');
-  return {context,page,panel,entry,errors};
+  return {context,page,panel,entry,errors,externalRequests};
 }
 async function openTelegram(view) {
   await view.panel.getByRole('button',{name:'Configure Telegram',exact:true}).click();
@@ -122,7 +126,27 @@ try {
     assert.equal(await view.panel.getByRole('button',{name:'Configure Slack'}).count(),1);
     assert.equal(await view.panel.getByRole('button',{name:'Configure Discord'}).count(),1);
     assert.equal(await view.panel.getByRole('button',{name:'Configure WhatsApp'}).count(),1);
+    const telegramCard = view.panel.locator('.connector-card').filter({has:view.page.getByRole('heading',{name:'Telegram',exact:true})});
+    assert.match(await telegramCard.innerText(), /Needs setup/);
+    assert.match(await telegramCard.innerText(), /Saved: Off · Live: Not running/);
+    const webCard = view.panel.locator('.connector-card').filter({has:view.page.getByRole('heading',{name:'Web chat',exact:true})});
+    assert.match(await webCard.innerText(), /Saved: Built in · Live: Available/);
+
     assert.equal(await view.panel.getByLabel('Agent',{exact:true}).inputValue(),'research');
+    for (const id of ['slack','discord','telegram','mattermost','matrix']) {
+      const mark = view.panel.locator('.connector-card .connector-mark[data-connector="' + id + '"]');
+      const logo = mark.locator('img');
+      await logo.waitFor({state:'visible'});
+      await logo.evaluate(img=>img.decode());
+      assert.equal(await mark.getAttribute('aria-hidden'),'true');
+      assert.equal(await mark.evaluate(el=>el.classList.contains('connector-logo')),true);
+      assert.ok(await logo.evaluate(img=>{ const bounds=img.getBoundingClientRect(), parent=img.parentElement.getBoundingClientRect(); return bounds.width>0 && bounds.height>0 && bounds.width<=parent.width && bounds.height<=parent.height; }), id+' mark fits its card');
+      assert.equal(await logo.getAttribute('alt'),'');
+      assert.ok(await logo.evaluate(img=>img.naturalWidth>0 && img.src.startsWith('data:image/')));
+    }
+    assert.equal(await view.panel.getByRole('link',{name:'The Matrix.org Foundation'}).getAttribute('href'),'https://matrix.org/');
+    assert.deepEqual(view.externalRequests,[],'Connector marks must not load from third-party hosts');
+
     assert.equal(await view.page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
   }
   const screenshotDir = process.env.SOULSTEADS_CONFIGURATION_SCREENSHOT_DIR;
@@ -135,6 +159,14 @@ try {
   }
   desktop.telegram = await openTelegram(desktop);
   mobile.telegram = await openTelegram(mobile);
+  assert.equal(await desktop.panel.getByLabel('Replacement Telegram bot token',{exact:true}).count(),0,'unenrolled owners cannot gain credential entry');
+  for (const view of [desktop,mobile]) {
+    const logo = view.panel.locator('.connector-detail .connector-mark[data-connector="telegram"] img');
+    await logo.evaluate(img=>img.decode());
+    assert.ok(await logo.evaluate(img=>img.naturalWidth>0 && img.parentElement.classList.contains('connector-logo') && img.getBoundingClientRect().width<=img.parentElement.getBoundingClientRect().width));
+    assert.equal(await view.page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+    assert.equal(await view.panel.getByRole('link',{name:'The Matrix.org Foundation'}).count(),1);
+  }
   if (screenshotDir) {
     await desktop.page.screenshot({path:join(screenshotDir,'workspace-telegram-desktop.png'),animations:'disabled'});
   }
@@ -144,6 +176,64 @@ try {
   const text = await snapshot.text();
   assert.ok(!text.includes(secretMarker) && !text.includes(fixture), 'Do not return credentials or host executable paths');
   const before = JSON.parse(text);
+  const telegramCard = before.agents.find(a=>a.id==='research').connectors.find(c=>c.id==='telegram');
+  assert.equal(telegramCard.setupConfigured,false,'Token presence alone is insufficient without admitted users');
+  assert.equal(telegramCard.liveStatus.state,'not_running');
+  assert.equal(telegramCard.connectionVerified,false);
+  assert.match(await desktop.panel.getByRole('list',{name:'Required connection settings'}).innerText(), /Allowed users.*Missing/);
+  const liveCliText = execFileSync(binary,['workspace','connectors','--access-key-stdin','--json','--config',manifest],{cwd:root,env:{},input:accessKey+'\n'}).toString();
+  assert.ok(!liveCliText.includes(accessKey)&&!liveCliText.includes(secretMarker));
+  const liveCli = JSON.parse(liveCliText);
+  assert.equal(liveCli.source,'saved_manifest_and_running_workspace');
+  const activeCards = liveCli.agents.find(a=>a.id==='research').connectors;
+  assert.equal(activeCards.find(c=>c.id==='telegram').liveStatus.state,'not_running');
+  assert.equal(activeCards.find(c=>c.id==='web').liveStatus.state,'workspace_available');
+  assert.equal((await desktop.context.request.get(api)).status(),200,'CLI logout must preserve the original Workspace session');
+
+  // Real authenticated status endpoint; only the aging/refresh observations
+  // below are synthetic. Separate service tests qualify transport transitions.
+  assert.equal((await visitor.request.get(api+'/live-status')).status(),401);
+  const healthResponse = await desktop.context.request.get(api+'/live-status');
+  assert.equal(healthResponse.status(),200);
+  assert.equal(healthResponse.headers()['cache-control'],'no-store');
+  const healthText = await healthResponse.text();
+  assert.ok(!healthText.includes(secretMarker) && !healthText.includes(fixture));
+  const health = JSON.parse(healthText);
+  assert.equal(health.revision,before.revision);
+  const healthAgent = health.agents.find(a=>a.id==='research');
+  assert.equal(healthAgent.connectors.find(c=>c.id==='telegram').liveStatus.state,'not_running');
+  assert.ok(healthAgent.connectors.every(c=>Object.keys(c).sort().join(',')==='id,liveStatus'));
+  const aging = await visit({width:1280,height:800},accessKey);
+  await aging.page.bringToFront();
+  const healthRoute = '**/api/configuration/live-status';
+  const telegramHealth = healthAgent.connectors.find(c=>c.id==='telegram');
+  const slackHealth = healthAgent.connectors.find(c=>c.id==='slack');
+  let unavailable=false;
+  telegramHealth.liveStatus={state:'connected',ageSeconds:119,connectionVerified:true};
+  slackHealth.liveStatus={state:'connected',ageSeconds:0,connectionVerified:true};
+  await aging.page.route(healthRoute,route=>unavailable ? route.abort() : route.fulfill({json:health}));
+  const reopen = async () => {
+    await aging.panel.getByRole('button',{name:'Back to chats'}).click();
+    await aging.entry.click();
+  };
+  await reopen();
+  const agingCard = aging.panel.locator('.connector-card').filter({has:aging.page.getByRole('heading',{name:'Telegram',exact:true})});
+  await agingCard.getByText(/Live: Connected/).waitFor();
+  await agingCard.getByText(/Live: Last connection check is stale/).waitFor({timeout:6000});
+  const agingForm = await openTelegram(aging);
+  await agingForm.getByLabel('Native slash commands').check();
+  telegramHealth.liveStatus={state:'degraded',ageSeconds:0,connectionVerified:false};
+  await reopen();
+  await aging.panel.locator('.connector-detail .connector-live-status').filter({hasText:/Live: Degraded/}).waitFor();
+  assert.equal(await agingForm.getByLabel('Native slash commands').isChecked(),true);
+  await aging.panel.getByRole('button',{name:/All connectors/}).click();
+  const slackCard = aging.panel.locator('.connector-card').filter({has:aging.page.getByRole('heading',{name:'Slack',exact:true})});
+  await slackCard.getByText(/Live: Connected/).waitFor();
+  unavailable=true;
+  await reopen();
+  await slackCard.getByText(/Live: Unknown/).waitFor();
+  assert.deepEqual(await persisted(),source,'Status refresh must never modify configuration');
+  await aging.context.close();
   const requirements = desktop.panel.getByRole('list',{name:'Credential requirements'});
   assert.match(await requirements.innerText(), /Bot token: Configured/);
   assert.ok(!(await requirements.innerText()).includes(secretMarker));
@@ -196,10 +286,14 @@ try {
 
   const mobileToggle = mobile.telegram.getByLabel('Respond to mentions');
   await mobileToggle.uncheck();
-  const saveMobile = mobile.page.waitForResponse(r => r.request().method() === 'PATCH' && new URL(r.url()).pathname === api);
-  await mobile.telegram.getByRole('button',{name:'Save changes'}).click();
-  assert.equal((await saveMobile).status(),409);
-  await mobile.telegram.getByText(/host configuration changed/).waitFor();
+  const mobileSave = mobile.telegram.getByRole('button',{name:'Save changes'});
+  if (await mobileSave.isEnabled()) {
+    const saveMobile = mobile.page.waitForResponse(r => r.request().method() === 'PATCH' && new URL(r.url()).pathname === api);
+    await mobileSave.click();
+    assert.equal((await saveMobile).status(),409);
+  } else {
+    await mobile.panel.getByText(/Saved configuration changed/).waitFor();
+  }
   assert.equal(await mobileToggle.isChecked(),false,'Keep the unsaved mobile edit after conflict');
   await mobile.panel.getByRole('button',{name:'Reload configuration'}).click();
   await mobile.panel.getByText(/Review your retained edits/).waitFor();
@@ -618,6 +712,23 @@ try {
   assert.equal((await restored.context.request.get(api)).status(),401,'Restart invalidates the previous login');
   assert.equal((await recovered.context.request.get(api)).status(),200,'The current login can read configuration before opt-out');
   const draft = await persisted();
+  delete draft.agents[0].config.telegram.token;
+  await writeFile(manifest, JSON.stringify(draft));
+  const probeRoute = api+'/test-telegram';
+  const applyRoute = api+'/apply-telegram';
+  const probeSnapshot = await (await recovered.context.request.get(api)).json();
+  assert.equal(probeSnapshot.telegramLiveApplyEnrolled,false);
+  assert.equal((await recovered.context.request.post(applyRoute,{headers:{Origin:origin},data:{agent:'research',revision:probeSnapshot.revision}})).status(),404);
+  assert.equal((await visitor.request.post(probeRoute,{headers:{Origin:origin},data:{agent:'research',revision:probeSnapshot.revision}})).status(),401);
+  assert.equal((await recovered.context.request.post(probeRoute,{headers:{Origin:origin},data:{agent:'research',revision:probeSnapshot.revision,token:'unexpected-field'}})).status(),422);
+  assert.equal((await recovered.context.request.post(probeRoute,{headers:{Origin:'https://other.example'},data:{agent:'research',revision:probeSnapshot.revision}})).status(),403);
+  assert.equal((await recovered.context.request.post(probeRoute,{headers:{Origin:origin},data:{agent:'research',revision:'stale'}})).status(),409);
+  assert.equal((await recovered.context.request.post(probeRoute,{headers:{Origin:origin},data:{agent:'unknown',revision:probeSnapshot.revision}})).status(),404);
+  await recovered.panel.getByRole('button',{name:'Reload configuration'}).click();
+  await recovered.panel.getByRole('button',{name:'Configure Telegram'}).click();
+  await recovered.panel.getByRole('button',{name:'Test saved Telegram connection'}).click();
+  await recovered.panel.getByText('Telegram bot token is missing.',{exact:true}).waitFor();
+  assert.deepEqual(await persisted(),draft,'Missing credential test does not modify configuration');
   draft.privateWorkspace.configurationEditor = false;
   await writeFile(manifest, JSON.stringify(draft));
   assert.equal((await recovered.context.request.get(api)).status(),503,'Host opt-out blocks authenticated access to the running editor');

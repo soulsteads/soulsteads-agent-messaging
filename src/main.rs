@@ -15,6 +15,8 @@ use std::{
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 mod cli_images;
+mod connector_lifecycle;
+use connector_lifecycle::{ConnectorStops, PreparedTask, TaskOutcome};
 mod startup_diagnostic;
 use cli_images::Console;
 use startup_diagnostic::{Failure, Phase, ResultExt};
@@ -89,6 +91,37 @@ enum WorkspaceCommand {
         /// Emit structured, non-secret setup metadata.
         #[arg(long)]
         json: bool,
+        /// Include live transport observations using a private Workspace key on non-terminal stdin.
+        #[arg(long)]
+        access_key_stdin: bool,
+    },
+    /// Check a saved Telegram credential and webhook state without starting a consumer.
+    TestTelegram {
+        #[arg(long)]
+        agent: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Apply the host-saved token to the same running Telegram bot.
+    ApplyTelegram {
+        #[arg(long)]
+        agent: String,
+        /// Read the Workspace access key from private non-terminal input.
+        #[arg(long, required = true)]
+        access_key_stdin: bool,
+    },
+    /// Validate and apply a new token for the same enrolled Telegram bot.
+    RotateTelegram {
+        #[arg(long)]
+        agent: String,
+        /// Read a private JSON object containing accessKey and token on non-terminal stdin.
+        #[arg(long, required = true)]
+        credentials_stdin: bool,
+    },
+    /// Issue or reissue a one-time browser-owner enrollment code while stopped.
+    IssueEnrollment {
+        #[arg(long)]
+        directory: PathBuf,
     },
     /// Generate a private browser access key while the gateway is stopped.
     IssueKey {
@@ -408,6 +441,7 @@ async fn start() -> Result<()> {
     }
     serve_agents(
         &[ServiceAgent {
+            id: "standalone".into(),
             bridge,
             socket_credentials: GatewaySocketCredentials::default(),
             #[cfg(feature = "platform-sdks")]
@@ -542,6 +576,7 @@ impl GatewaySocketCredentials {
 }
 
 struct ServiceAgent {
+    id: String,
     bridge: Arc<Bridge>,
     socket_credentials: GatewaySocketCredentials,
     #[cfg(feature = "platform-sdks")]
@@ -714,9 +749,10 @@ async fn start_gateway(
             }
         }
         if private {
-            workspace_agents.insert(agent.id, bridge.clone());
+            workspace_agents.insert(agent.id.clone(), bridge.clone());
         }
         agents.push(ServiceAgent {
+            id: agent.id,
             bridge,
             socket_credentials,
             #[cfg(feature = "platform-sdks")]
@@ -915,11 +951,17 @@ async fn prepare_agent_tasks(
     origins: &ProviderOrigins,
     receiver: tokio::sync::watch::Receiver<bool>,
     identities: &mut std::collections::BTreeSet<(String, String, String)>,
-) -> Result<Vec<ServiceTask>> {
+    connector_stops: &mut ConnectorStops,
+    live_telegram: bool,
+    telegram_controls: &mut BTreeMap<
+        String,
+        soulsteads_messaging::connectors::http::TelegramControl,
+    >,
+) -> Result<Vec<PreparedTask>> {
     let bridge = &agent.bridge;
     let configuration = &bridge.config;
     validate_service_configuration(bridge)?;
-    let mut tasks: Vec<ServiceTask> = Vec::new();
+    let mut tasks: Vec<PreparedTask> = Vec::new();
     for platform in HTTP_CONNECTORS {
         let phase = Phase::Connector(platform);
         let Some((base, token)) = connector_settings(
@@ -933,7 +975,11 @@ async fn prepare_agent_tasks(
         };
         let connector = Platform::new(platform, &base, &token, "", "");
         let bridge = bridge.clone();
-        let receiver = receiver.clone();
+        let (key, receiver) = connector_stops.register(&agent.id, platform)?;
+        bridge.observe_connector(
+            platform,
+            soulsteads_messaging::runtime::ConnectorHealth::Starting,
+        );
         if multi_agent {
             let connector = if platform == "slack" {
                 connector.identify_gateway_slack().await
@@ -954,20 +1000,38 @@ async fn prepare_agent_tasks(
             {
                 return Err(Failure::new(phase, "identity-missing-or-duplicate").into());
             }
-            if platform == "slack" {
+            if platform == "telegram"
+                && live_telegram
+                && soulsteads_messaging::connectors::http::telegram_control_supported(&bridge)?
+            {
+                let (control, requests) =
+                    soulsteads_messaging::connectors::http::telegram_control_channel();
+                anyhow::ensure!(
+                    telegram_controls
+                        .insert(agent.id.clone(), control)
+                        .is_none(),
+                    "Duplicate Telegram control binding"
+                );
+                tasks.push(PreparedTask::connector(key, receiver.clone(), async move {
+                    connector
+                        .run_identified_telegram_controlled(bridge, receiver, requests)
+                        .await
+                        .startup(phase, "consumer-failed")
+                }));
+            } else if platform == "slack" {
                 let app = agent
                     .socket_credentials
                     .slack_app
                     .clone()
                     .context("Missing Slack app token")?;
-                tasks.push(Box::pin(async move {
+                tasks.push(PreparedTask::connector(key, receiver.clone(), async move {
                     connector
                         .run_slack_with_app_token(bridge, receiver, app)
                         .await
                         .startup(phase, "consumer-failed")
                 }));
             } else {
-                tasks.push(Box::pin(async move {
+                tasks.push(PreparedTask::connector(key, receiver.clone(), async move {
                     connector
                         .run_identified(bridge, receiver)
                         .await
@@ -975,7 +1039,7 @@ async fn prepare_agent_tasks(
                 }));
             }
         } else {
-            tasks.push(Box::pin(async move {
+            tasks.push(PreparedTask::connector(key, receiver.clone(), async move {
                 connector
                     .run(bridge, receiver)
                     .await
@@ -989,7 +1053,11 @@ async fn prepare_agent_tasks(
             continue;
         }
         let bridge = bridge.clone();
-        let receiver = receiver.clone();
+        let (key, receiver) = connector_stops.register(&agent.id, platform)?;
+        bridge.observe_connector(
+            platform,
+            soulsteads_messaging::runtime::ConnectorHealth::Starting,
+        );
         let phase = Phase::Connector(platform);
         if platform == "matrix" {
             let client = soulsteads_messaging::connectors::matrix::connect(
@@ -1006,7 +1074,7 @@ async fn prepare_agent_tasks(
                     return Err(Failure::new(phase, "identity-missing-or-duplicate").into());
                 }
             }
-            tasks.push(Box::pin(async move {
+            tasks.push(PreparedTask::connector(key, receiver.clone(), async move {
                 soulsteads_messaging::connectors::matrix::run(client, bridge, receiver)
                     .await
                     .startup(phase, "consumer-failed")
@@ -1020,11 +1088,11 @@ async fn prepare_agent_tasks(
                     "WhatsApp gateway state does not match its agent binding"
                 );
             }
-            let bot = prepare_whatsapp(settings, bridge, origins)
+            let bot = prepare_whatsapp(settings, bridge.clone(), origins)
                 .await
                 .startup(phase, "client-preparation-failed")?;
-            tasks.push(Box::pin(async move {
-                soulsteads_messaging::connectors::whatsapp::run(bot, receiver)
+            tasks.push(PreparedTask::connector(key, receiver.clone(), async move {
+                soulsteads_messaging::connectors::whatsapp::run_observed(bot, receiver, bridge)
                     .await
                     .startup(phase, "consumer-failed")
             }));
@@ -1033,7 +1101,7 @@ async fn prepare_agent_tasks(
     ensure_service_route(!tasks.is_empty() || has_workspace)?;
     let mirror_bridge = bridge.clone();
     let mut mirror_shutdown = receiver.clone();
-    tasks.push(Box::pin(async move {
+    tasks.push(PreparedTask::maintenance(async move {
         let mut poll = tokio::time::interval(Duration::from_secs(1));
         loop {
             tokio::select! {
@@ -1047,7 +1115,7 @@ async fn prepare_agent_tasks(
     if configuration["agentMessaging"]["tools"]["reviewQueueDir"].is_string() {
         let review_bridge = bridge.clone();
         let mut review_shutdown = receiver.clone();
-        tasks.push(Box::pin(async move {
+        tasks.push(PreparedTask::maintenance(async move {
             let mut poll = tokio::time::interval(Duration::from_secs(1));
             poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -1118,12 +1186,19 @@ async fn serve_agents_until(
     let mut stop = std::pin::pin!(stop);
     let prepare = async {
         let mut pending = Vec::new();
+        let mut connector_stops = ConnectorStops::default();
         let mut identities = std::collections::BTreeSet::new();
+        let mut telegram_controls = BTreeMap::new();
         for agent in agents {
             let has_workspace = workspace.as_ref().is_some_and(|(_, bindings, _)| {
                 bindings
                     .values()
                     .any(|bridge| Arc::ptr_eq(bridge, &agent.bridge))
+            });
+            let live_telegram = workspace.as_ref().is_some_and(|(config, _, editor)| {
+                editor.is_some()
+                    && config.includes(&agent.id)
+                    && config.telegram_live_apply_enabled().unwrap_or(false)
             });
             pending.extend(
                 prepare_agent_tasks(
@@ -1133,6 +1208,9 @@ async fn serve_agents_until(
                     &origins,
                     receiver.clone(),
                     &mut identities,
+                    &mut connector_stops,
+                    live_telegram,
+                    &mut telegram_controls,
                 )
                 .await?,
             );
@@ -1157,7 +1235,9 @@ async fn serve_agents_until(
                     })
                     .startup(Phase::Connector("workspace"), "bind-failed")?;
                 let workspace = if let Some(editor) = editor {
-                    workspace.with_configuration_editor(editor)
+                    workspace
+                        .with_configuration_editor(editor)
+                        .with_telegram_controls(telegram_controls)
                 } else {
                     workspace
                 };
@@ -1175,18 +1255,18 @@ async fn serve_agents_until(
                 bail!("The private workspace requires Unix");
             }
         }
-        Ok::<_, anyhow::Error>((pending, workspace_task))
+        Ok::<_, anyhow::Error>((pending, workspace_task, connector_stops))
     };
     // Register signal handlers before transport startup, and do not dispatch
     // any prompts until all bindings have been prepared successfully.
-    let (pending, mut workspace_task) = tokio::select! {
+    let (pending, mut workspace_task, connector_stops) = tokio::select! {
         biased;
         result = &mut stop => return result.map_err(Into::into),
         result = prepare => result?,
     };
     let mut tasks = tokio::task::JoinSet::new();
     for task in pending {
-        tasks.spawn(task);
+        tasks.spawn(task.run());
     }
     let connectors = supervise(
         agents.iter().map(|agent| agent.bridge.as_ref()),
@@ -1194,6 +1274,7 @@ async fn serve_agents_until(
         stop,
         Instant::now,
         workspace_task.is_some(),
+        &connector_stops,
     );
     let result = tokio::select! {
         result = connectors => result,
@@ -1207,6 +1288,7 @@ async fn serve_agents_until(
             result
         }
     };
+    connector_stops.stop_all();
     let _ = shutdown.send(true);
     let (drained, settled) = tokio::join!(
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -1273,13 +1355,24 @@ async fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
         }
         #[cfg(unix)]
         Command::Workspace {
-            command: WorkspaceCommand::Connectors { json },
+            command:
+                WorkspaceCommand::Connectors {
+                    json,
+                    access_key_stdin,
+                },
         } => {
             let path = config.context("workspace connectors requires --config PATH")?;
             let path = std::env::current_dir()?.join(path);
-            let status = soulsteads_messaging::workspace::ConfigurationEditor::inspect_connectors(
-                &path, std::env::vars().collect(),
-            ).map_err(|_| {
+            let status = if access_key_stdin {
+                use std::io::{IsTerminal, Read};
+                anyhow::ensure!(!std::io::stdin().is_terminal(), "Supply the Workspace access key from private non-terminal input");
+                let mut key = String::new();
+                std::io::stdin().take(4097).read_to_string(&mut key)?;
+                anyhow::ensure!(key.len()<=4096,"Invalid access key input");
+                soulsteads_messaging::workspace::ConfigurationEditor::inspect_live_connectors(&path,std::env::vars().collect(),key.trim_end_matches(['\r','\n'])).await
+            } else {
+                soulsteads_messaging::workspace::ConfigurationEditor::inspect_connectors(&path,std::env::vars().collect())
+            }.map_err(|_| {
                 eprintln!("Connector setup: use a valid owner-only gateway manifest (0600) in a private directory (0700). Run --check-config for validation.");
                 anyhow::anyhow!("Connector setup unavailable")
             })?;
@@ -1287,7 +1380,12 @@ async fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
                 println!("{status}");
             } else {
                 println!(
-                    "Saved connector configuration (connection not tested; changes require service restart)."
+                    "{}",
+                    if access_key_stdin {
+                        "Saved setup and running transport status (message delivery is separate)."
+                    } else {
+                        "Saved connector configuration only (live connection not checked). Use --access-key-stdin with private input for live status."
+                    }
                 );
                 for agent in status["agents"].as_array().into_iter().flatten() {
                     println!("Agent: {}", agent["id"].as_str().unwrap_or_default());
@@ -1305,10 +1403,29 @@ async fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
                                 "disabled in saved configuration"
                             }
                         );
+                        if connector.get("unavailable").is_none() {
+                            println!(
+                                "    Setup fields: {}; live: {}",
+                                if connector["setupConfigured"] == true {
+                                    "configured"
+                                } else {
+                                    "missing requirements"
+                                },
+                                connector["liveStatus"]["state"]
+                                    .as_str()
+                                    .unwrap_or("not_checked")
+                            );
+                        }
                         for requirement in connector["credentialRequirements"]
                             .as_array()
                             .into_iter()
                             .flatten()
+                            .chain(
+                                connector["setupRequirements"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten(),
+                            )
                         {
                             println!(
                                 "    {}: {}",
@@ -1328,6 +1445,128 @@ async fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
                 }
             }
             Ok(())
+        }
+        #[cfg(unix)]
+        Command::Workspace {
+            command: WorkspaceCommand::IssueEnrollment { directory },
+        } => {
+            use std::io::IsTerminal;
+            anyhow::ensure!(config.is_none(), "workspace issue-enrollment takes --directory, not --config");
+            anyhow::ensure!(std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+                "Issue enrollment only in a private terminal");
+            let code = soulsteads_messaging::workspace::issue_enrollment(&directory)?;
+            println!("One-time enrollment code (valid for 30 minutes): {code}");
+            println!("Start Messaging and enter the code in the private Workspace to create your owner account.");
+            Ok(())
+        }
+        #[cfg(unix)]
+        Command::Workspace {
+            command: WorkspaceCommand::TestTelegram { agent, json },
+        } => {
+            let path = config.context("workspace test-telegram requires --config PATH")?;
+            let path = std::env::current_dir()?.join(path);
+            let status = soulsteads_messaging::workspace::ConfigurationEditor::test_saved_telegram(
+                &path, std::env::vars().collect(), &agent,
+            ).await.map_err(|_| anyhow::anyhow!("Telegram test unavailable; check the owner-only gateway manifest and agent selection."))?;
+            use soulsteads_messaging::connectors::http::TelegramReadiness::*;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"source":"saved_manifest","status":status,"consumerStarted":false})
+                );
+            } else {
+                println!(
+                    "{}",
+                    match status {
+                        MissingCredential => "Telegram bot token is missing.",
+                        CredentialOrConnectionFailed =>
+                            "Telegram credentials could not be verified or the API could not be reached.",
+                        WebhookConflict =>
+                            "Telegram token verified, but an existing webhook prevents polling. No webhook was changed.",
+                        VerifiedForPolling =>
+                            "Telegram credentials and polling mode verified. No consumer started; delivery not tested.",
+                    }
+                );
+            }
+            if status == VerifiedForPolling {
+                Ok(())
+            } else {
+                bail!("Telegram readiness check not successful")
+            }
+        }
+        #[cfg(unix)]
+        Command::Workspace {
+            command:
+                WorkspaceCommand::ApplyTelegram {
+                    agent,
+                    access_key_stdin,
+                },
+        } => {
+            use std::io::{IsTerminal, Read};
+            let path = std::env::current_dir()?
+                .join(config.context("workspace apply-telegram requires --config PATH")?);
+            anyhow::ensure!(
+                access_key_stdin && !std::io::stdin().is_terminal(),
+                "Supply the Workspace access key from private standard input; do not put it in command arguments"
+            );
+            let mut key = String::new();
+            std::io::stdin().take(4097).read_to_string(&mut key)?;
+            anyhow::ensure!(key.len() <= 4096, "Invalid access key input");
+            let status =
+                soulsteads_messaging::workspace::ConfigurationEditor::apply_saved_telegram_cli(
+                    &path,
+                    std::env::vars().collect(),
+                    &agent,
+                    key.trim_end_matches(['\r', '\n']),
+                )
+                .await?;
+            println!("{status}");
+            if status["outcome"] == "starting" {
+                Ok(())
+            } else {
+                bail!("Telegram live apply did not select a new generation")
+            }
+        }
+        #[cfg(unix)]
+        Command::Workspace {
+            command:
+                WorkspaceCommand::RotateTelegram {
+                    agent,
+                    credentials_stdin,
+                },
+        } => {
+            use std::io::{IsTerminal, Read};
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct Credentials {
+                access_key: String,
+                token: String,
+            }
+            anyhow::ensure!(
+                credentials_stdin && !std::io::stdin().is_terminal(),
+                "Supply accessKey and token in a private JSON object on non-terminal input"
+            );
+            let mut input = String::new();
+            std::io::stdin().take(8193).read_to_string(&mut input)?;
+            anyhow::ensure!(input.len() <= 8192, "Invalid credential input");
+            let credentials: Credentials = serde_json::from_str(&input)
+                .map_err(|_| anyhow::anyhow!("Invalid credential input"))?;
+            let path = std::env::current_dir()?
+                .join(config.context("workspace rotate-telegram requires --config PATH")?);
+            let status = soulsteads_messaging::workspace::ConfigurationEditor::rotate_telegram_cli(
+                &path,
+                std::env::vars().collect(),
+                &agent,
+                &credentials.access_key,
+                &credentials.token,
+            )
+            .await?;
+            println!("{status}");
+            if status["outcome"] == "starting" {
+                Ok(())
+            } else {
+                bail!("Telegram credential rotation did not select a new generation")
+            }
         }
         #[cfg(unix)]
         Command::Workspace {
@@ -1383,10 +1622,11 @@ async fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
 
 async fn supervise<'a>(
     bridges: impl IntoIterator<Item = &'a Bridge>,
-    tasks: &mut tokio::task::JoinSet<Result<()>>,
+    tasks: &mut tokio::task::JoinSet<TaskOutcome>,
     stop: impl std::future::Future<Output = std::io::Result<()>>,
     sweep_time: impl Fn() -> Instant,
     has_workspace: bool,
+    connector_stops: &ConnectorStops,
 ) -> Result<()> {
     let retention: Vec<_> = bridges
         .into_iter()
@@ -1416,7 +1656,16 @@ async fn supervise<'a>(
                     bridge.expire_with_policy(policy, now).await?;
                 }
             },
-            result=tasks.join_next(), if !has_workspace || !tasks.is_empty()=>break match result{Some(Ok(result))=>result,Some(Err(error))=>Err(error.into()),None=>Ok(())},
+            result=tasks.join_next(), if !has_workspace || !tasks.is_empty()=>{
+                match result {
+                    // Only a requested, successfully settled connector stop is nonterminal.
+                    // Unexpected exits, task panics and failures retain existing service behavior.
+                    Some(Ok(outcome)) if outcome.result.is_ok() && outcome.stop_requested_at_exit && outcome.connector.as_ref().is_some_and(|key| connector_stops.is_stopping(key)) => continue,
+                    Some(Ok(outcome)) => break outcome.result,
+                    Some(Err(error)) => break Err(error.into()),
+                    None => break Ok(()),
+                }
+            },
         }
     }
 }
@@ -1516,6 +1765,7 @@ mod retention_startup_tests {
                     Instant::now() + Duration::from_secs(age)
                 },
                 false,
+                &ConnectorStops::default(),
             )
             .await
             .unwrap();

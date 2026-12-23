@@ -6,6 +6,9 @@ on:
     branches: [dev, main]
     paths:
       - 'install.sh'
+      - 'README.md'
+      - 'docs/PRIVATE-WORKSPACE.md'
+      - 'docs/install-and-deploy.md'
       - 'src/main.rs'
       - 'src/service.rs'
       - 'src/workspace.rs'
@@ -25,6 +28,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Check installer bootstrap failure handling
+        run: python3 tests/workspace-quickstart.py --bootstrap-only
       - name: Cache locked Rust workspace dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -41,3 +46,93 @@ jobs:
           bash -n install.sh
           python3 tests/workspace-quickstart.py
           python3 tests/workspace-native-harness.py
+
+  published-linux:
+    name: Published Linux release first run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install the real release and verify private Workspace on restart
+        env:
+          INSTALLER_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.event.pull_request.head.sha || github.sha }}/install.sh
+        run: |
+          python3 - <<'PY'
+          import http.cookiejar
+          import os
+          from pathlib import Path
+          import shutil
+          import socket
+          import subprocess
+          import tempfile
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          fixture = Path("tests/fixtures/workspace-quickstart-codex.py")
+          with tempfile.TemporaryDirectory(prefix="messaging-published-") as tmp:
+              root = Path(tmp)
+              env = {**os.environ, "HOME": str(root), "XDG_DATA_HOME": str(root / "data"),
+                     "XDG_CONFIG_HOME": str(root / "config"), "PATH": str(root) + ":/usr/bin:/bin"}
+              env.pop("XDG_RUNTIME_DIR", None)
+              env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+              fake = root / "codex"
+              shutil.copyfile(fixture, fake)
+              fake.chmod(0o700)
+              with socket.socket() as sock:
+                  sock.bind(("127.0.0.1", 0))
+                  port = sock.getsockname()[1]
+              base = f"http://127.0.0.1:{port}"
+              trial = root / "workspace"
+              opts = ["--directory", str(trial), "--port", str(port)]
+              installer = root / "install.sh"
+              subprocess.run(["curl", "-fsSL", "-o", str(installer), os.environ["INSTALLER_URL"]],
+                             env=env, check=True, timeout=90)
+              subprocess.run(["bash", str(installer), "--prepare", *opts], env=env, check=True, timeout=270)
+              binary, = (root / "data/soulsteads-agent-messaging").glob("v*/soulsteads-messaging")
+              assert binary.is_file() and os.access(binary, os.X_OK)
+              key_path = trial / "login-key"
+              key = key_path.read_text().strip()
+              assert key and key_path.stat().st_mode & 0o777 == 0o600
+              manifest = trial / "workspace.json"
+              frozen = manifest.read_bytes()
+
+              class LoopbackPolicy(http.cookiejar.DefaultCookiePolicy):
+                  def return_ok_secure(self, cookie, request):
+                      return request.host == f"127.0.0.1:{port}" or super().return_ok_secure(cookie, request)
+
+              for _ in range(2):
+                  process = subprocess.Popen([binary, "workspace", "setup", "--foreground", *opts], env=env,
+                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                  try:
+                      browser = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                          urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar(LoopbackPolicy())))
+                      deadline = time.monotonic() + 20
+                      while time.monotonic() < deadline and process.poll() is None:
+                          try:
+                              with browser.open(base + "/login", timeout=1) as response:
+                                  assert response.status == 200
+                              break
+                          except urllib.error.URLError:
+                              time.sleep(0.1)
+                      else:
+                          raise AssertionError("Published Workspace did not start")
+                      login = urllib.request.Request(base + "/login",
+                          data=urllib.parse.urlencode({"access_key": key}).encode(), headers={"Origin": base})
+                      with browser.open(login, timeout=5) as response:
+                          assert response.status == 200
+                      with browser.open(base + "/api/workspace", timeout=5) as response:
+                          assert response.status == 200
+                  finally:
+                      process.terminate()
+                      try:
+                          process.wait(timeout=10)
+                      except subprocess.TimeoutExpired:
+                          process.kill()
+                          process.wait()
+              assert manifest.read_bytes() == frozen and key_path.read_text().strip() == key
+              print(f"Published {binary.parent.name}: release install, foreground sign-in and restart passed.")
+          PY

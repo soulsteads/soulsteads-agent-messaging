@@ -119,6 +119,44 @@ pub struct Platform {
     pub(super) slack_app_id: Option<String>,
 }
 
+pub use crate::connectors::telegram::Readiness as TelegramReadiness;
+
+/// Test a saved token only against Telegram's official API. No caller-supplied
+/// endpoint, credential echo or consuming startup operation is accepted.
+pub async fn test_telegram_readiness(token: &str) -> TelegramReadiness {
+    if token.is_empty() {
+        return TelegramReadiness::MissingCredential;
+    }
+    if !valid_telegram_token(token) {
+        return TelegramReadiness::CredentialOrConnectionFailed;
+    }
+    let platform = Platform::new("telegram", "https://api.telegram.org", token, "", "");
+    crate::connectors::telegram::check_readiness(&platform).await
+}
+
+// Fixed Telegram credential path syntax; never send a path-shaped token.
+pub(crate) fn valid_telegram_token(token: &str) -> bool {
+    token.len() <= 512
+        && token.split_once(':').is_some_and(|(id, key)| {
+            !id.is_empty()
+                && id.bytes().all(|b| b.is_ascii_digit())
+                && !key.is_empty()
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        })
+}
+
+pub use crate::connectors::telegram::{
+    ApplyOutcome as TelegramApplyOutcome, Control as TelegramControl,
+    ControlReceiver as TelegramControlReceiver, ControlStatus as TelegramControlStatus,
+    CredentialPublication, control_channel as telegram_control_channel,
+};
+
+pub fn telegram_control_supported(bridge: &Bridge) -> Result<bool> {
+    crate::connectors::telegram::control_supported(bridge)
+}
+
 impl Platform {
     async fn admit(&self, bridge: &Bridge, message: &Value) -> Result<Option<Event>> {
         if self.kind == "telegram" {
@@ -174,7 +212,8 @@ impl Platform {
                 && bridge
                     .has_active_session("mattermost", &bridge.context(&event))
                     .await?;
-            if (event.text.trim().is_empty() && super::mattermost_attachment::file_ids(&body).is_none())
+            if (event.text.trim().is_empty()
+                && super::mattermost_attachment::file_ids(&body).is_none())
                 || !(event.direct
                     || event.mentioned
                     || config["respondToAllMessages"] == true
@@ -683,6 +722,15 @@ impl Platform {
         slack::run_with_token(self, bridge, shutdown, &app_token).await
     }
 
+    pub async fn run_identified_telegram_controlled(
+        self,
+        bridge: Arc<Bridge>,
+        shutdown: watch::Receiver<bool>,
+        control: TelegramControlReceiver,
+    ) -> Result<()> {
+        crate::connectors::telegram::run_controlled(self, bridge, shutdown, control).await
+    }
+
     pub async fn run_identified(
         self,
         bridge: Arc<Bridge>,
@@ -694,6 +742,7 @@ impl Platform {
         let capacity = Arc::new(Semaphore::new(64));
         let mut tasks = tokio::task::JoinSet::new();
         if self.kind == "telegram" {
+            let health_bridge = bridge.clone();
             let result = crate::connectors::telegram::poll(
                 self,
                 bridge,
@@ -703,6 +752,14 @@ impl Platform {
             )
             .await;
             tasks.abort_all();
+            health_bridge.observe_connector(
+                "telegram",
+                if result.is_ok() {
+                    crate::runtime::ConnectorHealth::Stopped
+                } else {
+                    crate::runtime::ConnectorHealth::Degraded
+                },
+            );
             return result;
         }
         {
@@ -728,6 +785,7 @@ impl Platform {
                 if *shutdown.borrow() {
                     break;
                 }
+                bridge.observe_connector(&self.kind, crate::runtime::ConnectorHealth::Reconnecting);
                 if self.kind == "discord"
                     && let Err(error) = &result
                 {
@@ -754,6 +812,7 @@ impl Platform {
             }
         }
         tasks.abort_all();
+        bridge.observe_connector(&self.kind, crate::runtime::ConnectorHealth::Stopped);
         Ok(())
     }
     async fn socket_once(
@@ -804,6 +863,7 @@ impl Platform {
         );
         let mut awaiting_ack = false;
         let mut hello_received = self.kind != "discord";
+        let mut mattermost_authenticated = false;
         let (typing_tx, mut typing_rx) = mpsc::channel::<MattermostTyping>(64);
         let mut typing_seq = 2u64; // 1 is reserved for authentication.
         loop {
@@ -841,6 +901,9 @@ impl Platform {
                         }
                         return Ok(());
                     }
+                    if message.is_pong() && mattermost_authenticated {
+                        bridge.observe_connector("mattermost", crate::runtime::ConnectorHealth::Connected);
+                    }
                     if !message.is_text(){continue;}
                     if message.len()>2*1024*1024{bail!("Platform event too large");}
                     let value:Value=serde_json::from_str(message.to_text()?)?;
@@ -856,7 +919,12 @@ impl Platform {
                                 let payload=if identify{json!({"op":2,"d":{"token":self.token,"intents":37377,"properties":{"os":"linux","browser":"soulsteads-messaging-rust","device":"soulsteads-messaging-rust"}}})}else{json!({"op":6,"d":{"token":self.token,"session_id":session_id,"seq":sequence}})};
                                 socket.send(payload.to_string().into()).await?;
                             },
-                            11=>awaiting_ack=false,
+                            11=>{
+                                awaiting_ack=false;
+                                if matches!(*discord_phase, DiscordGatewayPhase::Ready) {
+                                    bridge.observe_connector("discord", crate::runtime::ConnectorHealth::Connected);
+                                }
+                            },
                             1=>{socket.send(json!({"op":1,"d":sequence}).to_string().into()).await?;awaiting_ack=true;},
                             7=>{eprintln!("Discord Gateway: server requested reconnect");return Ok(());},
                             9=>{eprintln!("Discord Gateway: invalid session; reconnecting");session_id.clear();return Ok(());},
@@ -867,10 +935,21 @@ impl Platform {
                             *session_id = value["d"]["session_id"].as_str()
                                 .filter(|id| !id.is_empty()).context("Discord READY missing session ID")?.to_owned();
                             *discord_phase = DiscordGatewayPhase::Ready;
+                            bridge.observe_connector("discord", crate::runtime::ConnectorHealth::Connected);
                             eprintln!("Discord Gateway: READY; session established");
                         } else if value["t"]=="RESUMED" {
                             *discord_phase = DiscordGatewayPhase::Ready;
+                            bridge.observe_connector("discord", crate::runtime::ConnectorHealth::Connected);
                             eprintln!("Discord Gateway: RESUMED; session established");
+                        }
+                    }
+                    if self.kind == "mattermost" && value["seq_reply"] == 1 {
+                        if value["status"] == "OK" {
+                            mattermost_authenticated = true;
+                            bridge.observe_connector("mattermost", crate::runtime::ConnectorHealth::Connected);
+                        } else {
+                            bridge.observe_connector("mattermost", crate::runtime::ConnectorHealth::Degraded);
+                            mattermost_authenticated = false;
                         }
                     }
                     let event = self.prepare(&bridge, &value).await?;
@@ -1568,7 +1647,11 @@ fn spawn_event(
         sink.mattermost_typing = mattermost_typing;
         if let Some(ids) = mattermost_files {
             let file_origin = event.clone();
-            let loader = Box::pin(super::mattermost_attachment::load(&platform, &file_origin, ids));
+            let loader = Box::pin(super::mattermost_attachment::load(
+                &platform,
+                &file_origin,
+                ids,
+            ));
             let _ = bridge.handle_mattermost_files(event, &sink, loader).await;
         } else {
             let _ = bridge.handle(event, &sink).await;

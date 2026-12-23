@@ -167,27 +167,82 @@ pre-upgrade backup.
 
 ## Quickstart: private browser, no chat bot
 
-On Linux x86-64 (glibc 2.39+) with a systemd user session, install and sign
-in to your agent backend first. Then run:
+On Linux x86-64 (glibc 2.39+), install and sign in to the agent you want
+to chat with. Run the installer in Bash as your normal user. No chat bot
+account or token is needed.
+
+**Install and run in the background** (requires a systemd user session):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh | bash
 ```
 
-The script uses the installed Messaging binary or downloads and verifies
-the latest release. Native setup selects your installed backend, creates a
-private localhost Workspace, starts the user service, and shows the browser
-URL. Save the locally displayed access key privately; you can remove the
-private key file after saving it. With multiple installed backends, pick one
-or append `-s -- --backend codex` to the Bash invocation. Setup requires a
-Messaging release that includes `workspace setup`; v0.6.0 does not.
+**Install and run in this terminal** (without systemd):
 
-To start without systemd, append `-s -- --foreground`. The installer prints the
-exact Messaging CLI path. If it prints an `export PATH` command, run that command
-before using `soulsteads-messaging workspace setup --help` by name. The installer
-does not edit shell startup files; use the printed path (or repeat the `export PATH`
-command) in a new shell. Existing
-configuration and keys are not replaced. No external chat account is configured.
+```bash
+curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh | bash -s -- --foreground
+```
+
+Both modes use the installed Messaging binary or download and verify the
+latest stable release, create a private localhost Workspace, and use your
+installed agent. The foreground mode uses the same persistent Workspace;
+leave the terminal open while you use it.
+
+1. Open the printed **Workspace** URL, usually `http://127.0.0.1:8787/`,
+   in a browser on the same machine.
+2. The first run prints where your key is saved. By default it is
+   `~/.soulsteads-messaging-local/login-key`. Copy that key into
+   **Workspace access key** and select **Sign in**. This is a Messaging
+   key, not a model-provider password or chat bot token. Store it privately
+   before deleting the file; running setup again does not issue a new key.
+3. Select the agent and send a short message to check that you get a reply.
+
+If more than one backend is installed, choose when prompted or add
+`--backend codex` (or your agent's name) after `bash -s --`.
+Existing configuration and keys are not replaced. Setup requires a release
+that includes `workspace setup`; v0.6.0 does not.
+
+The installer prints the exact Messaging CLI path. If it prints an
+`export PATH` command, run it before using `soulsteads-messaging` by name.
+It does not edit shell startup files; use the printed path (or repeat the
+PATH command in a new shell).
+
+### Strict exit status for automated installs
+
+The simple interactive pipeline above may return zero if curl fails before
+it supplies any script bytes to Bash. Check the printed output and open
+the Workspace URL instead of treating that exit status alone as proof of an
+installation. A streaming command can also start setup before curl reports a
+late transfer error, even with `pipefail`. For automation, choose one of the
+Bash blocks below. Each waits for the download to succeed before invoking
+Bash and returns a nonzero status if the download or setup fails.
+
+**Background** (requires a systemd user session):
+
+```bash
+(
+  installer=$(mktemp) || exit
+  trap 'rm -f -- "$installer"' EXIT
+  curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh -o "$installer" &&
+    bash "$installer"
+)
+```
+
+**Foreground** (without systemd):
+
+```bash
+(
+  installer=$(mktemp) || exit
+  trap 'rm -f -- "$installer"' EXIT
+  curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh -o "$installer" &&
+    bash "$installer" --foreground
+)
+```
+
+The installer checks the release archive and does not start setup until the
+complete final invocation block has arrived. To inspect the installer
+before running it, download it successfully, review the exact file, and
+run `bash install.sh` instead.
 
 If you set `workspace setup --directory`, use an absolute **Workspace state
 root**, not an agent's project directory. For first setup choose a nonexistent
@@ -415,6 +470,35 @@ devices, use the optional private HTTPS ingress below instead.
 
 ## Browser sign-in
 
+### Optional one-time owner enrollment
+
+For a Workspace with built-in browser sign-in already configured, prepare a
+separate owner login while Messaging is stopped. On the host, in a private
+terminal, use the existing private Workspace directory (the
+`privateWorkspace.directory` in your manifest):
+
+```sh
+soulsteads-messaging workspace issue-enrollment --directory /var/lib/messaging-workspace
+```
+
+Start the same Messaging service and open its private Workspace. Enter the
+**One-time enrollment code** first, then choose a username and password (at
+least 15 characters). After creating the owner, sign in normally. The code
+expires after 30 minutes and may be reissued while stopped and before the
+first owner is created. Creating an owner twice or replacing an enrolled
+owner is not supported. There is no public registration or browser password
+reset.
+
+Existing key-only and trusted-proxy installations remain unchanged unless
+the host explicitly opts in. The existing Workspace access key remains
+valid for its established trusted integration/CLI path; the enrollment code
+cannot be used as that key. Normal browser sign-in uses username/password
+after enrollment. This does not configure an agent, chat-app credential or
+external account. The setup installer still prepares the existing access
+key; owner enrollment is an explicit separate step in this increment.
+
+### Existing Workspace access key
+
 Set `"browserLogin": true` inside `privateWorkspace` for direct loopback HTTP or to use Messaging's own sign-in page over private HTTPS. The configured `owner` still identifies the workspace and its history; you do not enter a username. While the gateway is stopped, run this command from a trusted terminal as the Messaging service user against the existing mode-`0700` workspace directory:
 
 ```sh
@@ -605,3 +689,22 @@ CI runs `node tests/fixtures/browser-workspace.mjs` with Playwright and Chromium
    terminal result still appears. Verify issue-only completion for a goal
    without configured artifacts and ensure the view omits another worker's
    submission and reviewer.
+
+## Open from Agent Manager with Vault
+
+On a trusted machine where both services run as the same OS user, build versions of
+Messaging and Agent Manager that support the private launch handoff. Set
+`privateWorkspace.managerLoginOrigin` in the Messaging manifest to the
+exact direct loopback origin of Agent Manager (for example `http://127.0.0.1:7310`).
+Keep the Workspace in direct loopback mode with `browserLogin: true` on a distinct
+port. Restart Messaging so it creates `manager-launch.sock` in the owner-only
+Workspace directory. This setting is optional; HTTPS proxy mode does not support it.
+
+In Agent Manager, save the Workspace operator key as an API secret in Vault
+and bind that credential and the absolute socket path to the enrolled local Messaging
+Workspace application (`vault_launch.product = "messaging"`). Bind the dashboard root
+`/`, not an embedded chat widget. Unlock Vault in Agent Manager and use the
+application's Open link. Manager sends the key to the owner-only socket, and the
+browser uses a short-lived, one-use ticket to create the ordinary Workspace session.
+Neither the key nor ticket is put in a URL. Normal Workspace sign-in and sign-out
+continue to work. Remote hosts and cross-host browser access are not supported.

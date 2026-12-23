@@ -48,8 +48,15 @@ to your agent first. [Download and inspect the installer](https://raw.githubuser
 before running it with Bash, or use this quickstart:
 
 ```bash
-(set -o pipefail; curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh | bash)
+curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh | bash
 ```
+
+Open the printed Workspace URL and sign in using the key from the indicated
+file. If no URL is displayed, check the installer output before continuing.
+If the download fails before Bash receives any bytes, this interactive pipeline
+can still return zero. For setup without systemd or automation that must wait
+for a successful download before running the installer, see the
+[Workspace setup guide](docs/PRIVATE-WORKSPACE.md#quickstart-private-browser-no-chat-bot).
 
 If the installer prints an `export PATH` command, run it before using
 Messaging by name. It also prints the exact CLI path for future sessions.
@@ -85,7 +92,7 @@ combination has been tested live. See [the setup guide](docs/SETUP.md) for
 Private Workspace is the built-in web chat. Open your configured Workspace URL,
 sign in, and choose an agent from the sidebar. Depending on your setup, either
 Messaging or your HTTPS proxy handles sign-in. No external chat account is needed.
-See [Private Workspace setup](docs/PRIVATE-WORKSPACE.md) to get started.
+See [Private Workspace setup](docs/PRIVATE-WORKSPACE.md) to get started. Builds that support `workspace issue-enrollment` also offer [one-time owner enrollment](docs/PRIVATE-WORKSPACE.md#optional-one-time-owner-enrollment) from the private host terminal; existing access-key setups remain compatible.
 
 The separate `/chat` page and website widget are the [retired web chat](docs/WEB.md),
 not Private Workspace.
