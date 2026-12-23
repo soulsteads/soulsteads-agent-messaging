@@ -634,18 +634,18 @@ struct RunningReplay {
 
 impl RunningReplay {
     async fn start(case: &ProtocolCase, held: bool) -> Result<(Self, tempfile::TempDir)> {
-        Self::start_with_fixture(case, held, false, None, None).await
+        Self::start_with_fixture(case, held, false, None, None, false).await
     }
 
     async fn start_with_controls(
         case: &ProtocolCase,
         config_options: Value,
     ) -> Result<(Self, tempfile::TempDir)> {
-        Self::start_with_fixture(case, false, false, Some(config_options), None).await
+        Self::start_with_fixture(case, false, false, Some(config_options), None, false).await
     }
 
     async fn start_with_cancellable_hold(case: &ProtocolCase) -> Result<(Self, tempfile::TempDir)> {
-        Self::start_with_fixture(case, true, true, None, None).await
+        Self::start_with_fixture(case, true, true, None, None, false).await
     }
 
     async fn start_with_fixture(
@@ -654,6 +654,7 @@ impl RunningReplay {
         cancellable_hold: bool,
         config_options: Option<Value>,
         connector_settings: Option<(Value, u64)>,
+        command_preview: bool,
     ) -> Result<(Self, tempfile::TempDir)> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let base = format!("http://{}", listener.local_addr()?);
@@ -717,6 +718,9 @@ impl RunningReplay {
                 "env": acp_env,
             },
         });
+        if command_preview {
+            settings["toolMessages"] = json!({"showCommandPreview":true});
+        }
         if let Some((connector, cooldown)) = connector_settings {
             settings[case.kind] = connector;
             settings["rateLimitSeconds"] = json!(cooldown);
@@ -1416,7 +1420,7 @@ async fn threaded_reply_connector_contract() -> Result<()> {
 
     for case in &PROTOCOLS {
         let id = 300;
-        let (mut running, root) = RunningReplay::start(case, true).await?;
+        let (mut running, root) = RunningReplay::start_with_fixture(case, true, false, None, None, true).await?;
         std::fs::write(root.path().join("held-script.json"), expected::SCRIPT)?;
         running.dispatch(case, "check the build", id).await;
         let terminal = running
