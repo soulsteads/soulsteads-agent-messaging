@@ -211,7 +211,7 @@
     const section = node('section');
     section.className = 'panel configuration-card configuration-backend';
     section.append(node('h3','Backend session defaults'),
-      node('p','Optional model and effort IDs for new sessions. Find the available IDs with /model or /effort in a chat first. Existing sessions keep their settings.'));
+      node('p','Optional model and effort IDs for new sessions. Obtain the available IDs from the native client or a connector that supports /model and /effort. Existing sessions keep their settings.'));
     const picker = node('div');
     picker.className = 'configuration-agent';
     const label = node('label','Backend profile');
@@ -263,6 +263,7 @@
     }
     const fields = [['model','Model ID'],['reasoningEffort','Reasoning effort ID']].map(([key,label]) => {
       const field = control({kind:'text', key, value:current.sessionDefaults?.[key] ?? ''});
+      field.input.dataset.configurationSessionDefault = key;
       field.input.maxLength = 128;
       field.input.placeholder = 'Use backend default';
       return {...field,label};
@@ -497,7 +498,7 @@
       if (!attempted) void load();
     });
     document.addEventListener('workspace-configuration-request', async event => {
-      const {agent, backend, preset} = event.detail ?? {};
+      const {agent, backend, option} = event.detail ?? {};
       if (state.locked || entry.hidden || !state.agents.includes(agent)) return;
       // Capture unsaved edits before changing the scoped selection. The same
       // authenticated, revision-checked editor performs all writes separately.
@@ -521,9 +522,10 @@
       if (!(await load()) || state.locked || !model) return;
       // Only focus the enrolled preset selector if the owner requested the
       // model/endpoint shortcut and the reviewed target actually exposes it.
-      const target = preset === true && backend === 'soulsteads'
+      const target = ['model', 'endpoint'].includes(option) && backend === 'soulsteads'
         ? container.querySelector('select[aria-label="Endpoint and model preset"]')
-        : undefined;
+          ?? (option === 'model' ? container.querySelector('[data-configuration-session-default="model"]') : undefined)
+        : option === 'model' ? container.querySelector('[data-configuration-session-default="model"]') : undefined;
       (target ?? container.querySelector('#configuration-backend-profile'))?.focus();
     });
     back.addEventListener('click', () => {

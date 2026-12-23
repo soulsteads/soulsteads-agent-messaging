@@ -73,6 +73,7 @@ jobs:
         node tests/fixtures/matrix-compact-activity.cjs
         node tests/fixtures/browser-workspace-cooldown.mjs
         node tests/fixtures/browser-workspace.mjs
+        node tests/fixtures/browser-backend-chat.mjs
         node tests/fixtures/browser-configuration.mjs
     - name: Private workspace optional HTTPS proxy compatibility
       run: |
