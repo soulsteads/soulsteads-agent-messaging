@@ -58,10 +58,14 @@ async function visit(viewport, accessKey) {
   const {context,page,errors} = await signIn(viewport, accessKey);
   const panel = page.locator('#workspace-configuration');
   const entry = page.getByRole('button',{name:'Configuration',exact:true});
+  const externalRequests = [];
+  page.on('request', request => {
+    if (/^https?:/.test(request.url()) && new URL(request.url()).origin !== origin) externalRequests.push(request.url());
+  });
   await entry.click();
   await panel.getByRole('heading',{name:'Connectors',exact:true}).waitFor();
   assert.equal(await page.locator('#workspace').isVisible(),false,'Settings replaces the chat canvas, not the sidebar');
-  return {context,page,panel,entry,errors};
+  return {context,page,panel,entry,errors,externalRequests};
 }
 async function openTelegram(view) {
   await view.panel.getByRole('button',{name:'Configure Telegram',exact:true}).click();
@@ -129,6 +133,20 @@ try {
     assert.match(await webCard.innerText(), /Saved: Built in · Live: Available/);
 
     assert.equal(await view.panel.getByLabel('Agent',{exact:true}).inputValue(),'research');
+    for (const id of ['slack','discord','telegram','mattermost','matrix']) {
+      const mark = view.panel.locator('.connector-card .connector-mark[data-connector="' + id + '"]');
+      const logo = mark.locator('img');
+      await logo.waitFor({state:'visible'});
+      await logo.evaluate(img=>img.decode());
+      assert.equal(await mark.getAttribute('aria-hidden'),'true');
+      assert.equal(await mark.evaluate(el=>el.classList.contains('connector-logo')),true);
+      assert.ok(await logo.evaluate(img=>{ const bounds=img.getBoundingClientRect(), parent=img.parentElement.getBoundingClientRect(); return bounds.width>0 && bounds.height>0 && bounds.width<=parent.width && bounds.height<=parent.height; }), id+' mark fits its card');
+      assert.equal(await logo.getAttribute('alt'),'');
+      assert.ok(await logo.evaluate(img=>img.naturalWidth>0 && img.src.startsWith('data:image/')));
+    }
+    assert.equal(await view.panel.getByRole('link',{name:'The Matrix.org Foundation'}).getAttribute('href'),'https://matrix.org/');
+    assert.deepEqual(view.externalRequests,[],'Connector marks must not load from third-party hosts');
+
     assert.equal(await view.page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
   }
   const screenshotDir = process.env.SOULSTEADS_CONFIGURATION_SCREENSHOT_DIR;
@@ -141,6 +159,13 @@ try {
   }
   desktop.telegram = await openTelegram(desktop);
   mobile.telegram = await openTelegram(mobile);
+  for (const view of [desktop,mobile]) {
+    const logo = view.panel.locator('.connector-detail .connector-mark[data-connector="telegram"] img');
+    await logo.evaluate(img=>img.decode());
+    assert.ok(await logo.evaluate(img=>img.naturalWidth>0 && img.parentElement.classList.contains('connector-logo') && img.getBoundingClientRect().width<=img.parentElement.getBoundingClientRect().width));
+    assert.equal(await view.page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+    assert.equal(await view.panel.getByRole('link',{name:'The Matrix.org Foundation'}).count(),1);
+  }
   if (screenshotDir) {
     await desktop.page.screenshot({path:join(screenshotDir,'workspace-telegram-desktop.png'),animations:'disabled'});
   }
