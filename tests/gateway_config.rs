@@ -269,8 +269,8 @@ fn gateway_socket_connectors_share_the_workspace_with_independent_credentials() 
     }
 }
 
-#[test]
-fn all_five_gateway_bindings_and_workspace_validate_offline_without_secret_output() {
+#[tokio::test]
+async fn all_five_gateway_bindings_and_workspace_validate_offline_without_secret_output() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path().canonicalize().unwrap();
     let state = root.join("state");
@@ -278,13 +278,19 @@ fn all_five_gateway_bindings_and_workspace_validate_offline_without_secret_outpu
     private_directory(&state);
     private_directory(&state.join("research"));
     private_directory(&workspace);
-    let issued = Command::new(env!("CARGO_BIN_EXE_soulsteads-messaging"))
-        .current_dir(&root)
-        .env_clear()
-        .args(["workspace", "issue-key", "--directory"])
-        .arg(&workspace)
-        .output()
-        .unwrap();
+    let issued = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_soulsteads-messaging"))
+            .current_dir(&root)
+            .env_clear()
+            .args(["workspace", "issue-key", "--directory"])
+            .arg(&workspace)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("fixture key issuance timed out")
+    .unwrap();
     assert!(issued.status.success(), "fixture key issuance failed");
     let key = |directory: &Path| {
         fs::read_dir(directory)
@@ -318,29 +324,59 @@ fn all_five_gateway_bindings_and_workspace_validate_offline_without_secret_outpu
     let path = root.join("gateway.json");
     fs::write(&path, manifest.to_string()).unwrap();
     let credentials = [
-        ("FIXTURE_TG", "101:synthetic-credential-telegram"),
-        ("FIXTURE_MX", "synthetic-credential-matrix"),
-        ("FIXTURE_MM", "synthetic-credential-mattermost"),
-        ("FIXTURE_SB", "synthetic-credential-slack-bot"),
-        ("FIXTURE_SA", "synthetic-credential-slack-app"),
-        ("FIXTURE_DC", "synthetic-credential-discord"),
+        (
+            "FIXTURE_TG",
+            "101:synthetic-credential-telegram",
+            "telegram.token",
+        ),
+        (
+            "FIXTURE_MX",
+            "synthetic-credential-matrix",
+            "matrix.accessToken",
+        ),
+        (
+            "FIXTURE_MM",
+            "synthetic-credential-mattermost",
+            "mattermost.token",
+        ),
+        (
+            "FIXTURE_SB",
+            "synthetic-credential-slack-bot",
+            "slack.botToken",
+        ),
+        (
+            "FIXTURE_SA",
+            "synthetic-credential-slack-app",
+            "slack.appToken",
+        ),
+        (
+            "FIXTURE_DC",
+            "synthetic-credential-discord",
+            "discord.botToken",
+        ),
     ];
-    let run = |missing: Option<&str>, unsupported_sdk: bool| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_soulsteads-messaging"));
+    let run = async |missing: Option<(&str, &str)>, unsupported_sdk: bool| {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_soulsteads-messaging"));
         command
             .current_dir(&root)
             .env_clear()
             .env("RUST_LOG", "trace");
-        for (name, value) in credentials {
-            if missing != Some(name) {
+        for (name, value, _) in credentials {
+            if missing.map(|(name, _)| name) != Some(name) {
                 command.env(name, value);
             }
         }
-        let output = command
-            .args(["--check-config", "--config"])
-            .arg(&path)
-            .output()
-            .unwrap();
+        let output = tokio::time::timeout(
+            Duration::from_secs(10),
+            command
+                .args(["--check-config", "--config"])
+                .arg(&path)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("offline configuration check timed out")
+        .unwrap();
         let stdout = String::from_utf8(output.stdout).unwrap();
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(
@@ -350,10 +386,14 @@ fn all_five_gateway_bindings_and_workspace_validate_offline_without_secret_outpu
             assert!(!output.status.success());
             assert!(stdout.is_empty());
             assert!(stderr.contains("Enabled connector requires platform-sdks build feature"));
-        } else if let Some(name) = missing {
+        } else if let Some((name, expected)) = missing {
             assert!(!output.status.success(), "accepted missing {name}");
             assert!(stdout.is_empty());
-            assert!(!stderr.is_empty(), "missing {name} yielded no diagnostic");
+            assert_eq!(output.status.code(), Some(1));
+            assert!(
+                stderr.contains(expected),
+                "missing {name} lacked its connector field diagnostic: {stderr}"
+            );
         } else {
             assert!(output.status.success(), "{stderr}");
             assert!(stdout.contains("no connectors started"), "{stdout}");
@@ -364,14 +404,14 @@ fn all_five_gateway_bindings_and_workspace_validate_offline_without_secret_outpu
     if !cfg!(feature = "platform-sdks") {
         // The reduced binary must reject Matrix explicitly. Exercise the same
         // other four bindings without it; hosted default-feature CI covers all five.
-        run(None, true);
+        run(None, true).await;
         manifest["agents"][0]["config"]["matrix"]["enabled"] = json!(false);
         fs::write(&path, manifest.to_string()).unwrap();
     }
-    run(None, false);
-    for (name, _) in credentials {
+    run(None, false).await;
+    for (name, _, expected) in credentials {
         if cfg!(feature = "platform-sdks") || name != "FIXTURE_MX" {
-            run(Some(name), false);
+            run(Some((name, expected)), false).await;
         }
     }
     assert_eq!(fs::read_to_string(path).unwrap(), manifest.to_string());
