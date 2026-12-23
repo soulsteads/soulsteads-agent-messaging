@@ -82,6 +82,22 @@ def smoke():
             env=env, capture_output=True, check=True, timeout=5
         )
         assert not trial.exists() and not incomplete.stdout
+        # A user-created private root is not a previously prepared Workspace.
+        # Refuse it before writing a manifest, child directories or a key.
+        for populated in (False, True):
+            existing = scratch / ("existing-populated" if populated else "existing-empty")
+            existing.mkdir(mode=0o700)
+            if populated:
+                (existing / "keep.txt").write_text("Existing project data")
+            before = {entry.name: entry.read_bytes() for entry in existing.iterdir()}
+            refused = subprocess.run(
+                [*args, "--prepare", "--directory", str(existing), "--port", str(port), "--backend", "codex"],
+                env=env, capture_output=True, timeout=30
+            )
+            assert refused.returncode != 0
+            assert b"Existing Workspace setup is incomplete or unsafe" in refused.stderr
+            assert b"nonexistent --directory" in refused.stderr
+            assert before == {entry.name: entry.read_bytes() for entry in existing.iterdir()}
         started = time.monotonic()
         completed = subprocess.run(
             ["bash", "-s", "--", "--prepare", *opts], input=SCRIPT.read_bytes(),

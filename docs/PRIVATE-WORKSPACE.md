@@ -150,6 +150,15 @@ does not edit shell startup files; use the printed path (or repeat the `export P
 command) in a new shell. Existing
 configuration and keys are not replaced. No external chat account is configured.
 
+If you set `workspace setup --directory`, use an absolute **Workspace state
+root**, not an agent's project directory. For first setup choose a nonexistent
+path with an existing parent; do not create the state root yourself. Setup
+creates it with owner-only permissions. A completed setup can be reused with
+the same options. An empty, partial, or unsafe existing root is refused; keep
+it intact and choose another nonexistent destination. The generated `files/`
+subdirectory is the ordinary agent's project (a native Harness instead uses
+its separately configured workspace).
+
 ## Guided Soulsteads Agent Harness setup (source builds)
 
 If your Messaging build lists `soulsteads` in `workspace setup --help`,
@@ -504,7 +513,7 @@ agent tool setups keep their behavior.
 - Agent replies support headings, emphasis, lists, code blocks, tables, and HTTP(S) links. Raw HTML is not executed. Completed replies can include up to four downloadable text files within the saved reply size limit. Use **Create a file** in an empty direct chat to draft a request, or ask your agent to return a fenced block opening with ```` ```file notes.md ````, followed by the file text and a closing ```` ``` ```` on its own line. Downloads come from the saved reply, not from paths on the gateway. Binary files and arbitrary host-file downloads are not supported.
 - A chat opens with its most recent turns. Use **Load older messages** to read earlier history. There is no workspace-wide transcript turn quota and no automatic pruning. The existing conversation, per-message and concurrent-turn limits still apply. If a send cannot be confirmed, use **Refresh chat before sending** beside the retained draft and check the transcript before deciding whether to send again. For a routine refresh, use **Chat options → Refresh chat**.
 - The workspace does not automatically delete transcripts or retry a prompt after an interruption. If you lose the connection after sending, reopen the conversation and check the recorded turn before sending again. Live typing, activity, and approval prompts are not part of the saved transcript and are not replayed after a restart.
-- A clean stop removes the socket. After a crash, confirm the prior service has stopped and the entry is a stale socket before a trusted host operator removes it. Messaging does not remove a pre-existing socket on startup. If storage cannot confirm a write, the workspace returns an unavailable response instead of reporting the change as saved. A completed reply awaiting a write is retained in memory until a later request or orderly shutdown confirms the write. A process crash before that confirmation can still lose the reply. Saved running turns with neither a worker nor a retained outcome become interrupted; they are not replayed. A malformed journal or a different configured owner blocks startup. Preserve the affected data and restore a verified backup rather than discarding history.
+- A clean stop removes the socket. If startup reports **Workspace socket address is already in use**, stop the prior service first. After a crash, a trusted host operator must verify the existing entry is an owned stale socket and has no listener before moving it aside. Leave active, foreign-owned, symlink, or other unexpected entries untouched. Messaging does not remove a pre-existing socket on startup. If storage cannot confirm a write, the workspace returns an unavailable response instead of reporting the change as saved. A completed reply awaiting a write is retained in memory until a later request or orderly shutdown confirms the write. A process crash before that confirmation can still lose the reply. Saved running turns with neither a worker nor a retained outcome become interrupted; they are not replayed. A malformed journal or a different configured owner blocks startup. Preserve the affected data and restore a verified backup rather than discarding history.
 
 ### Upgrade, back up, and restore
 

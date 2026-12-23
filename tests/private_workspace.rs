@@ -1564,6 +1564,10 @@ async fn restart_after_interruption_keeps_history_without_replaying() {
     let before = fs::read(&journal).unwrap();
     let blocked = f.command("--serve").output().unwrap();
     assert!(!blocked.status.success());
+    let stderr = String::from_utf8_lossy(&blocked.stderr);
+    assert!(stderr.contains("Workspace socket address is already in use"));
+    assert!(stderr.contains("owned stale socket with no listener"));
+    assert!(!stderr.contains(socket.to_str().unwrap()));
     assert!(socket.exists());
     assert_eq!(
         fs::read(journal).unwrap(),
@@ -1579,6 +1583,48 @@ async fn restart_after_interruption_keeps_history_without_replaying() {
     assert_eq!(row["turns"].as_array().unwrap().len(), 1);
     assert!(row["progress"].is_null());
     restarted.stop().await;
+}
+
+#[test]
+fn existing_socket_entries_are_reported_without_replacing_them() {
+    use std::os::unix::{fs::MetadataExt, net::UnixListener};
+
+    for entry in ["active", "regular", "symlink"] {
+        let f = Fixture::new();
+        let socket = f.dir.join("workspace.sock");
+        let listener = match entry {
+            "active" => Some(UnixListener::bind(&socket).unwrap()),
+            "regular" => {
+                fs::write(&socket, b"preserve this file").unwrap();
+                None
+            }
+            _ => {
+                std::os::unix::fs::symlink(&f.config, &socket).unwrap();
+                None
+            }
+        };
+        let before = fs::symlink_metadata(&socket).unwrap();
+        let blocked = f.command("--serve").output().unwrap();
+        assert!(!blocked.status.success(), "{entry} entry was accepted");
+        let stderr = String::from_utf8_lossy(&blocked.stderr);
+        assert!(
+            stderr.contains("Workspace socket address is already in use"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains(socket.to_str().unwrap()));
+        let after = fs::symlink_metadata(&socket).unwrap();
+        assert_eq!(
+            (before.dev(), before.ino(), before.mode()),
+            (after.dev(), after.ino(), after.mode())
+        );
+        assert!(!f.dir.join("workspace.json").exists());
+        if entry == "regular" {
+            assert_eq!(fs::read(&socket).unwrap(), b"preserve this file");
+        } else if entry == "symlink" {
+            assert_eq!(fs::read_link(&socket).unwrap(), f.config);
+        }
+        drop(listener);
+    }
 }
 
 async fn start_fixture_turn(client: &Client, text: &str) -> (String, String) {

@@ -66,6 +66,7 @@ enum Command {
 enum WorkspaceCommand {
     /// Create a standalone local Workspace and start a user service.
     Setup {
+        /// Absolute Workspace state root (not a project); choose a nonexistent path for first setup or reuse an existing complete setup.
         #[arg(long)]
         directory: Option<PathBuf>,
         #[arg(long, value_enum)]
@@ -1142,6 +1143,8 @@ async fn serve_agents_until(
                                 "Missing workspace access key; run workspace issue-key --directory <privateWorkspace.directory> while stopped",
                             "Invalid workspace access-key verifier" => "Invalid workspace access-key verifier",
                             "Unsafe or oversized journal" => "Unsafe or oversized journal",
+                            "Journal directory is already in use" => "Journal directory is already in use; stop the existing Workspace service before restarting",
+                            "Workspace socket address is already in use" => "Workspace socket address is already in use. Stop the previous service. If it crashed, a trusted host operator must verify the existing entry is an owned stale socket with no listener before moving it aside. Messaging does not replace existing filesystem entries.",
                             _ => "unable to prepare local bindings",
                         };
                         eprintln!("Private workspace: {hint}");

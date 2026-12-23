@@ -328,7 +328,16 @@ fn prepare(root: &Path, acp: Value, port: u16, mode: Mode) -> Result<bool> {
                 "A setup directory already exists; nothing was overwritten."
             );
         }
-        validate_private_directory(dir)?;
+        if fresh {
+            validate_private_directory(dir)?;
+        } else {
+            // An existing root is only admitted as a complete setup. In
+            // particular a user's pre-created project or empty directory must
+            // not be initialized implicitly or produce a raw ENOENT error.
+            validate_private_directory(dir).context(
+                "Existing Workspace setup is incomplete or unsafe; choose a new nonexistent --directory (Workspace state root, not a project directory). Existing state was not changed.",
+            )?;
+        }
     }
     let mut agent = json!({"acp": acp});
     for connector in [
@@ -360,7 +369,7 @@ fn prepare(root: &Path, acp: Value, port: u16, mode: Mode) -> Result<bool> {
         );
     } else {
         let previous = Disk::read_snapshot(root, MANIFEST, 32 * 1024)?.context(
-            "Setup was incomplete; use a new directory without removing existing state.",
+            "Existing Workspace setup is incomplete; choose a new nonexistent --directory (Workspace state root, not a project directory). Existing state was not changed.",
         )?;
         ensure!(
             serde_json::from_slice::<Value>(&previous)? == expected,
