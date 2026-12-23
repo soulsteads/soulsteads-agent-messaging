@@ -193,12 +193,14 @@ pub struct Control {
     pending: Arc<AtomicBool>,
     retiring: Arc<AtomicBool>,
     verified: Arc<AtomicBool>,
+    degraded: Arc<AtomicBool>,
 }
 
 pub struct ControlReceiver {
     requests: mpsc::Receiver<ApplyRequest>,
     retiring: Arc<AtomicBool>,
     verified: Arc<AtomicBool>,
+    degraded: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
@@ -207,6 +209,7 @@ pub struct ControlStatus {
     pub pending: bool,
     pub retiring: bool,
     pub polling_verified: bool,
+    pub degraded: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
@@ -240,17 +243,20 @@ pub fn control_channel() -> (Control, ControlReceiver) {
     let pending = Arc::new(AtomicBool::new(false));
     let retiring = Arc::new(AtomicBool::new(false));
     let verified = Arc::new(AtomicBool::new(false));
+    let degraded = Arc::new(AtomicBool::new(false));
     (
         Control {
             requests,
             pending,
             retiring: retiring.clone(),
             verified: verified.clone(),
+            degraded: degraded.clone(),
         },
         ControlReceiver {
             requests: receiver,
             retiring,
             verified,
+            degraded,
         },
     )
 }
@@ -261,6 +267,7 @@ impl Control {
             pending: self.pending.load(Ordering::Acquire),
             retiring: self.retiring.load(Ordering::Acquire),
             polling_verified: self.verified.load(Ordering::Acquire),
+            degraded: self.degraded.load(Ordering::Acquire),
         }
     }
     /// The caller supplies a saved, owner-reviewed candidate and a checker
@@ -271,6 +278,9 @@ impl Control {
         token: String,
         still_current: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> ApplyOutcome {
+        if self.degraded.load(Ordering::Acquire) {
+            return ApplyOutcome::Unavailable;
+        }
         if !crate::connectors::http::valid_telegram_token(&token) {
             return ApplyOutcome::CandidateUnverified;
         }
@@ -323,9 +333,51 @@ async fn current_revision(check: &Arc<dyn Fn() -> bool + Send + Sync>) -> bool {
         .unwrap_or(false)
 }
 
+#[derive(Debug)]
+struct PollingRetryExhausted;
+
+impl std::fmt::Display for PollingRetryExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Telegram polling retry limit reached")
+    }
+}
+impl std::error::Error for PollingRetryExhausted {}
+
+/// A known provider-local polling failure must not shut down unrelated
+/// connectors. Keep the logical task alive until requested shutdown, but do
+/// not restart an exhausted generation without a safely settled cursor.
+pub(super) async fn run_controlled(
+    platform: Platform,
+    bridge: Arc<Bridge>,
+    mut shutdown: watch::Receiver<bool>,
+    control: ControlReceiver,
+) -> Result<()> {
+    let degraded = control.degraded.clone();
+    let result = run_controlled_inner(platform, bridge, shutdown.clone(), control).await;
+    if result
+        .as_ref()
+        .is_err_and(|error| error.is::<PollingRetryExhausted>())
+    {
+        // The inner supervisor and its poll/handler JoinSets have been
+        // dropped; no further apply can be accepted by the closed receiver.
+        // Do not mask panics, invariant errors, or unrelated failures.
+        degraded.store(true, Ordering::Release);
+        eprintln!(
+            "Telegram polling stopped after its retry limit; other connectors remain running"
+        );
+        while !*shutdown.borrow_and_update() {
+            if shutdown.changed().await.is_err() {
+                break;
+            }
+        }
+        return Ok(());
+    }
+    result
+}
+
 /// Own one polling generation at a time. The JoinSet is retained even when
 /// the HTTP caller disappears; dropping the supervisor aborts its child.
-pub(super) async fn run_controlled(
+async fn run_controlled_inner(
     mut platform: Platform,
     bridge: Arc<Bridge>,
     shutdown: watch::Receiver<bool>,
@@ -792,7 +844,7 @@ async fn poll_updates(
             Err(_) => {
                 failures += 1;
                 if failures >= 10 {
-                    bail!("Telegram polling retry limit reached");
+                    return Err(PollingRetryExhausted.into());
                 }
                 let delay = std::time::Duration::from_secs((1u64 << failures.min(5)).min(30));
                 tokio::select! { _=shutdown.changed()=>break, _=tokio::time::sleep(delay)=>{} }

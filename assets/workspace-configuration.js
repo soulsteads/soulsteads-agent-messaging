@@ -430,11 +430,17 @@
       }
       if (current.id === 'telegram' && agent.telegramLiveApply) {
         const connection = agent.telegramLiveApply;
-        const summary = node('p', connection.pending
-          ? 'A live Telegram change is still settling.'
-          : connection.pollingVerified
-            ? 'The running Telegram consumer has verified a polling response.'
-            : 'The running Telegram consumer has not verified a polling response yet.');
+        const summary = node('p');
+        const updateConnectionSummary = () => {
+          summary.textContent = connection.degraded
+            ? 'Telegram polling stopped after repeated failures. Other chat connections remain running. Check the saved token and ask the host operator to recover this connector; live apply is unavailable because its last cursor may be uncertain.'
+            : connection.pending
+              ? 'A live Telegram change is still settling.'
+              : connection.pollingVerified
+                ? 'The running Telegram consumer has verified a polling response.'
+                : 'The running Telegram consumer has not verified a polling response yet.';
+        };
+        updateConnectionSummary();
         const help = node('p', 'Apply the token already saved on the host to this same bot. The running sender and room policy must be unchanged. Other configuration edits still require restart.');
         help.className = 'connector-instructions';
         const apply = node('button','Apply saved Telegram token');
@@ -443,9 +449,12 @@
         const result = node('p');
         result.setAttribute('role','status');
         card.append(summary,help,apply,result);
-        updateCards.push(() => { apply.disabled = busy || stale || state.locked || connection.pending; });
+        updateCards.push(() => {
+          updateConnectionSummary();
+          apply.disabled = busy || stale || state.locked || connection.pending || connection.degraded;
+        });
         apply.addEventListener('click',async () => {
-          if (busy || stale || state.locked || connection.pending) return;
+          if (busy || stale || state.locked || connection.pending || connection.degraded) return;
           busy = saving = true;
           result.textContent = 'Verifying the saved token and waiting for an idle connector…';
           sync();
