@@ -701,6 +701,18 @@ try {
   page.off('request', countOutagePosts);
 
   const commands = page.getByRole('group', {name: 'Workspace commands'});
+  const commandLauncher = page.getByRole('button', {name: 'Workspace commands', exact: true});
+  assert.equal(await commandLauncher.isEnabled(), false, 'An ordinary unsent draft must not be overwritten by the launcher');
+  assert.equal(await message.inputValue(), 'Unsent while disconnected and still editing');
+  await message.fill('');
+  await commandLauncher.click();
+  assert.equal(await commands.isVisible(), true);
+  assert.equal(await commandLauncher.getAttribute('aria-expanded'), 'true');
+  assert.equal(await message.inputValue(), '/');
+  await message.press('Escape');
+  assert.equal(await commandLauncher.getAttribute('aria-expanded'), 'false');
+  assert.equal((await readChat()).id, null, 'The launcher must not send a prompt');
+  await message.fill('');
   await message.fill('/');
   assert.equal(await commands.isVisible(), true, 'Typing / should reveal workspace commands');
   await message.press('Escape');
@@ -769,8 +781,21 @@ try {
   const attachment = {name: 'pixel.png', mimeType: 'image/png', buffer: Buffer.from(data, 'base64')};
   const chooser = page.waitForEvent('filechooser');
   await page.getByLabel('Attach images').click();
-  await (await chooser).setFiles(attachment);
+  await (await chooser).setFiles([attachment, {...attachment, name:'extra.png'}]);
   await says(page, '#image-selection', 'pixel.png');
+  const previews = page.getByRole('list', {name:'Selected images'});
+  await previews.getByRole('button', {name:'Remove extra.png', exact:true}).click();
+  assert.equal(await previews.getByRole('listitem').count(),1);
+  assert.equal(await message.inputValue(),firstMessage);
+  assert.equal(await commandLauncher.isEnabled(),false);
+  await page.waitForFunction(() => document.querySelector('#image-previews img')?.naturalWidth === 1);
+  assert.equal(await previews.getByRole('button', {name:'Remove pixel.png', exact:true}).isVisible(),true);
+  assert.equal(await previews.getByText('extra.png',{exact:true}).count(),0);
+  const polishScreenshots = process.env.SOULSTEADS_CHAT_POLISH_CAPTURE_DIR;
+  if (polishScreenshots) {
+    await mkdir(polishScreenshots,{recursive:true});
+    await page.screenshot({path:join(polishScreenshots,'composer-desktop.png'),animations:'disabled'});
+  }
   await page.getByRole('button', {name: 'Clear attachments'}).click();
   assert.equal(await page.locator('#image-selection').isVisible(), false);
   assert.equal(await message.inputValue(), firstMessage);
@@ -1153,13 +1178,19 @@ try {
   await says(mobile, '#transcript', transcript.turns[0].reply);
   assert.equal(await mobile.getByRole('searchbox').isVisible(), false, 'Opening a thread should collapse the mobile sidebar');
   assert.equal(await mobile.getByRole('button', {name: 'Agents', exact: true}).getAttribute('aria-expanded'), 'false');
-  for (const viewport of [{width: 320, height: 660}, {width: 375, height: 812}]) {
+  for (const viewport of [{width: 320, height: 660}, {width: 375, height: 812}, {width: 411, height: 814}, {width: 749, height: 654}]) {
     await mobile.setViewportSize(viewport);
     const composer = mobile.getByLabel('Message', {exact: true});
-    await composer.fill('/');
+    await composer.fill('');
+    const launcher = mobile.getByRole('button', {name:'Workspace commands',exact:true});
+    await launcher.click();
+    assert.equal(await composer.inputValue(),'/');
     const palette = await mobile.getByRole('group', {name: 'Workspace commands'}).boundingBox();
     assert.ok(palette && palette.x >= 0 && palette.x + palette.width <= viewport.width,
       `The command menu should fit the ${viewport.width}px viewport`);
+    if (polishScreenshots && [411,749].includes(viewport.width)) {
+      await mobile.screenshot({path:join(polishScreenshots,`commands-${viewport.width}x${viewport.height}.png`),animations:'disabled'});
+    }
     await composer.press('Escape');
     await composer.fill('');
     assert.equal(await mobile.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);

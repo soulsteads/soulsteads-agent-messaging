@@ -1808,6 +1808,7 @@ document.querySelector('.sign-out')?.addEventListener('submit', () => clearWorks
 function syncSend(active = Boolean(activeTurn())) {
   const local = $('message').value.trim() === '/' || Boolean(workspaceCommand($('message').value));
   $('send').disabled = state.busy || !draftAgent() || (!local && (active || state.chatReadFailure || state.writeUnconfirmed || state.directChanged || !homeReady()));
+  syncCommandLauncher();
 }
 
 const liveReadFailure = 'Live updates unavailable. The turn may still be running.';
@@ -2016,7 +2017,46 @@ function drawAttachments() {
   const names = state.draftFiles.map(file => file.name);
   $('image-names').textContent = names.join(', ');
   $('image-selection').hidden = !names.length;
+  const previews = $('image-previews');
+  previews.replaceChildren();
+  const limits = attachmentLimits();
+  // The File objects remain in the in-memory draft. Only small enrolled
+  // raster files are decoded for a local preview, never uploaded or cached.
+  // Larger/unsupported files still get a name and size for easy removal.
+  state.draftFiles.forEach((file, index) => {
+    const row = node('li', 'image-preview');
+    const thumb = node('span', 'image-preview-thumb', 'IMG');
+    thumb.setAttribute('aria-hidden', 'true');
+    const text = node('span', 'image-preview-details');
+    text.append(node('strong', '', file.name), node('span', '', imageBytes(file.size)));
+    const remove = node('button', 'image-preview-remove', '×');
+    remove.type = 'button';
+    remove.setAttribute('aria-label', `Remove ${file.name}`);
+    remove.addEventListener('click', () => {
+      if (state.locked || state.busy || state.draftFiles[index] !== file) return;
+      state.draftFiles = state.draftFiles.filter((_, at) => at !== index);
+      $('images').value = '';
+      drawAttachments();
+      const next = previews.children[Math.min(index, previews.children.length - 1)]?.querySelector('button');
+      (next ?? $('images')).focus();
+    });
+    row.append(thumb, text, remove);
+    previews.append(row);
+    if (index >= (limits?.maxFiles ?? 0) || file.size > Math.min(limits?.maxBytes ?? 0, 1024 * 1024)
+      || !limits?.mimeTypes.includes(file.type) || !['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (state.locked || !row.isConnected || state.draftFiles[index] !== file || typeof reader.result !== 'string' || !reader.result.startsWith(`data:${file.type};base64,`)) return;
+      const image = node('img', '');
+      image.alt = '';
+      image.src = reader.result;
+      image.addEventListener('error', () => { if (thumb.isConnected) thumb.textContent = 'IMG'; }, {once: true});
+      thumb.replaceChildren(image);
+    };
+    reader.readAsDataURL(file);
+  });
   syncDraftWarning();
+  syncCommandLauncher();
 }
 
 $('images').addEventListener('change', () => {
@@ -2100,6 +2140,27 @@ function workspaceCommand(text) {
   return command && {...command, invalid: tokens.length > 1};
 }
 
+function syncCommandLauncher() {
+  const launcher = $('command-launcher');
+  const value = $('message').value.trim();
+  launcher.disabled = state.locked || state.busy || !draftAgent() || Boolean(state.draftFiles.length)
+    || Boolean(value && (!/^\/[a-z_-]*$/i.test(value) || ![...$('command-options').children].some(button => [button.dataset.command, button.dataset.alias].some(name => name?.startsWith(value.toLowerCase())))));
+  launcher.setAttribute('aria-expanded', String(!$('workspace-commands').hidden));
+}
+$('command-launcher').addEventListener('click', () => {
+  if ($('command-launcher').disabled) return;
+  if (!$('workspace-commands').hidden) {
+    state.commandsDismissed = true;
+    drawCommands();
+    return;
+  }
+  const input = $('message');
+  if (!input.value.trim()) input.value = '/';
+  updateCommandInput();
+  input.focus({preventScroll: true});
+  input.setSelectionRange(input.value.length, input.value.length);
+});
+
 function drawCommands() {
   const value = $('message').value.trim().toLowerCase();
   const show = !state.commandsDismissed && /^\/[a-z_-]*$/.test(value);
@@ -2109,6 +2170,7 @@ function drawCommands() {
     found ||= !button.hidden;
   }
   $('workspace-commands').hidden = !found;
+  syncCommandLauncher();
 }
 
 function updateCommandInput() {
