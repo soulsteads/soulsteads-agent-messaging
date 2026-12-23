@@ -607,7 +607,15 @@ impl Workspace {
             (Listener::Local(socket.listen(1024)?), None)
         } else {
             let path = config.socket_path();
-            let listener = UnixListener::bind(&path).context("Cannot bind private workspace socket; check the configured directory and existing listener")?;
+            let listener = UnixListener::bind(&path).map_err(|error| {
+                if error.kind() == std::io::ErrorKind::AddrInUse {
+                    anyhow::anyhow!("Workspace socket address is already in use")
+                } else {
+                    anyhow::Error::new(error).context(
+                        "Cannot bind private workspace socket; check the configured directory and existing listener",
+                    )
+                }
+            })?;
             let metadata = fs::symlink_metadata(&path)?;
             ensure!(
                 metadata.file_type().is_socket(),
