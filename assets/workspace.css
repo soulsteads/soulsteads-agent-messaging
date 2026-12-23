@@ -627,7 +627,7 @@ pre, .message { white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0
 .connector-card-top { justify-content: space-between; }
 .connector-mark { display: grid; place-items: center; flex: none; width: 2.3rem; height: 2.3rem; border-radius: .7rem; background: var(--brand-soft); color: var(--brand-strong); font-size: .72rem; font-weight: 800; letter-spacing: .04em; }
 .connector-mark.connector-logo { background: #fff; border: 1px solid #d8dee5; }
-.connector-logo img { display: block; width: 1.65rem; height: 1.65rem; object-fit: contain; }
+.connector-mark img { display: block; width: 1.65rem; height: 1.65rem; max-width: 100%; max-height: 100%; object-fit: contain; }
 .connector-attribution { color: var(--muted); font-size: .72rem; line-height: 1.4; margin: .35rem 0 .65rem; }
 .connector-attribution a { color: var(--muted); text-decoration: underline; }
 .connector-chip { border-radius: 1rem; background: #eef1f4; color: #485a6d; padding: .22rem .48rem; font-size: .72rem; font-weight: 700; white-space: nowrap; }

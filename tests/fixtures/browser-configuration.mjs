@@ -133,6 +133,8 @@ try {
       await logo.waitFor({state:'visible'});
       await logo.evaluate(img=>img.decode());
       assert.equal(await mark.getAttribute('aria-hidden'),'true');
+      assert.equal(await mark.evaluate(el=>el.classList.contains('connector-logo')),true);
+      assert.ok(await logo.evaluate(img=>{ const bounds=img.getBoundingClientRect(), parent=img.parentElement.getBoundingClientRect(); return bounds.width>0 && bounds.height>0 && bounds.width<=parent.width && bounds.height<=parent.height; }), id+' mark fits its card');
       assert.equal(await logo.getAttribute('alt'),'');
       assert.ok(await logo.evaluate(img=>img.naturalWidth>0 && img.src.startsWith('data:image/')));
     }
@@ -154,7 +156,8 @@ try {
   for (const view of [desktop,mobile]) {
     const logo = view.panel.locator('.connector-detail .connector-mark[data-connector="telegram"] img');
     await logo.evaluate(img=>img.decode());
-    assert.ok(await logo.evaluate(img=>img.naturalWidth>0));
+    assert.ok(await logo.evaluate(img=>img.naturalWidth>0 && img.parentElement.classList.contains('connector-logo') && img.getBoundingClientRect().width<=img.parentElement.getBoundingClientRect().width));
+    assert.equal(await view.page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
     assert.equal(await view.panel.getByRole('link',{name:'The Matrix.org Foundation'}).count(),1);
   }
   if (screenshotDir) {
