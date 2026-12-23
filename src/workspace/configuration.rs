@@ -124,7 +124,7 @@ impl ConfigurationEditor {
                 let connectors: Vec<_> = cards.as_array()?.iter().map(|card| {
                     let enabled = agent.config[card["id"].as_str().unwrap_or_default()]["enabled"] == true;
                     let mut result = json!({"id":card["id"],"enabledInConfig":enabled,"setupGuidance":card["setupGuidance"],"connectionVerified":false});
-                    for key in ["unavailable", "credentialConfigured", "credentialRequirements"] {
+                    for key in ["unavailable", "credentialConfigured", "credentialRequirements", "setupConfigured", "setupRequirements", "usesPairing", "liveStatus"] {
                         if let Some(value) = card.get(key) { result[key] = value.clone(); }
                     }
                     result
@@ -134,6 +134,101 @@ impl ConfigurationEditor {
         Ok(
             json!({"source":"saved_manifest","connectionVerified":false,"liveApplySupported":false,"agents":agents}),
         )
+    }
+
+    /// The optional live CLI view uses the same enrolled owner API as
+    /// Workspace. It never probes providers, emits credentials or sends a
+    /// second person's session cookie. Without an access key, inspect remains
+    /// a strictly offline saved-manifest view.
+    pub async fn inspect_live_connectors(
+        path: &Path,
+        environment: BTreeMap<String, String>,
+        access_key: &str,
+    ) -> Result<Value> {
+        Self::validate_manifest_path(path)?;
+        ensure!(
+            !access_key.trim().is_empty() && access_key.len() <= 4096,
+            "Expected Workspace access key on private input"
+        );
+        let parent = path.parent().context("Missing manifest directory")?;
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("Invalid manifest filename")?;
+        let bytes =
+            Disk::read_snapshot(parent, name, LIMIT)?.context("Gateway manifest is missing")?;
+        let raw = crate::settings::parse_object(std::str::from_utf8(&bytes)?)
+            .map_err(|_| anyhow::anyhow!("Invalid gateway manifest"))?;
+        let mut saved = Self::inspect_connectors(path, environment.clone())?;
+        let env = crate::config::settings_environment(&std::env::current_dir()?, environment)?;
+        let gateway =
+            Gateway::load(raw, &env).map_err(|_| anyhow::anyhow!("Invalid gateway manifest"))?;
+        let workspace = gateway
+            .workspace
+            .context("Private Workspace is not configured")?;
+        ensure!(
+            workspace.configuration_editor_enabled()?,
+            "Live connector status requires the authenticated loopback Configuration editor"
+        );
+        ensure!(
+            Disk::read_snapshot(parent, name, LIMIT)?.as_deref() == Some(bytes.as_slice()),
+            "Gateway manifest changed; reload and retry"
+        );
+        let origin = &workspace.origin;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(10))
+            .build()?;
+        let login = client
+            .post(format!("{origin}/login"))
+            .header("origin", origin)
+            .form(&[("access_key", access_key)])
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("Cannot reach authenticated local Workspace"))?;
+        ensure!(
+            login.status() == reqwest::StatusCode::SEE_OTHER,
+            "Workspace sign-in failed"
+        );
+        let cookie = login
+            .headers()
+            .get("set-cookie")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .filter(|v| v.contains('='))
+            .context("Workspace sign-in returned no session")?
+            .to_owned();
+        let result = async {
+            let response = client.get(format!("{origin}/api/configuration")).header("cookie",&cookie)
+                .send().await.map_err(|_|anyhow::anyhow!("Cannot read running connector status"))?;
+            ensure!(response.status().is_success(),"Running connector status unavailable");
+            let live: Value = response.json().await.map_err(|_|anyhow::anyhow!("Invalid connector status"))?;
+            ensure!(Disk::read_snapshot(parent,name,LIMIT)?.as_deref()==Some(bytes.as_slice()),"Gateway manifest changed; reload and retry");
+            for agent in saved["agents"].as_array_mut().into_iter().flatten() {
+                let Some(row)=live["agents"].as_array().into_iter().flatten().find(|row|row["id"]==agent["id"]) else { continue; };
+                for connector in agent["connectors"].as_array_mut().into_iter().flatten() {
+                    let Some(other)=row["connectors"].as_array().into_iter().flatten().find(|other|other["id"]==connector["id"]) else { continue; };
+                    let source=&other["liveStatus"];
+                    let state=source["state"].as_str().filter(|state| ["starting","connected","reconnecting","degraded","awaiting_connection","stopped","not_running","unknown","unverified","workspace_available"].contains(state)).unwrap_or("unknown");
+                    let verified=matches!(state,"connected"|"workspace_available") && source["connectionVerified"]==true;
+                    connector["connectionVerified"]=json!(verified);
+                    connector["liveStatus"]=json!({"state":state,"connectionVerified":verified,"ageSeconds":source["ageSeconds"].as_u64()});
+                }
+            }
+            saved["source"]=json!("saved_manifest_and_running_workspace");
+            if let Some(root)=saved.as_object_mut() { root.remove("connectionVerified"); }
+            saved["liveStatusAvailable"]=json!(true);
+            Ok(saved)
+        }.await;
+        let _ = client
+            .post(format!("{origin}/logout"))
+            .header("cookie", &cookie)
+            .header("origin", origin)
+            .timeout(std::time::Duration::from_secs(3))
+            .send()
+            .await;
+        result
     }
 
     /// Probe the saved credential for one locally owned Workspace agent.

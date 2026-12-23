@@ -91,6 +91,9 @@ enum WorkspaceCommand {
         /// Emit structured, non-secret setup metadata.
         #[arg(long)]
         json: bool,
+        /// Include live transport observations using a private Workspace key on non-terminal stdin.
+        #[arg(long)]
+        access_key_stdin: bool,
     },
     /// Check a saved Telegram credential and webhook state without starting a consumer.
     TestTelegram {
@@ -960,6 +963,10 @@ async fn prepare_agent_tasks(
         let connector = Platform::new(platform, &base, &token, "", "");
         let bridge = bridge.clone();
         let (key, receiver) = connector_stops.register(&agent.id, platform)?;
+        bridge.observe_connector(
+            platform,
+            soulsteads_messaging::runtime::ConnectorHealth::Starting,
+        );
         if multi_agent {
             let connector = if platform == "slack" {
                 connector.identify_gateway_slack().await
@@ -1034,6 +1041,10 @@ async fn prepare_agent_tasks(
         }
         let bridge = bridge.clone();
         let (key, receiver) = connector_stops.register(&agent.id, platform)?;
+        bridge.observe_connector(
+            platform,
+            soulsteads_messaging::runtime::ConnectorHealth::Starting,
+        );
         let phase = Phase::Connector(platform);
         if platform == "matrix" {
             let client = soulsteads_messaging::connectors::matrix::connect(
@@ -1064,11 +1075,11 @@ async fn prepare_agent_tasks(
                     "WhatsApp gateway state does not match its agent binding"
                 );
             }
-            let bot = prepare_whatsapp(settings, bridge, origins)
+            let bot = prepare_whatsapp(settings, bridge.clone(), origins)
                 .await
                 .startup(phase, "client-preparation-failed")?;
             tasks.push(PreparedTask::connector(key, receiver.clone(), async move {
-                soulsteads_messaging::connectors::whatsapp::run(bot, receiver)
+                soulsteads_messaging::connectors::whatsapp::run_observed(bot, receiver, bridge)
                     .await
                     .startup(phase, "consumer-failed")
             }));
@@ -1331,13 +1342,24 @@ async fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
         }
         #[cfg(unix)]
         Command::Workspace {
-            command: WorkspaceCommand::Connectors { json },
+            command:
+                WorkspaceCommand::Connectors {
+                    json,
+                    access_key_stdin,
+                },
         } => {
             let path = config.context("workspace connectors requires --config PATH")?;
             let path = std::env::current_dir()?.join(path);
-            let status = soulsteads_messaging::workspace::ConfigurationEditor::inspect_connectors(
-                &path, std::env::vars().collect(),
-            ).map_err(|_| {
+            let status = if access_key_stdin {
+                use std::io::{IsTerminal, Read};
+                anyhow::ensure!(!std::io::stdin().is_terminal(), "Supply the Workspace access key from private non-terminal input");
+                let mut key = String::new();
+                std::io::stdin().take(4097).read_to_string(&mut key)?;
+                anyhow::ensure!(key.len()<=4096,"Invalid access key input");
+                soulsteads_messaging::workspace::ConfigurationEditor::inspect_live_connectors(&path,std::env::vars().collect(),key.trim_end_matches(['\r','\n'])).await
+            } else {
+                soulsteads_messaging::workspace::ConfigurationEditor::inspect_connectors(&path,std::env::vars().collect())
+            }.map_err(|_| {
                 eprintln!("Connector setup: use a valid owner-only gateway manifest (0600) in a private directory (0700). Run --check-config for validation.");
                 anyhow::anyhow!("Connector setup unavailable")
             })?;
@@ -1345,7 +1367,12 @@ async fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
                 println!("{status}");
             } else {
                 println!(
-                    "Saved connector configuration (connection not tested; changes require service restart)."
+                    "{}",
+                    if access_key_stdin {
+                        "Saved setup and running transport status (message delivery is separate)."
+                    } else {
+                        "Saved connector configuration only (live connection not checked). Use --access-key-stdin with private input for live status."
+                    }
                 );
                 for agent in status["agents"].as_array().into_iter().flatten() {
                     println!("Agent: {}", agent["id"].as_str().unwrap_or_default());
@@ -1363,10 +1390,29 @@ async fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
                                 "disabled in saved configuration"
                             }
                         );
+                        if connector.get("unavailable").is_none() {
+                            println!(
+                                "    Setup fields: {}; live: {}",
+                                if connector["setupConfigured"] == true {
+                                    "configured"
+                                } else {
+                                    "missing requirements"
+                                },
+                                connector["liveStatus"]["state"]
+                                    .as_str()
+                                    .unwrap_or("not_checked")
+                            );
+                        }
                         for requirement in connector["credentialRequirements"]
                             .as_array()
                             .into_iter()
                             .flatten()
+                            .chain(
+                                connector["setupRequirements"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten(),
+                            )
                         {
                             println!(
                                 "    {}: {}",

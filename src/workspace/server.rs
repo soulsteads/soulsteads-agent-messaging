@@ -1210,6 +1210,28 @@ async fn network_candidates(app: &App, value: &mut Value) -> Result<(), Error> {
     Ok(())
 }
 
+fn decorate_connector_health(app: &App, value: &mut Value) {
+    for agent in value["agents"].as_array_mut().into_iter().flatten() {
+        let Some(bridge) = agent["id"].as_str().and_then(|id| app.agents.get(id)) else {
+            continue;
+        };
+        for connector in agent["connectors"].as_array_mut().into_iter().flatten() {
+            let Some(id) = connector["id"].as_str() else {
+                continue;
+            };
+            // A signed-in browser inherently proves Workspace access, not a
+            // model provider turn or the external legacy Web connector.
+            let live = if id == "web" {
+                json!({"state":"workspace_available","connectionVerified":true})
+            } else {
+                bridge.connector_health(id)
+            };
+            connector["connectionVerified"] = live["connectionVerified"].clone();
+            connector["liveStatus"] = live;
+        }
+    }
+}
+
 fn decorate_telegram_controls(app: &App, value: &mut Value) {
     if value["telegramLiveApplyEnrolled"] != true {
         return;
@@ -1231,6 +1253,7 @@ async fn gateway_configuration(State(app): State<App>) -> Api<Json<Value>> {
         .map_err(|_| STORAGE)?
         .map_err(configuration_failure)?;
     network_candidates(&app, &mut value).await?;
+    decorate_connector_health(&app, &mut value);
     decorate_telegram_controls(&app, &mut value);
     Ok(Json(value))
 }
@@ -1345,6 +1368,7 @@ async fn save_gateway_configuration(
         .map_err(|_| STORAGE)?
         .map_err(configuration_failure)?;
     network_candidates(&app, &mut value).await?;
+    decorate_connector_health(&app, &mut value);
     decorate_telegram_controls(&app, &mut value);
     Ok(Json(value))
 }

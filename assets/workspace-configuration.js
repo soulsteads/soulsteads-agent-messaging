@@ -138,8 +138,29 @@
   function connectorStatus(connector) {
     if (connector.unavailable || !connector.fields?.length) return ['Unavailable', 'muted'];
     if (connector.id === 'web') return ['Built in', 'ready'];
-    if (connector.fields.find(field => field.key === 'enabled')?.value) return ['Enabled in config', 'ready'];
-    return connector.id === 'whatsapp' || connector.credentialConfigured ? ['Off', 'muted'] : ['Needs setup', 'attention'];
+    if (!connector.setupConfigured) return ['Needs setup', 'attention'];
+    if (connector.usesPairing && !connector.liveStatus?.connectionVerified) return ['Pairing check', 'muted'];
+    return ['Configured', 'ready'];
+  }
+  function connectionStatus(connector) {
+    const live = connector.liveStatus;
+    const enabled = connector.fields?.find(field => field.key === 'enabled')?.value;
+    const saved = connector.id === 'web' ? 'Built in' : enabled ? 'Enabled' : 'Off';
+    const labels = {
+      connected:'Connected', starting:'Connecting', reconnecting:'Reconnecting',
+      degraded:'Degraded', awaiting_connection:'Awaiting connection / pairing',
+      stopped:'Stopped', not_running:'Not running', not_checked:'Not checked',
+      unverified:'Last connection check is stale', unknown:'Unknown',
+      workspace_available:'Available',
+    };
+    return 'Saved: ' + saved + ' · Live: ' + (labels[live?.state] || 'Not checked');
+  }
+  function liveDetail(connector) {
+    const live = connector.liveStatus;
+    const verified = live?.connectionVerified
+      ? (connector.id === 'web' ? 'This signed-in Workspace is available. Model delivery is separate.' : 'The running transport acknowledged a connection. Message delivery is not verified by this status.')
+      : 'A saved configuration is not proof that the running connection works.';
+    return connectionStatus(connector) + '. ' + verified + ' Reload configuration for the latest observed state.';
   }
   function connectorMark(id) {
     const mark = node('span', summaries[id]?.[0] || '•');
@@ -160,7 +181,9 @@
       chip.className = 'connector-chip';
       top.append(connectorMark(connector.id), chip);
       const label = connectorLabels.get(connector.id) || connector.id;
-      card.append(top, node('h4', label), node('p', summaries[connector.id]?.[1] || 'Chat connector.'));
+      const live = node('p');
+      live.className = 'connector-live-status';
+      card.append(top, node('h4', label), node('p', summaries[connector.id]?.[1] || 'Chat connector.'), live);
       if (!connector.unavailable && connector.fields?.length) {
         const edit = node('button', 'Configure');
         edit.type = 'button';
@@ -179,6 +202,8 @@
         const [text, tone] = connectorStatus(current);
         chip.textContent = text;
         chip.dataset.tone = tone;
+        live.textContent = connectionStatus(current);
+        live.dataset.tone = current.liveStatus?.connectionVerified ? 'ready' : ['degraded','reconnecting','unverified'].includes(current.liveStatus?.state) ? 'attention' : 'muted';
       });
       cards.append(card);
     }
@@ -379,6 +404,22 @@
       titleRow.className = 'connector-title-row';
       titleRow.append(connectorMark(current.id), title);
       card.append(back, titleRow, node('p', 'Agent: ' + agent.id));
+      const live = node('p', liveDetail(current));
+      live.className = 'connector-instructions connector-live-status';
+      card.append(live);
+      updateCards.push(() => {
+        const latest = model.agents.find(a=>a.id===agent.id)?.connectors.find(c=>c.id===current.id) || current;
+        live.textContent = liveDetail(latest);
+      });
+      if (current.setupRequirements?.length) {
+        const required = node('ul');
+        required.setAttribute('aria-label','Required connection settings');
+        for (const field of current.setupRequirements) {
+          required.append(node('li', field.label + ': ' + (field.configured ? 'Configured' : 'Missing') + (field.hostManaged ? ' (host-managed)' : '')));
+        }
+        card.append(required);
+      }
+
       if (current.id === 'whatsapp') {
         const info = node('p', 'After enabling and restarting, open the pairing QR on the host. The QR is not displayed in this Workspace.');
         info.className = 'connector-instructions';
@@ -386,7 +427,7 @@
       }
       if (typeof current.credentialConfigured === 'boolean') {
         const info = node('p', current.credentialConfigured
-          ? (current.id === 'telegram' ? 'Credentials are configured on the host. Use the test below to verify the saved connection.' : 'Credentials are configured on the host. Connection not tested here.')
+          ? (current.id === 'telegram' ? 'Credentials are configured on the host. Use the test below to verify the saved connection.' : 'Credentials are configured on the host. See the live connection status above.')
           : 'Add credentials on the host before enabling this connector.');
         info.className = 'connector-instructions';
         card.append(info);

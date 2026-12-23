@@ -271,8 +271,10 @@ pub(super) async fn run_with_token(
             _ = shutdown.wait_for(|stop| *stop) => break,
             result = socket_once(&platform, &bridge, app, &capacity, &mut tasks, &mut greeted) => result,
         };
+        bridge.observe_connector("slack", crate::runtime::ConnectorHealth::Reconnecting);
         if let Err(error) = result {
             if error.is::<CredentialError>() {
+                bridge.observe_connector("slack", crate::runtime::ConnectorHealth::Degraded);
                 return Err(error);
             }
             eprintln!("Slack Socket Mode: {error}; reconnecting");
@@ -287,6 +289,7 @@ pub(super) async fn run_with_token(
         delay = (delay * 2).min(60);
     }
     tasks.shutdown().await;
+    bridge.observe_connector("slack", crate::runtime::ConnectorHealth::Stopped);
     Ok(())
 }
 
@@ -322,6 +325,7 @@ async fn socket_once(
             return Ok(());
         }
         if *greeted {
+            bridge.observe_connector("slack", crate::runtime::ConnectorHealth::Connected);
             idle.as_mut()
                 .reset(tokio::time::Instant::now() + Duration::from_secs(90));
         }
@@ -341,6 +345,7 @@ async fn socket_once(
             Some("hello") => {
                 verify_gateway_app(platform.slack_app_id.as_deref(), &envelope)?;
                 *greeted = true;
+                bridge.observe_connector("slack", crate::runtime::ConnectorHealth::Connected);
                 idle.as_mut()
                     .reset(tokio::time::Instant::now() + Duration::from_secs(90));
             }
