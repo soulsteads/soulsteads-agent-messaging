@@ -85,7 +85,7 @@ combination has been tested live. See [the setup guide](docs/SETUP.md) for
 Private Workspace is the built-in web chat. Open your configured Workspace URL,
 sign in, and choose an agent from the sidebar. Depending on your setup, either
 Messaging or your HTTPS proxy handles sign-in. No external chat account is needed.
-See [Private Workspace setup](docs/PRIVATE-WORKSPACE.md) to get started.
+See [Private Workspace setup](docs/PRIVATE-WORKSPACE.md) to get started. Builds that support `workspace issue-enrollment` also offer [one-time owner enrollment](docs/PRIVATE-WORKSPACE.md#optional-one-time-owner-enrollment) from the private host terminal; existing access-key setups remain compatible.
 
 The separate `/chat` page and website widget are the [retired web chat](docs/WEB.md),
 not Private Workspace.

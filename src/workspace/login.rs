@@ -1,3 +1,4 @@
+use super::owner::{self, Mode, Record};
 use crate::private_journal::Disk;
 use anyhow::{Context, Result, ensure};
 use axum::http::{HeaderMap, HeaderValue, header};
@@ -11,7 +12,7 @@ use std::{
     fs, io,
     os::unix::fs::MetadataExt,
     path::Path,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -89,6 +90,9 @@ pub fn issue_access_key(directory: &Path, rotate: bool) -> Result<String> {
 pub(super) struct Login {
     verifier: TokenDigest,
     sessions: Mutex<BTreeMap<TokenDigest, Instant>>,
+    owner: Mutex<Result<Option<Record>, ()>>,
+    owner_work: Arc<tokio::sync::Semaphore>,
+    owner_last_attempt: Mutex<Option<Instant>>,
 }
 
 pub(super) enum AttemptError {
@@ -101,6 +105,9 @@ impl Login {
         Ok(Self {
             verifier: read_verifier(disk)?.context(MISSING_VERIFIER)?,
             sessions: Mutex::default(),
+            owner: Mutex::new(Ok(owner::read(disk)?)),
+            owner_work: Arc::new(tokio::sync::Semaphore::new(1)),
+            owner_last_attempt: Mutex::default(),
         })
     }
 
@@ -119,6 +126,96 @@ impl Login {
             &self.verifier,
         )
         .map_err(|_| AttemptError::Invalid)?;
+        self.issue_cookie(headers)
+    }
+
+    pub(super) fn owner_mode(&self) -> Mode {
+        self.owner
+            .lock()
+            .ok()
+            .and_then(|state| {
+                state
+                    .as_ref()
+                    .ok()
+                    .map(|record| owner::mode(record.as_ref()))
+            })
+            .unwrap_or(Mode::Unavailable)
+    }
+
+    // Password hashing is intentionally bounded and moved off async workers.
+    pub(super) fn owner_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let permit = self.owner_work.clone().try_acquire_owned().ok()?;
+        let mut last = self.owner_last_attempt.lock().ok()?;
+        if last.is_some_and(|at| at.elapsed() < Duration::from_millis(500)) {
+            return None;
+        }
+        *last = Some(Instant::now());
+        Some(permit)
+    }
+
+    pub(super) fn prepare_owner(
+        &self,
+        code: &str,
+        username: &str,
+        password: &str,
+    ) -> std::result::Result<(Record, Record), AttemptError> {
+        let pending = self
+            .owner
+            .lock()
+            .map_err(|_| AttemptError::Unavailable)?
+            .as_ref()
+            .map_err(|_| AttemptError::Unavailable)?
+            .clone()
+            .ok_or(AttemptError::Invalid)?;
+        // The slow password derivation must not hold the conversation store
+        // or block browser status reads while a new account is prepared.
+        let account = owner::candidate(&pending, code, username, password)
+            .map_err(|_| AttemptError::Unavailable)?
+            .ok_or(AttemptError::Invalid)?;
+        Ok((pending, account))
+    }
+
+    pub(super) fn commit_owner(
+        &self,
+        disk: &Disk,
+        pending: Record,
+        account: Record,
+    ) -> std::result::Result<(), AttemptError> {
+        let mut state = self.owner.lock().map_err(|_| AttemptError::Unavailable)?;
+        let current = state.as_ref().map_err(|_| AttemptError::Unavailable)?;
+        if current.as_ref() != Some(&pending) {
+            return Err(AttemptError::Invalid);
+        }
+        if owner::commit_account(disk, &pending, &account).is_err() {
+            // Fail closed after ambiguous publication; restart will validate
+            // the durable private state rather than reopen enrollment.
+            *state = Err(());
+            return Err(AttemptError::Unavailable);
+        }
+        *state = Ok(Some(account));
+        Ok(())
+    }
+
+    pub(super) fn attempt_password(
+        &self,
+        username: &str,
+        password: &str,
+        headers: &HeaderMap,
+    ) -> std::result::Result<HeaderValue, AttemptError> {
+        let record = self
+            .owner
+            .lock()
+            .map_err(|_| AttemptError::Unavailable)?
+            .as_ref()
+            .map_err(|_| AttemptError::Unavailable)?
+            .clone();
+        if !owner::verify(record.as_ref(), username, password) {
+            return Err(AttemptError::Invalid);
+        }
+        self.issue_cookie(headers)
+    }
+
+    fn issue_cookie(&self, headers: &HeaderMap) -> std::result::Result<HeaderValue, AttemptError> {
         let mut token = [0_u8; 32];
         SystemRandom::new()
             .fill(&mut token)
