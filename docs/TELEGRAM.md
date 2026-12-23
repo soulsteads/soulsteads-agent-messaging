@@ -180,12 +180,13 @@ bot-wide menu or group menus. This setting does not grant access or change how
 commands run. Turning it off stops synchronization but does not remove a menu
 already registered with Telegram.
 
-The default grouped events view shows a shortened first line of command text
-and status, including OpenCode. **Command text is not redacted and may contain
-credentials.** For shared or sensitive rooms, set
-`toolMessages.showCommandPreview: false` to hide commands while keeping status,
-or set `toolMessages.showOpenCodeCommandPreview: false` to hide only the
-Telegram OpenCode previews.
+The grouped events view displays tool status by default. Set
+`toolMessages.showCommandPreview: true` to opt into shortened command
+previews; recognizable credential values are masked on a best-effort basis.
+Unrecognized secrets may still appear. Leave previews disabled in shared or
+sensitive rooms. Existing explicit `toolMessages.showOpenCodeCommandPreview:
+true` opts in only Telegram OpenCode when the global setting is absent; either
+explicit false wins for that backend.
 Separate tool output is off unless selected with `toolMessages.showOutputFor`;
 previews do not enable it or expose general tool arguments.
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Grouped chat command previews require explicit opt-in with
+  `toolMessages.showCommandPreview: true`. Existing explicit opt-outs and the
+  Telegram OpenCode-only opt-in are respected. The display-only preview masks
+  recognized credential values before truncation; the filter is best effort,
+  not a guarantee against secret disclosure. See [setup guidance](docs/SETUP.md).
+
 ## 0.7.0
 
 - Qualify release packages for Linux x86-64 and ARM64, and for macOS Intel

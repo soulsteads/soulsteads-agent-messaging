@@ -206,7 +206,7 @@ pub fn run() {
                                 "literal",
                                 "print-tool '@channel <b> ```'\nfixture-hidden-tail",
                             ),
-                            ("assignment", "FIXTURE_COLOR=blue rustc --version"),
+                            ("assignment", "FIXTURE_COLOR=blue rustc --version --api-key='fixture-preview-credential value'"),
                         ] {
                             send(json!({"type":"tool_execution_start","toolCallId":id,
                                 "toolName":"bash","args":{"command":command}}));
