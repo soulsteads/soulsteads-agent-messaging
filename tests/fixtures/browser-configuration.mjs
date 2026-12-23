@@ -144,6 +144,17 @@ try {
   const text = await snapshot.text();
   assert.ok(!text.includes(secretMarker) && !text.includes(fixture), 'Do not return credentials or host executable paths');
   const before = JSON.parse(text);
+  const requirements = desktop.panel.getByRole('list',{name:'Credential requirements'});
+  assert.match(await requirements.innerText(), /Bot token: Configured/);
+  assert.ok(!(await requirements.innerText()).includes(secretMarker));
+  const savedStatus = execFileSync(binary,['workspace','connectors','--json','--config',manifest],{cwd:root,env:{}}).toString();
+  assert.ok(!savedStatus.includes(secretMarker) && !savedStatus.includes(fixture));
+  const cli = JSON.parse(savedStatus);
+  assert.equal(cli.connectionVerified,false);
+  assert.equal(cli.liveApplySupported,false);
+  const cliTelegram = cli.agents.find(a=>a.id==='research').connectors.find(c=>c.id==='telegram');
+  assert.deepEqual(cliTelegram.credentialRequirements,before.agents.find(a=>a.id==='research').connectors.find(c=>c.id==='telegram').credentialRequirements);
+  assert.deepEqual(await persisted(),source,'Status CLI must not modify the live manifest');
   const forbidden = await desktop.context.request.patch(api,{headers:{Origin:'https://other.example'},data:{kind:'backend',agent:'research',backend:'copilot',revision:before.revision}});
   assert.equal(forbidden.status(),403);
   const invalid = await desktop.context.request.patch(api,{headers:{Origin:origin},data:{kind:'connector',agent:'research',connector:'telegram',revision:before.revision,values:{token:'another-value'}}});

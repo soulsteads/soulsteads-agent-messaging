@@ -106,6 +106,50 @@ impl Fixture {
     }
 }
 
+#[test]
+fn connector_setup_cli_reads_locked_manifest_without_disclosing_credentials() {
+    let mut f = Fixture::new();
+    f.manifest["agents"][0]["config"]["slack"] = json!({
+        "enabled":false,"botToken":"fixture-credential-marker","appToken":"{env:MISSING_APP}"
+    });
+    let config = serde_json::to_vec(&f.manifest).unwrap();
+    fs::write(&f.config, &config).unwrap();
+    fs::set_permissions(&f.config, fs::Permissions::from_mode(0o600)).unwrap();
+    // The live configuration editor owns this directory's writer lock.
+    let writer = fs::File::open(f.config.parent().unwrap()).unwrap();
+    writer.try_lock().unwrap();
+    let output = Command::new(BINARY)
+        .current_dir(f.root.path())
+        .env_clear()
+        .args(["workspace", "connectors", "--json", "--config"])
+        .arg(&f.config)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let saved: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(saved["source"], "saved_manifest");
+    assert_eq!(saved["connectionVerified"], false);
+    assert_eq!(saved["liveApplySupported"], false);
+    let rows = saved["agents"][0]["connectors"].as_array().unwrap();
+    let slack = rows.iter().find(|row| row["id"] == "slack").unwrap();
+    assert_eq!(
+        slack["credentialRequirements"],
+        json!([
+            {"key":"botToken","label":"Bot token","configured":true},
+            {"key":"appToken","label":"App-level token","configured":false}
+        ])
+    );
+    let output = String::from_utf8(output.stdout).unwrap();
+    assert!(!output.contains("fixture-credential-marker"));
+    assert!(!output.contains("MISSING_APP"));
+    assert!(!output.contains(f.root.path().to_str().unwrap()));
+    assert_eq!(fs::read(&f.config).unwrap(), config);
+}
+
 struct Service(Child);
 impl Service {
     async fn stop(self) {
