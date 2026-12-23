@@ -1783,6 +1783,40 @@ impl Bridge {
             .or_insert_with(|| Arc::new(ConversationSlot::default()))
             .clone())
     }
+    /// Release only the existing owned transport of a durably archived direct
+    /// Workspace chat. Its native session mapping and journal are retained.
+    #[cfg(unix)]
+    pub(crate) async fn retire_archived_workspace(&self, id: uuid::Uuid) -> Result<()> {
+        use std::sync::atomic::Ordering;
+        let key = format!("workspace\0{id}");
+        let Some(slot) = self.sessions.lock().await.get(&key).cloned() else {
+            return Ok(());
+        };
+        let _gate = slot.workspace_gate.try_lock().context("Workspace retirement busy")?;
+        {
+            let mut admission = slot.matrix_admission.lock().unwrap();
+            anyhow::ensure!(!admission.direct_owner && admission.turn.is_none() && !admission.control_pending && admission.requests == 0, "Workspace retirement busy");
+            admission.control_pending = true;
+        }
+        let _reservation = MatrixAdmissionGuard(&slot, None);
+        let mut state = slot.lock().await;
+        if state.client.is_some() {
+            slot.workspace_needs_retirement.store(true, Ordering::Release);
+            slot.retire_workspace_client(&mut state).await?;
+        }
+        #[cfg(feature = "agent-network")]
+        if let Some(tools) = state.agent_tools.take() {
+            tools.close();
+        }
+        self.revoke_local_client("workspace", &id.to_string());
+        drop(state);
+        let mut sessions = self.sessions.lock().await;
+        if sessions.get(&key).is_some_and(|current| Arc::ptr_eq(current, &slot)) {
+            sessions.remove(&key);
+        }
+        Ok(())
+    }
+
     /// Trusted private-workspace ingress, reached only after owner, agent and
     /// conversation admission. It never interprets connector slash commands.
     #[cfg(unix)]

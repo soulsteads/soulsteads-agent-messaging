@@ -90,6 +90,9 @@ fn echo_prompt() {
     }
 }
 fn main() {
+    if let Some(path) = std::env::var_os("ACP_FIXTURE_PID_AUDIT") {
+        std::fs::write(path, std::process::id().to_string()).unwrap();
+    }
     if let Some(path) = std::env::var_os("ACP_FIXTURE_PROVIDER_AUDIT") {
         let mut audit = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
         writeln!(audit, "{}", std::env::var("HARNESS_BASE_URL").unwrap_or_default()).unwrap();

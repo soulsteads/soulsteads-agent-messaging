@@ -1375,34 +1375,64 @@ async fn new_backend_chat(
     if !bridge.workspace_backend_choice_available(&input.backend) {
         return Err(BACKEND_CHOICE_REVOKED);
     }
-    // Serialize with sends waiting for admission. A send from an older tab
-    // still has to match the monotonic active conversation revision.
+    // Keep journal admission and its post-commit retirement alive even if
+    // the request is dropped. Nothing is retired until the archive is durable.
     let cooldown = app.cooldowns.get(&agent).ok_or(NOT_FOUND)?.clone();
-    let _admission = cooldown.lock().await;
-    app.journal_with(move |doc, tx| {
-        let previous = direct_chat(doc, &agent);
-        if previous.map(|row| row.id) != input.conversation
-            || previous.map_or(0, |row| row.revision) != input.revision
-            || previous.is_some_and(|row| row.home_link.is_some() || !input.archive_previous)
-            || tx.running().map_err(storage)?.iter().any(|turn| Some(turn.conversation) == input.conversation) {
-            return Err(CONFLICT);
+    tokio::spawn(async move {
+        let _admission = cooldown.lock().await;
+        let previous_id = input.conversation;
+        let previous_agent = agent.clone();
+        let checked_bridge = bridge.clone();
+        let result = app.journal_with(move |doc, tx| {
+            let previous = direct_chat(doc, &agent);
+            if previous.map(|row| row.id) != input.conversation
+                || previous.map_or(0, |row| row.revision) != input.revision
+                || previous.is_some_and(|row| row.home_link.is_some() || !input.archive_previous)
+                || tx.running().map_err(storage)?.iter().any(|turn| Some(turn.conversation) == input.conversation) {
+                return Err(CONFLICT);
+            }
+            if !checked_bridge.workspace_backend_choice_available(&input.backend) {
+                return Err(BACKEND_CHOICE_REVOKED);
+            }
+            if doc.conversations.len() >= MAX_SESSIONS {
+                return Err((StatusCode::CONFLICT, "Workspace conversation limit reached"));
+            }
+            let revision = input.revision.checked_add(1).ok_or(STORAGE)?;
+            if let Some(id) = input.conversation {
+                doc.conversations.iter_mut().find(|row| row.id == id).ok_or(STORAGE)?.archived = true;
+            }
+            let row = Conversation { id: Uuid::new_v4(), title: agent.clone(), agent,
+                archived:false, revision, creation:None, home_link:None, backend:Some(input.backend) };
+            let result = summary(&row);
+            doc.conversations.push(row);
+            Ok((Json(result), true))
+        }).await;
+        if let Some(id) = previous_id {
+            // Re-read on a storage error: a response may be lost after commit.
+            // A stale or refused archive is never authority to retire a client.
+            let archived = if result.is_ok() {
+                true
+            } else if result.as_ref().err().is_some_and(|err| *err == STORAGE) {
+                app.journal(move |doc| Ok((doc.conversations.iter().any(|row| row.id == id && row.agent == previous_agent && row.archived), false))).await.unwrap_or(false)
+            } else {
+                false
+            };
+            if archived && bridge.retire_archived_workspace(id).await.is_err() {
+                // Keep the exact owned handle for retry on uncertainty; do not
+                // discard its mapping, replay a turn or stop another client.
+                tokio::spawn(async move {
+                    for _ in 0..3 {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        if bridge.retire_archived_workspace(id).await.is_ok() {
+                            return;
+                        }
+                    }
+                    eprintln!("Archived Workspace transport retirement remains pending; retained for gateway shutdown");
+                });
+            }
         }
-        if !bridge.workspace_backend_choice_available(&input.backend) {
-            return Err(BACKEND_CHOICE_REVOKED);
-        }
-        if doc.conversations.len() >= MAX_SESSIONS {
-            return Err((StatusCode::CONFLICT, "Workspace conversation limit reached"));
-        }
-        let revision = input.revision.checked_add(1).ok_or(STORAGE)?;
-        if let Some(id) = input.conversation {
-            doc.conversations.iter_mut().find(|row| row.id == id).ok_or(STORAGE)?.archived = true;
-        }
-        let row = Conversation { id: Uuid::new_v4(), title: agent.clone(), agent,
-            archived:false, revision, creation:None, home_link:None, backend:Some(input.backend) };
-        let result = summary(&row);
-        doc.conversations.push(row);
-        Ok((Json(result), true))
-    }).await
+        result
+    }).await.map_err(|_| STORAGE)?
 }
 
 const HOME_PREVIEW_UNAVAILABLE: Error =
