@@ -1,4 +1,4 @@
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     io::Write,
     process::{Command, Stdio},
@@ -8,12 +8,31 @@ use std::{
 fn positional_exit_status_reports_a_rejected_turn_without_changing_interactive_exit() {
     let empty = json!({"stopReason": "end_turn"});
     let usable = json!({"stopReason": "end_turn", "text": "reply marker"});
-    for (script, expected, interactive) in [
-        (vec![empty.clone(), empty.clone()], 1, false),
-        (vec![usable.clone()], 0, false),
-        (vec![empty.clone(), usable], 0, false),
-        (vec![empty], 0, true),
-    ] {
+    assert_cli_turns([
+        (vec![empty.clone(), empty.clone()], 1, false, false),
+        (vec![usable.clone()], 0, false, false),
+        (vec![empty.clone(), usable], 0, false, false),
+        (vec![empty], 0, true, false),
+    ]);
+}
+
+#[test]
+fn legacy_web_enabled_allows_one_shot_terminal_prompt() {
+    assert_legacy_web_enabled_terminal_prompt(false);
+}
+
+#[test]
+fn legacy_web_enabled_allows_interactive_terminal_prompt() {
+    assert_legacy_web_enabled_terminal_prompt(true);
+}
+
+fn assert_legacy_web_enabled_terminal_prompt(interactive: bool) {
+    let usable = json!({"stopReason": "end_turn", "text": "reply marker"});
+    assert_cli_turns([(vec![usable], 0, interactive, true)]);
+}
+
+fn assert_cli_turns(cases: impl IntoIterator<Item = (Vec<Value>, i32, bool, bool)>) {
+    for (script, expected, interactive, legacy_web_enabled) in cases {
         let root = tempfile::tempdir().unwrap();
         let script_path = root.path().join("script.json");
         let config = root.path().join("config.json");
@@ -23,6 +42,7 @@ fn positional_exit_status_reports_a_rejected_turn_without_changing_interactive_e
         std::fs::write(
             &config,
             json!({
+                "web": {"enabled": legacy_web_enabled},
                 "rateLimitSeconds": 0,
                 "sessionStorePath": root.path().join("store.json"),
                 "acp": {
@@ -68,7 +88,7 @@ fn positional_exit_status_reports_a_rejected_turn_without_changing_interactive_e
         assert_eq!(
             result.status.code(),
             Some(expected),
-            "stdout={out:?}, stderr={err:?}"
+            "interactive={interactive}, web.enabled={legacy_web_enabled}, stdout={out:?}, stderr={err:?}"
         );
         assert_eq!(
             std::fs::read_to_string(count).unwrap().trim(),
@@ -81,7 +101,7 @@ fn positional_exit_status_reports_a_rejected_turn_without_changing_interactive_e
                 "{err}"
             );
             assert!(!err.contains("verify local configuration"), "{err}");
-        } else if !interactive {
+        } else if !interactive || legacy_web_enabled {
             assert!(out.contains("reply marker"), "{out}");
             assert!(err.is_empty(), "{err}");
         }

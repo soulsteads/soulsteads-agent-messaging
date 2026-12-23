@@ -236,9 +236,10 @@ async fn backends_edit_one_shell_activity_post_in_the_originating_thread() {
                 .all(|r| r["path"] == "/api/v4/posts/existing-activity-post/patch")
         );
         let message = edits.last().unwrap()["body"]["message"].as_str().unwrap();
+        assert!(!message.contains("\n\n"), "{backend}: {message}");
         for (status, command) in [("completed", "cargo test --locked"), ("failed", "false")] {
             let label = format!("terminal** · {status}");
-            let preview = format!("{label}\n\n```sh\n{command}\n```");
+            let preview = format!("{label}\n```sh\n{command}\n```");
             assert!(message.contains(&label), "{backend}: {message}");
             assert_eq!(
                 message.contains(&preview),

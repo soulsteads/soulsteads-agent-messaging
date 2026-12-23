@@ -7,6 +7,7 @@ mod gateway_network;
 pub use gateway_network::GatewayNetwork;
 mod human_turn;
 mod ingress;
+pub(crate) use ingress::ChatFileInput;
 mod maintenance;
 mod sessions;
 mod turn;

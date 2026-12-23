@@ -174,7 +174,7 @@ impl Platform {
                 && bridge
                     .has_active_session("mattermost", &bridge.context(&event))
                     .await?;
-            if event.text.trim().is_empty()
+            if (event.text.trim().is_empty() && super::mattermost_attachment::file_ids(&body).is_none())
                 || !(event.direct
                     || event.mentioned
                     || config["respondToAllMessages"] == true
@@ -874,8 +874,12 @@ impl Platform {
                         }
                     }
                     let event = self.prepare(&bridge, &value).await?;
-                    if let Some(event)=event{spawn_event(self.clone(),bridge.clone(),event,capacity,tasks,
-                        (self.kind == "mattermost").then(|| typing_tx.clone()))?;}
+                    if let Some(event)=event{
+                        let mattermost = self.kind == "mattermost";
+                        spawn_event(self.clone(),bridge.clone(),event,capacity,tasks,
+                            mattermost.then(|| typing_tx.clone()),
+                            mattermost.then(|| super::mattermost_attachment::posted_files(&value)).flatten())?;
+                    }
                     while tasks.try_join_next().is_some(){}
                 }
             }
@@ -1550,6 +1554,7 @@ fn spawn_event(
     capacity: &Arc<Semaphore>,
     tasks: &mut tokio::task::JoinSet<()>,
     mattermost_typing: Option<mpsc::Sender<MattermostTyping>>,
+    mattermost_files: Option<Vec<Value>>,
 ) -> Result<()> {
     let permit = capacity
         .clone()
@@ -1557,11 +1562,17 @@ fn spawn_event(
         .context("Platform admission queue full")?;
     tasks.spawn(async move {
         let _permit = permit;
-        let mut sink = PlatformSink::new(platform, event.clone()).with_thread_isolation(
+        let mut sink = PlatformSink::new(platform.clone(), event.clone()).with_thread_isolation(
             crate::config::boolean(&bridge.config[&event.platform], "threadIsolation"),
         );
         sink.mattermost_typing = mattermost_typing;
-        let _ = bridge.handle(event, &sink).await;
+        if let Some(ids) = mattermost_files {
+            let file_origin = event.clone();
+            let loader = Box::pin(super::mattermost_attachment::load(&platform, &file_origin, ids));
+            let _ = bridge.handle_mattermost_files(event, &sink, loader).await;
+        } else {
+            let _ = bridge.handle(event, &sink).await;
+        }
     });
     Ok(())
 }

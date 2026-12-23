@@ -518,8 +518,22 @@ impl Presenter {
         {
             entry["tool"] = name.into();
         }
+        let mut arguments = if let Some(text) = update["rawInput"].as_str() {
+            serde_json::from_str(text).unwrap_or_else(|_| json!({"raw":text}))
+        } else {
+            update["rawInput"].clone()
+        };
+        if let Some(name) = native_tool_name(&arguments) {
+            // Preserve the app-server's explicit identity, even when the
+            // name overlaps a shell alias or a later update omits input.
+            entry["native_tool"] = bounded_presentation_text(name).into();
+            if self.workspace {
+                entry["tool"] = bounded_presentation_text(name).into();
+            }
+        }
         if self.workspace
             && self.options["showArguments"] != true
+            && !entry["native_tool"].is_string()
             && is_console_tool(&entry["operation"], string(entry, "tool"))
         {
             // Some adapters use the command itself as the tool title. Replace
@@ -556,11 +570,6 @@ impl Presenter {
                 entry["tool"] = kind.to_owned().into();
             }
         }
-        let mut arguments = if let Some(text) = update["rawInput"].as_str() {
-            serde_json::from_str(text).unwrap_or_else(|_| json!({"raw":text}))
-        } else {
-            update["rawInput"].clone()
-        };
         if self.matrix_file_paths.is_some()
             && entry["tool"] == "exec"
             && let Some(args) = arguments.as_object_mut()
@@ -667,10 +676,22 @@ impl Presenter {
             .then(|| mcp_repeat_key(details))
             .flatten();
             let grouped_repeat = grouped_repeat_key.is_some();
-            let grouped_standard = self.grouped_tool_repeats
-                && entry["action"]
-                    .as_str()
-                    .is_some_and(|action| action != "skill");
+            // Some adapters report a tool before supplying arguments (or
+            // never supply them). A generic grouped row still tracks that
+            // operation, but must not display an arbitrary adapter title.
+            let grouped_generic = self.grouped_tool_repeats
+                && !grouped_repeat
+                && entry["action"].is_null()
+                && telegram_label.is_none()
+                && matches!(
+                    update["sessionUpdate"].as_str(),
+                    Some("tool_call" | "tool_call_update")
+                );
+            let grouped_standard = grouped_generic
+                || (self.grouped_tool_repeats
+                    && entry["action"]
+                        .as_str()
+                        .is_some_and(|action| action != "skill"));
             let structured = self.connector_presentation || grouped_repeat || grouped_standard;
             let terminal = matches!(entry["status"].as_str(), Some("completed" | "failed"));
             // Matrix emits one notice per call. Wait for the filename instead
@@ -692,7 +713,9 @@ impl Presenter {
             self.started.insert(id.clone());
             let text_details_visible =
                 text_details_visible(entry) && !compact_event && !telegram_shell && !grouped_repeat;
-            let message = if let Some(label) = &telegram_label {
+            let message = if grouped_generic {
+                "⚙️ Tool".into()
+            } else if let Some(label) = &telegram_label {
                 label.clone()
             } else if !entry["action"].is_null() {
                 hermes(entry, text_details_visible)
@@ -711,11 +734,18 @@ impl Presenter {
             self.last_event = message.clone();
             let mut event = json!({"type":"activity","activityId":id,"message":message});
             if structured {
-                let mut presentation = tool_activity_presentation(
-                    entry,
-                    arguments_visible && !compact_event && !telegram_shell && !grouped_repeat,
-                    self.workspace,
-                );
+                let mut presentation = if grouped_generic {
+                    json!({
+                        "kind":"tool_call", "tool":"Tool", "status":entry["status"],
+                        "arguments":null
+                    })
+                } else {
+                    tool_activity_presentation(
+                        entry,
+                        arguments_visible && !compact_event && !telegram_shell && !grouped_repeat,
+                        self.workspace,
+                    )
+                };
                 if let Some(label) = telegram_label {
                     presentation["tool"] = label.into();
                 }
@@ -1351,6 +1381,13 @@ fn action_text(entry: &Value, arguments: bool) -> Option<String> {
     Some(text)
 }
 
+fn native_tool_name(details: &Value) -> Option<&str> {
+    if !matches!(details["type"].as_str(), Some("mcpToolCall" | "dynamicToolCall")) {
+        return None;
+    }
+    details["tool"].as_str().filter(|tool| !tool.trim().is_empty())
+}
+
 fn mcp_repeat_key(details: &Value) -> Option<String> {
     let kind = details["type"].as_str()?;
     let scope = match kind {
@@ -1358,9 +1395,7 @@ fn mcp_repeat_key(details: &Value) -> Option<String> {
         "dynamicToolCall" => &details["namespace"],
         _ => return None,
     };
-    let tool = details["tool"]
-        .as_str()
-        .filter(|tool| !tool.trim().is_empty())?;
+    let tool = native_tool_name(details)?;
     Some(json!([kind, scope, tool]).to_string())
 }
 
@@ -1532,12 +1567,19 @@ fn tool_activity_presentation(entry: &Value, arguments_visible: bool, workspace:
         "status":bounded_presentation_text(entry["status"].as_str().unwrap_or("pending")),
         "arguments":arguments_visible.then(|| literal_arguments(details))
     });
-    if let Some((icon, label)) = entry["action"].as_str().and_then(action_label) {
+    // Workspace renders the action label ahead of the tool title. Don't let
+    // a familiar alias mask a named native tool, except for established
+    // skill notices whose label intentionally avoids disclosure.
+    if let Some(action) = entry["action"].as_str()
+        && (!workspace || !entry["native_tool"].is_string() || action == "skill")
+        && let Some((icon, label)) = action_label(action)
+    {
         presentation["icon"] = icon.into();
         presentation["label"] = label.into();
     }
     if workspace {
-        let terminal = is_console_tool(&entry["operation"], &tool);
+        let terminal = !entry["native_tool"].is_string()
+            && is_console_tool(&entry["operation"], &tool);
         let skill = entry["action"] == "skill";
         let preview = |keys: &[&str]| {
             keys.iter()
@@ -1554,10 +1596,31 @@ fn tool_activity_presentation(entry: &Value, arguments_visible: bool, workspace:
             "tool"
         }
         .into();
+        if terminal {
+            // Keep the reason for an absent preview explicit through live and
+            // retained Workspace activity. This metadata is not an opt-in
+            // and never changes which arguments or output may be shown.
+            if arguments_visible {
+                let command = preview(&["command", "cmd", "code"]);
+                presentation["commandPreview"] = if command.is_some() {
+                    "available"
+                } else {
+                    "unreported"
+                }
+                .into();
+                // Keep the bounded reported command for the explicit copy/disclosure
+                // control while providing a compact, shell-unwrapped inline preview.
+                presentation["commandDisplay"] = json!(["command", "cmd", "code"]
+                    .iter().filter_map(|key| details[*key].as_str())
+                    .find(|text| !text.is_empty())
+                    .and_then(chat_activity::literal_command_preview));
+                presentation["command"] = json!(command);
+            } else {
+                presentation["commandPreview"] = "hidden".into();
+            }
+        }
         if arguments_visible {
-            if terminal {
-                presentation["command"] = json!(preview(&["command", "cmd", "code"]));
-            } else if skill {
+            if skill && !terminal {
                 presentation["skill"] = json!(preview(&["name", "id"]));
             }
             if details.as_object().is_some_and(|args| args.is_empty()) {
@@ -1898,5 +1961,92 @@ mod terminal_presentation_tests {
         assert_eq!(split.output, "😀");
         assert_eq!(split.used_utf16, 2);
         assert!(split.write_all(b"x").is_err());
+    }
+}
+
+#[cfg(test)]
+mod grouped_generic_tool_tests {
+    use super::TurnPresenter;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn grouped_shell_wrapper_is_display_only_for_all_connectors() {
+        for platform in ["matrix", "mattermost", "telegram", "discord", "slack", "whatsapp"] {
+            for show_preview in [false, true] {
+                let mut presenter = TurnPresenter::new(
+                    json!({"mode":"events","showCalls":true,"showArguments":false}),
+                    platform,
+                    Value::Null,
+                ).with_chat_tool_groups(Some(show_preview));
+                let events = presenter.update(&json!({
+                    "sessionUpdate":"tool_call","toolCallId":"wrapped","title":"bash",
+                    "kind":"execute","status":"in_progress",
+                    "rawInput":{"command":r#"/usr/bin/bash -lc "printf  hello""#}
+                }));
+                let rows = &events[0]["toolPresentation"]["rows"];
+                assert_eq!(rows[0]["command"].as_str(), show_preview.then_some("printf  hello"), "{platform}");
+                assert!(!events[0].to_string().contains("/usr/bin/bash"), "{platform}");
+                let complete = presenter.update(&json!({
+                    "sessionUpdate":"tool_call_update","toolCallId":"wrapped","status":"completed"
+                }));
+                assert_eq!(complete[0]["toolPresentation"]["rows"][0]["command"].as_str(),
+                    show_preview.then_some("printf  hello"), "{platform}");
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_generic_tool_lifecycle_is_visible_without_raw_data() {
+        for platform in ["matrix", "mattermost", "telegram", "discord", "slack", "whatsapp"] {
+            for show_arguments in [false, true] {
+                let mut presenter = TurnPresenter::new(
+                    json!({"showArguments":show_arguments}),
+                    platform,
+                    Value::Null,
+                )
+                .with_chat_tool_groups(Some(false));
+                let start = json!({
+                    "sessionUpdate":"tool_call", "toolCallId":"initial", "kind":"other",
+                    "title":"Run /private/secret-token-xyz", "status":"in_progress"
+                });
+                let events = presenter.update(&start);
+                assert_eq!(events.len(), 1, "{platform}");
+                assert_eq!(
+                    events[0]["toolPresentation"]["rows"][0]["text"],
+                    "⚙️ Tool — running",
+                    "{platform}"
+                );
+                assert!(!events[0].to_string().contains("secret-token"));
+                assert!(presenter.update(&start).is_empty());
+                let settled = presenter.update(&json!({
+                    "sessionUpdate":"tool_call_update", "toolCallId":"initial",
+                    "status":"completed", "rawInput":{"path":"/private/secret-path"},
+                    "rawOutput":{"output":"secret-output"}
+                }));
+                assert_eq!(settled.len(), 1);
+                assert_eq!(settled[0]["activityId"], events[0]["activityId"]);
+                assert_eq!(
+                    settled[0]["toolPresentation"]["rows"][0]["text"],
+                    "⚙️ Tool — completed",
+                );
+                assert!(!settled[0].to_string().contains("secret-"));
+                let mut missing_outcome = start.clone();
+                missing_outcome["toolCallId"] = "interrupted".into();
+                assert_eq!(presenter.update(&missing_outcome).len(), 1);
+                let edits = presenter.finish();
+                assert_eq!(
+                    edits[0]["toolPresentation"]["rows"][1]["text"],
+                    "⚙️ Tool — outcome unavailable"
+                );
+            }
+        }
+        for options in [json!({"mode":"off"}), json!({"showCalls":false})] {
+            let mut hidden = TurnPresenter::new(options, "matrix", Value::Null)
+                .with_chat_tool_groups(Some(true));
+            assert!(hidden.update(&json!({
+                "sessionUpdate":"tool_call", "toolCallId":"hidden", "kind":"other",
+                "title":"sensitive", "status":"pending"
+            })).is_empty());
+        }
     }
 }

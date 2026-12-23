@@ -62,6 +62,11 @@ fn workspace_presentation_follows_shared_visibility_settings() {
             };
             assert_eq!(row["operation"], "execute");
             assert_eq!(row["command"].as_str(), arguments.then_some("printf demo"));
+            assert_eq!(row["commandDisplay"].as_str(), arguments.then_some("printf demo"));
+            assert_eq!(
+                row["commandPreview"],
+                if arguments { "available" } else { "hidden" }
+            );
             assert_eq!(row["arguments"].is_string(), arguments);
             let terminal_update = presenter.update(&json!({"sessionUpdate":"tool_call_update",
                 "toolCallId":"one","status":"failed","rawOutput":{"error":"not selected"}}));
@@ -76,8 +81,25 @@ fn workspace_presentation_follows_shared_visibility_settings() {
                     assert!(last["active"].is_null());
                     assert_eq!(last["completed"], 1);
                 }
-                "events" => assert_eq!(last["status"], "failed"),
-                _ => assert_eq!(last["entries"][0]["status"], "failed"),
+                "events" => {
+                    assert_eq!(last["status"], "failed");
+                    assert_eq!(
+                        last["commandPreview"],
+                        if arguments { "available" } else { "hidden" }
+                    );
+                    assert_eq!(last["command"].as_str(), arguments.then_some("printf demo"));
+                }
+                _ => {
+                    assert_eq!(last["entries"][0]["status"], "failed");
+                    assert_eq!(
+                        last["entries"][0]["commandPreview"],
+                        if arguments { "available" } else { "hidden" }
+                    );
+                    assert_eq!(
+                        last["entries"][0]["command"].as_str(),
+                        arguments.then_some("printf demo")
+                    );
+                }
             }
         }
     }

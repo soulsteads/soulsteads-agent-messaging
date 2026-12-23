@@ -1,5 +1,6 @@
 pub use crate::acp::{InlineImage, Options, Output, Response};
 pub(crate) mod session_defaults;
+pub(crate) mod harness_provider;
 use anyhow::{Result, bail};
 use serde_json::Value;
 use std::sync::Arc;

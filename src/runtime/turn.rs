@@ -45,7 +45,7 @@ impl Bridge {
             workspace_teams: false,
             chat_tool_groups: matches!(
                 event.platform.as_str(),
-                "matrix" | "mattermost" | "telegram" | "discord" | "slack"
+                "matrix" | "mattermost" | "telegram" | "discord" | "slack" | "whatsapp"
             )
             .then_some(
                 self.config["toolMessages"]["showCommandPreview"] != false

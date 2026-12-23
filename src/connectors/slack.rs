@@ -566,25 +566,25 @@ fn tool_activity_blocks(presentation: &Value) -> Option<Value> {
     };
     match field(presentation, "kind")? {
         "chat_tool_activity" => {
-            let blocks = grouped_tool_rows(presentation)?
-                .map(|(label, command, emphasized)| {
-                    let label = bound(&label, 160);
-                    let heading = if emphasized {
-                        json!({"type":"text","text":label,"style":{"bold":true}})
-                    } else {
-                        text(&label)
-                    };
-                    let mut row = vec![heading];
-                    if let Some(command) = command {
-                        row.push(text("\n"));
-                        row.push(
-                            json!({"type":"text","text":bound(command, 145),"style":{"code":true}}),
-                        );
-                    }
-                    rich_row(row)
-                })
-                .collect::<Vec<_>>();
-            (!blocks.is_empty()).then(|| json!(blocks))
+            let mut elements = Vec::new();
+            for (label, command, emphasized) in grouped_tool_rows(presentation)? {
+                if !elements.is_empty() {
+                    elements.push(text("\n"));
+                }
+                let label = bound(&label, 160);
+                elements.push(if emphasized {
+                    json!({"type":"text","text":label,"style":{"bold":true}})
+                } else {
+                    text(&label)
+                });
+                if let Some(command) = command {
+                    elements.push(text("\n"));
+                    elements.push(
+                        json!({"type":"text","text":bound(command, 145),"style":{"code":true}}),
+                    );
+                }
+            }
+            (!elements.is_empty()).then(|| json!([rich_row(elements)]))
         }
         "tool_page" => {
             let entries = presentation["entries"].as_array()?;
@@ -822,13 +822,22 @@ mod activity_presentation_tests {
         assert_eq!(edit["ts"], "123.000002");
         assert!(edit.get("thread_ts").is_none());
         assert_eq!(post["blocks"], edit["blocks"]);
-        let elems = |i: usize| &post["blocks"][i]["elements"][0]["elements"];
-        assert_eq!(elems(0)[2]["text"], "printf hello");
-        assert_eq!(elems(0)[2]["style"]["code"], true);
-        assert_eq!(elems(1)[0]["text"], "💻 terminal · failed");
-        assert_eq!(elems(2)[0]["text"], "💻 terminal · outcome unavailable");
-        assert_eq!(elems(3)[0]["text"], "<@fixture> & README.md");
-        assert_eq!(elems(3)[0]["type"], "text");
+        let blocks = post["blocks"].as_array().unwrap();
+        assert_eq!(blocks.len(), 1);
+        let sections = blocks[0]["elements"].as_array().unwrap();
+        assert_eq!(sections.len(), 1);
+        let elems = sections[0]["elements"].as_array().unwrap();
+        let lines = elems
+            .iter()
+            .map(|item| item["text"].as_str().unwrap())
+            .collect::<String>();
+        assert_eq!(
+            lines,
+            "💻 terminal · completed\nprintf hello\n💻 terminal · failed\nfalse\n💻 terminal · outcome unavailable\n<@fixture> & README.md"
+        );
+        assert_eq!(elems[2]["style"]["code"], true);
+        assert_eq!(elems[6]["style"]["code"], true);
+        assert_eq!(elems.last().unwrap()["type"], "text");
         assert!(
             post["text"]
                 .as_str()
