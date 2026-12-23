@@ -2347,6 +2347,7 @@ async fn owner_backend_choice_creates_distinct_chat_and_never_falls_back() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let old_audit = f.root.path().join("old-fixture-audit");
+    let old_pid_audit = f.root.path().join("old-fixture-pid");
     let new_audit = f.root.path().join("new-fixture-audit");
     let mut manifest = f.manifest.clone();
     manifest["privateWorkspace"]["origin"] = json!(origin);
@@ -2355,7 +2356,7 @@ async fn owner_backend_choice_creates_distinct_chat_and_never_falls_back() {
     manifest["agents"][0]["config"]["acp"] = json!({
         "defaultBackend":"opencode", "command":env!("CARGO_BIN_EXE_acp-fixture"), "args":["--echo-prompt"],
         "backends":{
-            "opencode":{"command":env!("CARGO_BIN_EXE_acp-fixture"),"args":["--echo-prompt"],"env":{"ACP_FIXTURE_PROVIDER_AUDIT":old_audit}},
+            "opencode":{"command":env!("CARGO_BIN_EXE_acp-fixture"),"args":["--echo-prompt"],"env":{"ACP_FIXTURE_PROVIDER_AUDIT":old_audit,"ACP_FIXTURE_PID_AUDIT":old_pid_audit}},
             "codex":{"command":env!("CARGO_BIN_EXE_acp-fixture"),"args":["--echo-prompt"],"env":{"ACP_FIXTURE_PROVIDER_AUDIT":new_audit}},
             "pi":{"command":f.root.path().join("missing-backend-fixture"),"args":[]}
         }
@@ -2428,13 +2429,22 @@ async fn owner_backend_choice_creates_distinct_chat_and_never_falls_back() {
     assert_eq!(create(&cookie,&origin,proposed.clone()).send().await.unwrap().status(),StatusCode::CONFLICT);
     let cancel = format!("{origin}/api/conversations/{}/turns/{}/cancel",old_id.as_str().unwrap(),running["turns"][1]["id"].as_str().unwrap());
     client.post(cancel).header("Origin",&origin).header("Cookie",&cookie).send().await.unwrap().error_for_status().unwrap();
-    let prior = wait_chat(&client,&origin,&cookie,"cancelled").await;
+    let cancelled = wait_chat(&client,&origin,&cookie,"cancelled").await;
+    assert_eq!(send(&cookie,cancelled["revision"].clone(),"Idle completed turn").send().await.unwrap().status(),StatusCode::ACCEPTED);
+    let prior = wait_chat(&client,&origin,&cookie,"completed").await;
+    let prior_pid: i32 = fs::read_to_string(&old_pid_audit).unwrap().parse().unwrap();
+    assert_eq!(unsafe { libc::kill(prior_pid, 0) }, 0, "fixture transport is still owned before archive");
     let selection = json!({"conversation":old_id,"revision":prior["revision"],"backend":"codex","archive_previous":true});
     let mut unconfirmed = selection.clone(); unconfirmed["archive_previous"] = json!(false);
     assert_eq!(create(&cookie,&origin,unconfirmed).send().await.unwrap().status(),StatusCode::CONFLICT);
     let responses = tokio::join!(create(&cookie,&origin,selection.clone()).send(),create(&cookie,&origin,selection.clone()).send());
     let mut statuses = vec![responses.0.unwrap().status(), responses.1.unwrap().status()];
     statuses.sort(); assert_eq!(statuses,[StatusCode::OK,StatusCode::CONFLICT]);
+    for _ in 0..100 {
+        if unsafe { libc::kill(prior_pid, 0) } != 0 { break; }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_ne!(unsafe { libc::kill(prior_pid, 0) }, 0, "archived direct fixture child was not reaped");
     let active = get_chat(&client,&origin,&cookie).await;
     assert_ne!(active["id"],old_id);
     assert_eq!(active["selectedBackend"],"codex");
