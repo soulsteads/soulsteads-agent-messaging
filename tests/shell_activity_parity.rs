@@ -436,6 +436,7 @@ async fn ordinary_command_previews_are_literal_and_opt_out_keeps_status_on_real_
             let last = &edits.last().unwrap()["body"];
             let text = wire_text(platform, last);
             assert_eq!(text.matches("completed").count(), 4, "{platform}: {text}");
+            assert!(!text.contains("/bin/bash") && !text.contains("/usr/bin/sh"), "{platform}: {text}");
             for exact in [
                 "rustc  --version",
                 "uname -a",

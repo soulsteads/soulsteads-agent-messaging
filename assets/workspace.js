@@ -717,7 +717,8 @@ function toolRows(view, live, turnId, open = new Set()) {
     const row = node('li', 'tool-row');
     const label = !live && ['running', 'pending'].includes(tool.status) ? 'Unfinished'
       : Object.hasOwn(toolLabels, tool.status) ? toolLabels[tool.status] : '';
-    const title = tool.skill ? [tool.label ?? tool.title, tool.skill].join(' ') : tool.label ?? tool.title;
+    const title = tool.kind === 'execute' ? (tool.label ?? 'Command')
+      : tool.skill ? [tool.label ?? tool.title, tool.skill].join(' ') : tool.label ?? tool.title;
     row.append(node('span', 'tool-icon', tool.icon ?? (tool.kind === 'execute' ? '>_' : '◇')),
       node('span', 'tool-title', title));
     if (label) row.append(node('span', 'tool-state', label));
@@ -736,6 +737,9 @@ function toolRows(view, live, turnId, open = new Set()) {
     if (tool.commandPreview === 'hidden') {
       row.append(node('span', 'tool-preview-note', 'Command text hidden by host settings (toolMessages.showArguments).'));
     } else {
+      if (tool.command && tool.commandDisplay) {
+        row.append(node('code', 'tool-command-preview', tool.commandDisplay));
+      }
       if (tool.command) addDetails('command', tool.command);
       else if (tool.commandPreview === 'unreported') {
         row.append(node('span', 'tool-preview-note', 'No command text reported by this backend.'));

@@ -62,6 +62,7 @@ fn workspace_presentation_follows_shared_visibility_settings() {
             };
             assert_eq!(row["operation"], "execute");
             assert_eq!(row["command"].as_str(), arguments.then_some("printf demo"));
+            assert_eq!(row["commandDisplay"].as_str(), arguments.then_some("printf demo"));
             assert_eq!(
                 row["commandPreview"],
                 if arguments { "available" } else { "hidden" }

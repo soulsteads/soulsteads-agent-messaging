@@ -1922,7 +1922,8 @@ async fn workspace_rejects_native_interactions_and_keeps_one_binding() {
 
 #[tokio::test]
 async fn workspace_command_preview_explains_host_visibility_without_exposing_arguments() {
-    const COMMAND: &str = "printf workspace-preview-fixture";
+    const COMMAND: &str = r#"/usr/bin/bash -lc "printf workspace-preview-fixture""#;
+    const DISPLAY: &str = "printf workspace-preview-fixture";
     for show_arguments in [None, Some(false), Some(true)] {
         let mut f = Fixture::new();
         let script = f.root.path().join("preview-script.json");
@@ -2011,16 +2012,20 @@ async fn workspace_command_preview_explains_host_visibility_without_exposing_arg
         if show_arguments == Some(true) {
             assert_eq!(reported["commandPreview"], "available");
             assert_eq!(reported["command"], COMMAND);
+            assert_eq!(reported["commandDisplay"], DISPLAY);
             assert_eq!(unreported["commandPreview"], "unreported");
+            assert!(unreported["commandDisplay"].is_null());
             assert!(unreported["command"].is_null());
         } else {
             assert_eq!(reported["commandPreview"], "hidden");
             assert_eq!(unreported["commandPreview"], "hidden");
             assert!(!view.to_string().contains(COMMAND));
+            assert!(!view.to_string().contains(DISPLAY));
             assert!(!detail.to_string().contains(COMMAND));
+            assert!(!detail.to_string().contains(DISPLAY));
             assert!(
                 rows.iter()
-                    .all(|row| row["command"].is_null() && row["arguments"].is_null())
+                    .all(|row| row["command"].is_null() && row["commandDisplay"].is_null() && row["arguments"].is_null())
             );
         }
         service.stop().await;

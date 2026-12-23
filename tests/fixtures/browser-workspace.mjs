@@ -1591,12 +1591,15 @@ try {
   assert.equal(await activityPanel.getByText(/Loading skill/).isVisible(), true);
   assert.equal(await activityPanel.getByText(/Loading skill/).count(), 1);
   await assertSharedActivityLabels();
+  const inlineCommand = activityPanel.locator('.tool-command-preview');
+  assert.equal(await inlineCommand.isVisible(), true, 'Command is visible without opening its nested disclosure');
+  assert.equal(await inlineCommand.textContent(), "printf 'workspace demo'");
   assert.equal(await activityPanel.getByText("printf 'workspace demo'", {exact: true}).count(), 1);
   await activityPanel.getByText('Show command', {exact: true}).click();
   await narrow.grantPermissions(['clipboard-read', 'clipboard-write']);
   await activityPanel.getByRole('button', {name: 'Copy command', exact: true}).click();
   await activityPanel.getByText('Copied', {exact: true}).waitFor();
-  assert.equal(await mobile.evaluate(() => navigator.clipboard.readText()), "printf 'workspace demo'");
+  assert.equal(await mobile.evaluate(() => navigator.clipboard.readText()), `/usr/bin/bash -lc "printf 'workspace demo'"`);
   await activityPanel.getByText('Show output', {exact: true}).click();
   assert.equal(await activityPanel.locator('pre').filter({hasText: 'workspace demo'}).last().textContent(),
     '**literal** <b data-demo>output</b>\nworkspace demo');
@@ -1639,7 +1642,8 @@ try {
   await priorTool.getByText('Loading skill release-checklist', {exact:true}).waitFor();
   assert.equal(historicalReads, 1);
   await priorTool.getByText('Show command', {exact:true}).click();
-  assert.equal(await priorTool.locator('pre:visible').filter({hasText: /printf 'workspace demo'/}).textContent(), "printf 'workspace demo'");
+  assert.equal(await priorTool.locator('.tool-command-preview').textContent(), "printf 'workspace demo'");
+  assert.equal(await priorTool.locator('pre:visible').filter({hasText: /printf 'workspace demo'/}).textContent(), `/usr/bin/bash -lc "printf 'workspace demo'"`);
   await mobile.reload();
   await historySummary.waitFor();
   assert.equal(await priorTool.locator('.turn-tool-history').evaluate(el => el.open), false);
@@ -1716,6 +1720,7 @@ try {
   if (!(await quietDrawer.evaluate(el => el.open))) await quietDrawer.locator(':scope > summary').click();
   await quietActivity.getByText('Command text hidden by host settings (toolMessages.showArguments).', {exact: true}).waitFor();
   assert.equal(await quietActivity.getByText('Show command', {exact:true}).count(), 0);
+  assert.equal(await quietActivity.locator('.tool-command-preview').count(), 0);
   assert.equal(await quietActivity.getByText("printf 'workspace demo'", {exact:true}).count(), 0);
   const quietReplay = await narrow.request.get(`/api/conversations/${quietDetail.id}/turns/${quietDetail.turns.at(-1).id}/activity`);
   assert.equal(quietReplay.status(), 200);
