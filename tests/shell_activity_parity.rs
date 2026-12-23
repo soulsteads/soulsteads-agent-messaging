@@ -161,10 +161,12 @@ async fn all_http_connectors_group_native_backend_outcomes_and_never_duplicate_o
             .with_state((platform, requests.clone()));
         let server = tokio::spawn(axum::serve(listener, app).into_future());
         let mut cases = vec![
-            ("pi", None, None, true),
-            ("opencode", None, None, true),
-            ("codex", None, None, true),
-            ("claude", None, None, true),
+            ("pi", None, None, false),
+            ("pi", None, Some(false), false),
+            ("pi", None, Some(true), true),
+            ("opencode", None, Some(true), true),
+            ("codex", None, Some(true), true),
+            ("claude", None, Some(true), true),
         ];
         if platform == "telegram" {
             cases.extend([
@@ -326,7 +328,11 @@ async fn all_http_connectors_group_native_backend_outcomes_and_never_duplicate_o
                         .filter_map(|entry| entry["text"].as_str())
                         .collect::<Vec<_>>();
                     code.sort_unstable();
-                    assert_eq!(code, ["cargo test --locked", "false"]);
+                    if preview {
+                        assert_eq!(code, ["cargo test --locked", "false"]);
+                    } else {
+                        assert!(code.is_empty());
+                    }
                 }
                 "telegram" => {
                     assert!(
@@ -391,10 +397,7 @@ async fn ordinary_command_previews_are_literal_and_opt_out_keeps_status_on_real_
         for enabled in [true, false] {
             requests.lock().await.clear();
             let dir = tempfile::tempdir().unwrap();
-            let mut tools = json!({});
-            if !enabled {
-                tools["showCommandPreview"] = json!(false);
-            }
+            let tools = json!({"showCommandPreview":enabled});
             let cfg = config::load(
                 &json!({"rateLimitSeconds":0,"toolMessages":tools,"sessionStorePath":dir.path().join("store.json"),"acp":chat_shell::acp(dir.path(), "pi")}).to_string(),
                 &Default::default(),
@@ -423,7 +426,7 @@ async fn ordinary_command_previews_are_literal_and_opt_out_keeps_status_on_real_
 
             let sent = requests.lock().await;
             let all = serde_json::to_string(&*sent).unwrap();
-            for marker in ["fixture-hidden-tail", "COMMANDSTD"] {
+            for marker in ["fixture-hidden-tail", "COMMANDSTD", "fixture-preview-credential"] {
                 assert!(!all.contains(marker), "{platform}/{enabled}: {all}");
             }
             let (edits, posts): (Vec<_>, Vec<_>) =
@@ -441,7 +444,7 @@ async fn ordinary_command_previews_are_literal_and_opt_out_keeps_status_on_real_
                 "rustc  --version",
                 "uname -a",
                 "print-tool",
-                "FIXTURE_COLOR=blue rustc --version",
+                "FIXTURE_COLOR=blue rustc --version --api-key=",
             ] {
                 assert_eq!(
                     text.matches(exact).count(),
@@ -449,6 +452,7 @@ async fn ordinary_command_previews_are_literal_and_opt_out_keeps_status_on_real_
                     "{platform}/{enabled}: {text}"
                 );
             }
+            assert_eq!(text.contains("redacted"), enabled, "{platform}: {text}");
             match platform {
                 "mattermost" if enabled => {
                     assert!(
@@ -668,7 +672,7 @@ async fn grouped_turn_correlates_mcp_status_on_all_http_connectors() {
             let dir = tempfile::tempdir().unwrap();
             let config = config::load(&json!({
                 "rateLimitSeconds":0,"sessionStorePath":dir.path().join("store.json"),
-                "toolMessages":{"showArguments":show_arguments},
+                "toolMessages":{"showArguments":show_arguments,"showCommandPreview":true},
                 "acp":{"defaultBackend":"codex","backends":{"codex":{"command":env!("CARGO_BIN_EXE_acp-fixture"),"args":[]}}}
             }).to_string(), &Default::default()).unwrap();
             let bridge = Bridge::new(config, Default::default(), dir.path().join("work")).unwrap();
@@ -867,6 +871,7 @@ async fn cancelled_telegram_turn_settles_the_existing_repeated_tool_notice() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = config::load(&json!({
             "rateLimitSeconds":0,"sessionStorePath":dir.path().join("store.json"),
+            "toolMessages":{"showCommandPreview":true},
             "acp":{"defaultBackend":"codex","backends":{"codex":{"command":env!("CARGO_BIN_EXE_acp-fixture"),"args":[]}}}
         }).to_string(), &Default::default()).unwrap();
         let bridge =

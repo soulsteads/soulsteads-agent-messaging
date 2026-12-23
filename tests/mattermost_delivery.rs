@@ -129,16 +129,13 @@ async fn backends_edit_one_shell_activity_post_in_the_originating_thread() {
             .with_state(requests.clone());
         let server = tokio::spawn(axum::serve(listener, app).into_future());
         let directory = tempfile::tempdir().unwrap();
-        let mut tools = json!({});
+        let mut tools = json!({"showCommandPreview":!hide_preview});
         if let Some(show_stdout) = show_stdout {
             tools["showOutputFor"] = if show_stdout {
                 json!(["bash"])
             } else {
                 json!([])
             };
-        }
-        if hide_preview {
-            tools["showCommandPreview"] = json!(false);
         }
         let config = config::load(
             &json!({

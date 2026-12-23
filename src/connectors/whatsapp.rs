@@ -442,7 +442,7 @@ mod tests {
         };
         let changes = [
             start("first", "pwd"),
-            start("second", "git status"),
+            start("second", "git status --token=fixture-preview-credential"),
             json!({"sessionUpdate":"tool_call_update", "toolCallId":"first", "status":"completed"}),
         ];
         for (index, change) in changes.iter().enumerate() {
@@ -478,10 +478,10 @@ mod tests {
             delivered.as_slice(),
             [
                 Delivery::Reply("💻 terminal · running\n```pwd```".into()),
-                edit("💻 terminal · running\n```pwd```\n💻 terminal · running\n```git status```"),
-                edit("💻 terminal · completed\n```pwd```\n💻 terminal · running\n```git status```"),
+                edit("💻 terminal · running\n```pwd```\n💻 terminal · running\n```git status --token=[redacted]```"),
+                edit("💻 terminal · completed\n```pwd```\n💻 terminal · running\n```git status --token=[redacted]```"),
                 edit(
-                    "💻 terminal · completed\n```pwd```\n💻 terminal · outcome unavailable\n```git status```"
+                    "💻 terminal · completed\n```pwd```\n💻 terminal · outcome unavailable\n```git status --token=[redacted]```"
                 ),
             ]
         );

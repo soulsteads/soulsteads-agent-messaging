@@ -499,14 +499,28 @@ individual calls’ arguments, even with `toolMessages.showArguments` enabled.
 Argument visibility for other notices and separately selected tool output
 are unchanged.
 
-Command previews are on by default, including OpenCode on Telegram. They show
-the first line of the command and its status, not the tool's output. Long
-previews are shortened. A simple literal shell wrapper such as `/bin/bash -lc "git status"` displays its inner command; complex or ambiguous invocations remain unchanged. In the private Workspace, a host that explicitly enables `toolMessages.showArguments: true` sees the compact command inline in expanded Tool activity, with the original reported command available through Show command. Commands stay hidden by default in the Workspace. **Command text is not redacted and may include
-credentials, private paths or URLs.** Set `toolMessages.showCommandPreview: false`
-for shared or sensitive rooms to hide commands while keeping status visible.
-To disable only Telegram OpenCode previews, set
-`toolMessages.showOpenCodeCommandPreview: false`. Commands with no reported
-result are labeled **outcome unavailable**.
+Grouped chat command previews require an explicit
+`toolMessages.showCommandPreview: true`. With the setting absent or false,
+status remains visible without literal commands; upgrading an existing config
+will not opt it in automatically. They show the first line of the command and
+its status, not the tool's output. Long previews are shortened. A simple
+literal shell wrapper such as `/bin/bash -lc "git status"` displays its inner
+command; complex or ambiguous invocations remain literal. The preview masks
+recognized credential values (common token/password flags and assignments,
+authorization headers, and URL credentials) and the rest of that line rather
+than guessing where a quoted or escaped value ends. **This is best-effort,
+not a secret detector:** unrecognized credentials, paths or URLs may remain.
+Set `toolMessages.showCommandPreview: false` in shared or sensitive rooms.
+An explicit older `toolMessages.showOpenCodeCommandPreview: true` still opts
+in only Telegram OpenCode when the global setting is absent; either explicit
+false takes precedence for that backend. Commands with no reported result
+are labeled **outcome unavailable**.
+
+In the private Workspace, a host that explicitly enables
+`toolMessages.showArguments: true` sees the compact, filtered command inline
+in expanded Tool activity. The separate **Show command** disclosure contains
+the original bounded reported command, which may include secrets. Commands
+stay hidden by default in the Workspace. This argument policy is unchanged.
 
 Separate tool output is off by default. To keep receiving selected results,
 set `toolMessages.showOutputFor` explicitly (for example, `["bash"]`). This
