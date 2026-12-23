@@ -553,7 +553,11 @@ fn request_failure_message(backend: &str, error: &anyhow::Error) -> String {
     } else if error.is::<crate::adapters::PiSessionMissing>() {
         "The saved Pi session could not be found in its workspace. Ask the operator to check the original workspace and session storage.".into()
     } else if let Some(rpc) = error.downcast_ref::<agent_client_protocol::Error>() {
-        protocol_failure_reason(rpc)
+        if backend == "pi" {
+            pi_protocol_failure_reason(rpc)
+        } else {
+            protocol_failure_reason(rpc)
+        }
     } else if matches!(stage, Some(RequestStage::ConnectionClosed)) {
         "The backend connection closed before completion was confirmed. Check the gateway and backend logs; verify any work before retrying.".into()
     } else if matches!(stage, Some(RequestStage::OpenSession)) {
@@ -566,7 +570,33 @@ fn request_failure_message(backend: &str, error: &anyhow::Error) -> String {
         "The gateway could not complete the request. Check its logs for the specific cause; verify any work before retrying.".into()
     };
     let stage = stage.map_or_else(|| "Not determined".to_owned(), ToString::to_string);
-    format!("Request failed. Backend: {backend}. Stage: {stage}. {reason} Use /bridge-config (or /bridge_config) for Messaging setup guidance.")
+    let setup = if backend == "pi" {
+        "Use /bridge-config pi (or /bridge_config pi) for Pi setup guidance. For provider sign-in or model changes, ask the operator to check the configuration used by the Messaging service. Do not send credentials in chat."
+    } else {
+        "Use /bridge-config (or /bridge_config) for Messaging setup guidance."
+    };
+    format!("Request failed. Backend: {backend}. Stage: {stage}. {reason} {setup}")
+}
+
+fn pi_protocol_failure_reason(rpc: &agent_client_protocol::Error) -> String {
+    use crate::adapters::PiFailure;
+    let code: i32 = rpc.code.into();
+    let guidance = match PiFailure::from_code(code) {
+        Some(PiFailure::PromptRejected) =>
+            "Pi reported that it rejected the prompt at submission (ACP -32071). Check the selected model, provider sign-in, and Pi availability in the Messaging service. Pi did not provide a safe underlying cause. Check any recorded work before retrying.",
+        Some(PiFailure::PromptRejectedNoModelReported) =>
+            "Pi rejected the prompt (ACP -32075). Its last observed session state reported no selected LLM. Ask the operator to configure or select a model and its provider in Pi under the Messaging service account. This may explain the rejection; its exact cause was not identified. Check any recorded work before retrying.",
+        Some(PiFailure::Generation) =>
+            "Pi reported that generation failed (ACP -32072). Check the provider sign-in, selected model, availability and quota using the same Pi configuration as the Messaging service. The precise underlying cause was not identified. Check any partial reply or tool activity before retrying.",
+        Some(PiFailure::UnexpectedAbort) =>
+            "Pi reported an unexpected abort (ACP -32073). Check its service and recent operator interruptions; confirm whether any tools already ran before retrying.",
+        Some(PiFailure::NativeEvent) =>
+            "Pi reported a native error event (ACP -32074). Ask the operator to check Pi's service and configuration; confirm whether any tools already ran before retrying.",
+        _ if code == -32603 =>
+            "Pi reported an internal error (ACP -32603) without a more specific failure category. Check the configured model and provider, whether Pi is signed in under the Messaging service account, and the gateway and Pi logs for the cause. Check any partial reply or tool activity before retrying.",
+        _ => return protocol_failure_reason(rpc),
+    };
+    guidance.into()
 }
 
 // The protocol defines numeric codes; message and data are provider-controlled.
@@ -593,16 +623,31 @@ mod diagnostic_tests {
         for (code, expected) in [
             (-32000, "authentication required"),
             (-32603, "internal error"),
+            (-32071, "rejected the prompt at submission"),
+            (-32072, "generation failed"),
+            (-32073, "unexpected abort"),
+            (-32074, "native error event"),
+            (-32075, "reported no selected LLM"),
             (-32002, "resource was not found"),
             (-32800, "request was cancelled"),
             (-32123, "ACP error -32123"),
         ] {
-            let error = anyhow::Error::new(agent_client_protocol::Error::new(code, "fixture-private-provider-error"))
+            let error = anyhow::Error::new(agent_client_protocol::Error::new(code, "fixture-private-provider-error")
+                .data(json!({"detail":"fixture-private-provider-data"})))
                 .context(RequestStage::Prompt);
             let message = request_failure_message("pi", &error);
             assert!(message.contains(expected) && message.contains(&code.to_string()), "{message}");
             assert!(message.contains("Backend: pi") && message.contains("/bridge-config"), "{message}");
+            assert!(message.contains("/bridge-config pi") && message.contains("/bridge_config pi"), "{message}");
             assert!(!message.contains("fixture-private"), "{message}");
+            if code == -32603 {
+                assert!(message.contains("without a more specific failure category"), "{message}");
+                assert!(message.contains("model and provider") && message.contains("Messaging service account"), "{message}");
+            }
+            if (-32075..=-32071).contains(&code) {
+                let other = request_failure_message("codex", &error);
+                assert!(other.contains(&format!("ACP error {code}")) && !other.contains("Pi reported"), "{other}");
+            }
         }
     }
 }

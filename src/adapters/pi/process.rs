@@ -169,6 +169,10 @@ impl Process {
                             }
                             let result = if message["success"] == true {
                                 Ok(message["data"].clone())
+                            } else if pending.command == "prompt" && message["success"] == false {
+                                // Native responses expose a success flag but no stable
+                                // provider error category. Do not ship arbitrary strings.
+                                Err(super::super::PiFailure::PromptRejected.into())
                             } else {
                                 Err(anyhow::anyhow!(
                                     "Pi {} failed: {}",

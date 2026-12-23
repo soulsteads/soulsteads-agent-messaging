@@ -237,22 +237,19 @@ async fn pi_native_failures_retry_steps_and_transport_loss_are_distinct() {
     let root = tempfile::tempdir().unwrap();
     let client = Client::connect(options(root.path())).await.unwrap();
     client.new_session().await.unwrap();
-    assert!(
-        client
-            .prompt("fail", vec![])
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("Native generation failed")
-    );
-    assert!(
-        client
-            .prompt("fail-ack", vec![])
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("Native admission failed")
-    );
+    for (prompt, code, expected) in [
+        ("fail", -32072, "generation failure"),
+        ("fail-ack", -32071, "rejected the prompt"),
+        ("unexpected-abort", -32073, "unexpected abort"),
+        ("native-error", -32074, "native error event"),
+    ] {
+        let error = client.prompt(prompt, vec![]).await.unwrap_err();
+        let rpc = error.downcast_ref::<agent_client_protocol::Error>().unwrap();
+        assert_eq!(i32::from(rpc.code), code);
+        assert!(rpc.message.contains(expected), "{rpc}");
+        assert!(!format!("{rpc:?}").contains("fixture-private"), "{rpc}");
+        assert!(rpc.data.is_none());
+    }
     assert_eq!(
         client.prompt("retry", vec![]).await.unwrap().text,
         "retried reply"
@@ -261,6 +258,21 @@ async fn pi_native_failures_retry_steps_and_transport_loss_are_distinct() {
     assert!(client.prompt("next", vec![]).await.is_err());
     client.shutdown().await.unwrap();
 }
+#[tokio::test]
+async fn pi_prompt_rejection_identifies_last_observed_missing_model() {
+    let root = tempfile::tempdir().unwrap();
+    let mut options = options(root.path());
+    options.env.insert("PI_FIXTURE_NO_MODEL".into(), "1".into());
+    let client = Client::connect(options).await.unwrap();
+    client.new_session().await.unwrap();
+    let error = client.prompt("fail-ack", vec![]).await.unwrap_err();
+    let rpc = error.downcast_ref::<agent_client_protocol::Error>().unwrap();
+    assert_eq!(i32::from(rpc.code), -32075);
+    assert!(rpc.message.contains("last observed state reported no selected model"), "{rpc}");
+    assert!(!format!("{rpc:?}").contains("fixture-private"), "{rpc}");
+    client.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn pi_cancellation_clears_queue_and_reaches_native_idle() {
     let root = tempfile::tempdir().unwrap();
@@ -1064,4 +1076,86 @@ async fn installed_pi_acp_eof_aborts_detached_native_tool_process() {
         std::io::Error::last_os_error().raw_os_error(),
         Some(libc::ESRCH)
     );
+}
+
+#[tokio::test]
+async fn pi_missing_model_diagnostic_reaches_shared_chat_ingress_without_native_details() {
+    use async_trait::async_trait;
+    use soulsteads_messaging::{config, runtime::{Bridge, Event, Sink}};
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    #[derive(Clone, Default)]
+    struct Recorder(Arc<Mutex<Vec<Value>>>);
+    #[async_trait]
+    impl Sink for Recorder {
+        fn owned(&self) -> Option<Arc<dyn Sink>> {
+            Some(Arc::new(self.clone()))
+        }
+        async fn emit(&self, value: Value) -> anyhow::Result<()> {
+            self.0.lock().await.push(value);
+            Ok(())
+        }
+    }
+    for (platform, no_model, code, pattern) in [
+        ("matrix", true, -32075, "last observed session state reported no selected LLM"),
+        ("matrix", false, -32071, "rejected the prompt at submission"),
+        ("web", true, -32075, "last observed session state reported no selected LLM"),
+        ("telegram", false, -32071, "rejected the prompt at submission"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut env = environment(root.path());
+        if no_model {
+            env.insert("PI_FIXTURE_NO_MODEL".into(), "1".into());
+        }
+        let cfg = config::load(&json!({
+            "rateLimitSeconds": 0,
+            "sessionStorePath": root.path().join("store.json"),
+            "acp":{"defaultBackend":if platform == "web" {"pi"} else {"codex"},"backends":{
+                "codex":{"command":env!("CARGO_BIN_EXE_acp-fixture"),"args":[]},
+                "pi":{"command":env!("CARGO_BIN_EXE_pi-acp-rust"),"args":[],"env":env}
+            }}
+        }).to_string(), &BTreeMap::new()).unwrap();
+        let bridge = Bridge::new(cfg, BTreeMap::new(), root.path().join("workspace")).unwrap();
+        let sink = Recorder::default();
+        let incoming = |body: &str| {
+            let mut event = Event::web("pi-diagnostics", body);
+            event.platform = platform.into();
+            event.mentioned = true;
+            if platform == "matrix" {
+                event.room = "!pi-diagnostics:localhost".into();
+                event.thread = "$pi-thread".into();
+            }
+            event
+        };
+        let store_before = if platform == "web" {
+            // Web uses a host-selected default, not chat-command switching.
+            None
+        } else {
+            bridge.handle(incoming("/backend pi"), &sink).await.unwrap();
+            assert!(sink.0.lock().await.iter().any(|event|
+                event["text"].as_str().is_some_and(|text| text == "Backend selected: pi")), "{platform}");
+            Some(std::fs::read(root.path().join("store.json")).unwrap())
+        };
+        let result = if platform == "web" {
+            bridge.handle_web(incoming("fail-ack"), &sink).await
+        } else {
+            bridge.handle(incoming("fail-ack"), &sink).await
+        };
+        assert!(result.is_err(), "{platform}");
+        let events = sink.0.lock().await;
+        let message = events.iter().rev().find(|event| event["type"] == "error")
+            .unwrap()["message"].as_str().unwrap();
+        assert!(message.contains("Backend: pi. Stage: Processing the request"), "{message}");
+        assert!(message.contains(&format!("ACP {code}")) && message.contains(pattern), "{message}");
+        assert!(message.contains("/bridge-config pi") && message.contains("before retrying"), "{message}");
+        assert!(!format!("{events:?}").contains("fixture-private"), "private native text escaped");
+        assert!(!message.contains(root.path().to_str().unwrap()), "{message}");
+        drop(events);
+        if let Some(store_before) = store_before {
+            assert_eq!(std::fs::read(root.path().join("store.json")).unwrap(), store_before);
+        }
+        assert_eq!(audit(root.path()).iter().filter(|row| row["type"] == "prompt").count(), 1);
+        bridge.shutdown().await.unwrap();
+    }
 }

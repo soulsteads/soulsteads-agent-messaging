@@ -5,7 +5,7 @@ mod process;
 mod protocol;
 mod turn;
 mod ui;
-use super::{AcpConnection, bounded, text, update};
+use super::{AcpConnection, PiFailure, bounded, text, update};
 use agent_client_protocol::{UntypedMessage, schema::v1};
 use anyhow::{Context, Result, bail};
 use process::Process;
@@ -23,7 +23,7 @@ use std::{
     },
 };
 use tokio::sync::{Mutex, OnceCell, Semaphore, watch};
-use turn::{Terminal, Turn};
+use turn::{Terminal, Turn, TurnFailure};
 
 struct Approval {
     live: Arc<AtomicBool>,
@@ -454,6 +454,23 @@ impl State {
         self.publish_usage(&session).await?;
         Ok(json!({"configOptions":info["configOptions"]}))
     }
+    // Pi RPC get_state documents model as optional. Its cached absence is
+    // evidence of no model reported at that observation, not proof of why a
+    // later prompt failed. Do not parse provider messages or start a probe.
+    fn no_model_reported(state: &Value) -> bool {
+        state.is_object() && state["model"].is_null()
+    }
+
+    fn annotate_prompt_rejection(error: anyhow::Error, no_model_reported: bool) -> anyhow::Error {
+        if matches!(error.downcast_ref::<PiFailure>(), Some(PiFailure::PromptRejected))
+            && no_model_reported
+        {
+            PiFailure::PromptRejectedNoModelReported.into()
+        } else {
+            error
+        }
+    }
+
     async fn prompt(&self, params: Value) -> Result<Value> {
         let session = self
             .session(params["sessionId"].as_str().unwrap_or(""))
@@ -480,7 +497,7 @@ impl State {
             turn.admit()?;
             let response=session.native()?.prompt(json!({"type":"prompt","message":message,"images":images,"streamingBehavior":"followUp"}),turn.live.clone()).await;
             turn.admitted();
-            response?;
+            response.map_err(|error| Self::annotate_prompt_rejection(error, Self::no_model_reported(&state)))?;
             return Ok(json!({"stopReason":"end_turn"}));
         }
         let turn = Turn::new();
@@ -490,6 +507,7 @@ impl State {
         let submitted = if command {
             self.command(&session, &turn, &message).await
         } else {
+            let no_model_reported = Self::no_model_reported(&session.catalog.lock().await.state);
             let response = session
                 .native()?
                 .prompt(
@@ -507,7 +525,8 @@ impl State {
                 }
                 Err(_) if *turn.cancelled.borrow() => Ok(()),
                 Err(error) => {
-                    turn.fail(error.to_string());
+                    let error = Self::annotate_prompt_rejection(error, no_model_reported);
+                    turn.fail(TurnFailure::from_error(&error));
                     turn.settle();
                     Err(error)
                 }
@@ -534,7 +553,7 @@ impl State {
                     self.publish_usage(&session).await?;
                     Ok(json!({"stopReason":reason}))
                 }
-                Terminal::Error(error) => bail!("{error}"),
+                Terminal::Error(error) => Err(error.into_error()),
             }
         }
         .await;
@@ -641,7 +660,7 @@ impl State {
                     turn.settle();
                     Ok(())
                 } else {
-                    turn.fail(error.to_string());
+                    turn.fail(TurnFailure::from_error(&error));
                     turn.settle();
                     Err(error)
                 }
@@ -832,14 +851,9 @@ impl State {
                 }
                 let mut status = turn.status.lock().unwrap();
                 status.failure = if message["stopReason"] == "error" {
-                    Some(bounded(
-                        message["errorMessage"]
-                            .as_str()
-                            .unwrap_or("Pi provider failed"),
-                        8192,
-                    ))
+                    Some(TurnFailure::Reported(PiFailure::Generation))
                 } else if message["stopReason"] == "aborted" && !status.cancelled {
-                    Some("Pi run aborted unexpectedly".into())
+                    Some(TurnFailure::Reported(PiFailure::UnexpectedAbort))
                 } else {
                     None
                 };
@@ -904,10 +918,7 @@ impl State {
                 turn.settle();
                 session.cancel_approvals();
             }
-            Some("error") => turn.fail(bounded(
-                event["message"].as_str().unwrap_or("Pi native failure"),
-                8192,
-            )),
+            Some("error") => turn.fail(TurnFailure::Reported(PiFailure::NativeEvent)),
             _ => {}
         }
         Ok(())

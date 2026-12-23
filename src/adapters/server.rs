@@ -38,6 +38,8 @@ pub(super) async fn serve<S: Handler>(state: Arc<S>) -> Result<()> {
                                 super::PI_SESSION_MISSING,
                                 error.to_string(),
                             )
+                        } else if let Some(failure) = error.downcast_ref::<super::PiFailure>() {
+                            agent_client_protocol::Error::new(failure.code(), failure.to_string())
                         } else {
                             protocol_error(error)
                         }

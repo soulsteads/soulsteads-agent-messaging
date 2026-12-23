@@ -85,6 +85,7 @@ pub fn run() {
     let mut streaming = false;
     let mut thinking = "off".to_owned();
     let mut model = "reasoning".to_owned();
+    let no_model = std::env::var_os("PI_FIXTURE_NO_MODEL").is_some();
     let mut pending_dialog = false;
     let mut compact = None::<Value>;
     for line in io::stdin().lock().lines() {
@@ -92,10 +93,13 @@ pub fn run() {
         writeln!(audit, "{request}").unwrap();
         audit.flush().unwrap();
         match request["type"].as_str().unwrap() {
-            "get_state" => response(
-                &request,
-                json!({"sessionId":id,"sessionFile":path,"isStreaming":streaming,"isCompacting":compact.is_some(),"pendingMessageCount":0,"thinkingLevel":thinking,"autoCompactionEnabled":true,"model":{"provider":"fixture","id":model,"name":model,"contextWindow":10000}}),
-            ),
+            "get_state" => {
+                let mut state = json!({"sessionId":id,"sessionFile":path,"isStreaming":streaming,"isCompacting":compact.is_some(),"pendingMessageCount":0,"thinkingLevel":thinking,"autoCompactionEnabled":true,"model":{"provider":"fixture","id":model,"name":model,"contextWindow":10000}});
+                if no_model {
+                    state.as_object_mut().unwrap().remove("model");
+                }
+                response(&request, state);
+            }
             "get_available_models" => response(
                 &request,
                 json!({"models":[{"provider":"fixture","id":"reasoning","name":"Reasoning","reasoning":true,"contextWindow":10000},{"provider":"fixture","id":"plain","name":"Plain","reasoning":false,"contextWindow":10000}]}),
@@ -157,7 +161,7 @@ pub fn run() {
                     continue;
                 }
                 if prompt == "fail-ack" {
-                    failure(&request, "Native admission failed");
+                    failure(&request, "fixture-private-native-admission-failure: no API key or model configured");
                     continue;
                 }
                 send(json!({"type":"agent_start"}));
@@ -182,9 +186,19 @@ pub fn run() {
                     }
                     "fail" => {
                         send(
-                            json!({"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"Native generation failed"}}),
+                            json!({"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"fixture-private-native-generation-failure"}}),
                         );
                         send(json!({"type":"agent_end"}));
+                        send(json!({"type":"agent_settled"}));
+                        streaming = false;
+                    }
+                    "unexpected-abort" => {
+                        send(json!({"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"aborted","errorMessage":"fixture-private-abort"}}));
+                        send(json!({"type":"agent_settled"}));
+                        streaming = false;
+                    }
+                    "native-error" => {
+                        send(json!({"type":"error","message":"fixture-private-native-error"}));
                         send(json!({"type":"agent_settled"}));
                         streaming = false;
                     }
