@@ -109,6 +109,7 @@ impl Fixture {
 #[test]
 fn connector_setup_cli_reads_locked_manifest_without_disclosing_credentials() {
     let mut f = Fixture::new();
+    fs::set_permissions(f.root.path(), fs::Permissions::from_mode(0o700)).unwrap();
     f.manifest["agents"][0]["config"]["slack"] = json!({
         "enabled":false,"botToken":"fixture-credential-marker","appToken":"{env:MISSING_APP}"
     });
