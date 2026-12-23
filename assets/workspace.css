@@ -192,7 +192,7 @@ details form { margin-top: .7rem; }
   font-size: .825rem;
 }
 #home-link p { color: var(--muted); margin-block-end: .35rem; }
-#home-preview, #launch-preview {
+#home-preview, #launch-preview, #backend-chat-preview {
   container: home-preview / inline-size;
   overflow-wrap: anywhere;
   width: min(30rem, calc(100% - 2rem));
@@ -204,7 +204,7 @@ details form { margin-top: .7rem; }
   background: var(--surface);
   color: inherit;
 }
-#home-preview::backdrop, #launch-preview::backdrop { background: rgb(0 0 0 / .55); }
+#home-preview::backdrop, #launch-preview::backdrop, #backend-chat-preview::backdrop { background: rgb(0 0 0 / .55); }
 .home-preview-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .65rem; }
 #home-preview-status { margin-block: .5rem; color: var(--muted); }
 #home-blockers { padding-inline-start: 1.25rem; margin-block: .65rem; font-size: .875rem; }
@@ -232,10 +232,10 @@ details form { margin-top: .7rem; }
   .execution-controls { grid-template-columns: minmax(0, 1fr); padding-inline-end: 0; }
   #launch-choices { grid-area: 2 / 1; justify-self: start; margin-inline: var(--panel-inset); }
 }
-#launch-preview label { display: block; margin-block: .85rem .25rem; }
-#launch-preview select { inline-size: 100%; }
+:is(#launch-preview, #backend-chat-preview) label { display: block; margin-block: .85rem .25rem; }
+:is(#launch-preview, #backend-chat-preview) select { inline-size: 100%; }
 #launch-preview section { margin-block-start: .85rem; }
-#launch-preview p { margin-block: .65rem; }
+:is(#launch-preview, #backend-chat-preview) p { margin-block: .65rem; }
 #launch-preview code { display: block; width: fit-content; }
 #home-settings { border-block-start: 1px solid var(--line); margin-block-end: .5rem; }
 #home-settings > summary { min-block-size: var(--control-size); padding-block: .65rem; color: var(--brand-strong); }

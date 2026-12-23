@@ -14,6 +14,7 @@ const state = {
   homePreview: null,
   homePreviewRequest: null,
   homePending: new Map(),
+  backendChatPreview: null,
 };
 const chatTags = new WeakMap();
 const chatViews = new Map();
@@ -84,11 +85,12 @@ async function api(url, method = 'GET', body, pollTag, signal = AbortSignal.time
       }
     }
     const homeFailure = url.endsWith('/home') && [409, 424].includes(response.status);
+    const backendChatFailure = url.endsWith('/chat/new') && [409, 422, 424].includes(response.status);
     // Use only the owning service's fixed capacity response. Other 409s
     // still need reconciliation. Transport errors remain unconfirmed.
     const atCapacity = response.status === 409 && method === 'POST' && url.endsWith('/turns')
       && await response.text().catch(() => '') === 'Workspace conversation limit reached';
-    const message = homeFailure ? await response.text()
+    const message = (homeFailure || backendChatFailure) ? await response.text()
       : response.status === 409
       ? 'The workspace changed or a limit was reached. Reload before trying again.'
       : response.status === 413 ? 'This request exceeds the workspace size limit.'
@@ -114,6 +116,7 @@ function clearWorkspace({clearRoute = true} = {}) {
   state.agentOptions = {};
   state.settings = null;
   state.homePending.clear();
+  state.backendChatPreview = null;
   chatViews.clear();
   stopAttention();
   navigation.pending = null;
@@ -175,7 +178,7 @@ function drawList({searching = false} = {}) {
     title.textContent = row.title;
     const agent = document.createElement('span');
     agent.className = 'row-agent';
-    agent.textContent = `${row.agent}${row.archived ? ' (archived)' : ' · Read-only'}`;
+    agent.textContent = `${row.agent}${row.selectedBackend ? ` · ${row.selectedBackend}` : ''}${row.archived ? ' (archived)' : ' · Read-only'}`;
     button.setAttribute('aria-label', `${title.textContent} · ${agent.textContent}`);
     button.append(title, agent);
     button.setAttribute('aria-current', String(row.id === state.selected?.id));
@@ -1234,6 +1237,9 @@ function drawExecutionDetails(reset = false) {
   const details = $('execution-details');
   const row = state.selected;
   const context = row?.executionContext;
+  $('new-backend-chat').hidden = !row || Boolean(row.readOnly) || !row.backendChoices?.length;
+  const unavailable = $('backend-choice-notice');
+  unavailable.hidden = !row || Boolean(row.readOnly) || !context?.backendChoiceUnavailable;
   $('launch-choices').hidden = !row || Boolean(row.readOnly);
   if ($('launch-preview').open) drawLaunchChoice();
   const binding = {
@@ -1246,7 +1252,7 @@ function drawExecutionDetails(reset = false) {
   const fields = {
     backend: context?.backend,
     transport: context?.transport,
-    binding: context?.nativeHistoryUnavailable ? 'Saved Codex thread could not be reopened' : binding[context?.binding],
+    binding: context?.backendChoiceUnavailable ? 'Selected backend unavailable; restore configuration or start a new approved chat' : context?.nativeHistoryUnavailable ? 'Saved Codex thread could not be reopened' : binding[context?.binding],
     workspace: context?.workspaceKind === 'conversation' ? 'Conversation workspace' : context?.workspace,
     repository: context?.repository,
     branch: context?.detached ? 'Unavailable (detached HEAD)' : context?.branch,
@@ -1258,7 +1264,7 @@ function drawExecutionDetails(reset = false) {
   }
   const home = context?.homeLink;
   const hint = row
-    ? row.readOnly ? `${row.agent} · Read-only history` : home ? 'Home profile chat' : 'Direct chat'
+    ? row.readOnly ? `${row.agent}${row.selectedBackend ? ` · ${row.selectedBackend}` : ''} · Read-only history` : home ? 'Home profile chat' : row.selectedBackend ? `Direct chat · ${row.selectedBackend}` : 'Direct chat'
     : 'Choose an agent to start.';
   if ($('detail-hint').textContent !== hint) $('detail-hint').textContent = hint;
   $('execution-native-label').hidden = $('execution-native').hidden = !context?.nativeExecution;
@@ -1378,7 +1384,8 @@ function linkedHomeStatus(row, context) {
 
 function homeReady() {
   const mode = state.selected?.executionContext?.homeLink;
-  return !state.homePending.has(draftAgent()) && (!mode || mode === 'linked');
+  return !state.selected?.executionContext?.backendChoiceUnavailable
+    && !state.homePending.has(draftAgent()) && (!mode || mode === 'linked');
 }
 
 function homeFindings(preview, workspace) {
@@ -1579,6 +1586,7 @@ function show(row, {focus, preservePrompt = false, view} = {}) {
   const nextTurns = [...(row?.turns ?? [])];
   if (changedConversation) {
     $('launch-preview').close();
+    $('backend-chat-preview').close();
     closeHomePreview();
     state.history = view?.history ?? historyWindow(row?.id ?? null, row?.before ?? null);
     state.pastActivity = view?.activity ?? new Map();
@@ -1695,6 +1703,85 @@ function clearDraft() {
 }
 
 function hasPromptDraft() { return Boolean($('message').value || state.draftFiles.length); }
+
+function backendChatScopeCurrent() {
+  const preview = state.backendChatPreview, row = state.selected;
+  return Boolean(preview && row && preview.agent === row.agent && preview.id === row.id && preview.revision === row.revision);
+}
+
+function backendChatAllowed() {
+  return !state.busy && !state.locked && !state.selected?.readOnly && Boolean(state.selected?.backendChoices?.length)
+    && !activeTurn() && !state.writeUnconfirmed && !state.chatReadFailure && !state.directChanged;
+}
+
+$('new-backend-chat').addEventListener('click', () => {
+  if (!backendChatAllowed()) return;
+  if (hasPromptDraft()) {
+    $('thread-options').open = false;
+    status('Keep your unsent draft: finish or copy it and clear the composer before starting another chat.');
+    $('message').focus();
+    return;
+  }
+  const row = state.selected;
+  state.backendChatPreview = {agent:row.agent,id:row.id,revision:row.revision};
+  const choices = $('backend-chat-choice');
+  choices.replaceChildren(...row.backendChoices.map(choice => {
+    const option = new Option(`${choice.id} · ${choice.available ? 'configured, not verified' : 'unavailable'}`, choice.id);
+    option.disabled = !choice.available;
+    return option;
+  }));
+  const current = row.executionContext?.backend;
+  if (row.backendChoices.some(choice => choice.id === current && choice.available)) choices.value = current;
+  else choices.value = row.backendChoices.find(choice => choice.available)?.id ?? '';
+  $('backend-chat-explanation').textContent = row.id
+    ? 'Starting a new chat moves this conversation into read-only history. Its messages and native session are retained.'
+    : 'Start your first conversation using one of the host-approved backends.';
+  $('thread-options').open = false;
+  $('backend-chat-start').disabled = !choices.value;
+  $('backend-chat-preview').showModal();
+});
+$('backend-chat-choice').addEventListener('change', () => syncControls());
+$('backend-chat-preview').addEventListener('close', () => { if (!$('backend-chat-preview').open) state.backendChatPreview = null; });
+$('backend-chat-close').addEventListener('click', () => $('backend-chat-preview').close());
+$('backend-chat-start').addEventListener('click', () => {
+  if (!backendChatAllowed() || !backendChatScopeCurrent() || hasPromptDraft()) return;
+  const {agent, id, revision} = state.backendChatPreview;
+  const {backendChoices} = state.selected;
+  const backend = $('backend-chat-choice').value;
+  if (!backendChoices.some(choice => choice.id === backend && choice.available)) return;
+  $('backend-chat-preview').close();
+  void perform(async () => {
+    try {
+      const saved = await api(`${chatEndpoint(agent)}/new`, 'POST', {
+        conversation:id, revision, backend, archive_previous:Boolean(id),
+      });
+      const row = await api(chatEndpoint(agent));
+      if (navigation.pending || state.locked) return;
+      if (row.id !== saved.id || row.selectedBackend !== backend || row.revision !== saved.revision) {
+        state.directChanged = true;
+        drawList();
+        status('The saved chat changed. Choose the agent again in the sidebar before sending or trying another backend.');
+        syncControls();
+        return;
+      }
+      state.rows = await api(sessions);
+      if (navigation.pending || state.locked) return;
+      openChat(row, false);
+      storeRoute(row, {push:true});
+      status(`New chat started with ${backend}. Existing history was retained.`);
+    } catch (error) {
+      if (!state.locked && (!error.httpStatus || error.httpStatus >= 500 || error.httpStatus === 409)) {
+        // An uncertain response may be a committed archive. No automatic
+        // retry or prompt admission until the owner chooses the current chat.
+        state.directChanged = true;
+        drawList();
+        syncControls();
+        throw new Error('The change could not be confirmed. Choose the agent again from the sidebar to check the current chat. Existing history is retained.');
+      }
+      throw error;
+    }
+  });
+});
 function hasAnyDraft() { return hasPromptDraft() || [...chatViews.values()].some(view => view.draft); }
 function warnBeforeDraftLoss(event) {
   if (state.locked || !hasAnyDraft()) return;
@@ -1713,7 +1800,7 @@ document.querySelector('.sign-out')?.addEventListener('submit', () => clearWorks
 
 function syncSend(active = Boolean(activeTurn())) {
   const local = $('message').value.trim() === '/' || Boolean(workspaceCommand($('message').value));
-  $('send').disabled = state.busy || !draftAgent() || (!local && (active || state.chatReadFailure || state.writeUnconfirmed || !homeReady()));
+  $('send').disabled = state.busy || !draftAgent() || (!local && (active || state.chatReadFailure || state.writeUnconfirmed || state.directChanged || !homeReady()));
 }
 
 const liveReadFailure = 'Live updates unavailable. The turn may still be running.';
@@ -1770,6 +1857,12 @@ function syncControls() {
   $('home-attach').disabled = state.busy || active || state.writeUnconfirmed || homePending || !state.homePreview;
   $('home-close').disabled = false;
   $('launch-close').disabled = false;
+  $('backend-chat-close').disabled = false;
+  $('new-backend-chat').disabled = !backendChatAllowed();
+  $('backend-chat-start').disabled = !backendChatAllowed() || !backendChatScopeCurrent() || !$('backend-chat-choice').value;
+  if ($('backend-chat-preview').open && !backendChatScopeCurrent()) {
+    $('backend-chat-explanation').textContent = 'The chat changed. Close this dialog and review the latest chat before choosing a backend.';
+  }
   $('launch-direct-use').disabled = state.busy || state.selected?.executionContext?.binding === 'unverified';
 
   for (const button of $('approval-items').querySelectorAll('button')) {
@@ -2177,7 +2270,7 @@ $('prompt').addEventListener('submit', event => {
     }
     return;
   }
-  if (!draftAgent() || activeTurn() || state.chatReadFailure || state.writeUnconfirmed || !homeReady()) return;
+  if (!draftAgent() || activeTurn() || state.chatReadFailure || state.writeUnconfirmed || state.directChanged || !homeReady()) return;
   if (!text.trim() && !state.draftFiles.length) { status('Enter a message or attach an image.'); return; }
   if (new TextEncoder().encode(text.trim()).length > 24 * 1024 || /\p{Cc}/u.test(text.replace(/[\r\n\t]/g, ''))) {
     status('Messages must be at most 24 KiB and contain no unsupported control characters.');

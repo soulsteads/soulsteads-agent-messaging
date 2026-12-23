@@ -126,6 +126,45 @@ Type `/` in the message box to browse workspace commands. Use the arrow keys and
 
 The workspace handles these exact command names locally. Other slash-prefixed messages are sent to your selected agent like ordinary messages; agent-native command support depends on the backend. Matrix and Mattermost connector commands are not available in this workspace unless documented above.
 
+## Choose an approved backend for a new chat
+
+By default, a direct Workspace chat uses its configured agent's backend as
+before. On authenticated direct loopback Workspace, a host operator can opt
+specific agents into a curated set of backend choices in the private manifest:
+
+```json
+"privateWorkspace": {
+  "directory": "/path/to/private/workspace",
+  "owner": "local-owner",
+  "origin": "http://127.0.0.1:8787",
+  "browserLogin": true,
+  "agents": ["local"],
+  "backendChoices": {"local": ["opencode", "codex"]}
+}
+```
+
+This is a fragment of the existing manifest; configure the two named backend
+profiles separately in that agent's `acp` configuration. Restart after host
+configuration changes. Only distinct, supported, configured backend IDs may
+be enrolled. This feature is unavailable for linked Home, goal-status or
+peer-enrolled agents and while Workspace Agent Network is enabled.
+
+In Chat options choose **Start a new backend chat**. Select an approved
+backend and confirm starting the new chat. If a direct chat exists, it moves
+into read-only history in the same journal transaction; its saved messages and
+native session are not cleared or redirected. The agent's configured default
+and other chats are unchanged. Finish or copy any unsent draft before switching.
+A stale tab or active turn must not change the selection. No provider process
+is launched simply to display or select a configured backend; authentication
+is not verified by the selector. If a previously selected backend becomes
+unavailable or is removed from the host allowlist, that chat refuses new turns
+rather than silently falling back. Restore the reviewed configuration or
+explicitly start another approved chat. If a selection response is lost,
+refresh the chat before retrying; the original history is preserved. Back up the
+private Workspace journal before upgrading; older binaries do not recognize
+the new conversation binding field and should only be used with a restored
+pre-upgrade backup.
+
 ## Quickstart: private browser, no chat bot
 
 On Linux x86-64 (glibc 2.39+) with a systemd user session, install and sign

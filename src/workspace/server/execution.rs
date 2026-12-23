@@ -11,8 +11,9 @@ pub(super) fn view(
     bridge: &Bridge,
     id: Option<Uuid>,
     home_link: Option<&WorkspaceHomeLink>,
+    approved_backend: Option<&str>,
 ) -> Value {
-    let Ok(execution) = bridge.workspace_execution(id, home_link) else {
+    let Ok(execution) = bridge.workspace_execution(id, home_link, approved_backend) else {
         return Value::Null;
     };
     let home = execution.configured_home.as_deref();

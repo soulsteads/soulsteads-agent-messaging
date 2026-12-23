@@ -67,7 +67,7 @@ impl GatewayNetwork {
         );
         #[cfg(unix)]
         {
-            let execution = bridge.workspace_execution(Some(peer.conversation), None)?;
+            let execution = bridge.workspace_execution(Some(peer.conversation), None, None)?;
             ensure!(
                 execution.home_link.is_none()
                     && execution.backend == peer.backend

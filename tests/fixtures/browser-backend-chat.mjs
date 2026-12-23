@@ -1,0 +1,137 @@
+import assert from 'node:assert/strict';
+import {execFileSync, spawn} from 'node:child_process';
+import {once} from 'node:events';
+import {mkdir, mkdtemp, realpath, rm, stat, writeFile} from 'node:fs/promises';
+import {createServer} from 'node:net';
+import {tmpdir} from 'node:os';
+import {join, resolve} from 'node:path';
+import {pathToFileURL} from 'node:url';
+
+const modulePath = process.env.SOULSTEADS_PLAYWRIGHT_MODULE;
+const {chromium} = await import(modulePath ? pathToFileURL(resolve(modulePath)).href : 'playwright');
+const binary = await realpath(process.argv[2] ?? 'target/debug/soulsteads-messaging');
+const fixture = await realpath(process.argv[3] ?? 'target/debug/acp-fixture');
+const root = await realpath(await mkdtemp(join(tmpdir(), 'messaging-backend-chat-')));
+const manifest = join(root,'manifest.json');
+const oldAudit = join(root,'old-audit');
+const newAudit = join(root,'new-audit');
+const exists = path => stat(path).then(()=>true,()=>false);
+let browser, child;
+const socket = createServer();
+socket.listen(0,'127.0.0.1');
+await once(socket,'listening');
+const origin = `http://127.0.0.1:${socket.address().port}`;
+await new Promise(resolve=>socket.close(resolve));
+const chat = '/api/agents/local/chat';
+async function stop() {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  const done=once(child,'exit'); child.kill('SIGTERM');
+  const deadline=setTimeout(()=>child.kill('SIGKILL'),4000);
+  try { await done; } finally { clearTimeout(deadline); }
+}
+async function signIn(accessKey, viewport) {
+  const context = await browser.newContext({baseURL:origin,viewport});
+  context.setDefaultTimeout(8000);
+  const page = await context.newPage();
+  const errors=[]; page.on('pageerror', error=>errors.push(error.message));
+  await page.goto('/');
+  await page.getByLabel('Workspace access key').fill(accessKey);
+  await page.getByRole('button',{name:'Sign in',exact:true}).click();
+  await page.getByLabel('Message',{exact:true}).waitFor();
+  return {context,page,errors};
+}
+async function openChoice(page) {
+  await page.locator('#thread-options summary').click();
+  await page.getByRole('button',{name:'Start a new backend chat',exact:true}).click();
+}
+async function waitReply(view, prompt) {
+  await view.page.getByLabel('Message',{exact:true}).fill(prompt);
+  const receipt = view.page.waitForResponse(response=>response.request().method()==='POST' && new URL(response.url()).pathname===`${chat}/turns`);
+  await view.page.getByRole('button',{name:'Send message'}).click();
+  assert.equal((await receipt).status(),202);
+  for (let i=0;i<100;i++) {
+    const snapshot = await (await view.context.request.get(chat)).json();
+    if (snapshot.turns.at(-1)?.text===prompt && snapshot.turns.at(-1)?.state==='completed') {
+      assert.ok(snapshot.turns.at(-1).reply.startsWith(prompt));
+      await view.page.waitForFunction(()=>document.getElementById('turn-state').textContent === 'Turn completed.');
+      return snapshot;
+    }
+    await new Promise(resolve=>setTimeout(resolve,50));
+  }
+  assert.fail('Expected fixture reply was not completed');
+}
+try {
+  for (const dir of ['agents','agents/local','work']) await mkdir(join(root,dir),{mode:0o700});
+  const source={stateDir:join(root,'agents'),agents:[{id:'local',config:{rateLimitSeconds:0,acp:{
+    defaultBackend:'opencode',command:fixture,args:['--echo-prompt'],backends:{
+      opencode:{command:fixture,args:['--echo-prompt'],env:{ACP_FIXTURE_PROVIDER_AUDIT:oldAudit}},
+      codex:{command:fixture,args:['--echo-prompt'],env:{ACP_FIXTURE_PROVIDER_AUDIT:newAudit}},
+    },
+  }}}],privateWorkspace:{directory:join(root,'work'),owner:'fixture-owner',origin,browserLogin:true,agents:['local'],backendChoices:{local:['opencode','codex']}}};
+  await writeFile(manifest,JSON.stringify(source),{mode:0o600});
+  const accessKey=execFileSync(binary,['workspace','issue-key','--directory',join(root,'work')],{cwd:root,env:{}}).toString().trim();
+  browser=await chromium.launch(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE ? {executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE} : {});
+  child=spawn(binary,['--serve','--config',manifest],{cwd:root,env:{},stdio:['ignore','ignore','pipe']});
+  let failure=''; child.stderr.on('data',data=>{failure=(failure+data).slice(-4000);});
+  const visitor=await browser.newContext({baseURL:origin});
+  let ready=false;
+  for (let i=0;i<100;i++) {
+    assert.equal(child.exitCode,null,failure);
+    try { if ((await visitor.request.get('/login',{timeout:250})).ok()) { ready=true;break; } } catch {}
+    await new Promise(resolve=>setTimeout(resolve,50));
+  }
+  assert.ok(ready,`Fixture startup timed out: ${failure}`);
+  const desktop=await signIn(accessKey,{width:1280,height:800});
+  assert.equal(await exists(oldAudit),false);
+  assert.equal(await exists(newAudit),false);
+  const old=await waitReply(desktop,'Original backend browser prompt');
+  assert.equal(await exists(oldAudit),true);
+  assert.equal(await exists(newAudit),false);
+  await desktop.page.getByLabel('Message',{exact:true}).fill('Keep this draft');
+  await openChoice(desktop.page);
+  assert.equal(await desktop.page.getByLabel('Message',{exact:true}).inputValue(),'Keep this draft');
+  assert.equal(await desktop.page.locator('#backend-chat-preview').isVisible(),false);
+  await desktop.page.getByLabel('Message',{exact:true}).fill('');
+  await openChoice(desktop.page);
+  const dialog=desktop.page.locator('#backend-chat-preview');
+  await dialog.waitFor();
+  assert.match(await dialog.locator('#backend-chat-explanation').textContent(),/read-only history/);
+  const mobile=await signIn(accessKey,{width:390,height:844});
+  await waitReply(mobile,'Another device extends the original chat');
+  await desktop.page.waitForFunction(()=>document.getElementById('backend-chat-start').disabled);
+  assert.match(await dialog.locator('#backend-chat-explanation').textContent(),/chat changed/);
+  await dialog.getByRole('button',{name:'Close',exact:true}).click();
+  await openChoice(desktop.page);
+  await dialog.waitFor();
+  await dialog.getByLabel('Host-approved backend').selectOption('codex');
+  const receipt=desktop.page.waitForResponse(response=>response.request().method()==='POST' && new URL(response.url()).pathname===`${chat}/new`);
+  await dialog.getByRole('button',{name:'Start new chat',exact:true}).click();
+  assert.equal((await receipt).status(),200);
+  await desktop.page.waitForFunction(id=>location.hash && location.hash!==`#chat-${id}`,old.id);
+  const selected=await (await desktop.context.request.get(chat)).json();
+  assert.equal(selected.selectedBackend,'codex');
+  assert.deepEqual(selected.turns,[]);
+  assert.equal(await exists(newAudit),false,'Selecting a backend must not launch it');
+  const completed=await waitReply(desktop,'Selected backend browser prompt');
+  assert.equal(await exists(newAudit),true);
+  assert.equal(completed.selectedBackend,'codex');
+  // Reopening the current direct chat explicitly after another tab archived it.
+  await mobile.page.goto('/');
+  await mobile.page.getByLabel('Message',{exact:true}).waitFor();
+  await openChoice(mobile.page);
+  const mobileDialog=mobile.page.locator('#backend-chat-preview');
+  await mobileDialog.waitFor();
+  assert.ok(await mobileDialog.evaluate(el=>el.getBoundingClientRect().width<=innerWidth && el.getBoundingClientRect().height<=innerHeight));
+  await mobileDialog.getByRole('button',{name:'Close',exact:true}).click();
+  assert.equal((await (await mobile.context.request.get(chat)).json()).id,completed.id);
+  await mobile.page.goto(`/#chat-${old.id}`);
+  await mobile.page.locator('#transcript').getByText('Original backend browser prompt',{exact:true}).waitFor();
+  assert.equal(await mobile.page.locator('#prompt').isVisible(),false);
+  assert.equal(await mobile.page.getByRole('button',{name:'Start a new backend chat',exact:true}).isVisible(),false);
+  assert.deepEqual([...desktop.errors,...mobile.errors],[]);
+  console.log('Live Workspace backend chat: owner dialog, draft refusal, distinct selected backend, mobile layout, and archived bookmark passed.');
+} finally {
+  if (browser) await browser.close();
+  await stop();
+  await rm(root,{recursive:true,force:true});
+}

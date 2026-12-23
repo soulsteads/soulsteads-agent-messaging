@@ -95,6 +95,10 @@ struct Conversation {
     creation: Option<Creation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     home_link: Option<WorkspaceHomeLink>,
+    // A selected backend is an immutable conversation binding, not a native
+    // selector or a change to the agent's default. Legacy rows remain None.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backend: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -105,8 +109,12 @@ struct Creation {
 }
 
 fn summary(row: &Conversation) -> Value {
-    json!({"id": row.id, "agent": row.agent, "title": row.title,
-           "archived": row.archived, "revision": row.revision})
+    let mut value = json!({"id": row.id, "agent": row.agent, "title": row.title,
+           "archived": row.archived, "revision": row.revision});
+    if let Some(backend) = &row.backend {
+        value["selectedBackend"] = json!(backend);
+    }
+    value
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -164,6 +172,10 @@ impl Document {
         let mut requests = BTreeSet::new();
         let mut native_bindings = BTreeSet::new();
         for row in &self.conversations {
+            if let Some(backend) = &row.backend {
+                ensure!(row.home_link.is_none() && matches!(backend.as_str(), "opencode" | "codex" | "claude" | "pi" | "copilot" | "soulsteads"),
+                    "Invalid explicit Workspace backend binding");
+            }
             if let Some(link) = &row.home_link {
                 link.validate()?;
                 if let HomeBinding::Native { thread, .. } = &link.binding {
@@ -490,7 +502,10 @@ fn migrate_home_links(
     let mut document = tx.load(&config.owner)?;
     let mut migrated = BTreeSet::new();
     for row in &mut document.conversations {
-        if row.home_link.is_some() {
+        if config.agent_network().enabled && config.agent_network().peers.iter().any(|peer| peer.conversation == row.id) {
+            ensure!(!row.archived && row.backend.is_none(), "Workspace peer enrollment requires an active legacy direct chat");
+        }
+        if row.home_link.is_some() || row.backend.is_some() {
             continue;
         }
         if let Some(agent) = agents.get(&row.agent) {
@@ -645,6 +660,7 @@ impl Workspace {
             )
             .route("/api/attention", get(attention))
             .route("/api/agents/{agent}/chat", get(chat))
+            .route("/api/agents/{agent}/chat/new", post(new_backend_chat))
             .route(
                 "/api/agents/{agent}/home",
                 get(home_preview).put(home_change),
@@ -956,21 +972,22 @@ fn workspace_image_budget(
     bridge: &Bridge,
     id: Option<Uuid>,
     home: Option<&WorkspaceHomeLink>,
+    backend: Option<&str>,
 ) -> ImageBudget {
     // A backend lookup error must not cause us to advertise the looser budget.
     image_budget(
         bridge
-            .workspace_transport(id, home)
+            .workspace_transport(id, home, backend)
             .unwrap_or(crate::backend::Transport::Acp),
     )
 }
 
-fn image_options(bridge: &Bridge, id: Option<Uuid>, home: Option<&WorkspaceHomeLink>) -> Value {
+fn image_options(bridge: &Bridge, id: Option<Uuid>, home: Option<&WorkspaceHomeLink>, backend: Option<&str>) -> Value {
     let limits = &bridge.config["web"]["attachments"];
     if limits["enabled"] != true {
         return Value::Null;
     }
-    let budget = workspace_image_budget(bridge, id, home);
+    let budget = workspace_image_budget(bridge, id, home, backend);
     json!({
         "maxFiles": limits["maxFilesPerMessage"].as_u64().unwrap_or(1).min(MAX_IMAGES as u64),
         "maxBytes": limits["maxFileBytes"].as_u64().unwrap_or(MAX_IMAGE_FILE_BYTES as u64)
@@ -986,7 +1003,7 @@ async fn workspace(State(app): State<App>) -> Json<Value> {
     let agent_options: BTreeMap<_, _> = app
         .agents
         .iter()
-        .map(|(id, bridge)| (id, json!({"images": image_options(bridge, None, None)})))
+        .map(|(id, bridge)| (id, json!({"images": image_options(bridge, None, None, None)})))
         .collect();
     Json(
         json!({"agents": app.agents.keys().collect::<Vec<_>>(), "agentOptions": agent_options, "scope":"private workspace"}),
@@ -1032,9 +1049,12 @@ const EDITOR_DISABLED: Error = (
 /// which is independent of the currently configured default for new chats.
 fn network_candidate(app: &Core, doc: &Document, agent: &str) -> Option<(Uuid, String)> {
     let chat = direct_chat(doc, agent)?;
+    if chat.backend.is_some() {
+        return None;
+    }
     let bridge = app.agents.get(agent)?;
     let execution = bridge
-        .workspace_execution(Some(chat.id), chat.home_link.as_ref())
+        .workspace_execution(Some(chat.id), chat.home_link.as_ref(), None)
         .ok()?;
     if execution.home_link.is_some()
         || !matches!(execution.backend.as_str(), "codex" | "opencode")
@@ -1270,6 +1290,7 @@ async fn chat(
     headers: HeaderMap,
 ) -> Api<Response> {
     let bridge = app.agents.get(&agent).ok_or(NOT_FOUND)?.clone();
+    let config = app.config.clone();
     let Json(row) = detail(&app, move |doc, tx| {
         let existing = direct_chat(doc, &agent);
         let (mut value, latest) = if let Some(row) = existing {
@@ -1283,8 +1304,22 @@ async fn chat(
         };
         let id = existing.map(|row| row.id);
         let home = existing.and_then(|row| row.home_link.as_ref());
-        value["imageLimits"] = image_options(&bridge, id, home);
-        value["executionContext"] = execution::view(&bridge, id, home);
+        let backend = existing.and_then(|row| row.backend.as_deref());
+        if home.is_none() {
+            let choices = config.approved_backend_choices(&agent);
+            if !choices.is_empty() {
+                value["backendChoices"] = json!(choices.iter().map(|id| json!({"id":id,"available":bridge.workspace_backend_choice_available(id)})).collect::<Vec<_>>());
+            }
+        }
+        if let Some(backend) = backend && (!config.approves_backend(&agent, backend)
+            || !bridge.workspace_backend_choice_available(backend)
+            || !bridge.workspace_execution(id, home, Some(backend)).is_ok_and(|execution| !matches!(execution.binding, crate::runtime::WorkspaceBinding::Unverified))) {
+            value["imageLimits"] = Value::Null;
+            value["executionContext"] = json!({"backend":backend,"binding":"unverified","backendChoiceUnavailable":true});
+        } else {
+            value["imageLimits"] = image_options(&bridge, id, home, backend);
+            value["executionContext"] = execution::view(&bridge, id, home, backend);
+        }
         Ok((value, latest))
     })
     .await?;
@@ -1311,6 +1346,63 @@ async fn chat(
         HeaderValue::from_str(&tag).expect("a quoted hex digest is a valid header value"),
     );
     Ok(response)
+}
+
+const BACKEND_CHOICE_DENIED: Error = (StatusCode::UNPROCESSABLE_ENTITY,
+    "Choose an existing host-approved Workspace backend.");
+const BACKEND_CHOICE_REVOKED: Error = (StatusCode::FAILED_DEPENDENCY,
+    "Message not sent. This chat's selected backend is no longer approved or available. Restore its configuration or explicitly start a new approved chat; history is retained.");
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewBackendChat {
+    conversation: Option<Uuid>,
+    revision: u64,
+    backend: String,
+    archive_previous: bool,
+}
+
+async fn new_backend_chat(
+    State(app): State<App>,
+    Path(agent): Path<String>,
+    Json(input): Json<NewBackendChat>,
+) -> Api<Json<Value>> {
+    let bridge = app.agents.get(&agent).ok_or(NOT_FOUND)?.clone();
+    let config = app.config.clone();
+    if !config.approves_backend(&agent, &input.backend) {
+        return Err(BACKEND_CHOICE_DENIED);
+    }
+    if !bridge.workspace_backend_choice_available(&input.backend) {
+        return Err(BACKEND_CHOICE_REVOKED);
+    }
+    // Serialize with sends waiting for admission. A send from an older tab
+    // still has to match the monotonic active conversation revision.
+    let cooldown = app.cooldowns.get(&agent).ok_or(NOT_FOUND)?.clone();
+    let _admission = cooldown.lock().await;
+    app.journal_with(move |doc, tx| {
+        let previous = direct_chat(doc, &agent);
+        if previous.map(|row| row.id) != input.conversation
+            || previous.map_or(0, |row| row.revision) != input.revision
+            || previous.is_some_and(|row| row.home_link.is_some() || !input.archive_previous)
+            || tx.running().map_err(storage)?.iter().any(|turn| Some(turn.conversation) == input.conversation) {
+            return Err(CONFLICT);
+        }
+        if !bridge.workspace_backend_choice_available(&input.backend) {
+            return Err(BACKEND_CHOICE_REVOKED);
+        }
+        if doc.conversations.len() >= MAX_SESSIONS {
+            return Err((StatusCode::CONFLICT, "Workspace conversation limit reached"));
+        }
+        let revision = input.revision.checked_add(1).ok_or(STORAGE)?;
+        if let Some(id) = input.conversation {
+            doc.conversations.iter_mut().find(|row| row.id == id).ok_or(STORAGE)?.archived = true;
+        }
+        let row = Conversation { id: Uuid::new_v4(), title: agent.clone(), agent,
+            archived:false, revision, creation:None, home_link:None, backend:Some(input.backend) };
+        let result = summary(&row);
+        doc.conversations.push(row);
+        Ok((Json(result), true))
+    }).await
 }
 
 const HOME_PREVIEW_UNAVAILABLE: Error =
@@ -1407,6 +1499,7 @@ async fn home_change(
     app.journal_with(move |doc, tx| {
         let row = direct_chat(doc, &agent);
         let current = row.map(|row| row.id);
+        if row.is_some_and(|row| row.backend.is_some()) { return Err(HOME_DIRECT_HISTORY); }
         if input.conversation != current
             || input.revision != row.map_or(0, |row| row.revision)
             || tx
@@ -1468,6 +1561,7 @@ async fn home_change(
                 revision,
                 creation: None,
                 home_link: Some(selection),
+                backend: None,
             });
         }
         Ok((StatusCode::NO_CONTENT, true))
@@ -1565,6 +1659,7 @@ async fn recovery_context(app: &App, id: Uuid, turn: Uuid) -> Api<(String, u64)>
             row.id == id
                 && !row.archived
                 && row.home_link.is_none()
+                && row.backend.is_none()
                 && app.agents.contains_key(&row.agent)
         })
         .ok_or(NOT_FOUND)?;
@@ -2142,12 +2237,16 @@ async fn send(
             &core,
             agent,
             bridge.config["web"]["attachments"].clone(),
-            move |id, selection| workspace_image_budget(&budget_bridge, id, selection),
+            move |id, selection, backend| workspace_image_budget(&budget_bridge, id, selection, backend),
             turn_id,
             input,
-            move |conversation, selection| {
+            move |conversation, selection, approved_backend| {
+                if approved_backend.is_some_and(|backend| !check_backend.workspace_backend_choice_available(backend)
+                    || !check_backend.workspace_execution(conversation, selection, Some(backend)).is_ok_and(|execution| !matches!(execution.binding, crate::runtime::WorkspaceBinding::Unverified))) {
+                    return Err(BACKEND_CHOICE_REVOKED);
+                }
                 let backend = check_backend
-                    .workspace_admit_backend(&owner, conversation, selection)
+                    .workspace_admit_backend(&owner, conversation, selection, approved_backend)
                     .map_err(|error| {
                         match error.downcast_ref::<crate::home_link::LinkFailure>() {
                             Some(failure) => (StatusCode::FAILED_DEPENDENCY, failure.guidance()),
@@ -2162,11 +2261,11 @@ async fn send(
         )
         .await
         {
-            Ok((turn, images, selection)) => {
+            Ok((turn, images, selection, backend)) => {
                 *last = Some(Instant::now());
                 drop(last);
                 let _ = ack.send(Ok((StatusCode::ACCEPTED, Json(turn.clone()))));
-                run_turn(worker, turn, bridge, images, selection, &sink, receiver).await;
+                run_turn(worker, turn, bridge, images, selection, backend, &sink, receiver).await;
             }
             Err(error) => {
                 let _ = ack.send(Err(error.into()));
@@ -2181,17 +2280,22 @@ async fn reserve(
     core: &Core,
     agent: String,
     limits: Value,
-    image_budget_for: impl FnOnce(Option<Uuid>, Option<&WorkspaceHomeLink>) -> ImageBudget
+    image_budget_for: impl FnOnce(Option<Uuid>, Option<&WorkspaceHomeLink>, Option<&str>) -> ImageBudget
     + Send
     + 'static,
     turn_id: Uuid,
     input: NewTurn,
-    check_backend: impl FnOnce(Option<Uuid>, Option<&WorkspaceHomeLink>) -> Api<()> + Send + 'static,
-) -> Api<(Turn, Vec<Value>, Option<WorkspaceHomeLink>)> {
+    check_backend: impl FnOnce(Option<Uuid>, Option<&WorkspaceHomeLink>, Option<&str>) -> Api<()> + Send + 'static,
+) -> Api<(Turn, Vec<Value>, Option<WorkspaceHomeLink>, Option<String>)> {
+    let config = core.config.clone();
     core.journal_with(move |doc, tx| {
         let existing = direct_chat(doc, &agent);
         let id = existing.map(|row| row.id);
         let selection = existing.and_then(|row| row.home_link.clone());
+        let backend = existing.and_then(|row| row.backend.clone());
+        if backend.as_deref().is_some_and(|backend| !config.approves_backend(&agent, backend)) {
+            return Err(BACKEND_CHOICE_REVOKED);
+        }
         let running = tx.running().map_err(storage)?;
         if existing.map_or(0, |row| row.revision) != input.revision
             || running.iter().any(|turn| Some(turn.conversation) == id)
@@ -2221,7 +2325,7 @@ async fn reserve(
             ));
         }
         if !images.is_empty() {
-            let budget = image_budget_for(id, selection.as_ref());
+            let budget = image_budget_for(id, selection.as_ref(), backend.as_deref());
             let mut total = 0;
             for img in &images {
                 // Already validated Base64: compute raw bytes without decoding again.
@@ -2247,7 +2351,7 @@ async fn reserve(
         }
         // Fail before any durable admission or revision change. Other failures
         // after admission retain their existing uncertain-delivery handling.
-        check_backend(id, selection.as_ref())?;
+        check_backend(id, selection.as_ref(), backend.as_deref())?;
         let revision = input.revision.checked_add(1).ok_or(STORAGE)?;
         let id = if let Some(id) = id {
             doc.conversations
@@ -2269,6 +2373,7 @@ async fn reserve(
                 revision,
                 creation: None,
                 home_link: None,
+                backend: None,
             });
             id
         };
@@ -2282,7 +2387,7 @@ async fn reserve(
             reply_truncated: false,
         };
         tx.insert(&turn).map_err(storage)?;
-        Ok(((turn, images, selection), true))
+        Ok(((turn, images, selection, backend), true))
     })
     .await
 }
@@ -2293,6 +2398,7 @@ async fn run_turn(
     bridge: Arc<Bridge>,
     images: Vec<Value>,
     selection: Option<WorkspaceHomeLink>,
+    backend: Option<String>,
     sink: &TurnSink,
     cancel: watch::Receiver<bool>,
 ) {
@@ -2348,6 +2454,7 @@ async fn run_turn(
             &turn.text,
             images,
             home,
+            backend.as_deref(),
             sink.goal.clone(),
             sink.recovery_opted_in,
             (sink, cancel, collected, approval_sink),

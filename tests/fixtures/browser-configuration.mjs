@@ -444,3 +444,6 @@ try {
   await halt();
   await rm(root,{recursive:true,force:true});
 }
+
+// Qualify the separate host-curated, immutable conversation selector through Chromium too.
+await import('./browser-backend-chat.mjs');
