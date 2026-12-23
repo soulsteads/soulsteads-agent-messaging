@@ -1023,7 +1023,7 @@ async fn matrix_threaded_reply_connector_contract() {
             script: Some(expected::SCRIPT),
             ..Default::default()
         },
-        json!({}),
+        json!({"showCommandPreview":true}),
         json!({"threadIsolation":true,"formatHtml":true}),
         Some(expected::FINAL_MARKER),
     )
