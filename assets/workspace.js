@@ -1229,7 +1229,6 @@ function drawProgress() {
   drawApprovals(live, approvals);
   if (atBottom) scroller.scrollTop = scroller.scrollHeight;
   if (!live) state.submittedApprovals.clear();
-  $('cancel-turn').hidden = !live || Boolean(cancellation);
   syncControls();
 }
 
@@ -1806,9 +1805,20 @@ function syncDraftWarning() {
 // cached page, or add a separate browser reload confirmation to that action.
 document.querySelector('.sign-out')?.addEventListener('submit', () => clearWorkspace());
 
+function localComposerCommand() {
+  return $('message').value.trim() === '/' || Boolean(workspaceCommand($('message').value));
+}
+
 function syncSend(active = Boolean(activeTurn())) {
-  const local = $('message').value.trim() === '/' || Boolean(workspaceCommand($('message').value));
-  $('send').disabled = state.busy || !draftAgent() || (!local && (active || state.chatReadFailure || state.writeUnconfirmed || state.directChanged || !homeReady()));
+  const button = $('send');
+  const cancellation = active && Boolean(state.selected?.progress?.cancellation);
+  button.dataset.mode = active ? 'stop' : 'send';
+  button.setAttribute('aria-label', active ? (cancellation ? 'Stopping generation' : 'Stop generation') : 'Send message');
+  $('send-label').textContent = active ? (cancellation ? 'Stopping' : 'Stop') : 'Send';
+  $('send-icon').hidden = active;
+  $('stop-icon').hidden = !active;
+  button.disabled = state.busy || !draftAgent() || (active ? cancellation :
+    (!localComposerCommand() && (state.chatReadFailure || state.writeUnconfirmed || state.directChanged || !homeReady())));
   syncCommandLauncher();
 }
 
@@ -2339,7 +2349,12 @@ $('prompt').addEventListener('keydown', event => {
   }
   if (event.key !== 'Enter') return;
   event.preventDefault();
-  if (!event.repeat && !$('send').disabled) $('prompt').requestSubmit($('send'));
+  if (event.repeat) return;
+  // Enter in the composer never acts as a click on Stop. Local slash
+  // commands still work during a run; ordinary drafts stay unsent.
+  if (activeTurn()) {
+    if (!state.busy && draftAgent() && localComposerCommand()) $('prompt').requestSubmit();
+  } else if (!$('send').disabled) $('prompt').requestSubmit($('send'));
 });
 
 const chatSearch = $('conversation-search');
@@ -2592,7 +2607,33 @@ function stopTurn() {
     void readAttention();
   });
 }
-$('cancel-turn').addEventListener('click', stopTurn);
+let composerPress;
+const composerAction = () => ({
+  mode: $('send').dataset.mode,
+  chat: chatViewKey(state.selected),
+  turn: activeTurn()?.id,
+});
+$('send').addEventListener('pointerdown', event => {
+  if (event.button === 0) composerPress = composerAction();
+});
+$('send').addEventListener('pointercancel', () => { composerPress = undefined; });
+$('send').addEventListener('keydown', event => {
+  if (!event.repeat && ['Enter',' '].includes(event.key)) composerPress = composerAction();
+});
+$('send').addEventListener('click', event => {
+  const current = composerAction();
+  const intended = composerPress ?? current;
+  composerPress = undefined;
+  // A turn can settle while a finger or keyboard key is held. Never
+  // reinterpret a press on Stop as Send (or vice versa), or act on a new chat.
+  if (intended.mode !== current.mode || intended.chat !== current.chat || intended.turn !== current.turn) {
+    event.preventDefault();
+    return;
+  }
+  if (current.mode !== 'stop') return;
+  event.preventDefault();
+  if (!$('send').disabled && activeTurn()) stopTurn();
+});
 $('settings').addEventListener('submit', event => {
   event.preventDefault();
   if (!state.settings) return;

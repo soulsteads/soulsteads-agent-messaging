@@ -464,8 +464,6 @@ pre, .message { white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0
 .turn-tools:has(#turn-state.sr-only):not(:has(button:not([hidden]))) { margin-block: 0; }
 #turn-state { min-width: 0; color: var(--muted); font-size: .825rem; }
 #review-turn-activity { font-size: .825rem; }
-#cancel-turn { margin-inline-start: auto; flex-shrink: 0; }
-#cancel-turn span { margin-inline-end: .2rem; color: var(--brand-strong); }
 #turn-activity {
   display: inline-flex;
   align-items: center;
@@ -706,8 +704,8 @@ pre, .message { white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0
 [data-state=completed] .tool-state { color: var(--brand-strong); background: var(--brand-soft); }
 [data-state=unfinished] .tool-state { color: #79551b; background: #fff3dd; }
 .tool-command-preview { background: var(--surface); font: .78rem/1.45 ui-monospace, monospace; }
-#cancel-turn { border-color: #d9a69e; color: #8e3027; background: #fff5f3; }
-#cancel-turn span { color: currentColor; }
+#send[data-mode=stop] { background: var(--brand-strong); border-color: var(--brand-strong); }
+#send[data-mode=stop]:not(:disabled):hover { background: #0a4239; }
 @media (max-width: 45rem), (pointer: coarse) {
   #command-launcher { min-height: var(--control-size); }
 }
