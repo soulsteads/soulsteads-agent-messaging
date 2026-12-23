@@ -258,8 +258,55 @@ try {
       (new URL(request.url()).pathname.endsWith('/turns') || new URL(request.url()).pathname === api)) writes.push(request.method());
   };
   mobile.page.on('request', observeSlash);
+  // Exercise the actual UI with controlled transient configuration responses:
+  // never substitute another agent or available backend on initial load/retry.
+  let scopeFault = 'missing-agent';
+  const incompleteConfiguration = async route => {
+    const response = await route.fetch();
+    const doc = await response.json();
+    if (scopeFault === 'missing-agent') {
+      doc.agents = doc.agents.filter(agent => agent.id !== 'build');
+      assert.ok(doc.agents.some(agent => agent.id === 'research'), 'Different agent remains available');
+    } else {
+      const build = doc.agents.find(agent => agent.id === 'build');
+      build.backends.find(backend => backend.id === 'soulsteads').available = false;
+      let alternative = build.backends.find(backend => backend.id !== 'soulsteads' && backend.available);
+      if (!alternative) {
+        alternative = doc.agents.find(agent => agent.id === 'research').backends.find(backend => backend.available);
+        assert.ok(alternative, 'Fixture has a separate available backend');
+        build.backends = build.backends.filter(backend => backend.id !== alternative.id);
+        build.backends.push(alternative);
+      }
+      build.defaultBackend = alternative.id;
+      assert.notEqual(build.defaultBackend, 'soulsteads');
+    }
+    await route.fulfill({response, json:doc});
+  };
+  const configRoute = '**/api/configuration';
+  await mobile.page.route(configRoute, incompleteConfiguration);
+  const reloadScoped = async warning => {
+    const fetched = mobile.page.waitForResponse(response =>
+      response.request().method() === 'GET' && new URL(response.url()).pathname === api);
+    await mobile.panel.getByRole('button',{name:'Reload configuration'}).click();
+    await fetched;
+    await mobile.panel.getByText(warning).waitFor();
+    await mobile.page.waitForFunction(() => !document.querySelector('#configuration-refresh').disabled);
+    assert.equal(await mobile.panel.locator('form').count(),0,'No editable fallback form');
+  };
   await mobile.page.getByLabel('Message',{exact:true}).fill('/bridge-config soulsteads');
   await mobile.page.getByRole('button',{name:'Send message'}).click();
+  const missingAgent = /This agent is no longer available for configuration/;
+  const missingBackend = /The requested backend is unavailable for this agent/;
+  await mobile.panel.getByText(missingAgent).waitFor();
+  await mobile.page.waitForFunction(() => !document.querySelector('#configuration-refresh').disabled);
+  assert.equal(await mobile.panel.locator('form').count(),0,'No substitute agent on initial load');
+  await reloadScoped(missingAgent);
+  scopeFault = 'missing-backend';
+  await reloadScoped(missingBackend);
+  await reloadScoped(missingBackend);
+  // Now the real response is restored; the same pinned target can be edited.
+  await mobile.page.unroute(configRoute, incompleteConfiguration);
+  await mobile.panel.getByRole('button',{name:'Reload configuration'}).click();
   await mobile.panel.getByRole('heading',{name:'Native Harness provider',exact:true}).waitFor();
   assert.equal(await mobile.panel.getByLabel('Agent',{exact:true}).inputValue(),'build');
   assert.equal(await mobile.panel.getByLabel('Backend profile',{exact:true}).inputValue(),'soulsteads');

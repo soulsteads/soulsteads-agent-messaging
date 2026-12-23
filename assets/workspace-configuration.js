@@ -14,6 +14,7 @@
   const request = (method = 'GET', body) => api(endpoint, method, body);
   let model, busy = false, stale = false, attempted = false;
   let forms = [], updateCards = [], selectedAgent, selectedConnector, selectedProfile;
+  let requiredTarget;
   const node = (tag, text) => {
     const element = document.createElement(tag);
     if (text !== undefined) element.textContent = text;
@@ -218,6 +219,7 @@
     selector.addEventListener('change', () => {
       const drafts = captureDrafts();
       selectedProfile = selector.value;
+      if (requiredTarget) requiredTarget = {agent: selectedAgent, backend: selector.value};
       render(drafts);
       container.querySelector('#configuration-backend-profile')?.focus();
     });
@@ -325,8 +327,25 @@
     forms = [];
     updateCards = [];
     container.replaceChildren();
+    if (requiredTarget) {
+      // A slash-command target survives failed loads, retries and rendering,
+      // and must be validated before any editable control is constructed.
+      const target = model.agents.find(a => a.id === requiredTarget.agent);
+      if (!target) {
+        statusText('This agent is no longer available for configuration. Reload configuration or return to chats to choose another agent.');
+        sync();
+        return false;
+      }
+      if (requiredTarget.backend && !target.backends.some(item => item.id === requiredTarget.backend && item.available)) {
+        statusText('The requested backend is unavailable for this agent. Check its host setup and reload configuration, or return to chats to choose another backend.');
+        sync();
+        return false;
+      }
+      selectedAgent = target.id;
+      if (requiredTarget.backend) selectedProfile = requiredTarget.backend;
+    }
     const agent = model.agents.find(a => a.id === selectedAgent) || model.agents[0];
-    if (!agent) return;
+    if (!agent) return false;
     selectedAgent = agent.id;
     const current = agent.connectors.find(c => c.id === selectedConnector && c.fields?.length && !c.unavailable);
     if (current) {
@@ -395,6 +414,8 @@
       selector.addEventListener('change', () => {
         const drafts = captureDrafts();
         selectedAgent = selector.value;
+        selectedProfile = undefined;
+        if (requiredTarget) requiredTarget = {agent: selector.value};
         render(drafts);
         container.querySelector('.configuration-agent select')?.focus();
       });
@@ -411,30 +432,34 @@
       if (edits) for (const field of form.fields) if (Object.hasOwn(edits, field.key)) field.write(edits[field.key]);
     }
     sync();
+    return true;
   }
-  async function load(requiredAgent) {
+  async function load() {
     if (busy || state.locked) return;
     attempted = busy = true;
+    const target = requiredTarget;
     const drafts = captureDrafts();
+    // Scoped retries cannot leave the prior form visible if loading fails.
+    if (target) {
+      forms = [];
+      updateCards = [];
+      container.replaceChildren();
+    }
     statusText('Loading configuration…');
     sync();
     try {
       const next = await request();
-      if (state.locked) return;
+      if (state.locked || target !== requiredTarget) return false;
       model = next;
       stale = false;
-      if (requiredAgent && !model.agents.some(agent => agent.id === requiredAgent)) {
-        forms = [];
-        updateCards = [];
-        container.replaceChildren();
-        statusText('This agent is no longer available for configuration. Return to chats and choose another agent.');
+      if (!render(drafts)) {
+        if (!target && !model.agents.length) statusText('No agents are available to configure.');
         return false;
       }
-      render(drafts);
       statusText(!model.agents.length ? 'No agents are available to configure.' : drafts.size ? 'Configuration reloaded. Review your retained edits before saving.' : model.pendingRestart ? 'Saved changes are waiting for a service restart.' : '');
       return true;
     } catch (error) {
-      if (state.locked) return;
+      if (state.locked || target !== requiredTarget) return false;
       statusText(error.httpStatus === 404
         ? 'Configuration editing is not available in this workspace.'
         : 'Could not load configuration. Try reloading or ask the host administrator.');
@@ -473,25 +498,26 @@
       forms = [];
       updateCards = [];
       container.replaceChildren();
+      requiredTarget = {agent, backend};
       selectedAgent = agent;
       selectedConnector = undefined;
       selectedProfile = backend;
       openPanel();
       // Fetch a fresh revision before allowing configuration edits for the
       // selected chat agent, even if another agent's editor was already open.
-      if (!(await load(agent)) || state.locked || !model) return;
-      const target = model.agents.find(item => item.id === agent);
-      if (!target) {
-        statusText('This agent is no longer available for configuration. Reload configuration.');
-        return;
-      }
-      if (backend && !target.backends.some(item => item.id === backend && item.available)) {
-        statusText('The requested backend is unavailable for this agent. Check its host setup before selecting it.');
-        return;
-      }
+      if (!(await load()) || state.locked || !model) return;
       container.querySelector('#configuration-backend-profile')?.focus();
     });
     document.querySelector('#configuration-back').addEventListener('click', () => {
+      if (requiredTarget) {
+        captureDrafts();
+        requiredTarget = undefined;
+        selectedAgent = selectedConnector = selectedProfile = undefined;
+        forms = [];
+        updateCards = [];
+        container.replaceChildren();
+        attempted = false;
+      }
       panel.hidden = true;
       chats.inert = false;
       entry.setAttribute('aria-pressed', 'false');
@@ -501,6 +527,7 @@
     refresh.addEventListener('click', () => { if (!panel.hidden) void load(); });
     document.addEventListener('workspace-access-cleared', () => {
       model = undefined;
+      requiredTarget = undefined;
       selectedConnector = selectedAgent = selectedProfile = undefined;
       forms = [];
       updateCards = [];
