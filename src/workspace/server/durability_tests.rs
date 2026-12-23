@@ -15,6 +15,7 @@ fn fixture() -> (tempfile::TempDir, Workspace) {
         tool_approvals: false,
         browser_login: false,
         configuration_editor: None,
+        telegram_live_apply: false,
         network: Default::default(),
         goal_status: None,
     };
@@ -364,6 +365,7 @@ async fn journal_recovers_abandoned_turns_after_write_failures() {
             tool_approvals: false,
             browser_login: false,
             configuration_editor: None,
+            telegram_live_apply: false,
             network: Default::default(),
             goal_status: None,
         };

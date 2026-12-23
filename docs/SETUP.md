@@ -218,6 +218,38 @@ active or that messages have been delivered. Credential entry and activation
 without restarting remain separate work under #274. The CLI returns a nonzero
 exit status if the credential or polling readiness cannot be verified.
 
+### Apply an already-saved Telegram token without restarting (opt-in)
+
+A gateway operator may explicitly enroll the authenticated, direct-loopback
+Private Workspace by setting `privateWorkspace.telegramLiveApply: true` in its
+owner-only manifest before starting the gateway. This grants only a live
+handoff of an **already-enabled** Telegram connector to a token already saved
+by the host for the same bot and provider origin. It does not grant browser or
+CLI credential-file writes, new bot identity, connector enablement, or sender
+policy changes. Existing gateways do not gain this capability implicitly;
+native command, skill review, and drop-pending modes are not supported.
+
+After the host saves a replacement token, open its Telegram card in
+Configuration and choose **Apply saved Telegram token**. The current poll
+must settle at an idle boundary; invalid credentials, a different bot, webhook
+conflicts, active work or changed policy refuse the apply. The candidate
+resumes the exact cursor without deleting a webhook or discarding backlog.
+The result distinguishes a new generation starting from a verified polling
+response; reload Configuration to see the current connection status. A
+verified poll does not establish message delivery. If the old token has
+already been revoked and the old poll cannot settle, the operation may be
+deferred; do not blindly retry or replay work.
+
+The CLI calls the same owner-authenticated local Workspace operation:
+```sh
+soulsteads-messaging workspace apply-telegram --agent research --config /absolute/private/gateway.json --access-key-stdin
+```
+Supply the Workspace access key through trusted private **non-terminal standard
+input** (for example, a password manager's secret input), never as a shell
+argument. The CLI opens and closes only its own login session. It never edits
+the manifest or emits the token. Other configuration changes remain staged;
+key entry, safe persistence and other chat connectors remain under #274.
+
 ### Inspect and validate settings locally
 
 ```sh
