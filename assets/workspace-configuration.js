@@ -6,14 +6,21 @@
   const chats = document.querySelector('#workspace');
   const notice = document.querySelector('#configuration-status');
   const refresh = document.querySelector('#configuration-refresh');
+  const back = document.querySelector('#configuration-back');
   const endpoint = '/api/configuration';
   const connectorLabels = new Map([
     ['telegram', 'Telegram'], ['matrix', 'Matrix'], ['mattermost', 'Mattermost'], ['web', 'Web chat'],
     ['slack', 'Slack'], ['discord', 'Discord'], ['whatsapp', 'WhatsApp'],
   ]);
   const request = (method = 'GET', body) => api(endpoint, method, body);
-  let model, busy = false, stale = false, attempted = false;
+  let model, busy = false, saving = false, stale = false, attempted = false;
   let forms = [], updateCards = [], selectedAgent, selectedConnector, selectedProfile;
+  let requiredTarget, activeLoad;
+  function retireLoad() {
+    if (!activeLoad) return;
+    activeLoad = undefined;
+    busy = false;
+  }
   const node = (tag, text) => {
     const element = document.createElement(tag);
     if (text !== undefined) element.textContent = text;
@@ -24,6 +31,9 @@
   function sync() {
     container.setAttribute('aria-busy', String(busy));
     refresh.disabled = busy || state.locked;
+    // A configuration write owns its current form until it settles. Reads
+    // can be retired when leaving the panel; writes must not be abandoned.
+    back.disabled = saving || state.locked;
     for (const control of container.querySelectorAll('[data-configuration-navigation]')) control.disabled = busy || state.locked;
     for (const update of updateCards) update();
     for (const form of forms) {
@@ -88,7 +98,7 @@
       event.preventDefault();
       const edits = changes();
       if (state.locked || busy || stale || !Object.keys(edits).length || !element.reportValidity()) return;
-      busy = true;
+      busy = saving = true;
       result.textContent = 'Saving…';
       sync();
       try {
@@ -109,7 +119,7 @@
           result.textContent = 'Could not save. Your edits are still here. Check the values or ask the host administrator.';
         }
       } finally {
-        busy = false;
+        busy = saving = false;
         sync();
       }
     });
@@ -218,6 +228,7 @@
     selector.addEventListener('change', () => {
       const drafts = captureDrafts();
       selectedProfile = selector.value;
+      if (requiredTarget) requiredTarget = {agent: selectedAgent, backend: selector.value};
       render(drafts);
       container.querySelector('#configuration-backend-profile')?.focus();
     });
@@ -325,8 +336,25 @@
     forms = [];
     updateCards = [];
     container.replaceChildren();
+    if (requiredTarget) {
+      // A slash-command target survives failed loads, retries and rendering,
+      // and must be validated before any editable control is constructed.
+      const target = model.agents.find(a => a.id === requiredTarget.agent);
+      if (!target) {
+        statusText('This agent is no longer available for configuration. Reload configuration or return to chats to choose another agent.');
+        sync();
+        return false;
+      }
+      if (requiredTarget.backend && !target.backends.some(item => item.id === requiredTarget.backend && item.available)) {
+        statusText('The requested backend is unavailable for this agent. Check its host setup and reload configuration, or return to chats to choose another backend.');
+        sync();
+        return false;
+      }
+      selectedAgent = target.id;
+      if (requiredTarget.backend) selectedProfile = requiredTarget.backend;
+    }
     const agent = model.agents.find(a => a.id === selectedAgent) || model.agents[0];
-    if (!agent) return;
+    if (!agent) return false;
     selectedAgent = agent.id;
     const current = agent.connectors.find(c => c.id === selectedConnector && c.fields?.length && !c.unavailable);
     if (current) {
@@ -395,6 +423,8 @@
       selector.addEventListener('change', () => {
         const drafts = captureDrafts();
         selectedAgent = selector.value;
+        selectedProfile = undefined;
+        if (requiredTarget) requiredTarget = {agent: selector.value};
         render(drafts);
         container.querySelector('.configuration-agent select')?.focus();
       });
@@ -411,42 +441,98 @@
       if (edits) for (const field of form.fields) if (Object.hasOwn(edits, field.key)) field.write(edits[field.key]);
     }
     sync();
+    return true;
   }
   async function load() {
     if (busy || state.locked) return;
+    const owner = activeLoad = {};
     attempted = busy = true;
+    const target = requiredTarget;
     const drafts = captureDrafts();
+    // Scoped retries cannot leave the prior form visible if loading fails.
+    if (target) {
+      forms = [];
+      updateCards = [];
+      container.replaceChildren();
+    }
     statusText('Loading configuration…');
     sync();
     try {
       const next = await request();
-      if (state.locked) return;
+      if (state.locked || activeLoad !== owner) return false;
       model = next;
       stale = false;
-      render(drafts);
+      if (!render(drafts)) {
+        if (!target && !model.agents.length) statusText('No agents are available to configure.');
+        return false;
+      }
       statusText(!model.agents.length ? 'No agents are available to configure.' : drafts.size ? 'Configuration reloaded. Review your retained edits before saving.' : model.pendingRestart ? 'Saved changes are waiting for a service restart.' : '');
+      return true;
     } catch (error) {
-      if (state.locked) return;
+      if (state.locked || activeLoad !== owner) return false;
       statusText(error.httpStatus === 404
         ? 'Configuration editing is not available in this workspace.'
         : 'Could not load configuration. Try reloading or ask the host administrator.');
+      return false;
     } finally {
-      busy = false;
-      refresh.hidden = false;
-      sync();
+      // A retired read must not affect the controls for a newer read or save.
+      if (activeLoad === owner) {
+        retireLoad();
+        refresh.hidden = false;
+        sync();
+      }
     }
   }
   if (entry) {
-    entry.addEventListener('click', () => {
-      if (state.locked) return;
+    function openPanel() {
       panel.hidden = false;
       entry.setAttribute('aria-pressed', 'true');
       chats.inert = true;
       heading.focus();
       window.scrollTo(0, 0);
+    }
+    entry.addEventListener('click', () => {
+      if (state.locked) return;
+      openPanel();
       if (!attempted) void load();
     });
-    document.querySelector('#configuration-back').addEventListener('click', () => {
+    document.addEventListener('workspace-configuration-request', async event => {
+      const {agent, backend} = event.detail ?? {};
+      if (state.locked || entry.hidden || !state.agents.includes(agent)) return;
+      // Capture unsaved edits before changing the scoped selection. The same
+      // authenticated, revision-checked editor performs all writes separately.
+      if (busy) {
+        status('Configuration is still loading. Try /bridge-config again shortly.');
+        return;
+      }
+      captureDrafts();
+      // An unsuccessful reload must not leave another agent's editable form
+      // on screen while this navigation claims to target the selected chat.
+      forms = [];
+      updateCards = [];
+      container.replaceChildren();
+      requiredTarget = {agent, backend};
+      selectedAgent = agent;
+      selectedConnector = undefined;
+      selectedProfile = backend;
+      openPanel();
+      // Fetch a fresh revision before allowing configuration edits for the
+      // selected chat agent, even if another agent's editor was already open.
+      if (!(await load()) || state.locked || !model) return;
+      container.querySelector('#configuration-backend-profile')?.focus();
+    });
+    back.addEventListener('click', () => {
+      if (saving || state.locked) return;
+      if (requiredTarget) {
+        captureDrafts();
+        retireLoad();
+        requiredTarget = undefined;
+        selectedAgent = selectedConnector = selectedProfile = undefined;
+        forms = [];
+        updateCards = [];
+        container.replaceChildren();
+        attempted = false;
+      }
       panel.hidden = true;
       chats.inert = false;
       entry.setAttribute('aria-pressed', 'false');
@@ -455,7 +541,9 @@
     });
     refresh.addEventListener('click', () => { if (!panel.hidden) void load(); });
     document.addEventListener('workspace-access-cleared', () => {
+      retireLoad();
       model = undefined;
+      requiredTarget = undefined;
       selectedConnector = selectedAgent = selectedProfile = undefined;
       forms = [];
       updateCards = [];

@@ -228,7 +228,11 @@ async fn matrix_source_controller_menu_options_aliases_and_command_pages() {
         );
         assert_eq!(
             menu.lines().filter(|line| line.starts_with("- /")).count(),
-            13
+            14
+        );
+        assert!(
+            menu.lines()
+                .any(|line| line.starts_with("- /bridge-config [backend] - "))
         );
         assert!(!menu.contains("skill-"));
     }
@@ -426,7 +430,10 @@ async fn matrix_first_turn_reports_empty_or_failed_completion_without_replaying(
             json!([{"text":"","stopReason":"end_turn"},{"text":"second answer","stopReason":"end_turn"}]),
             "completed without returning a usable response",
         ),
-        (json!([{"error":true}]), "something went wrong"),
+        (
+            json!([{"error":true}]),
+            "Request failed. Backend: opencode. Stage: Processing the request. The backend reported authentication required (ACP -32000). Check the backend's own sign-in or provider configuration. Use /bridge-config (or /bridge_config) for Messaging setup guidance.",
+        ),
         (
             json!([{"tool":true,"stopReason":"end_turn"}]),
             "completed without returning a usable response",

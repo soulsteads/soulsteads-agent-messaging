@@ -198,7 +198,7 @@ async fn run(kind: &str, scenario: Scenario) {
     let (path, body) = reply.expect("terminal reply").unwrap();
     assert_eq!(path, reply_path);
     let expected = if prompt_error {
-        "Sorry, something went wrong processing your request."
+        "Request failed. Backend: opencode. Stage: Processing the request. The backend reported authentication required (ACP -32000). Check the backend's own sign-in or provider configuration. Use /bridge-config (or /bridge_config) for Messaging setup guidance."
     } else {
         "fixture reply"
     };

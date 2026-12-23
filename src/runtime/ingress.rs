@@ -1,11 +1,11 @@
 //! Human connector admission before command or prompt dispatch.
 
-use super::human_turn::HumanInput;
+use super::human_turn::{HumanInput, RequestStage};
 use super::{
     Bridge, Event, MatrixAdmissionGuard, MatrixTurn, RequestAdmissionGuard, Sink,
     controls::{matrix_control, matrix_query, matrix_session_change},
     csv, matrix_read,
-    sessions::{BackendReplyDelivery, BackendSwitchIssue, StoredBackendMismatch},
+    sessions::{BackendReplyDelivery, BackendSwitchIssue, CHAT_BACKENDS, StoredBackendMismatch},
     telegram_approval_control,
 };
 use crate::config::{boolean, string, strings};
@@ -481,7 +481,7 @@ impl Bridge {
             } else if command == "/backend" {
                 let guidance = if let Some(issue) = error.downcast_ref::<BackendSwitchIssue>() {
                     issue.to_string()
-                } else if error.is::<StoredBackendMismatch>() {
+                } else if let Some(mismatch) = error.downcast_ref::<StoredBackendMismatch>() {
                     let platform = event.platform.as_str();
                     let fresh = match platform {
                         "matrix" if self.config["matrix"]["threadIsolation"] == true =>
@@ -494,7 +494,9 @@ impl Bridge {
                             "For a fresh session, use a separate allowed conversation.",
                         _ => "Contact the Messaging operator to start a separate conversation.",
                     };
-                    format!("Stored backend identity or workspace differs. Restore the original launcher settings and workspace to reopen that session. {fresh}")
+                    format!("{} The saved session was not reopened. {fresh}", mismatch.guidance())
+                } else if let Some(rpc) = error.downcast_ref::<agent_client_protocol::Error>() {
+                    protocol_failure_reason(rpc)
                 } else {
                     match event.text.split_whitespace().nth(1) {
                         Some("pi") => "Pi could not start or open its session. Check the gateway logs and Pi sign-in. Make Pi available on the service PATH, or set acp.backends.pi.env.PI_PATH to its absolute executable path.".into(),
@@ -502,22 +504,25 @@ impl Bridge {
                         _ => "Check the gateway logs, backend launch settings, and backend sign-in.".into(),
                     }
                 };
-                let text = format!("Backend switch failed; previous selection and histories were preserved. {guidance}");
+                let requested = event.text.split_whitespace().nth(1)
+                    .filter(|name| CHAT_BACKENDS.contains(name))
+                    .unwrap_or("unrecognized or missing");
+                let selected = self.selected(&event.platform, &context).ok();
+                let selected = selected.as_deref()
+                    .filter(|name| CHAT_BACKENDS.contains(name))
+                    .unwrap_or("unavailable");
+                let text = format!("Backend switch failed; previous selection and histories were preserved.\nRequested backend: {requested}\nCurrent backend: {selected}\nReason: {guidance}\nUse /bridge-config (or /bridge_config) for Messaging setup guidance.");
                 let kind = if event.platform == "matrix" { "notice" } else { "response" };
                 sink.emit(json!({"type":kind,"text":text})).await?;
             } else if event.platform == "matrix" && matrix_control(&command) {
                 let text = format!("ACP control failed: {error}");
                 sink.emit(json!({"type":"notice","text":text})).await?;
             } else {
-                let message = error
-                    .downcast_ref::<crate::native_client::PromptFailure>()
-                    .map_or(
-                        "Sorry, something went wrong processing your request.",
-                        |failure| failure.message.as_str(),
-                    );
-                let message = error
-                    .downcast_ref::<crate::acp::PromptRateLimited>()
-                    .map_or_else(|| message.to_string(), ToString::to_string);
+                let selected = self.selected(&event.platform, &context).ok();
+                let selected = selected.as_deref()
+                    .filter(|name| CHAT_BACKENDS.contains(name))
+                    .unwrap_or("unavailable");
+                let message = request_failure_message(selected, error);
                 sink.emit(json!({"type":"error","message":message})).await?;
             }
         }
@@ -535,4 +540,69 @@ fn approval_argument(text: &str) -> Option<&str> {
 
 fn approval_uuid(text: &str) -> Option<&str> {
     approval_argument(text).filter(|id| id.len() == 36 && uuid::Uuid::parse_str(id).is_ok())
+}
+
+/// Only typed reasons and allow-listed backend labels belong in chat. Provider,
+/// process and RPC error strings can include credentials, private paths or prompts.
+fn request_failure_message(backend: &str, error: &anyhow::Error) -> String {
+    let stage = error.downcast_ref::<RequestStage>();
+    let reason = if let Some(rate) = error.downcast_ref::<crate::acp::PromptRateLimited>() {
+        rate.to_string()
+    } else if let Some(mismatch) = error.downcast_ref::<StoredBackendMismatch>() {
+        format!("{} The saved session was not reopened.", mismatch.guidance())
+    } else if error.is::<crate::adapters::PiSessionMissing>() {
+        "The saved Pi session could not be found in its workspace. Ask the operator to check the original workspace and session storage.".into()
+    } else if let Some(rpc) = error.downcast_ref::<agent_client_protocol::Error>() {
+        protocol_failure_reason(rpc)
+    } else if matches!(stage, Some(RequestStage::ConnectionClosed)) {
+        "The backend connection closed before completion was confirmed. Check the gateway and backend logs; verify any work before retrying.".into()
+    } else if matches!(stage, Some(RequestStage::OpenSession)) {
+        "The backend session could not be opened. Check the gateway logs, launcher settings, workspace and backend sign-in.".into()
+    } else if matches!(stage, Some(RequestStage::PreparePrompt)) {
+        "The gateway could not prepare this request. Check the gateway logs for the specific failure.".into()
+    } else if matches!(stage, Some(RequestStage::Prompt)) || error.is::<crate::native_client::PromptFailure>() {
+        "The backend request did not complete successfully. Check the gateway and backend logs for the cause; verify any work before retrying.".into()
+    } else {
+        "The gateway could not complete the request. Check its logs for the specific cause; verify any work before retrying.".into()
+    };
+    let stage = stage.map_or_else(|| "Not determined".to_owned(), ToString::to_string);
+    format!("Request failed. Backend: {backend}. Stage: {stage}. {reason} Use /bridge-config (or /bridge_config) for Messaging setup guidance.")
+}
+
+// The protocol defines numeric codes; message and data are provider-controlled.
+fn protocol_failure_reason(rpc: &agent_client_protocol::Error) -> String {
+    let code: i32 = rpc.code.into();
+    match code {
+        -32000 => "The backend reported authentication required (ACP -32000). Check the backend's own sign-in or provider configuration.".into(),
+        -32002 => "The backend reported a resource was not found (ACP -32002). Check its workspace and configuration.".into(),
+        -32700 | -32600 => format!("The backend reported a protocol request error (ACP {code}). Check backend compatibility and version."),
+        -32601 => "The backend reported an unsupported operation (ACP -32601). Check backend compatibility and version.".into(),
+        -32602 => "The backend rejected the operation parameters (ACP -32602). Check backend compatibility and configuration.".into(),
+        -32603 => "The backend reported an internal error (ACP -32603). Check its logs for the underlying cause; verify any work before retrying.".into(),
+        -32800 => "The backend reported the request was cancelled (ACP -32800). Verify any work before retrying.".into(),
+        _ => format!("The backend reported ACP error {code}. Check the gateway and backend logs for the underlying cause; verify any work before retrying."),
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn reported_harness_codes_are_preserved_without_raw_message_or_data() {
+        for (code, expected) in [
+            (-32000, "authentication required"),
+            (-32603, "internal error"),
+            (-32002, "resource was not found"),
+            (-32800, "request was cancelled"),
+            (-32123, "ACP error -32123"),
+        ] {
+            let error = anyhow::Error::new(agent_client_protocol::Error::new(code, "fixture-private-provider-error"))
+                .context(RequestStage::Prompt);
+            let message = request_failure_message("pi", &error);
+            assert!(message.contains(expected) && message.contains(&code.to_string()), "{message}");
+            assert!(message.contains("Backend: pi") && message.contains("/bridge-config"), "{message}");
+            assert!(!message.contains("fixture-private"), "{message}");
+        }
+    }
 }

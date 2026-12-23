@@ -76,11 +76,39 @@ impl std::fmt::Display for BackendReplyDelivery {
 impl std::error::Error for BackendReplyDelivery {}
 
 #[derive(Debug)]
-pub(super) struct StoredBackendMismatch;
+pub(super) enum StoredBackendMismatch {
+    Identity,
+    Workspace,
+    Both,
+}
+
+impl StoredBackendMismatch {
+    fn compare(stored: &Entry, directory: &Path, identity: &str) -> Option<Self> {
+        match (stored.backend_id != identity, stored.cwd != directory.to_string_lossy()) {
+            (true, false) => Some(Self::Identity),
+            (false, true) => Some(Self::Workspace),
+            (true, true) => Some(Self::Both),
+            (false, false) => None,
+        }
+    }
+
+    // Do not expose paths, launcher arguments, identity values, or provider details.
+    pub(super) fn guidance(&self) -> &'static str {
+        match self {
+            Self::Identity => "The saved session's backend identity no longer matches the configured backend. Ask the operator to check the original backend ID, launcher settings, linked Agent Home, or provider preset, as applicable.",
+            Self::Workspace => "The saved session's workspace no longer matches the configured workspace. Ask the operator to restore the original workspace or linked Agent Home.",
+            Self::Both => "Both the saved backend identity and workspace no longer match. Ask the operator to restore the original backend settings and workspace.",
+        }
+    }
+}
 
 impl std::fmt::Display for StoredBackendMismatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Stored backend identity or workspace differs; history preserved")
+        f.write_str(match self {
+            Self::Identity => "Stored backend identity differs; history preserved",
+            Self::Workspace => "Stored workspace differs; history preserved",
+            Self::Both => "Stored backend identity and workspace differ; history preserved",
+        })
     }
 }
 
@@ -162,9 +190,9 @@ impl Bridge {
             && (resume_only
                 || configured_home.is_some()
                 || stored.backend_id.contains(";agent-home:"))
-            && (stored.cwd != directory.to_string_lossy() || stored.backend_id != identity)
+            && let Some(mismatch) = StoredBackendMismatch::compare(stored, &directory, &identity)
         {
-            return Err(StoredBackendMismatch.into());
+            return Err(mismatch.into());
         }
         let profile = if configured_home.is_none() && backend == "opencode" {
             self.backend_config(backend)?["profileDir"]
@@ -218,8 +246,8 @@ impl Bridge {
                 applied.verify()?;
             }
             let session = if let Some(stored) = stored {
-                if stored.cwd != directory.to_string_lossy() || stored.backend_id != identity {
-                    return Err(StoredBackendMismatch.into());
+                if let Some(mismatch) = StoredBackendMismatch::compare(&stored, &directory, &identity) {
+                    return Err(mismatch.into());
                 }
                 match client.load_session(&stored.session_id, true).await {
                     Ok(_) => stored.session_id,

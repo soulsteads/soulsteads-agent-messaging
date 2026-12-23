@@ -232,6 +232,6 @@ mod tests {
             .iter()
             .map(|x| x["command"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["help", "status", "backend", "model"]);
+        assert_eq!(names, ["help", "status", "backend", "bridge_config", "model"]);
     }
 }

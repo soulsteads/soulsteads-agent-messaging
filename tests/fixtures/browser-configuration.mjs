@@ -245,9 +245,151 @@ try {
 
   // Native provider selection is independently scoped, not a backend switch.
   // No browser-entered URL, env, config path, or credential is accepted.
+  await mobile.panel.getByRole('button',{name:'Back to chats'}).click();
+  const agentsMenu = mobile.page.getByRole('button',{name:'Agents',exact:true});
+  await agentsMenu.waitFor({state:'visible'});
+  if (await agentsMenu.getAttribute('aria-expanded') === 'false') await agentsMenu.click();
+  await mobile.page.locator('#agents').getByRole('button',{name:'build',exact:true}).click();
+  await mobile.page.locator('#detail-heading').filter({hasText:'build'}).waitFor();
+  const beforeSlash = JSON.stringify(await persisted());
+  const writes = [];
+  const observeSlash = request => {
+    if (['POST','PATCH'].includes(request.method()) &&
+      (new URL(request.url()).pathname.endsWith('/turns') || new URL(request.url()).pathname === api)) writes.push(request.method());
+  };
+  mobile.page.on('request', observeSlash);
+  // Exercise the actual UI with controlled transient configuration responses:
+  // never substitute another agent or available backend on initial load/retry.
+  let scopeFault = 'missing-agent';
+  const incompleteConfiguration = async route => {
+    const response = await route.fetch();
+    const doc = await response.json();
+    if (scopeFault === 'missing-agent') {
+      doc.agents = doc.agents.filter(agent => agent.id !== 'build');
+      assert.ok(doc.agents.some(agent => agent.id === 'research'), 'Different agent remains available');
+    } else {
+      const build = doc.agents.find(agent => agent.id === 'build');
+      build.backends.find(backend => backend.id === 'soulsteads').available = false;
+      let alternative = build.backends.find(backend => backend.id !== 'soulsteads' && backend.available);
+      if (!alternative) {
+        alternative = doc.agents.find(agent => agent.id === 'research').backends.find(backend => backend.available);
+        assert.ok(alternative, 'Fixture has a separate available backend');
+        build.backends = build.backends.filter(backend => backend.id !== alternative.id);
+        build.backends.push(alternative);
+      }
+      build.defaultBackend = alternative.id;
+      assert.notEqual(build.defaultBackend, 'soulsteads');
+    }
+    await route.fulfill({response, json:doc});
+  };
+  const configRoute = '**/api/configuration';
+  await mobile.page.route(configRoute, incompleteConfiguration);
+  const reloadScoped = async warning => {
+    const fetched = mobile.page.waitForResponse(response =>
+      response.request().method() === 'GET' && new URL(response.url()).pathname === api);
+    await mobile.panel.getByRole('button',{name:'Reload configuration'}).click();
+    await fetched;
+    await mobile.panel.getByText(warning).waitFor();
+    await mobile.page.waitForFunction(() => !document.querySelector('#configuration-refresh').disabled);
+    assert.equal(await mobile.panel.locator('form').count(),0,'No editable fallback form');
+  };
+  await mobile.page.getByLabel('Message',{exact:true}).fill('/bridge-config soulsteads');
+  await mobile.page.getByRole('button',{name:'Send message'}).click();
+  const missingAgent = /This agent is no longer available for configuration/;
+  const missingBackend = /The requested backend is unavailable for this agent/;
+  await mobile.panel.getByText(missingAgent).waitFor();
+  await mobile.page.waitForFunction(() => !document.querySelector('#configuration-refresh').disabled);
+  assert.equal(await mobile.panel.locator('form').count(),0,'No substitute agent on initial load');
+  await reloadScoped(missingAgent);
+  scopeFault = 'missing-backend';
+  await reloadScoped(missingBackend);
+  await reloadScoped(missingBackend);
+  // Now the real response is restored; the same pinned target can be edited.
+  await mobile.page.unroute(configRoute, incompleteConfiguration);
   await mobile.panel.getByRole('button',{name:'Reload configuration'}).click();
-  await mobile.panel.getByLabel('Agent',{exact:true}).selectOption('build');
-  await mobile.panel.getByLabel('Backend profile',{exact:true}).selectOption('soulsteads');
+  await mobile.panel.getByRole('heading',{name:'Native Harness provider',exact:true}).waitFor();
+  assert.equal(await mobile.panel.getByLabel('Agent',{exact:true}).inputValue(),'build');
+  assert.equal(await mobile.panel.getByLabel('Backend profile',{exact:true}).inputValue(),'soulsteads');
+  assert.equal(await mobile.page.locator('#workspace').isVisible(),false);
+
+  // Leaving a scoped reload must free ordinary Configuration immediately.
+  // Hold both reads so the retired response settles while its successor is busy.
+  const retiredMarker = 'x-fixture-retired-configuration';
+  await mobile.page.evaluate(marker => {
+    const readJson = Response.prototype.json;
+    Response.prototype.json = async function (...args) {
+      const data = await readJson.apply(this, args);
+      if (this.headers.has(marker)) {
+        Response.prototype.json = readJson;
+        // The timer runs after the fetch/JSON promise continuations in the app.
+        setTimeout(() => { document.documentElement.dataset.retiredConfigurationRead = 'done'; }, 0);
+      }
+      return data;
+    };
+  }, retiredMarker);
+  const configurationReads = [false, true].map(current => ({
+    current, ready:Promise.withResolvers(), release:Promise.withResolvers(), done:Promise.withResolvers(),
+  }));
+  let nextRead = 0;
+  const holdConfigurationRead = async route => {
+    if (route.request().method() !== 'GET' || nextRead === configurationReads.length) return route.fallback();
+    const read = configurationReads[nextRead++];
+    try {
+      const response = await route.fetch({timeout:8000});
+      const data = await response.json();
+      if (!read.current) data.agents = [];
+      read.ready.resolve();
+      await read.release.promise;
+      await route.fulfill({response, json:data, headers:read.current ? response.headers() : {
+        ...response.headers(), [retiredMarker]:'1',
+      }});
+    } catch (error) {
+      read.error = error;
+      read.ready.resolve();
+    } finally {
+      read.done.resolve();
+    }
+  };
+  await mobile.page.route(configRoute, holdConfigurationRead);
+  const waitForConfigurationRead = () => mobile.page.waitForRequest(request =>
+    request.method() === 'GET' && new URL(request.url()).pathname === api);
+  const [retiredRead, ordinaryRead] = configurationReads;
+  try {
+    const refresh = mobile.panel.getByRole('button',{name:'Reload configuration'});
+    await Promise.all([waitForConfigurationRead(),refresh.click()]);
+    await retiredRead.ready.promise;
+    assert.ifError(retiredRead.error);
+    await mobile.panel.getByRole('button',{name:'Back to chats'}).click();
+    await Promise.all([waitForConfigurationRead(),mobile.entry.click()]);
+    await ordinaryRead.ready.promise;
+    assert.ifError(ordinaryRead.error);
+    retiredRead.release.resolve();
+    await retiredRead.done.promise;
+    assert.ifError(retiredRead.error);
+    await mobile.page.waitForFunction(() => document.documentElement.dataset.retiredConfigurationRead === 'done');
+    assert.equal(await refresh.isDisabled(),true,'Retired read cannot unlock the pending ordinary read');
+    assert.equal(await mobile.panel.getByText('Loading configuration…',{exact:true}).isVisible(),true);
+    assert.equal(await mobile.panel.locator('form').count(),0);
+    ordinaryRead.release.resolve();
+    await ordinaryRead.done.promise;
+    assert.ifError(ordinaryRead.error);
+    const agentPicker = mobile.panel.getByLabel('Agent',{exact:true});
+    await agentPicker.waitFor();
+    assert.equal(await agentPicker.inputValue(),'research','Ordinary Configuration opens with its own data');
+    assert.equal(await refresh.isEnabled(),true);
+  } finally {
+    for (const read of configurationReads) read.release.resolve();
+    await Promise.all(configurationReads.slice(0,nextRead).map(read => read.done.promise));
+    await mobile.page.unroute(configRoute, holdConfigurationRead);
+  }
+  await mobile.panel.getByRole('button',{name:'Back to chats'}).click();
+  await mobile.page.getByLabel('Message',{exact:true}).fill('/bridge-config soulsteads');
+  await mobile.page.getByRole('button',{name:'Send message'}).click();
+  await mobile.panel.getByRole('heading',{name:'Native Harness provider',exact:true}).waitFor();
+  assert.equal(await mobile.panel.getByLabel('Agent',{exact:true}).inputValue(),'build');
+  assert.equal(JSON.stringify(await persisted()),beforeSlash,'Slash command cannot save configuration itself');
+  assert.deepEqual(writes,[],'Slash command is a local owner navigation, not a prompt or mutation');
+  mobile.page.off('request',observeSlash);
   const presetField = mobile.page.getByLabel('Endpoint and model preset',{exact:true});
   const pendingProvider = mobile.panel.locator(presetField);
   assert.equal(await pendingProvider.inputValue(),'local');
@@ -274,11 +416,51 @@ try {
   const savePreset = mobile.panel.locator('form').filter({has:presetField})
     .getByRole('button',{name:'Save changes',exact:true});
   assert.equal(await savePreset.count(),1,'Expected one Save button in the provider preset form');
-  const [presetSaved] = await Promise.all([
-    mobile.page.waitForResponse(r=>r.request().method()==='PATCH' && new URL(r.url()).pathname===api),
-    savePreset.click(),
-  ]);
-  assert.equal(presetSaved.status(),200);
+  // A scoped save must retain ownership of its form until the write settles.
+  // Unlike a GET, the PATCH cannot be retired or abandoned by Back to chats.
+  const saveHeld = Promise.withResolvers(), releaseSave = Promise.withResolvers(), saveDone = Promise.withResolvers();
+  let saveCount = 0;
+  const holdPresetSave = async route => {
+    if (route.request().method() !== 'PATCH') return route.fallback();
+    saveCount++;
+    try {
+      const response = await route.fetch({timeout:8000});
+      saveHeld.resolve();
+      await releaseSave.promise;
+      await route.fulfill({response});
+    } catch (error) {
+      saveHeld.reject(error);
+    } finally {
+      saveDone.resolve();
+    }
+  };
+  await mobile.page.route(configRoute, holdPresetSave);
+  const backDuringSave = mobile.panel.getByRole('button',{name:'Back to chats'});
+  try {
+    const response = mobile.page.waitForResponse(r=>r.request().method()==='PATCH' && new URL(r.url()).pathname===api);
+    await savePreset.click();
+    await saveHeld.promise;
+    assert.equal(await backDuringSave.isDisabled(),true,'Pending PATCH keeps the editor in place');
+    assert.equal(await mobile.panel.getByText('Saving…',{exact:true}).isVisible(),true);
+    assert.equal(await mobile.page.locator('#workspace').isVisible(),false);
+    assert.equal(await savePreset.isDisabled(),true,'Cannot dispatch another save');
+    releaseSave.resolve();
+    assert.equal((await response).status(),200);
+    await mobile.panel.getByText('Saved. Restart the service to apply.',{exact:true}).waitFor();
+    assert.equal(await backDuringSave.isEnabled(),true,'Navigation restored after write settles');
+    assert.equal(saveCount,1);
+  } finally {
+    releaseSave.resolve();
+    if (saveCount) await saveDone.promise;
+    await mobile.page.unroute(configRoute, holdPresetSave);
+  }
+  // The ordinary panel must be usable immediately after leaving the saved scope.
+  await backDuringSave.click();
+  await mobile.entry.click();
+  const ordinaryPicker = mobile.panel.getByLabel('Agent',{exact:true});
+  await ordinaryPicker.waitFor();
+  assert.equal(await ordinaryPicker.inputValue(),'research');
+  assert.ok(await mobile.panel.locator('form').count() > 0,'Ordinary configuration has editable forms');
   assert.equal((await mobile.context.request.patch(api,{headers:{Origin:origin},data:providerForm})).status(),409);
   const build = (await persisted()).agents[1].config.acp;
   const nextProvider = build.backends.soulsteads;

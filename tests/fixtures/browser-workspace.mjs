@@ -716,6 +716,18 @@ try {
   assert.match(await message.inputValue(), /```file notes\.md/);
   assert.equal(await commands.isVisible(), false);
   assert.equal((await readChat()).id, null);
+  // Configuration-disabled Workspace must intercept its command without
+  // sending the text to the backend or creating a conversation.
+  await message.fill('/bridge-config fixture-private-argument');
+  await send.click();
+  await says(page, '#status', 'Usage: /bridge-config [backend]. Do not enter credentials in chat.');
+  assert.equal((await readChat()).id, null);
+  if (await page.locator('#open-configuration').count() === 0) {
+    await message.fill('/bridge-config soulsteads');
+    await send.click();
+    await says(page, '#status', 'Configuration editing is disabled by the host.');
+    assert.equal((await readChat()).id, null);
+  }
   await message.fill('/help');
   await send.click();
   assert.equal(await commands.isVisible(), true);

@@ -1950,18 +1950,29 @@ const workspaceCommands = [
   {name: '/search', detail: 'Find chats or agents'},
   {name: '/file', detail: 'Draft a request for a downloadable file'},
   {name: '/status', detail: 'Show the current turn status'},
+  {name: '/bridge-config', alias: '/bridge_config', detail: 'Configure this agent’s backend and model'},
   {name: '/stop', alias: '/cancel', detail: 'Stop the active turn in this chat'},
   {name: '/help', alias: '/commands', detail: 'Show this command menu'},
 ];
 
 function workspaceCommand(text) {
   const value = text.trim().toLowerCase();
+  const tokens = value.split(/\s+/);
+  if (['/bridge-config', '/bridge_config'].includes(tokens[0])) {
+    const backend = tokens[1];
+    const allowed = ['opencode', 'codex', 'claude', 'pi', 'copilot', 'soulsteads'];
+    return {
+      ...workspaceCommands.find(command => command.name === '/bridge-config'),
+      backend: tokens.length === 2 && allowed.includes(backend) ? backend : undefined,
+      invalid: tokens.length > 2 || (tokens.length === 2 && ![...allowed, 'status', 'list'].includes(backend))
+    };
+  }
   return workspaceCommands.find(command => command.name === value || command.alias === value);
 }
 
 function drawCommands() {
   const value = $('message').value.trim().toLowerCase();
-  const show = !state.commandsDismissed && /^\/[a-z]*$/.test(value);
+  const show = !state.commandsDismissed && /^\/[a-z_-]*$/.test(value);
   let found = false;
   for (const button of $('command-options').children) {
     button.hidden = !show || ![button.dataset.command, button.dataset.alias].some(name => name?.startsWith(value));
@@ -1984,6 +1995,25 @@ function runWorkspaceCommand(command) {
   if (command.name === '/file') { useStarter($('file-starter'), true); return; }
   input.value = command.name === '/help' ? '/' : '';
   updateCommandInput();
+  if (command.name === '/bridge-config') {
+    if (command.invalid) {
+      status('Usage: /bridge-config [backend]. Do not enter credentials in chat.');
+      input.focus();
+      return;
+    }
+    const entry = $('open-configuration');
+    if (!entry || entry.hidden) {
+      status('Configuration editing is disabled by the host. Ask the Messaging operator to configure this backend.');
+      input.focus();
+      return;
+    }
+    // Navigate within the signed-in owner UI only. No prompt, mutation,
+    // credential, endpoint URL or native launcher is sent by this command.
+    document.dispatchEvent(new CustomEvent('workspace-configuration-request', {
+      detail: {agent: draftAgent(), backend: command.backend}
+    }));
+    return;
+  }
   if (command.name === '/search') {
     focusChatSearch();
     return;

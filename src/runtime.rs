@@ -43,6 +43,7 @@ pub(crate) const BRIDGE_CHAT_COMMANDS: &[(&str, &str)] = &[
     ("help", "Show available commands"),
     ("status", "Show current chat session info"),
     ("backend", "Show or switch the backend"),
+    ("bridge_config", "Show Messaging backend setup guidance"),
     ("model", "Show or switch the model"),
 ];
 

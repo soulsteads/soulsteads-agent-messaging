@@ -682,7 +682,7 @@ async fn resume_refuses_a_changed_backend_identity_without_starting_it() {
     assert!(
         error
             .to_string()
-            .contains("Stored backend identity or workspace differs")
+            .contains("Stored backend identity differs")
     );
     assert!(
         !restarted

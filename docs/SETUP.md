@@ -557,7 +557,11 @@ may run without another prompt.
 
 ### Switching backends in chat
 
+In the authenticated Private Workspace, type `/bridge-config [backend]` to open the selected chat agent's real Configuration editor and backend profile. A host must enable Workspace configuration editing. Selecting and saving an enrolled native Harness endpoint/model preset is an explicit separate action; no slash command launches a provider, saves credentials, or changes an existing session. In ordinary chat connectors the command shows read-only setup guidance and points to that owner workflow.
+
 In a supported chat connector, address the bot with `/backend list` to see the selected backend, configured launchers, and known unavailable choices. The list doesn't start an adapter or verify that it can sign in. To switch for that conversation, send `/backend <name>` using the connector's normal addressing rules.
+
+Use `/bridge-config` (Telegram menu: `/bridge_config`) for Messaging-owned backend status and setup guidance. Optionally supply a supported backend name, such as `/bridge-config soulsteads`. It does not launch agents, test credentials, change settings, or reopen saved sessions. To select a host-enrolled native Harness endpoint/model preset, use the authenticated Private Workspace Configuration where available; other launcher and credential settings remain host-managed. Never enter API keys in chat. Failed requests identify the backend, known failure stage, and safe protocol error category/code when available; arbitrary backend error messages are not forwarded to rooms.
 
 Pi must be available on the service's PATH or configured with the absolute executable path in `acp.backends.pi.env.PI_PATH`. The Soulsteads harness uses its own installed ACP launcher configured under `acp.backends.soulsteads`.
 
