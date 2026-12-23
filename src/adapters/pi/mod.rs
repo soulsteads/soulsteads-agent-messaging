@@ -42,6 +42,9 @@ struct Session {
     native: OnceCell<Arc<Process>>,
     native_ready: watch::Sender<bool>,
     catalog: Mutex<Catalog>,
+    // Independent of the model-picker catalog, refreshed on the validated
+    // native state observations the adapter already makes.
+    no_model_reported: AtomicBool,
     active: Mutex<Option<Arc<Turn>>>,
     admission: Mutex<()>,
     approvals: std::sync::Mutex<HashMap<String, Approval>>,
@@ -85,6 +88,13 @@ impl Session {
             bail!("Pi native session identity changed unexpectedly");
         }
         Ok(())
+    }
+    fn record_model_observation(&self, state: &Value) -> bool {
+        // Pi RPC get_state models are optional. The absence describes that
+        // observation only, not proof of a later prompt's failure cause.
+        let absent = state.is_object() && state["model"].is_null();
+        self.no_model_reported.store(absent, Ordering::SeqCst);
+        absent
     }
     fn check_idle(&self, state: &Value) -> Result<()> {
         let result = (|| {
@@ -163,6 +173,7 @@ impl State {
         let native = session.native()?;
         let state = native.request(json!({"type":"get_state"})).await?;
         session.check_state(&state)?;
+        session.record_model_observation(&state);
         let models = native
             .request(json!({"type":"get_available_models"}))
             .await?;
@@ -279,6 +290,7 @@ impl State {
             native: OnceCell::new(),
             native_ready: watch::channel(false).0,
             catalog: Default::default(),
+            no_model_reported: AtomicBool::new(false),
             active: Default::default(),
             admission: Default::default(),
             approvals: Default::default(),
@@ -457,10 +469,6 @@ impl State {
     // Pi RPC get_state documents model as optional. Its cached absence is
     // evidence of no model reported at that observation, not proof of why a
     // later prompt failed. Do not parse provider messages or start a probe.
-    fn no_model_reported(state: &Value) -> bool {
-        state.is_object() && state["model"].is_null()
-    }
-
     fn annotate_prompt_rejection(error: anyhow::Error, no_model_reported: bool) -> anyhow::Error {
         if matches!(error.downcast_ref::<PiFailure>(), Some(PiFailure::PromptRejected))
             && no_model_reported
@@ -487,6 +495,7 @@ impl State {
                 .request(json!({"type":"get_state"}))
                 .await?;
             session.check_state(&state)?;
+            let no_model_reported = session.record_model_observation(&state);
             if state["pendingMessageCount"]
                 .as_u64()
                 .context("Pi state omitted queue depth")?
@@ -497,7 +506,7 @@ impl State {
             turn.admit()?;
             let response=session.native()?.prompt(json!({"type":"prompt","message":message,"images":images,"streamingBehavior":"followUp"}),turn.live.clone()).await;
             turn.admitted();
-            response.map_err(|error| Self::annotate_prompt_rejection(error, Self::no_model_reported(&state)))?;
+            response.map_err(|error| Self::annotate_prompt_rejection(error, no_model_reported))?;
             return Ok(json!({"stopReason":"end_turn"}));
         }
         let turn = Turn::new();
@@ -507,7 +516,7 @@ impl State {
         let submitted = if command {
             self.command(&session, &turn, &message).await
         } else {
-            let no_model_reported = Self::no_model_reported(&session.catalog.lock().await.state);
+            let no_model_reported = session.no_model_reported.load(Ordering::SeqCst);
             let response = session
                 .native()?
                 .prompt(
@@ -550,6 +559,7 @@ impl State {
                         .request(json!({"type":"get_state"}))
                         .await?;
                     session.check_idle(&state)?;
+                    session.record_model_observation(&state);
                     self.publish_usage(&session).await?;
                     Ok(json!({"stopReason":reason}))
                 }
@@ -682,6 +692,7 @@ impl State {
         native.request(json!({"type":"abort"})).await?;
         let state = native.request(json!({"type":"get_state"})).await?;
         session.check_idle(&state)?;
+        session.record_model_observation(&state);
         turn.settle();
         Ok(())
     }
