@@ -207,7 +207,7 @@ async function assertHomePreview(origin) {
 }
 
 try {
-  for (const dir of ['work', 'agents', 'agents/research', 'agents/build', 'agents/operations', 'agents/history']) {
+  for (const dir of ['work', 'agents', 'agents/research', 'agents/build', 'agents/operations', 'agents/quiet-operations', 'agents/history']) {
     await mkdir(join(root, dir), {mode: 0o700});
   }
   await chmod(root, 0o700);
@@ -221,8 +221,9 @@ try {
       {id: 'history', config: agent},
       {id: 'operations', config: {rateLimitSeconds: 0, acp: {command: backend, args: []},
         toolMessages: {mode: 'events', showArguments: true, showOutputFor: ['bash']}}},
+      {id: 'quiet-operations', config: {rateLimitSeconds: 0, acp: {command: backend, args: []}}},
     ],
-    privateWorkspace: {directory: join(root, 'work'), owner, origin, browserLogin: true, agents: ['research', 'build', 'operations', 'history'], toolApprovals: true},
+    privateWorkspace: {directory: join(root, 'work'), owner, origin, browserLogin: true, agents: ['research', 'build', 'operations', 'quiet-operations', 'history'], toolApprovals: true, ...(!proxyMode && {configurationEditor: false})},
   }), {mode: 0o600});
   const archiveId = randomUUID();
   const longChatId = randomUUID();
@@ -367,6 +368,7 @@ try {
   assert.ok(session?.httpOnly && session.secure && session.sameSite === 'Strict');
   assert.equal(session.name, '__Host-messaging-workspace');
   await says(page, '#status', 'Connected');
+  assert.equal((await context.request.get('/api/configuration')).status(), 404, 'Configuration stays off after opt-out and is never exposed by the HTTPS proxy');
   if (!proxyMode) {
     const denied = await context.request.get('/api/workspace', {headers: {Host: 'untrusted.example.org'}});
     assert.equal(denied.status(), 403, 'A valid session cannot authorize a different Host');
@@ -455,7 +457,7 @@ try {
   const idlePoll = await page.waitForResponse(response =>
     new URL(response.url()).pathname === firstChatUrl && response.status() === 304);
   assert.equal(idlePoll.request().headers()['if-none-match'], emptyTag, 'Idle polling reuses the initial authenticated validator');
-  assert.equal(await page.getByRole('list', {name: 'Direct chats'}).getByRole('button').count(), 4);
+  assert.equal(await page.getByRole('list', {name: 'Direct chats'}).getByRole('button').count(), 5);
   assert.equal(await page.getByRole('button', {name: 'New chat', exact: true}).count(), 0);
   const desktopToggle = page.getByRole('button', {name: 'Agents', exact: true});
   assert.equal(await desktopToggle.isVisible(), true, 'Desktop must have a sidebar toggle');
@@ -510,6 +512,194 @@ try {
   await says(page, '#image-limits', '1 image');
   assert.equal(await page.locator('#turn-state').textContent(), '');
   await assertTurnStatusExposed(page, 'before the first send');
+
+  // Lose the chat read before any send. Recovery must be a read, not a POST.
+  let outagePosts = 0;
+  const countOutagePosts = request => {
+    if (request.method() === 'POST' && new URL(request.url()).pathname.endsWith('/turns')) outagePosts++;
+  };
+  page.on('request', countOutagePosts);
+  const retry = page.getByRole('button', {name: 'Retry connection'});
+  const chatRead = `**${path}`;
+  let reachable = false;
+  let releaseRecovery;
+  const recoveryGate = new Promise(resolve => { releaseRecovery = resolve; });
+  const isManualRead = request => new URL(request.url()).pathname === path && !request.headers()['if-none-match'];
+  const dropChatReads = async route => {
+    if (reachable && isManualRead(route.request())) {
+      await recoveryGate;
+      await route.continue();
+    } else if (isManualRead(route.request())) {
+      await route.abort('connectionfailed');
+    } else {
+      await route.fulfill({status: 500});
+    }
+  };
+  await message.fill('Unsent while disconnected');
+  await page.route(chatRead, dropChatReads);
+  try {
+    await retry.waitFor({timeout: 10000});
+    await says(page, '#chat-connection-status', 'Could not reach Workspace.');
+    assert.equal(await send.isDisabled(), true);
+    await message.press('End');
+    await message.pressSequentially(' and still editing');
+    await message.press('Enter');
+    assert.equal(await message.inputValue(), 'Unsent while disconnected and still editing');
+    const failedRead = page.waitForEvent('requestfailed', {predicate: isManualRead});
+    await retry.click();
+    await failedRead;
+    assert.equal(await send.isDisabled(), true);
+    reachable = true;
+    const recoveryRead = page.waitForRequest(isManualRead);
+    await retry.click();
+    await recoveryRead;
+    assert.equal(await message.isEditable(), true);
+    assert.equal(await send.isDisabled(), true);
+    releaseRecovery();
+    await retry.waitFor({state: 'hidden'});
+    assert.equal(await message.inputValue(), 'Unsent while disconnected and still editing');
+    assert.equal(await send.isEnabled(), true);
+    assert.equal(outagePosts, 0);
+    assert.equal((await readChat()).id, null);
+  } finally {
+    releaseRecovery();
+    await page.unroute(chatRead, dropChatReads);
+  }
+
+  // Hold research's retry while build gets its own outage and recovery.
+  const buildChat = '/api/agents/build/chat';
+  let releaseResearch, releaseBuild;
+  const researchGate = new Promise(resolve => { releaseResearch = resolve; });
+  const buildGate = new Promise(resolve => { releaseBuild = resolve; });
+  let researchRetry, buildRetry;
+  let markResearchHeld, markBuildHeld;
+  const researchHeld = new Promise(resolve => { markResearchHeld = resolve; });
+  const buildHeld = new Promise(resolve => { markBuildHeld = resolve; });
+  async function waitForHeldRead(held, agent) {
+    let timer;
+    try {
+      const outcome = await Promise.race([held, new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`No held retry read for ${agent}`)), 8000);
+      })]);
+      if (outcome.error) throw outcome.error;
+      assert.equal(outcome.status, 200, `Held retry read for ${agent}`);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  async function holdChatRead(route, gate, markHeld, observeCompletion = false) {
+    try {
+      const response = await route.fetch({timeout: 5000});
+      markHeld({status: response.status()});
+      await gate;
+      await route.fulfill({response, ...(observeCompletion ? {
+        headers: {...response.headers(), 'x-fixture-held-retry': 'research'},
+      } : {})});
+    } catch (error) {
+      markHeld({error});
+      await route.abort().catch(() => {});
+      return {error};
+    }
+    return {};
+  }
+  let holdResearch = false;
+  let buildOffline = false;
+  let holdBuild = false;
+  const researchOutage = async route => {
+    if (!holdResearch) return route.fulfill({status: 503});
+    researchRetry = holdChatRead(route, researchGate, markResearchHeld, true);
+    await researchRetry;
+  };
+  const buildOutage = async route => {
+    if (buildOffline) return route.fulfill({status: 503});
+    if (!holdBuild) return route.continue();
+    buildRetry = holdChatRead(route, buildGate, markBuildHeld);
+    await buildRetry;
+  };
+  await page.route(chatRead, researchOutage);
+  await page.route(`**${buildChat}`, buildOutage);
+  let retryFailure;
+  try {
+    await retry.waitFor({timeout: 10000});
+    holdResearch = true;
+    await retry.click();
+    await waitForHeldRead(researchHeld, 'research');
+    await page.getByRole('button', {name: 'build', exact: true}).click();
+    await says(page, '#detail-heading', 'build');
+    buildOffline = true;
+    await options.click();
+    await refresh.click();
+    await retry.waitFor();
+    await page.waitForFunction(() => document.querySelector('#retry-chat-connection').getAttribute('aria-disabled') === 'false',
+      undefined, {timeout: 2500}).catch(() => assert.fail('Build must be able to retry while the research GET is held'));
+    await message.fill('Build draft while disconnected');
+    buildOffline = false;
+    await retry.click();
+    await retry.waitFor({state: 'hidden'});
+    assert.equal(await send.isEnabled(), true, 'Build must recover before the research response is released');
+    assert.doesNotMatch(await page.locator('#status').textContent(), /failed \(503\)|Connection interrupted/i,
+      'A successful retry leaves no stale routine-refresh failure');
+    buildOffline = true;
+    await options.click();
+    await refresh.click();
+    await retry.waitFor();
+    await message.fill('/stop');
+    await send.click();
+    await says(page, '#status', 'No active turn to stop in this chat.');
+    await message.fill('Build draft while disconnected');
+    holdBuild = true;
+    buildOffline = false;
+    await retry.click();
+    await waitForHeldRead(buildHeld, 'build');
+    assert.equal(await retry.getAttribute('aria-disabled'), 'true');
+    await page.evaluate(() => {
+      const readJson = Response.prototype.json;
+      Response.prototype.json = async function (...args) {
+        if (this.headers.get('x-fixture-held-retry') !== 'research') return readJson.apply(this, args);
+        Response.prototype.json = readJson;
+        try { return await readJson.apply(this, args); }
+        finally {
+          // The poll's promise continuations, including its finally, run before this task.
+          setTimeout(() => { document.documentElement.dataset.researchRetrySettled = 'true'; }, 0);
+        }
+      };
+    });
+    releaseResearch();
+    const researchResult = await researchRetry;
+    if (researchResult.error) throw researchResult.error;
+    await page.waitForFunction(() => document.documentElement.dataset.researchRetrySettled === 'true',
+      undefined, {timeout: 8000});
+    assert.equal(await retry.getAttribute('aria-disabled'), 'true', 'A late research result must not unlock the held build retry');
+    assert.equal(await send.isDisabled(), true);
+    assert.equal(await message.inputValue(), 'Build draft while disconnected');
+    releaseBuild();
+    const buildResult = await buildRetry;
+    if (buildResult.error) throw buildResult.error;
+    await retry.waitFor({state: 'hidden'});
+    assert.equal(await send.isEnabled(), true);
+    assert.equal(await page.locator('#status').textContent(), 'No active turn to stop in this chat.',
+      'The successful retry must preserve unrelated notices');
+    await message.fill('');
+  } catch (error) {
+    retryFailure = error;
+  } finally {
+    releaseResearch();
+    releaseBuild();
+    const reads = await Promise.allSettled([researchRetry, buildRetry]);
+    const cleanup = await Promise.allSettled([
+      page.unroute(chatRead, researchOutage), page.unroute(`**${buildChat}`, buildOutage),
+    ]);
+    const errors = [...new Set([retryFailure, ...[...reads, ...cleanup].map(result =>
+      result.status === 'rejected' ? result.reason : result.value?.error)].filter(Boolean))];
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) throw new AggregateError(errors, 'Held Workspace retry fixture failed');
+  }
+  await page.getByRole('button', {name: 'research', exact: true}).click();
+  await says(page, '#detail-heading', 'research');
+  assert.equal(await message.inputValue(), 'Unsent while disconnected and still editing');
+  assert.equal(outagePosts, 0, 'Changing selections and retrying reads must not POST either draft');
+  page.off('request', countOutagePosts);
+
   const commands = page.getByRole('group', {name: 'Workspace commands'});
   await message.fill('/');
   assert.equal(await commands.isVisible(), true, 'Typing / should reveal workspace commands');
@@ -580,6 +770,9 @@ try {
   const first = await waitFor(readChat, row => row.turns[0]?.state === 'completed', gateway);
   assert.equal(first.turns.length, 1);
   const recovery = page.getByRole('button', {name: 'Refresh chat before sending'});
+  await page.locator('#transcript .chat-agent').getByText(first.turns[0].reply, {exact: true}).waitFor();
+  assert.equal(await retry.isVisible(), false);
+  assert.equal(await send.isDisabled(), true, 'A successful background read must not unlock an unconfirmed send');
   assert.equal(await recovery.isVisible(), true, 'An unconfirmed send must show the composer recovery action');
   assert.match(await page.locator('#draft-conflict-message').textContent(), /could not confirm/i);
   const recoveryPlacement = await page.locator('#draft-conflict').evaluate(el => {
@@ -1063,7 +1256,7 @@ try {
   await says(mobile, '#conversation-results', 'No chats or agents match your search.');
   assert.equal(await saved.getByRole('button').count(), 0);
   await search.fill('');
-  assert.equal(await saved.getByRole('button').count(), 4);
+  assert.equal(await saved.getByRole('button').count(), 5);
 
   await stop(gateway);
   assert.equal(gateway.exitCode, 0, gateway.diagnostic);
@@ -1386,12 +1579,15 @@ try {
   assert.equal(await activityPanel.getByText(/Loading skill/).isVisible(), true);
   assert.equal(await activityPanel.getByText(/Loading skill/).count(), 1);
   await assertSharedActivityLabels();
+  const inlineCommand = activityPanel.locator('.tool-command-preview');
+  assert.equal(await inlineCommand.isVisible(), true, 'Command is visible without opening its nested disclosure');
+  assert.equal(await inlineCommand.textContent(), "printf 'workspace demo'");
   assert.equal(await activityPanel.getByText("printf 'workspace demo'", {exact: true}).count(), 1);
   await activityPanel.getByText('Show command', {exact: true}).click();
   await narrow.grantPermissions(['clipboard-read', 'clipboard-write']);
   await activityPanel.getByRole('button', {name: 'Copy command', exact: true}).click();
   await activityPanel.getByText('Copied', {exact: true}).waitFor();
-  assert.equal(await mobile.evaluate(() => navigator.clipboard.readText()), "printf 'workspace demo'");
+  assert.equal(await mobile.evaluate(() => navigator.clipboard.readText()), `/usr/bin/bash -lc "printf 'workspace demo'"`);
   await activityPanel.getByText('Show output', {exact: true}).click();
   assert.equal(await activityPanel.locator('pre').filter({hasText: 'workspace demo'}).last().textContent(),
     '**literal** <b data-demo>output</b>\nworkspace demo');
@@ -1434,7 +1630,8 @@ try {
   await priorTool.getByText('Loading skill release-checklist', {exact:true}).waitFor();
   assert.equal(historicalReads, 1);
   await priorTool.getByText('Show command', {exact:true}).click();
-  assert.equal(await priorTool.locator('pre:visible').filter({hasText: /printf 'workspace demo'/}).textContent(), "printf 'workspace demo'");
+  assert.equal(await priorTool.locator('.tool-command-preview').textContent(), "printf 'workspace demo'");
+  assert.equal(await priorTool.locator('pre:visible').filter({hasText: /printf 'workspace demo'/}).textContent(), `/usr/bin/bash -lc "printf 'workspace demo'"`);
   await mobile.reload();
   await historySummary.waitFor();
   assert.equal(await priorTool.locator('.turn-tool-history').evaluate(el => el.open), false);
@@ -1492,6 +1689,33 @@ try {
   const otherAvailability = await (await narrow.request.get(`/api/conversations/${otherChat.id}`)).json();
   assert.equal(otherAvailability.activityTurnIds.some(id => retained.includes(id)), false,
     'Availability does not disclose another conversation’s retained IDs');
+
+  // A separate agent keeps the default argument/privacy policy. A real ACP
+  // fixture reports the same command, but its text must not enter API or DOM.
+  if (await conversationsButton.getAttribute('aria-expanded') === 'false') await conversationsButton.click();
+  await mobile.getByRole('button', {name: 'quiet-operations', exact: true}).click();
+  await says(mobile, '#detail-heading', 'quiet-operations');
+  await mobile.getByLabel('Message', {exact: true}).fill('workspace-tool-presentation');
+  await mobile.getByRole('button', {name: 'Send message'}).click();
+  const quietDetail = await waitFor(
+    async () => (await narrow.request.get('/api/agents/quiet-operations/chat')).json(),
+    detail => detail.turns.at(-1)?.state === 'completed' && detail.turns.at(-1)?.activityAvailable,
+    gateway
+  );
+  await says(mobile, '#transcript', 'Activity demo done.');
+  const quietActivity = mobile.getByRole('region', {name: 'Tool activity'});
+  const quietDrawer = quietActivity.locator('details').first();
+  if (!(await quietDrawer.evaluate(el => el.open))) await quietDrawer.locator(':scope > summary').click();
+  await quietActivity.getByText('Command text hidden by host settings (toolMessages.showArguments).', {exact: true}).waitFor();
+  assert.equal(await quietActivity.getByText('Show command', {exact:true}).count(), 0);
+  assert.equal(await quietActivity.locator('.tool-command-preview').count(), 0);
+  assert.equal(await quietActivity.getByText("printf 'workspace demo'", {exact:true}).count(), 0);
+  const quietReplay = await narrow.request.get(`/api/conversations/${quietDetail.id}/turns/${quietDetail.turns.at(-1).id}/activity`);
+  assert.equal(quietReplay.status(), 200);
+  const quietView = await quietReplay.json();
+  assert.equal(quietView.activity.find(row => row.id === 'command-1').commandPreview, 'hidden');
+  assert.equal(JSON.stringify(quietView).includes("printf 'workspace demo'"), false);
+  assert.equal(await mobile.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
 
   // A backend may complete instead of cancelling after acknowledging Stop.
   if (await conversationsButton.getAttribute('aria-expanded') === 'false') await conversationsButton.click();
@@ -1588,6 +1812,66 @@ try {
   assert.equal((await narrow.request.get('/api/workspace')).status(), 200);
   assert.deepEqual(errors, []);
   await assertHomePreview(origin);
+  // Keep a stale open tab across a real gateway restart that removes its agent.
+  const removedContext = await browser.newContext({baseURL: origin, ignoreHTTPSErrors: proxyMode});
+  removedContext.setDefaultTimeout(7500);
+  const stale = await removedContext.newPage();
+  const removedPath = '/api/agents/operations/chat';
+  const removedRetry = stale.getByRole('button', {name: 'Retry connection'});
+  const staleDraft = stale.getByRole('textbox', {name: 'Message', exact: true});
+  let stalePosts = 0;
+  stale.on('request', request => {
+    if (request.method() === 'POST' && new URL(request.url()).pathname.endsWith('/turns')) stalePosts++;
+  });
+  try {
+    await stale.goto('/');
+    assert.equal((await signIn(stale)).status(), 303);
+    await stale.getByRole('button', {name: 'operations', exact: true}).click();
+    await staleDraft.fill('Keep this draft for the removed agent');
+    // Hide the restart from this tab only, until a second tab replaces the
+    // restart-revoked cookie through the genuine sign-in flow.
+    await stale.route('**/api/**', route => route.fulfill({status: 503}));
+    await removedRetry.waitFor({timeout: 10000});
+    await stop(gateway);
+    const removedConfig = JSON.parse(await readFile(manifest, 'utf8'));
+    removedConfig.agents = removedConfig.agents.filter(agent => agent.id !== 'operations');
+    removedConfig.privateWorkspace.agents = removedConfig.privateWorkspace.agents.filter(agent => agent !== 'operations');
+    const removedManifest = join(root, 'removed-agent.json');
+    await writeFile(removedManifest, JSON.stringify(removedConfig), {mode: 0o600});
+    gateway = start(binary, ['--serve', '--config', removedManifest], {});
+    await waitFor(async () => (await guest.request.get('/login', {timeout: 750})).status(), code => code === 200, gateway);
+    const fresh = await removedContext.newPage();
+    await fresh.goto('/login');
+    assert.equal((await signIn(fresh)).status(), 303);
+    assert.equal((await removedContext.request.get(removedPath)).status(), 404);
+    await fresh.close();
+    await stale.bringToFront();
+    // Keep background reads on 503 until the explicit Retry gets the real 404.
+    await stale.route(`**${removedPath}`, route => route.request().headers()['if-none-match']
+      ? route.fulfill({status: 503}) : route.continue());
+    const missing = stale.waitForResponse(response => new URL(response.url()).pathname === removedPath && response.status() === 404);
+    await removedRetry.click();
+    await missing;
+    await stale.waitForFunction(() => document.querySelector('#chat-connection-status').textContent.includes('Choose another agent'),
+      undefined, {timeout: 2500}).catch(() => assert.fail('A real 404 must replace the outage with removed-agent guidance'));
+    assert.match(await stale.locator('#chat-connection-status').textContent(), /reload/i);
+    assert.equal(await removedRetry.isVisible(), false);
+    assert.equal(await staleDraft.inputValue(), 'Keep this draft for the removed agent');
+    assert.equal(await stale.getByRole('button', {name: 'Send message'}).isDisabled(), true);
+    await staleDraft.press('Enter');
+    assert.equal(stalePosts, 0, 'A removed chat must neither admit nor replay the draft');
+    assert.equal(await stale.getByRole('button', {name: 'Sign out', exact: true}).isVisible(), true);
+    await stale.unrouteAll({behavior: 'wait'});
+    await stale.getByRole('button', {name: 'build', exact: true}).click();
+    await says(stale, '#detail-heading', 'build');
+    assert.equal(await staleDraft.inputValue(), '', 'The removed-agent draft must not leak into the next chat');
+    assert.equal(await stale.getByRole('button', {name: 'Send message'}).isEnabled(), true);
+    await stale.getByRole('button', {name: 'Sign out', exact: true}).click();
+    await stale.waitForURL('**/login');
+    assert.equal((await removedContext.request.get('/api/workspace')).status(), 401);
+  } finally {
+    await removedContext.close();
+  }
   // A distinct capacity fixture uses the owning service's real ceiling.
   await stop(gateway);
   const capacityState = join(root, 'capacity');

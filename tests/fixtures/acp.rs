@@ -145,6 +145,10 @@ fn matrix_steering_fixture() {
 }
 
 fn main() {
+    if let Some(path) = std::env::var_os("ACP_FIXTURE_PROVIDER_AUDIT") {
+        let mut audit = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+        writeln!(audit, "{}", std::env::var("HARNESS_BASE_URL").unwrap_or_default()).unwrap();
+    }
     if std::env::var_os("ACP_STEERING_FIXTURE").is_some() {
         return matrix_steering_fixture();
     }
@@ -530,7 +534,7 @@ fn main() {
                             json!({"sessionUpdate":"tool_call_update","toolCallId":"skill-1","status":"completed","rawOutput":{"output":"unselected skill output"}}),
                             json!({"sessionUpdate":"tool_call","toolCallId":"read-1","name":"skill_read","title":"Read instructions","kind":"read","status":"completed","rawInput":{"path":"references/notes.md"}}),
                             json!({"sessionUpdate":"tool_call","toolCallId":"search-1","title":"grep","kind":"search","status":"completed","rawInput":{"pattern":"workspace"}}),
-                            json!({"sessionUpdate":"tool_call","toolCallId":"command-1","title":"bash","kind":"execute","status":"in_progress","rawInput":{"command":"printf 'workspace demo'"}}),
+                            json!({"sessionUpdate":"tool_call","toolCallId":"command-1","title":"bash","kind":"execute","status":"in_progress","rawInput":{"command":r#"/usr/bin/bash -lc "printf 'workspace demo'""#}}),
                             json!({"sessionUpdate":"tool_call_update","toolCallId":"command-1","status":"in_progress","rawOutput":{"output":"**literal** <b data-demo>output</b>\n"}}),
                             json!({"sessionUpdate":"tool_call_update","toolCallId":"command-1","status":"completed","rawOutput":{"output":"**literal** <b data-demo>output</b>\nworkspace demo"}}),
                         ] {

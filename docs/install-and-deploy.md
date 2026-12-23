@@ -18,8 +18,8 @@ in an environment file, not in chat or Git.
 
 ### Homebrew (macOS and Linux)
 
-With [Homebrew](https://brew.sh/) installed, run this on Apple Silicon or Intel
-macOS, or on x86-64 Linux with system glibc 2.39 or newer:
+The [Homebrew](https://brew.sh/) package supports Apple Silicon and Intel Macs,
+plus x86-64 and ARM64 Linux with system glibc 2.39 or newer. Run both commands below to install it.
 
 ```sh
 brew tap soulsteads/messaging https://github.com/soulsteads/soulsteads-agent-messaging.git && brew install soulsteads/messaging/soulsteads-agent-messaging
@@ -44,7 +44,8 @@ To run the exact copy you review, download it first, review it, then run
 The script uses a compatible Messaging binary on `PATH`, or downloads and
 checks the latest stable Linux release. Then it sets up private browser chat
 on `127.0.0.1:8787` using your installed agent, without configuring a chat bot.
-See the [Private Workspace guide](../docs/PRIVATE-WORKSPACE.md#quickstart-private-browser-no-chat-bot)
+The installer prints the exact CLI path; follow the printed `export PATH`
+command when needed. It does not edit shell startup files. See the [Private Workspace guide](../docs/PRIVATE-WORKSPACE.md#quickstart-private-browser-no-chat-bot)
 for sign-in and setup without systemd.
 
 ## More documentation

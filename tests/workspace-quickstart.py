@@ -1,12 +1,20 @@
 """Test the installer with the newly built Messaging binary on PATH."""
+import errno
+import hashlib
+import fcntl
 import http.cookiejar
 import json
 import os
 from pathlib import Path
+import pty
 import signal
+import shutil
+import sys
+import tarfile
 import socket
 import subprocess
 import tempfile
+import termios
 import time
 import urllib.error
 import urllib.parse
@@ -14,6 +22,43 @@ import urllib.request
 
 SCRIPT = Path(__file__).resolve().parents[1] / "install.sh"
 FIXTURE = Path(__file__).resolve().parent / "fixtures/workspace-quickstart-codex.py"
+
+
+def run_interactive(args, env, timeout):
+    master, slave = pty.openpty()
+
+    def acquire_terminal():
+        os.setsid()
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+    try:
+        with subprocess.Popen(args, env=env, stdin=slave, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, preexec_fn=acquire_terminal) as child:
+            os.close(slave)
+            slave = None
+            try:
+                stdout, stderr = child.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.communicate()
+                raise
+            os.set_blocking(master, False)
+            terminal = bytearray()
+            while True:
+                try:
+                    data = os.read(master, 4096)
+                except OSError as error:
+                    if error.errno not in {errno.EIO, errno.EAGAIN}:
+                        raise
+                    break
+                if not data:
+                    break
+                terminal.extend(data)
+            return child.returncode, stdout, stderr, bytes(terminal)
+    finally:
+        if slave is not None:
+            os.close(slave)
+        os.close(master)
 
 
 def smoke():
@@ -66,12 +111,19 @@ def smoke():
         # Like Chromium for a potentially trustworthy loopback origin, accept
         # the Secure cookie on this test's own exact HTTP origin only.
         class LoopbackPolicy(http.cookiejar.DefaultCookiePolicy):
-            def return_ok_secure(self, cookie, request):
-                return request.host == f"127.0.0.1:{port}" or super().return_ok_secure(cookie, request)
+            def __init__(self, allowed_port):
+                super().__init__()
+                self.allowed_host = f"127.0.0.1:{allowed_port}"
 
-        opener = urllib.request.build_opener(
-            urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar(LoopbackPolicy()))
-        )
+            def return_ok_secure(self, cookie, request):
+                return request.host == self.allowed_host or super().return_ok_secure(cookie, request)
+
+        def workspace_opener(allowed_port):
+            return urllib.request.build_opener(
+                urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar(LoopbackPolicy(allowed_port)))
+            )
+
+        opener = workspace_opener(port)
         with (scratch / "server.log").open("wb") as log:
             process = subprocess.Popen([*args, "--foreground", *opts], env=env, stdout=log, stderr=log)
         try:
@@ -79,7 +131,12 @@ def smoke():
             while time.monotonic() < deadline and process.poll() is None:
                 try:
                     with opener.open(base + "/login", timeout=1) as response:
-                        assert b"Workspace access key" in response.read()
+                        page = response.read()
+                        assert b"Workspace access key" in page
+                        assert b"<summary>Where do I find my key?</summary>" in page
+                        assert b"~/.soulsteads-messaging-local/login-key" in page
+                        assert b"PRIVATE-WORKSPACE.md#browser-sign-in" in page
+                        assert key.encode() not in page
                     break
                 except urllib.error.URLError:
                     time.sleep(0.1)
@@ -147,18 +204,41 @@ def smoke():
             assert service_port != occupied_port
         try:
             service = [*args, "--directory", str(managed), "--port", str(service_port)]
-            boot = subprocess.run(service, env=env, check=True, capture_output=True, timeout=40)
-            assert f"Workspace: http://127.0.0.1:{service_port}/".encode() in boot.stdout
+            status, stdout, stderr, tty = run_interactive(service, env, timeout=40)
+            assert status == 0, ("Fresh interactive managed setup failed while the live editor held its journal lock",
+                                 b"Journal directory is already in use" in stderr)
+            assert f"Workspace: http://127.0.0.1:{service_port}/".encode() in stdout
             assert unit.is_file()
             service_key = (managed / "login-key").read_text().strip()
-            assert service_key and service_key.encode() not in boot.stdout + boot.stderr
+            assert service_key and service_key.encode() not in stdout + stderr
+            assert tty.splitlines().count(b"One-time Workspace key: " + service_key.encode()) == 1
             (managed / "login-key").unlink()
             child = (scratch / "child").read_text()
             service_plan = unit.read_bytes()
-            boot_again = subprocess.run(service, env=env, check=True, capture_output=True, timeout=40)
+            manifest_path = managed / "workspace.json"
+            service_manifest = manifest_path.read_bytes()
+            boot_again = subprocess.run(service, env=env, capture_output=True, timeout=40)
+            assert service_key.encode() not in boot_again.stdout + boot_again.stderr
+            assert boot_again.returncode == 0, "Managed Workspace replay did not succeed"
             assert b"Workspace:" in boot_again.stdout
             assert not (managed / "login-key").exists()
             assert child == (scratch / "child").read_text() and service_plan == unit.read_bytes()
+            assert service_manifest == manifest_path.read_bytes()
+            service_base = f"http://127.0.0.1:{service_port}"
+            service_browser = workspace_opener(service_port)
+            login_again = urllib.request.Request(
+                service_base + "/login",
+                data=urllib.parse.urlencode({"access_key": service_key}).encode(),
+                headers={"Origin": service_base},
+            )
+            with service_browser.open(login_again, timeout=5) as response:
+                assert response.status == 200
+            with service_browser.open(service_base + "/api/workspace", timeout=5) as response:
+                assert response.status == 200
+            with service_browser.open(service_base + "/api/configuration", timeout=5) as response:
+                configuration = json.load(response)
+                assert [agent["id"] for agent in configuration["agents"]] == ["local"]
+                assert configuration["pendingRestart"] is False
             unit.write_bytes(service_plan + b"# external unit change\\n")
             refused = subprocess.run(service, env=env, capture_output=True, timeout=40)
             assert refused.returncode != 0 and b"Existing Messaging user unit differs" in refused.stderr
@@ -170,5 +250,70 @@ def smoke():
                 os.kill(int(pid.read_text()), signal.SIGTERM)
 
 
+# Exercise the clean-account download path without contacting GitHub.
+# The archive contains the real built candidate; the curl shim accepts only
+# the three official installer requests and returns disposable release bytes.
+def download_path():
+    binary = Path(shutil.which("soulsteads-messaging")).resolve()
+    with tempfile.TemporaryDirectory(prefix="messaging-download-") as scratch:
+        scratch = Path(scratch)
+        tools = scratch / "tools"
+        tools.mkdir()
+        for name in ("bash", "uname", "getconf", "tar", "gzip", "sha256sum", "awk",
+                     "mktemp", "mkdir", "chmod", "cat", "ln", "rm", "cmp"):
+            (tools / name).symlink_to(Path(shutil.which(name)).resolve())
+        fake = tools / "codex"
+        fake.write_bytes(FIXTURE.read_bytes())
+        fake.chmod(0o700)
+        asset = "soulsteads-agent-messaging-v99.0.0-linux-x86_64.tar.gz"
+        archive = scratch / asset
+        with tarfile.open(archive, "w:gz") as bundle:
+            bundle.add(binary,
+                       arcname="soulsteads-agent-messaging-linux-x86_64/soulsteads-messaging")
+        (scratch / "SHA256SUMS").write_text(
+            hashlib.sha256(archive.read_bytes()).hexdigest() + "  " + asset + "\n")
+        base = "https://github.com/soulsteads/soulsteads-agent-messaging"
+        curl = tools / "curl"
+        curl.write_text(
+            f"#!{sys.executable}\n"
+            "from pathlib import Path\nimport shutil,sys\n"
+            f"base={base!r}\nroot=Path({str(scratch)!r})\nasset={asset!r}\n"
+            "args=sys.argv[1:]\n"
+            "# The installer places the URL before -o for package downloads.\n"
+            "urls=[arg for arg in args if arg.startswith('https://')]\n"
+            "assert len(urls)==1\nurl=urls[0]\n"
+            "if url==base+'/releases/latest': print(base+'/releases/tag/v99.0.0',end='')\n"
+            "elif url in [base+'/releases/download/v99.0.0/'+name for name in ('SHA256SUMS',asset)]:\n"
+            "    shutil.copyfile(root/url.rsplit('/',1)[1],args[args.index('-o')+1])\n"
+            "else: raise SystemExit('Unexpected download')\n")
+        curl.chmod(0o700)
+        data = scratch / "data with spaces"
+        env = {**os.environ, "PATH": str(tools), "XDG_DATA_HOME": str(data)}
+        trial = scratch / "workspace"
+        args = ["bash", str(SCRIPT), "--prepare", "--backend", "codex",
+                "--directory", str(trial)]
+        first = subprocess.run(args, env=env, check=True, capture_output=True,
+                               text=True, timeout=60)
+        installed = data / "soulsteads-agent-messaging/v99.0.0/soulsteads-messaging"
+        assert installed.read_bytes() == binary.read_bytes()
+        key = (trial / "login-key").read_bytes()
+        manifest = (trial / "workspace.json").read_bytes()
+        prefix = "To use Messaging by name in this shell: "
+        followup, = [line.removeprefix(prefix) for line in first.stdout.splitlines()
+                     if line.startswith(prefix)]
+        assert followup.startswith("export PATH=")
+        replay = subprocess.run(
+            ["bash", "-c", followup + '; exec soulsteads-messaging "$@"',
+             "path-check", "workspace", "setup", "--prepare",
+             "--backend", "codex", "--directory", str(trial)],
+            env=env, check=True, capture_output=True, text=True, timeout=30)
+        assert "Prepared " in replay.stdout
+        assert key == (trial / "login-key").read_bytes()
+        assert manifest == (trial / "workspace.json").read_bytes()
+        assert key.strip() not in first.stdout.encode() + replay.stdout.encode()
+        print("Downloaded candidate CLI is usable from a new shell; Workspace state is unchanged.")
+
+
 if __name__ == "__main__":
+    download_path()
     smoke()

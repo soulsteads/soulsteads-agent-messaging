@@ -17,6 +17,89 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(super) const CHAT_BACKENDS: [&str; 6] =
+    ["opencode", "codex", "claude", "pi", "copilot", "soulsteads"];
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum BackendSwitchIssue {
+    Usage,
+    Unsupported,
+    Unconfigured,
+    SoulsteadsUnconfigured,
+    LauncherUnavailable,
+    PiPathUnavailable,
+}
+
+impl BackendSwitchIssue {
+    pub(super) fn status(self) -> &'static str {
+        match self {
+            Self::Usage | Self::Unsupported => "unsupported",
+            Self::Unconfigured | Self::SoulsteadsUnconfigured => "not configured",
+            Self::LauncherUnavailable => "launcher unavailable",
+            Self::PiPathUnavailable => "configured Pi executable unavailable",
+        }
+    }
+}
+
+impl std::fmt::Display for BackendSwitchIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Usage => "Usage: /backend [name|status|list]",
+            Self::Unsupported => "Unknown backend. Use /backend list to see supported choices.",
+            Self::Unconfigured => "This backend has no launcher configured. Use /backend list to check choices.",
+            Self::SoulsteadsUnconfigured => "Soulsteads is not configured. Set acp.backends.soulsteads.command and args for a Soulsteads ACP launcher before switching.",
+            Self::LauncherUnavailable => "The configured backend launcher is unavailable. Check the service's backend command and launch settings.",
+            Self::PiPathUnavailable => "The configured Pi executable is unavailable. Set acp.backends.pi.env.PI_PATH to an executable absolute path accessible to the gateway service user.",
+        })
+    }
+}
+
+impl std::error::Error for BackendSwitchIssue {}
+
+/// Delivery failed after the backend command reached its response boundary.
+/// A selection acknowledgement is only sent after the new binding is saved.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum BackendReplyDelivery {
+    Status,
+    Selected,
+}
+
+impl std::fmt::Display for BackendReplyDelivery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Status => "Backend status response delivery failed",
+            Self::Selected => "Backend selection acknowledgement delivery failed after commit",
+        })
+    }
+}
+
+impl std::error::Error for BackendReplyDelivery {}
+
+#[derive(Debug)]
+pub(super) struct StoredBackendMismatch;
+
+impl std::fmt::Display for StoredBackendMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Stored backend identity or workspace differs; history preserved")
+    }
+}
+
+impl std::error::Error for StoredBackendMismatch {}
+
+/// A negative check only; success does not establish that a launcher can run.
+fn absolute_path_unavailable(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    match std::fs::metadata(path) {
+        Ok(metadata) => !metadata.is_file(),
+        Err(error) => matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        ),
+    }
+}
+
 impl Bridge {
     pub(super) async fn open(
         &self,
@@ -81,7 +164,7 @@ impl Bridge {
                 || stored.backend_id.contains(";agent-home:"))
             && (stored.cwd != directory.to_string_lossy() || stored.backend_id != identity)
         {
-            bail!("Stored backend identity or workspace differs; history preserved");
+            return Err(StoredBackendMismatch.into());
         }
         let profile = if configured_home.is_none() && backend == "opencode" {
             self.backend_config(backend)?["profileDir"]
@@ -136,7 +219,7 @@ impl Bridge {
             }
             let session = if let Some(stored) = stored {
                 if stored.cwd != directory.to_string_lossy() || stored.backend_id != identity {
-                    bail!("Stored backend identity or workspace differs; history preserved");
+                    return Err(StoredBackendMismatch.into());
                 }
                 match client.load_session(&stored.session_id, true).await {
                     Ok(_) => stored.session_id,
@@ -145,12 +228,12 @@ impl Bridge {
                     Err(error)
                         if allow_missing_pi && error.is::<crate::adapters::PiSessionMissing>() =>
                     {
-                        client.new_session().await?
+                        self.new_configured_session(&client, backend).await?
                     }
                     Err(error) => return Err(error),
                 }
             } else {
-                client.new_session().await?
+                self.new_configured_session(&client, backend).await?
             };
             if let Some(applied) = &applied {
                 applied.verify()?;
@@ -202,17 +285,30 @@ impl Bridge {
         Ok(client)
     }
 
+    async fn new_configured_session(&self, client: &Client, backend: &str) -> Result<String> {
+        let defaults = crate::backend::session_defaults::SessionDefaults::read(self.backend_config(backend)?)?;
+        let session = client.new_session().await?;
+        defaults.apply(client).await?;
+        Ok(session)
+    }
+
     pub(super) fn backend_identity(&self, backend: &str) -> Result<String> {
         let config = self.backend_config(backend)?;
+        let provider_identity = if backend == "soulsteads" {
+            crate::backend::harness_provider::Catalog::identity_suffix(config)?
+        } else {
+            String::new()
+        };
         if !string(config, "backendId").is_empty() {
             if let Some(home) = self.agent_home(backend)? {
                 return Ok(format!(
-                    "{};agent-home:{}",
+                    "{};agent-home:{}{}",
                     string(config, "backendId"),
-                    home.display()
+                    home.display(),
+                    provider_identity
                 ));
             }
-            return Ok(string(config, "backendId").to_owned());
+            return Ok(format!("{}{provider_identity}", string(config, "backendId")));
         }
         let identity = std::iter::once(string(config, "command").to_owned())
             .chain(strings(config, "args"))
@@ -221,10 +317,10 @@ impl Bridge {
             "command-sha256:{:x}",
             Sha256::digest(serde_json::to_vec(&identity)?)
         );
-        Ok(self
+        Ok(format!("{}{provider_identity}", self
             .agent_home(backend)?
             .map(|home| format!("{base};agent-home:{}", home.display()))
-            .unwrap_or(base))
+            .unwrap_or(base)))
     }
     pub(super) async fn clear_stored(&self, platform: &str, context: &str, backend: &str) -> Result<bool> {
         let Some(entry) = self.store.get(platform, context, backend)? else {
@@ -348,6 +444,9 @@ impl Bridge {
 
     #[cfg(feature = "agent-network")]
     fn agent_tool_owner(&self, platform: &str, context: &str, backend: &str) -> bool {
+        if let Some((_, peer)) = &self.gateway_peer {
+            return platform == "workspace" && peer.conversation.to_string() == context && peer.backend == backend;
+        }
         self.config["agentMessaging"]["tools"]["enabled"] == true
             && self.config["agentMessaging"]["tools"]["harness"] == backend
             && self.config["agentMessaging"]["agents"]
@@ -359,6 +458,88 @@ impl Bridge {
                             && agent["target"]["backend"] == backend
                     })
                 })
+    }
+
+    fn backend_launch_command(
+        &self,
+        backend: &str,
+        config: &Value,
+    ) -> Result<(String, Vec<String>)> {
+        let command = string(config, "command");
+        if command.is_empty() {
+            bail!("Backend executable not configured");
+        }
+        crate::adapters::launch::resolve(
+            backend,
+            command,
+            strings(config, "args"),
+            self.env
+                .get("OPENCODE_PATH")
+                .filter(|path| Path::new(path).is_file())
+                .map(String::as_str),
+            Transport::select(backend, config)?,
+        )
+    }
+
+    /// Inspect the default ACP launch target without spawning it.
+    /// This does not validate a built-in adapter's downstream runtime or login.
+    pub fn check_startup_adapter(&self) -> Result<()> {
+        let backend = self.config["acp"]["defaultBackend"]
+            .as_str()
+            .unwrap_or("opencode");
+        let config = self.backend_config(backend)?;
+        let (command, _) = self.backend_launch_command(backend, config)?;
+        let command = Path::new(&command);
+        let cwd = self
+            .agent_home(backend)?
+            .unwrap_or(std::env::current_dir()?);
+        let executable = |path: &Path| {
+            std::fs::metadata(path).is_ok_and(|metadata| {
+                if !metadata.is_file() {
+                    return false;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::ffi::OsStrExt;
+                    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+                        return false;
+                    };
+                    // SAFETY: the path is a live, NUL-terminated string.
+                    // Check the effective service identity, not a mode bit
+                    // that might apply only to a different user.
+                    unsafe {
+                        libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS)
+                            == 0
+                    }
+                }
+                #[cfg(not(unix))]
+                true
+            })
+        };
+        let found = if command.is_absolute() || command.components().count() > 1 {
+            executable(&cwd.join(command))
+        } else {
+            let search = config["env"]["PATH"]
+                .as_str()
+                .map(std::ffi::OsString::from)
+                .or_else(|| {
+                    (backend == "opencode")
+                        .then(|| self.env.get("PATH").map(std::ffi::OsString::from))
+                        .flatten()
+                })
+                .or_else(|| std::env::var_os("PATH"));
+            search.is_some_and(|search| {
+                std::env::split_paths(&search).any(|directory| {
+                    let path = cwd.join(directory).join(command);
+                    executable(&path)
+                        || (cfg!(windows)
+                            && path.extension().is_none()
+                            && executable(&path.with_extension("exe")))
+                })
+            })
+        };
+        anyhow::ensure!(found, "Default adapter executable is not available");
+        Ok(())
     }
 
     async fn launch_with_extra(
@@ -380,20 +561,7 @@ impl Bridge {
             }
         }
         let config = self.backend_config(backend)?;
-        let command = string(config, "command");
-        if command.is_empty() {
-            bail!("Backend executable not configured");
-        }
-        let (command, args) = crate::adapters::launch::resolve(
-            backend,
-            command,
-            strings(config, "args"),
-            self.env
-                .get("OPENCODE_PATH")
-                .filter(|path| Path::new(path).is_file())
-                .map(String::as_str),
-            Transport::select(backend, config)?,
-        )?;
+        let (command, args) = self.backend_launch_command(backend, config)?;
         let identity = self.backend_identity(backend)?;
         let mut env: BTreeMap<String, String> = if backend == "opencode" {
             self.env.clone()
@@ -578,21 +746,49 @@ impl Bridge {
         let Ok(config) = self.backend_config(backend) else {
             return false;
         };
-        let path = Path::new(string(config, "command"));
-        if !path.is_absolute() {
-            return false;
+        absolute_path_unavailable(Path::new(string(config, "command")))
+    }
+
+    /// Validate descriptors and known missing absolute paths only. Never
+    /// spawn an adapter, read its credentials, or imply it can authenticate.
+    pub(super) fn backend_switch_status(
+        &self,
+        backend: &str,
+    ) -> std::result::Result<(), BackendSwitchIssue> {
+        if !CHAT_BACKENDS.contains(&backend) {
+            return Err(BackendSwitchIssue::Unsupported);
         }
-        match std::fs::metadata(path) {
-            Ok(metadata) => !metadata.is_file(),
-            Err(error) => matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ),
+        let unconfigured = if backend == "soulsteads" {
+            BackendSwitchIssue::SoulsteadsUnconfigured
+        } else {
+            BackendSwitchIssue::Unconfigured
+        };
+        let config = self.backend_config(backend).map_err(|_| unconfigured)?;
+        let command = string(config, "command");
+        if command.trim().is_empty() {
+            return Err(unconfigured);
         }
+        self.backend_launch_command(backend, config)
+            .map_err(|_| BackendSwitchIssue::LauncherUnavailable)?;
+        if absolute_path_unavailable(Path::new(command)) {
+            return Err(BackendSwitchIssue::LauncherUnavailable);
+        }
+        // A third-party ACP adapter named pi may not start the stock CLI.
+        if backend == "pi"
+            && (command == "builtin:pi"
+                || Path::new(command).file_stem().is_some_and(|name| name == "pi-acp-rust"))
+            && let Some(path) = config["env"]["PI_PATH"]
+                .as_str()
+                .or_else(|| config["env"]["PI_ACP_PI_COMMAND"].as_str())
+            && absolute_path_unavailable(Path::new(path))
+        {
+            return Err(BackendSwitchIssue::PiPathUnavailable);
+        }
+        Ok(())
     }
 
     pub(super) fn backend_config(&self, backend: &str) -> Result<&Value> {
-        if !["opencode", "codex", "claude", "pi", "copilot", "soulsteads"].contains(&backend) {
+        if !CHAT_BACKENDS.contains(&backend) {
             bail!("Unknown or unconfigured backend");
         }
         if self.config["acp"]["backends"][backend].is_object() {
@@ -602,5 +798,55 @@ impl Bridge {
             return Ok(&self.config["acp"]);
         }
         bail!("Unknown or unconfigured backend")
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/support/acp_fixture_path.rs"]
+mod profile_fixture_path;
+
+#[cfg(test)]
+mod session_profile_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn named_profile_uses_advertised_defaults_only_for_a_new_session() {
+        let root = tempfile::tempdir().unwrap();
+        let options = json!([
+            {"id":"model","category":"model","currentValue":"one",
+             "options":[{"options":[{"value":"one"},{"value":"two"}]}]},
+            {"id":"effort","category":"thought_level","currentValue":"low",
+             "options":[{"value":"low"},{"value":"high"}]},
+        ]);
+        let make_bridge = |model: &str, name: &str| -> Bridge {
+            let config = crate::config::load(
+                &json!({
+                    "sessionStorePath":root.path().join(name),
+                    "acp":{
+                        "command":profile_fixture_path::acp_fixture(),"args":[],
+                        "env":{"ACP_FIXTURE_CONFIG_OPTIONS":options.to_string()},
+                        "sessionDefaults":{"model":model,"reasoningEffort":"high"}
+                    }
+                }).to_string(),
+                &BTreeMap::new(),
+            ).unwrap();
+            Bridge::new(config,BTreeMap::new(),root.path().join("sessions")).unwrap()
+        };
+        let bridge = make_bridge("two","store.json");
+        let mut state = Conversation::default();
+        let client = bridge.open("web","fixture","opencode",&mut state).await.unwrap();
+        let options = client.config_options().await;
+        assert_eq!(options[0]["currentValue"], "two");
+        assert_eq!(options[1]["currentValue"], "high");
+        client.set_option("model","one").await.unwrap();
+        let attached = bridge.open("web","fixture","opencode",&mut state).await.unwrap();
+        assert_eq!(attached.config_options().await[0]["currentValue"],"one");
+        client.shutdown().await.unwrap();
+
+        let rejected = make_bridge("not-advertised","rejected.json");
+        let mut state = Conversation::default();
+        let error = rejected.open("web","negative","opencode",&mut state).await.err().unwrap();
+        assert!(error.to_string().contains("not advertised"));
+        assert!(rejected.store.get("web","negative","opencode").unwrap().is_none());
     }
 }

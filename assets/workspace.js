@@ -3,7 +3,7 @@
 const $ = id => document.getElementById(id);
 const state = {
   rows: [], selected: null, settings: null, agents: [], agentOptions: {},
-  busy: false, locked: false, polling: false, follow: false,
+  busy: false, locked: false, chatPoll: null, follow: false, chatReadFailure: null,
   accessNotice: '',
   selection: 0, writeUnconfirmed: false, draftAtCapacity: false,
   directChanged: false,
@@ -76,6 +76,13 @@ async function api(url, method = 'GET', body, pollTag, signal = AbortSignal.time
   }
   if (pollTag && response.status === 304) return {row: null, tag: pollTag};
   if (!response.ok) {
+    if (response.status === 429 && method === 'POST' && url.endsWith('/turns')) {
+      const seconds = Number(response.headers.get('Retry-After'));
+      const rejection = await response.json().catch(() => null);
+      if (rejection?.code === 'workspace_cooldown' && Number.isInteger(seconds) && seconds >= 1 && seconds <= 600) {
+        throw Object.assign(new Error('Agent cooldown'), {httpStatus: 429, cooldownSeconds: seconds});
+      }
+    }
     const homeFailure = url.endsWith('/home') && [409, 424].includes(response.status);
     // Use only the owning service's fixed capacity response. Other 409s
     // still need reconciliation. Transport errors remain unconfirmed.
@@ -116,6 +123,7 @@ function clearWorkspace({clearRoute = true} = {}) {
   for (const id of ['settings', 'prompt']) $(id).reset();
   $('conversation-search').value = '';
   $('default-agent').replaceChildren();
+  document.dispatchEvent(new Event('workspace-access-cleared'));
   show(null);
 }
 
@@ -709,7 +717,8 @@ function toolRows(view, live, turnId, open = new Set()) {
     const row = node('li', 'tool-row');
     const label = !live && ['running', 'pending'].includes(tool.status) ? 'Unfinished'
       : Object.hasOwn(toolLabels, tool.status) ? toolLabels[tool.status] : '';
-    const title = tool.skill ? [tool.label ?? tool.title, tool.skill].join(' ') : tool.label ?? tool.title;
+    const title = tool.kind === 'execute' ? (tool.label ?? 'Command')
+      : tool.skill ? [tool.label ?? tool.title, tool.skill].join(' ') : tool.label ?? tool.title;
     row.append(node('span', 'tool-icon', tool.icon ?? (tool.kind === 'execute' ? '>_' : '◇')),
       node('span', 'tool-title', title));
     if (label) row.append(node('span', 'tool-state', label));
@@ -725,8 +734,18 @@ function toolRows(view, live, turnId, open = new Set()) {
       if (truncated) details.append(node('span', 'tool-limit', 'Output truncated.'));
       row.append(details);
     };
-    if (tool.command) addDetails('command', tool.command);
-    if (tool.arguments && !tool.command && !tool.skill) addDetails('arguments', tool.arguments);
+    if (tool.commandPreview === 'hidden') {
+      row.append(node('span', 'tool-preview-note', 'Command text hidden by host settings (toolMessages.showArguments).'));
+    } else {
+      if (tool.command && tool.commandDisplay) {
+        row.append(node('code', 'tool-command-preview', tool.commandDisplay));
+      }
+      if (tool.command) addDetails('command', tool.command);
+      else if (tool.commandPreview === 'unreported') {
+        row.append(node('span', 'tool-preview-note', 'No command text reported by this backend.'));
+      }
+      if (tool.arguments && !tool.command && !tool.skill) addDetails('arguments', tool.arguments);
+    }
     if (excerpt) addDetails('output', excerpt.text, excerpt.truncated);
     return row;
   });
@@ -1543,11 +1562,18 @@ $('home-unlink').addEventListener('click', () => changeHome(null));
 $('home-refresh').addEventListener('click', refreshHomeChange);
 $('home-preview-refresh').addEventListener('click', refreshHomeChange);
 
+function advanceSelection() {
+  state.selection++;
+  // A retired GET may still report session-wide access loss through api(),
+  // but it no longer owns the polling slot or any chat UI.
+  state.chatPoll = null;
+}
+
 function show(row, {focus, preservePrompt = false, view} = {}) {
   if (row && state.locked) return;
   const changedConversation = chatViewKey(state.selected) !== chatViewKey(row)
     || state.selected?.readOnly !== row?.readOnly;
-  state.selection++;
+  advanceSelection();
   const tag = row && chatTags.get(row);
   state.pollValidator = tag ? {selection: state.selection, tag} : null;
   const nextTurns = [...(row?.turns ?? [])];
@@ -1569,6 +1595,8 @@ function show(row, {focus, preservePrompt = false, view} = {}) {
   state.draftAtCapacity = false;
   state.directChanged = false;
   $('draft-conflict').hidden = true;
+  state.chatReadFailure = null;
+  drawChatConnection();
   state.liveUnavailable = false;
   if (changedConversation) {
     state.submittedApprovals = view && view.approvalTurn === activeTurn()?.id ? view.approvals : new Map();
@@ -1644,7 +1672,21 @@ function drawAttachmentLimits() {
   }
 }
 
+let sendFeedbackTimer;
+function sendFeedback(seconds = 0) {
+  clearTimeout(sendFeedbackTimer);
+  const notice = $('send-feedback');
+  notice.hidden = !seconds;
+  notice.textContent = seconds ? `Not sent. This agent is on cooldown. Try again in ${seconds} ${seconds === 1 ? 'second' : 'seconds'}.` : '';
+  if (seconds) {
+    sendFeedbackTimer = setTimeout(() => {
+      notice.textContent = 'Cooldown ended. Send your draft when ready.';
+    }, seconds * 1000);
+  }
+}
+
 function clearDraft() {
+  sendFeedback();
   $('message').value = '';
   $('images').value = '';
   state.draftFiles = [];
@@ -1671,7 +1713,44 @@ document.querySelector('.sign-out')?.addEventListener('submit', () => clearWorks
 
 function syncSend(active = Boolean(activeTurn())) {
   const local = $('message').value.trim() === '/' || Boolean(workspaceCommand($('message').value));
-  $('send').disabled = state.busy || !draftAgent() || (!local && (active || state.writeUnconfirmed || !homeReady()));
+  $('send').disabled = state.busy || !draftAgent() || (!local && (active || state.chatReadFailure || state.writeUnconfirmed || !homeReady()));
+}
+
+const liveReadFailure = 'Live updates unavailable. The turn may still be running.';
+
+function markChatReadFailure(error) {
+  if (error.httpStatus === 404) {
+    state.chatReadFailure = 'missing';
+    if ($('status').textContent === liveReadFailure) status('');
+    if (state.follow && !state.liveUnavailable) {
+      state.liveUnavailable = true;
+      drawProgress();
+    }
+    return true;
+  }
+  if (error.httpStatus && error.httpStatus < 500) return false;
+  if (state.chatReadFailure !== 'missing') state.chatReadFailure = 'unreachable';
+  return true;
+}
+
+function drawChatConnection() {
+  const retry = $('retry-chat-connection');
+  const open = !state.locked && Boolean(draftAgent());
+  const failure = open ? state.chatReadFailure : null;
+  const offerRetry = failure === 'unreachable' && !state.writeUnconfirmed;
+  const notice = $('chat-connection-status');
+  const unreachable = 'Could not reach Workspace.';
+  const restored = 'Connection to Workspace restored.';
+  const text = failure === 'missing' ? 'This agent is no longer available. Choose another agent or copy your draft before reloading this page.'
+    : failure === 'unreachable' ? unreachable
+    : open && [unreachable, restored].includes(notice.textContent) ? restored : '';
+  if (notice.textContent !== text) notice.textContent = text;
+  $('chat-connection').classList.toggle('sr-only', !failure);
+  if (!offerRetry && open && document.activeElement === retry) {
+    (state.writeUnconfirmed ? $('draft-refresh') : $('message')).focus({preventScroll: true});
+  }
+  retry.hidden = !offerRetry;
+  retry.setAttribute('aria-disabled', String(state.busy || Boolean(state.chatPoll)));
 }
 
 function syncControls() {
@@ -1679,12 +1758,13 @@ function syncControls() {
     // Temporarily block edits without evicting the keyboard from the composer.
     if (el === $('message')) el.readOnly = state.busy;
     // Inline recovery can keep its focus until the action hides it.
-    else if (el === $('draft-refresh')) el.setAttribute('aria-disabled', String(state.busy));
+    else if (el === $('draft-refresh') || el === $('retry-chat-connection')) el.setAttribute('aria-disabled', String(state.busy));
     else el.disabled = state.busy;
   });
   const active = Boolean(activeTurn());
   const homePending = state.homePending.has(draftAgent());
   syncSend(active);
+  drawChatConnection();
   $('home-review').disabled = state.busy || homePending;
   $('home-unlink').disabled = state.busy || active || state.writeUnconfirmed || homePending;
   $('home-attach').disabled = state.busy || active || state.writeUnconfirmed || homePending || !state.homePreview;
@@ -1700,7 +1780,7 @@ function syncControls() {
 async function perform(action) {
   if (state.busy || state.locked || navigation.returning) return;
   // A read started before this action cannot acknowledge or undo its result.
-  state.selection++;
+  advanceSelection();
   state.busy = true;
   syncControls();
   try { await action(); }
@@ -1748,6 +1828,7 @@ function guardDraft(message, {atCapacity = false} = {}) {
   $('draft-refresh').textContent = atCapacity ? 'Check chat' : 'Refresh chat before sending';
   $('draft-conflict-message').textContent = message;
   $('draft-conflict').hidden = false;
+  drawChatConnection();
   return reveal;
 }
 
@@ -2059,7 +2140,15 @@ function refreshChat() {
   if (!agent) return;
   if (state.homePending.has(agent)) return refreshHomeChange();
   void perform(async () => {
-    const row = await api(chatEndpoint(agent));
+    let row;
+    try { row = await api(chatEndpoint(agent)); }
+    catch (error) {
+      // The composer already explains a failed read. Do not leave a second
+      // status notice that outlives recovery or overwrites another action.
+      if (!state.locked && markChatReadFailure(error)) return;
+      throw error;
+    }
+    state.chatReadFailure = null;
     if (!sameDirectChat(state.selected, row)) return;
     if (state.draftAtCapacity && !row.id) {
       $('draft-conflict-message').textContent = 'No chat is available here. The conversation limit blocked this send.';
@@ -2088,7 +2177,7 @@ $('prompt').addEventListener('submit', event => {
     }
     return;
   }
-  if (!draftAgent() || activeTurn() || state.writeUnconfirmed || !homeReady()) return;
+  if (!draftAgent() || activeTurn() || state.chatReadFailure || state.writeUnconfirmed || !homeReady()) return;
   if (!text.trim() && !state.draftFiles.length) { status('Enter a message or attach an image.'); return; }
   if (new TextEncoder().encode(text.trim()).length > 24 * 1024 || /\p{Cc}/u.test(text.replace(/[\r\n\t]/g, ''))) {
     status('Messages must be at most 24 KiB and contain no unsupported control characters.');
@@ -2121,6 +2210,7 @@ $('prompt').addEventListener('submit', event => {
       document.addEventListener('touchmove', markMoved, watch);
       window.addEventListener('popstate', markMoved, watch);
     }
+    sendFeedback();
     let images;
     try { images = await encodeFiles(); }
     catch (error) { attachmentError(error.message); return; }
@@ -2128,6 +2218,11 @@ $('prompt').addEventListener('submit', event => {
     let turn;
     try { turn = await api(`${chatEndpoint(row.agent)}/turns`, 'POST', {revision: row.revision, text, images}); }
     catch (error) {
+      if (!state.locked && error.cooldownSeconds) {
+        status('');
+        sendFeedback(error.cooldownSeconds);
+        return;
+      }
       // A transport failure can follow admission; do not allow an automatic resend.
       if (!state.locked && (!error.httpStatus || error.httpStatus === 409 || error.httpStatus >= 500)) {
         const message = error.atCapacity ? 'Conversation limit reached. Use an existing chat.'
@@ -2152,7 +2247,7 @@ $('prompt').addEventListener('submit', event => {
     state.follow = true;
     drawTranscript(true);
     drawProgress();
-    status('Message sent.', {quiet: true});
+    status('Message saved. Waiting for the agent.', {quiet: true});
   }).then(() => {
     interaction.abort();
     const focus = document.activeElement;
@@ -2228,36 +2323,51 @@ function sameActivityTurns(previous = [], next = []) {
 }
 
 let idleTicks = 0;
-setInterval(async () => {
+async function pollChat({retry = false} = {}) {
   const agent = draftAgent();
-  if (state.locked || state.busy || state.polling || !agent || document.hidden) return;
-  if (!state.follow && ++idleTicks < 5) return;
+  if (state.locked || state.busy || state.chatPoll || state.chatReadFailure === 'missing' || !agent || document.hidden) return;
+  if (!retry && !state.follow && ++idleTicks < 5) return;
   idleTicks = 0;
   const selection = state.selection;
-  state.polling = true;
+  const poll = {};
+  state.chatPoll = poll;
+  drawChatConnection();
   try {
     // A navigation or action changes selection, so never reuse a validator
     // for a representation that may no longer be the one shown in this tab.
-    const priorTag = state.pollValidator?.selection === selection ? state.pollValidator.tag : null;
+    const priorTag = !retry && state.pollValidator?.selection === selection ? state.pollValidator.tag : null;
     const {row, tag} = await api(chatEndpoint(agent), 'GET', undefined, priorTag);
-    if (!state.busy && state.selection === selection) {
+    if (state.chatPoll === poll) {
       const recovered = state.liveUnavailable;
-      if (recovered && $('status').textContent === 'Live updates unavailable. The turn may still be running.') status('Live updates restored.');
+      state.chatReadFailure = null;
+      if (recovered && $('status').textContent === liveReadFailure) status('Live updates restored.');
       state.liveUnavailable = false;
       if (row) updateTurn(row);
       else if (recovered) drawProgress();
       state.pollValidator = {selection, tag};
     }
   } catch (error) {
-    if (state.locked) status(error.message);
-    else if (state.selection === selection && !state.busy && state.follow) {
-      const newlyUnavailable = !state.liveUnavailable;
-      state.liveUnavailable = true;
-      if (newlyUnavailable) drawProgress();
-      status('Live updates unavailable. The turn may still be running.');
+    if (state.chatPoll === poll) {
+      markChatReadFailure(error);
+      if (state.follow && state.chatReadFailure !== 'missing') {
+        const newlyUnavailable = !state.liveUnavailable;
+        state.liveUnavailable = true;
+        if (newlyUnavailable) drawProgress();
+        status(liveReadFailure);
+      }
     }
-  } finally { state.polling = false; }
-}, 850);
+  } finally {
+    if (state.chatPoll === poll) {
+      state.chatPoll = null;
+      drawChatConnection();
+      syncSend();
+    }
+  }
+}
+$('retry-chat-connection').addEventListener('click', () => {
+  if (state.chatReadFailure === 'unreachable' && !state.writeUnconfirmed) void pollChat({retry: true});
+});
+setInterval(pollChat, 850);
 
 // Clear private content before a browser restores a snapshot from history.
 window.addEventListener('pagehide', event => { if (event.persisted) clearWorkspace({clearRoute: false}); });

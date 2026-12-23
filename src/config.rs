@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail, ensure};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -210,16 +210,25 @@ fn project_environment_with<R: Read>(
     Ok(result)
 }
 
-/// Returns the configured port for an enabled Web connector without binding.
-pub fn enabled_web_port(config: &Value) -> Result<Option<u16>> {
-    if !boolean(&config["web"], "enabled") {
-        return Ok(None);
+pub const LEGACY_WEB_RETIRED_HINT: &str =
+    "Legacy web chat was removed. Disable web.enabled and configure Private Workspace (docs/PRIVATE-WORKSPACE.md).";
+
+#[derive(Debug)]
+pub struct LegacyWebRetired;
+
+impl std::fmt::Display for LegacyWebRetired {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(LEGACY_WEB_RETIRED_HINT)
     }
-    config["web"]["port"]
-        .as_u64()
-        .and_then(|port| u16::try_from(port).ok())
-        .map(Some)
-        .context("Invalid web port")
+}
+
+impl std::error::Error for LegacyWebRetired {}
+
+pub fn reject_legacy_web(config: &Value) -> Result<()> {
+    if boolean(&config["web"], "enabled") {
+        bail!(LegacyWebRetired);
+    }
+    Ok(())
 }
 
 /// Checks whether this build supports the enabled SDK connectors.
@@ -250,8 +259,6 @@ pub(crate) fn apply_runtime_overrides_with(
         ("mattermost", "token", "MATTERMOST_TOKEN", false),
         ("mattermost", "teamName", "MATTERMOST_TEAM", false),
         ("telegram", "token", "TELEGRAM_BOT_TOKEN", true),
-        ("web", "host", "WEB_HOST", true),
-        ("web", "publicUrl", "WEB_PUBLIC_URL", true),
     ] {
         if let Some(value) = env.get(name).filter(|value| !value.is_empty())
             && (environment_first || string(&config[platform], field).is_empty())
@@ -262,26 +269,6 @@ pub(crate) fn apply_runtime_overrides_with(
             config[platform][field] = value.clone().into();
             applied(platform, field);
         }
-    }
-    if let Some(port) = env.get("WEB_PORT").filter(|value| !value.is_empty()) {
-        if !config["web"].is_object() {
-            bail!("Web environment overrides require a web configuration object");
-        }
-        let port = port
-            .parse::<u16>()
-            .map_err(|_| anyhow::anyhow!("WEB_PORT is invalid"))?;
-        config["web"]["port"] = port.into();
-        applied("web", "port");
-    }
-    if let Some(origins) = env
-        .get("WEB_ALLOWED_ORIGINS")
-        .filter(|value| !value.is_empty())
-    {
-        if !config["web"].is_object() {
-            bail!("Web environment overrides require a web configuration object");
-        }
-        config["web"]["allowedOrigins"] = crate::runtime::csv(origins).into();
-        applied("web", "allowedOrigins");
     }
     if let Some(value) = env.get("WHATSAPP_RESPOND_TO_OTHERS") {
         config["whatsapp"]["respondToOthers"] =
@@ -319,6 +306,14 @@ pub fn validate_connector_access(config: &Value, env: &BTreeMap<String, String>)
         }
     }
     Ok(())
+}
+
+/// Resolve the same project-scoped Discord credential for preflight and live startup.
+pub fn discord_bot_token(env: &BTreeMap<String, String>) -> Result<&str> {
+    env.get("DISCORD_BOT_TOKEN")
+        .map(String::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Discord connector requires DISCORD_BOT_TOKEN"))
 }
 
 // Channel IDs are canonical nonzero Discord snowflakes, not names or JSON numbers.
@@ -465,6 +460,16 @@ pub(crate) fn normalize(mut supplied: Value, env: &BTreeMap<String, String>) -> 
     let mut value = defaults();
     merge(&mut value, supplied);
     validate_agent_tools(&value)?;
+    crate::backend::session_defaults::SessionDefaults::read(&value["acp"])?;
+    if let Some(profiles) = value["acp"]["backends"].as_object() {
+        for (id, profile) in profiles {
+            crate::backend::session_defaults::SessionDefaults::read(profile)?;
+            if profile.get("workspaceHarnessProvider").is_some() {
+                ensure!(id == "soulsteads", "Provider presets are only supported for native Harness");
+                crate::backend::harness_provider::Catalog::read(profile)?;
+            }
+        }
+    }
     if value["matrix"].is_object() {
         if !value["matrix"]["showFullPaths"].is_boolean() {
             value["matrix"]["showFullPaths"] = false.into();

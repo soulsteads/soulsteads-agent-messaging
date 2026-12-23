@@ -132,17 +132,36 @@ async fn profile_failed_backend_switch_preserves_selection_and_previous_active_s
     );
     assert_eq!(std::fs::read(&store).unwrap(), before);
     assert_eq!(std::fs::read(root.path().join("audit")).unwrap(), audit);
+    let event_count = sink.0.lock().await.len();
     bridge
         .handle(Event::web("switch", "/backend"), &sink)
         .await
         .unwrap();
-    assert!(
-        sink.0
-            .lock()
-            .await
+    {
+        let events = sink.0.lock().await;
+        let status = events[event_count..]
             .iter()
-            .any(|event| event["text"] == "Backend: codex")
-    );
+            .find(|event| event["type"] == "response")
+            .expect("backend status response");
+        let text = status["text"].as_str().expect("backend status text");
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some("Backend: codex"));
+        assert!(
+            lines
+                .next()
+                .is_some_and(|line| line.starts_with("Configured (not verified): ")),
+            "{text}"
+        );
+        assert!(
+            lines
+                .next()
+                .is_some_and(|line| line.starts_with("Unavailable: ")),
+            "{text}"
+        );
+        assert_eq!(lines.next(), None);
+    }
+    assert_eq!(std::fs::read(&store).unwrap(), before);
+    assert_eq!(std::fs::read(root.path().join("audit")).unwrap(), audit);
     bridge
         .handle(Event::web("switch", "/model"), &sink)
         .await

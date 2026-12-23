@@ -36,6 +36,260 @@ fn rpc(path: &std::path::Path) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn matrix_backend_picker_reports_known_unavailable_choices_without_switching() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let store_path = root.join("store.json");
+    let audit = root.join("codex-audit.jsonl");
+    let missing_pi = root.join("fixture-private-missing-pi");
+    let cfg = config::load(&json!({
+        "rateLimitSeconds":0, "sessionStorePath":store_path,
+        "acp":{"defaultBackend":"codex","backends":{
+            "codex":{"command":env!("CARGO_BIN_EXE_acp-fixture"),"args":[],
+                "env":{"ACP_FIXTURE_RPC_AUDIT":audit}},
+            "pi":{"command":"builtin:pi","args":[],"env":{"PI_PATH":missing_pi}},
+            "soulsteads":null
+        }}
+    }).to_string(), &BTreeMap::new()).unwrap();
+    let bridge = Bridge::new(cfg, BTreeMap::new(), root.join("workspace")).unwrap();
+    let sink = Recorder::default();
+    bridge.handle(event("/backend list"), &sink).await.unwrap();
+    assert!(!audit.exists(), "listing must not start the selected adapter");
+    let list = sink.0.lock().await[0]["text"].as_str().unwrap().to_owned();
+    assert!(list.contains("Backend: codex"), "{list}");
+    assert!(list.contains("Configured (not verified): opencode, codex"), "{list}");
+    assert!(list.contains("pi (configured Pi executable unavailable)"), "{list}");
+    assert!(list.contains("soulsteads (not configured)"), "{list}");
+    assert!(!list.contains("fixture-private"), "{list}");
+
+    bridge.handle(event("/backend codex"), &sink).await.unwrap();
+    let original = std::fs::read(&store_path).unwrap();
+    let before = rpc(&audit).len();
+    for (name, hint) in [
+        ("soulsteads", "acp.backends.soulsteads.command"),
+        ("pi", "acp.backends.pi.env.PI_PATH"),
+        ("fixture-private-unknown", "Use /backend list"),
+    ] {
+        assert!(bridge.handle(event(&format!("/backend {name}")), &sink).await.is_err());
+        let events = sink.0.lock().await;
+        let notice = events.iter().rev()
+            .find(|event| event["type"] == "notice").unwrap()["text"].as_str().unwrap();
+        assert!(notice.contains(hint) && notice.contains("previous selection"), "{notice}");
+        assert!(!notice.contains("fixture-private"), "{notice}");
+    }
+    assert_eq!(std::fs::read(&store_path).unwrap(), original);
+    assert_eq!(rpc(&audit).len(), before, "no tool was sent to the current backend");
+    bridge.handle(event("/backend status"), &sink).await.unwrap();
+    assert!(sink.0.lock().await.iter().rev().any(|event|
+        event["text"].as_str().is_some_and(|text| text.starts_with("Backend: codex\n"))));
+    bridge.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn matrix_backend_picker_explains_saved_workspace_mismatch_without_rebinding() {
+    for isolate in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let store_path = root.join("store.json");
+        let old = root.join("fixture-private-old-workspace");
+        std::fs::create_dir(&old).unwrap();
+        let cfg = config::load(&json!({
+            "rateLimitSeconds":0,"sessionStorePath":store_path,
+            "matrix":{"threadIsolation":isolate},
+            "acp":{"defaultBackend":"codex","command":env!("CARGO_BIN_EXE_acp-fixture"),
+                "args":[],"backendId":"new-opencode",
+                "backends":{"codex":{"command":env!("CARGO_BIN_EXE_acp-fixture"),"args":[]}}}
+        }).to_string(), &BTreeMap::new()).unwrap();
+        let bridge = Bridge::new(cfg, BTreeMap::new(), root.join("workspace")).unwrap();
+        let sink = Recorder::default();
+        bridge.handle(event("/backend codex"), &sink).await.unwrap();
+        let input = event("/backend opencode");
+        Store::new(&store_path).set(soulsteads_messaging::store::Entry {
+            connector:"matrix".into(), thread_id:bridge.context(&input), session_id:"retained".into(),
+            cwd:old.display().to_string(), backend_id:"old-opencode;agent-home:retained".into(),
+            updated_at:"2026-01-01T00:00:00Z".into(), backend:"opencode".into(),
+        }, false).unwrap();
+        let original = std::fs::read(&store_path).unwrap();
+        assert!(bridge.handle(input, &sink).await.is_err());
+        assert_eq!(std::fs::read(&store_path).unwrap(), original);
+        let events = sink.0.lock().await;
+        let notice = events.iter().rev()
+            .find(|event| event["type"] == "notice").unwrap()["text"].as_str().unwrap();
+        assert!(notice.contains("Restore the original launcher settings and workspace"), "{notice}");
+        assert!(notice.contains("separate allowed") && notice.contains("histories were preserved"), "{notice}");
+        assert_eq!(notice.contains("new isolated Matrix thread"), isolate, "{notice}");
+        assert!(!notice.contains("fixture-private") && !notice.contains("/clear"), "{notice}");
+        drop(events);
+        bridge.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn backend_switch_contract_is_shared_by_the_chat_connectors() {
+    for platform in ["discord", "slack", "mattermost", "telegram", "whatsapp"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let store_path = root.join("store.json");
+        let audit = root.join("codex-audit.jsonl");
+        let missing = root.join("fixture-private-missing");
+        let exe = env!("CARGO_BIN_EXE_acp-fixture");
+        let cfg = config::load(&json!({
+            "rateLimitSeconds":0, "sessionStorePath":store_path,
+            "discord":{"allowedChannels":["123456789012345678"]},
+            "acp":{"defaultBackend":"opencode","command":exe,"args":[],
+                "backendId":"current-opencode","backends":{
+                    "codex":{"command":exe,"args":[],"env":{"ACP_FIXTURE_RPC_AUDIT":audit}},
+                    "claude":{"command":missing,"args":[]},
+                    "copilot":{"command":"fixture-private-absent-acp-command-74d0","args":[]}
+                }}
+        }).to_string(), &BTreeMap::new()).unwrap();
+        let bridge = Bridge::new(cfg, BTreeMap::new(), root.join("workspace")).unwrap();
+        let incoming = |text: &str| {
+            let mut input = Event::web("picker", text);
+            input.platform = platform.into();
+            if platform == "discord" {
+                input.direct = false;
+                input.room = "123456789012345678".into();
+            }
+            input.mentioned = true;
+            input
+        };
+        let sink = Recorder::default();
+        bridge.handle(incoming("/backend list"), &sink).await.unwrap();
+        assert!(!audit.exists(), "{platform}: list launched an adapter");
+        assert!(sink.0.lock().await.iter().any(|item| item["text"]
+            .as_str().is_some_and(|text| text.contains("Backend: opencode")
+                && text.contains("Configured (not verified): opencode, codex")
+                && text.contains("claude (launcher unavailable)")
+                && !text.contains("fixture-private"))), "{platform}");
+
+        let context = bridge.context(&incoming(""));
+        bridge.handle(incoming("/backend codex"), &sink).await.unwrap();
+        assert_eq!(bridge.selected(platform, &context).unwrap(), "codex", "{platform}");
+        assert!(audit.exists(), "{platform}: successful switch never started Codex");
+        Store::new(&store_path).set(soulsteads_messaging::store::Entry {
+            connector:platform.into(), thread_id:context.clone(), session_id:"retained".into(),
+            cwd:root.display().to_string(), backend_id:"old-opencode;agent-home:retained".into(),
+            updated_at:"2026-01-01T00:00:00Z".into(), backend:"opencode".into(),
+        }, false).unwrap();
+        let initial = std::fs::read(&store_path).unwrap();
+        for (name, hint) in [
+            ("claude", "configured backend launcher is unavailable"),
+            ("soulsteads", "acp.backends.soulsteads.command"),
+            ("copilot", "Check the gateway logs"),
+            ("fixture-private-unknown", "Use /backend list"),
+            ("opencode", "separate allowed conversation"),
+        ] {
+            assert!(bridge.handle(incoming(&format!("/backend {name}")), &sink).await.is_err(), "{platform}: {name}");
+            let events = sink.0.lock().await;
+            let response = events.iter().rev()
+                .find(|event| event["type"] == "response").unwrap()["text"].as_str().unwrap();
+            assert!(response.contains(hint) && response.contains("histories were preserved"), "{platform}: {response}");
+            assert!(!response.contains("fixture-private") && !response.contains("/clear"), "{platform}: {response}");
+        }
+        assert_eq!(std::fs::read(&store_path).unwrap(), initial, "{platform}");
+        assert_eq!(bridge.selected(platform, &context).unwrap(), "codex", "{platform}");
+        assert!(!rpc(&audit).iter().any(|row| row["method"] == "session/prompt"), "{platform}");
+        bridge.shutdown().await.unwrap();
+    }
+}
+
+#[derive(Clone, Default)]
+struct FailBackendReplyOnce {
+    recorded: Recorder,
+    failed_selection: Arc<std::sync::atomic::AtomicBool>,
+    failed_status: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait]
+impl Sink for FailBackendReplyOnce {
+    fn owned(&self) -> Option<Arc<dyn Sink>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    async fn emit(&self, value: Value) -> anyhow::Result<()> {
+        if value["type"] == "response"
+            && value["text"] == "Backend selected: codex"
+            && !self.failed_selection.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            // The switch can already be committed when a connector loses
+            // the success acknowledgement.
+            anyhow::bail!("fixture-private lost confirmation");
+        }
+        if value["text"].as_str().is_some_and(|text| text.starts_with("Backend: codex\n"))
+            && !self.failed_status.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            anyhow::bail!("fixture-private lost status");
+        }
+        self.recorded.emit(value).await
+    }
+}
+
+#[tokio::test]
+async fn backend_confirmation_delivery_failure_preserves_committed_selection() {
+    for platform in ["matrix", "discord", "slack", "mattermost", "telegram", "whatsapp", "web"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let store_path = root.join("store.json");
+        let audit = root.join("codex-audit.jsonl");
+        let exe = env!("CARGO_BIN_EXE_acp-fixture");
+        let cfg = config::load(&json!({
+            "rateLimitSeconds":0, "sessionStorePath":store_path,
+            "discord":{"allowedChannels":["123456789012345678"]},
+            "acp":{"defaultBackend":"opencode","command":exe,"args":[],
+                "backendId":"current-opencode","backends":{
+                    "codex":{"command":exe,"args":[],"env":{"ACP_FIXTURE_RPC_AUDIT":audit}}
+                }}
+        }).to_string(), &BTreeMap::new()).unwrap();
+        let bridge = Bridge::new(cfg, BTreeMap::new(), root.join("workspace")).unwrap();
+        let incoming = |text: &str| {
+            let mut input = if platform == "matrix" {
+                event(text)
+            } else {
+                Event::web("picker", text)
+            };
+            input.platform = platform.into();
+            if platform == "discord" {
+                input.direct = false;
+                input.room = "123456789012345678".into();
+            }
+            input.mentioned = true;
+            input
+        };
+        let sink = FailBackendReplyOnce::default();
+        let context = bridge.context(&incoming(""));
+        bridge.handle(incoming("/backend opencode"), &sink).await.unwrap();
+        let original = Store::new(&store_path).get(platform, &context, "opencode").unwrap().unwrap();
+        assert_eq!(bridge.selected(platform, &context).unwrap(), "opencode");
+        assert!(bridge.handle(incoming("/backend codex"), &sink).await.is_err(), "{platform}");
+        assert!(sink.failed_selection.load(std::sync::atomic::Ordering::SeqCst), "{platform}");
+        assert_eq!(bridge.selected(platform, &context).unwrap(), "codex", "{platform}");
+        assert!(Store::new(&store_path).get(platform, &context, "codex").unwrap().is_some(), "{platform}");
+        let retained = Store::new(&store_path).get(platform, &context, "opencode").unwrap().unwrap();
+        assert_eq!(retained.session_id, original.session_id, "{platform}");
+        assert_eq!(retained.backend_id, original.backend_id, "{platform}");
+
+        let persisted = std::fs::read(&store_path).unwrap();
+        let before = rpc(&audit).len();
+        assert!(bridge.handle(incoming("/backend status"), &sink).await.is_err(), "{platform}");
+        assert!(sink.failed_status.load(std::sync::atomic::Ordering::SeqCst), "{platform}");
+        assert_eq!(bridge.selected(platform, &context).unwrap(), "codex", "{platform}");
+        bridge.handle(incoming("/backend status"), &sink).await.unwrap();
+        assert_eq!(std::fs::read(&store_path).unwrap(), persisted, "{platform}");
+        assert_eq!(rpc(&audit).len(), before, "{platform}: status must not start an adapter");
+        let events = sink.recorded.0.lock().await;
+        assert!(events.iter().any(|e| e["text"].as_str().is_some_and(|text|
+            text.contains("Backend selection was saved") && text.contains("/backend status"))), "{platform}: {events:?}");
+        assert!(events.iter().any(|e| e["text"].as_str().is_some_and(|text| text.contains("Backend status could not be delivered"))), "{platform}");
+        assert!(events.iter().any(|e| e["text"].as_str().is_some_and(|text| text.starts_with("Backend: codex\n"))), "{platform}");
+        assert!(!events.iter().any(|e| e["text"].as_str().is_some_and(|text|
+            text.contains("Backend switch failed") || text.contains("fixture-private"))), "{platform}: {events:?}");
+        drop(events);
+        bridge.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn selecting_pi_recovers_a_missing_session_after_restart() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -67,7 +321,14 @@ async fn selecting_pi_recovers_a_missing_session_after_restart() {
     let mut model_request = input.clone();
     model_request.text = "/model".into();
     assert!(bridge.handle(model_request, &sink).await.is_err());
-    assert_eq!(store.get("telegram", &context, "pi").unwrap().unwrap().session_id, missing);
+    assert_eq!(
+        store
+            .get("telegram", &context, "pi")
+            .unwrap()
+            .unwrap()
+            .session_id,
+        missing
+    );
     bridge.handle(input, &sink).await.unwrap();
     assert!(
         sink.0
@@ -206,4 +467,110 @@ async fn nondefault_picker_uses_selected_backend_and_switch_invalidates_cached_s
         );
         restarted.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn restored_absolute_paths_resume_the_old_thread_and_backend() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let old = root.join("original-project");
+    let relocated = root.join("relocated-copy");
+    let workspace = root.join("default-workspace");
+    std::fs::create_dir(&old).unwrap();
+    std::fs::create_dir(&workspace).unwrap();
+    let history = old.join("history.txt");
+    std::fs::write(&history, "original native history").unwrap();
+    let store_path = root.join("store.json");
+    let store = Store::new(&store_path);
+    let executable = env!("CARGO_BIN_EXE_acp-fixture");
+    let first_audit = root.join("opencode-audit.jsonl");
+    let second_audit = root.join("codex-audit.jsonl");
+    // A tiny stdio adapter fixture stands in for the native profile. Its
+    // session/load reads history from the original project path.
+    let cfg = config::load(
+        &json!({
+            "rateLimitSeconds":0,"sessionStorePath":store_path,
+            "matrix":{"respondToAllMessages":true},"sessionPicker":{"enabled":true},
+            "acp":{"command":executable,"args":[],"backendId":"old-opencode",
+                "env":{"ACP_FIXTURE_RPC_AUDIT":first_audit,
+                    "ACP_FIXTURE_HISTORY_FILE":history,"ACP_FIXTURE_PROJECT_DIR":old},
+                "backends":{"codex":{"command":executable,"args":[],"backendId":"old-codex",
+                    "env":{"ACP_FIXTURE_RPC_AUDIT":second_audit,
+                        "ACP_FIXTURE_HISTORY_FILE":history,"ACP_FIXTURE_PROJECT_DIR":old}}}}
+        })
+        .to_string(),
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    let make_bridge = || Bridge::new(cfg.clone(), BTreeMap::new(), workspace.clone()).unwrap();
+    let context = make_bridge().context(&event("existing turn"));
+    for backend in ["codex", "opencode"] {
+        store
+            .set(
+                soulsteads_messaging::store::Entry {
+                    connector: "matrix".into(),
+                    thread_id: context.clone(),
+                    session_id: "fixture".into(),
+                    cwd: old.to_str().unwrap().into(),
+                    backend_id: format!("old-{backend}"),
+                    updated_at: "2026-01-01T00:00:00Z".into(),
+                    backend: backend.into(),
+                },
+                true,
+            )
+            .unwrap();
+    }
+    let original = std::fs::read(&store_path).unwrap();
+    std::fs::rename(&old, &relocated).unwrap();
+    assert_eq!(store.audit_working_directories().unwrap().issues.len(), 2);
+    assert_eq!(std::fs::read(&store_path).unwrap(), original);
+    assert!(!old.exists());
+    assert!(!first_audit.exists() && !second_audit.exists());
+
+    // Model a mount that puts relocated content back at the exact original
+    // path (not a symlink and not a change to the saved cwd or identity).
+    std::fs::rename(&relocated, &old).unwrap();
+    assert!(store.audit_working_directories().unwrap().issues.is_empty());
+    assert_eq!(std::fs::read(&store_path).unwrap(), original);
+    let bridge = make_bridge();
+    let sink = Recorder::default();
+    for input in ["existing turn", "/backend codex", "/p", "/p 1", "/m 1"] {
+        bridge.handle(event(input), &sink).await.unwrap();
+    }
+    for (backend, audit) in [("opencode", first_audit), ("codex", second_audit)] {
+        let entry = store.get("matrix", &context, backend).unwrap().unwrap();
+        assert_eq!(entry.session_id, "fixture");
+        assert_eq!(entry.cwd, old.to_str().unwrap());
+        assert_eq!(entry.backend_id, format!("old-{backend}"));
+        let calls = rpc(&audit);
+        assert!(
+            calls.iter().any(|call| call["method"] == "session/load"
+                && call["params"]["sessionId"] == "fixture"
+                && call["params"]["cwd"] == json!(old)),
+            "{calls:?}"
+        );
+        assert!(!calls.iter().any(|call| call["method"] == "session/new"));
+        if backend == "opencode" {
+            assert!(calls.iter().any(|call| call["method"] == "session/prompt"
+                && call["params"]["sessionId"] == "fixture"));
+        }
+    }
+    assert_eq!(
+        store.selected("matrix", &context, "opencode").unwrap(),
+        "codex"
+    );
+    let events = sink.0.lock().await;
+    assert!(
+        events
+            .iter()
+            .any(|event| event["text"] == "Backend selected: codex")
+    );
+    assert!(
+        events.iter().any(|event| event["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("User: original native history"))),
+        "{events:?}"
+    );
+    drop(events);
+    bridge.shutdown().await.unwrap();
 }

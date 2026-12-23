@@ -84,6 +84,63 @@ fn wire_text(platform: &str, body: &Value) -> String {
 }
 
 #[tokio::test]
+async fn grouped_chat_preserves_codex_native_tools_with_a_shell_like_name() {
+    for (platform, room, root, trigger) in [
+        ("discord", "12345", "12345", "7001"),
+        ("telegram", "-1001234", "7002", "7001"),
+    ] {
+        let requests = Requests::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .fallback(any(transport))
+            .with_state((platform, requests.clone()));
+        let server = tokio::spawn(axum::serve(listener, app).into_future());
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config::load(&json!({
+            "rateLimitSeconds":0, "sessionStorePath":dir.path().join("store.json"),
+            "toolMessages":{"showArguments":false,"showCommandPreview":false,"showOutputFor":[]},
+            "acp":chat_shell::acp(dir.path(), "codex")
+        }).to_string(), &Default::default()).unwrap();
+        let bridge = Bridge::new(cfg, Default::default(), dir.path().join("workspace")).unwrap();
+        let event = Event {
+            platform: platform.into(), room: room.into(), thread: root.into(), id: trigger.into(),
+            user: "123".into(), text: "chat-native-tools".into(), direct: false,
+            mentioned: true, bot: false, images: vec![], reply_to: None,
+        };
+        let sink = PlatformSink::new(
+            Platform::new(platform, &base, "fixture", "bot", "bridge"),
+            event.clone(),
+        );
+        bridge.handle(event, &sink).await.unwrap();
+        bridge.shutdown().await.unwrap();
+        let sent = requests.lock().await;
+        let (edits, posts): (Vec<_>, Vec<_>) =
+            sent.iter().partition(|r| edit_endpoint(platform, r));
+        assert_eq!(posts.len(), 2, "{platform}: {sent:?}");
+        assert!(wire_text(platform, &posts[1]["body"]).contains("native tools fixture reply"));
+        let final_activity = wire_text(platform, &edits.last().unwrap()["body"]);
+        // Discord activity uses escaped Markdown; Telegram uses literal
+        // text with formatting entities. Both must render the same tool name.
+        let native_tool = match platform {
+            "discord" => r"exec\_command",
+            "telegram" => "exec_command",
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            final_activity.matches(native_tool).count(),
+            1,
+            "{platform}: {final_activity}"
+        );
+        assert_eq!(final_activity.matches("terminal").count(), 1, "{final_activity}");
+        assert!(final_activity.contains("Reading"), "{final_activity}");
+        assert!(final_activity.contains("Editing") || final_activity.contains("File change"), "{final_activity}");
+        assert!(!sent.iter().any(|row| row.to_string().contains("fixture-private")));
+        server.abort();
+    }
+}
+
+#[tokio::test]
 async fn all_http_connectors_group_native_backend_outcomes_and_never_duplicate_on_failed_edit() {
     for (platform, room, root, trigger) in [
         ("mattermost", "channel", "thread-root", "trigger"),
@@ -168,6 +225,7 @@ async fn all_http_connectors_group_native_backend_outcomes_and_never_duplicate_o
             let final_post = &posts[1]["body"];
             let last = &edits.last().unwrap()["body"];
             let text = wire_text(platform, last);
+            assert!(!text.contains("\n\n"), "{platform}/{backend}: {text}");
             let answer = wire_text(platform, final_post);
             for command in ["cargo test --locked", "false"] {
                 assert_eq!(
@@ -194,6 +252,13 @@ async fn all_http_connectors_group_native_backend_outcomes_and_never_duplicate_o
             assert_eq!(
                 text.matches("outcome unavailable").count(),
                 1,
+                "{platform}/{backend}: {text}"
+            );
+            // Each native adapter fixture emits a real structured read call
+            // interleaved with shell events. Don't infer that call from Bash.
+            assert!(
+                text.lines()
+                    .any(|line| line.contains("📖 Reading") && line.contains("completed")),
                 "{platform}/{backend}: {text}"
             );
             let success = text.find("completed").unwrap();
@@ -271,11 +336,11 @@ async fn all_http_connectors_group_native_backend_outcomes_and_never_duplicate_o
                     );
                     assert!(edits.iter().all(|r| r["body"]["message_id"] == 9001));
                     let units: Vec<_> = text.encode_utf16().collect();
-                    let mut pre = last["entities"]
+                    let mut code = last["entities"]
                         .as_array()
                         .into_iter()
                         .flatten()
-                        .filter(|p| p["type"] == "pre")
+                        .filter(|p| p["type"] == "code")
                         .map(|p| {
                             let start = p["offset"].as_u64().unwrap() as usize;
                             let end = start + p["length"].as_u64().unwrap() as usize;
@@ -283,10 +348,10 @@ async fn all_http_connectors_group_native_backend_outcomes_and_never_duplicate_o
                         })
                         .collect::<Vec<_>>();
                     if preview {
-                        pre.sort_unstable();
-                        assert_eq!(pre, ["cargo test --locked", "false"]);
+                        code.sort_unstable();
+                        assert_eq!(code, ["cargo test --locked", "false"]);
                     } else {
-                        assert!(pre.is_empty(), "no hidden-command code entity: {pre:?}");
+                        assert!(code.is_empty(), "no hidden-command code entity: {code:?}");
                     }
                 }
                 _ => unreachable!(),
@@ -371,6 +436,7 @@ async fn ordinary_command_previews_are_literal_and_opt_out_keeps_status_on_real_
             let last = &edits.last().unwrap()["body"];
             let text = wire_text(platform, last);
             assert_eq!(text.matches("completed").count(), 4, "{platform}: {text}");
+            assert!(!text.contains("/bin/bash") && !text.contains("/usr/bin/sh"), "{platform}: {text}");
             for exact in [
                 "rustc  --version",
                 "uname -a",
@@ -402,7 +468,7 @@ async fn ordinary_command_previews_are_literal_and_opt_out_keeps_status_on_real_
                     assert_eq!(
                         entities
                             .iter()
-                            .filter(|entity| entity["type"] == "pre")
+                            .filter(|entity| entity["type"] == "code")
                             .count(),
                         if enabled { 4 } else { 0 }
                     );

@@ -6,6 +6,10 @@ An optional Codex or OpenCode integration lets one Messaging-managed conversatio
 configured agent a question. It reuses the existing conversation owner and
 `Bridge::direct_request`; it does not launch a second agent runtime.
 
+For explicit cross-agent setup in a private gateway Workspace, see
+[Connect Workspace agents to each other](PRIVATE-WORKSPACE.md#connect-workspace-agents-to-each-other).
+The standalone example below remains supported.
+
 ## Scope
 
 - `list_agents` returns only recipients that allow the current caller, with their
@@ -35,7 +39,7 @@ Use an external build-output directory:
 CARGO_TARGET_DIR=/path/to/build-output cargo build --locked --no-default-features --features agent-network
 ```
 
-This minimal build supports the local Web interface used below. To include the
+This minimal build supports the Telegram connector used below. To include the
 normal platform SDKs and encrypted Matrix support, omit `--no-default-features`.
 Codex must already be installed and authenticated. The live qualification used
 Codex CLI **0.157.1** on Linux. Older CLIs may not support the required per-tool
@@ -67,22 +71,21 @@ Git.
       {
         "id": "builder",
         "name": "Builder",
-        "target": { "platform": "web", "context": "builder", "backend": "codex" },
+        "target": { "platform": "telegram", "context": "123456789", "backend": "codex" },
         "allowedSenders": []
       },
       {
         "id": "reviewer",
         "name": "Reviewer",
-        "target": { "platform": "web", "context": "reviewer", "backend": "codex" },
+        "target": { "platform": "telegram", "context": "987654321", "backend": "codex" },
         "allowedSenders": ["builder"]
       }
     ]
   },
-  "web": {
+  "telegram": {
     "enabled": true,
-    "host": "127.0.0.1",
-    "port": 8787,
-    "allowedOrigins": ["http://127.0.0.1:8787"]
+    "token": "{env:TELEGRAM_BOT_TOKEN}",
+    "allowedUsers": ["123456789", "987654321"]
   }
 }
 ```
@@ -95,9 +98,9 @@ Run the compiled executable with `--check-config --config /private/runtime/confi
 first, then `--serve --config /private/runtime/config.json`. Configuration checks
 must not start the tool listener or harnesses.
 
-Web conversations use their `clientId` as the configured context. Connect distinct
-local clients for `builder` and `reviewer`; do not treat a client-supplied ID as
-an Internet authentication mechanism or expose this demonstration publicly.
+The example uses two admitted Telegram direct chats. Replace the numeric IDs
+with the two real direct-chat IDs, and set the token in the service environment.
+Warm each conversation with its own authorized account before testing delegation.
 Other platform contexts must match Messaging's exact established conversation
 keys. Configuration is trusted operator input, not agent-selected routing.
 

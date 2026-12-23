@@ -14,11 +14,25 @@
       <img class="brand-mark" src="/favicon.svg" width="36" height="36" alt="">
       <div class="brand"><span class="suite-label">Soulsteads</span><h1>Agent Messaging</h1></div>
       <span class="badge">Private workspace</span>
+      <!-- workspace-configuration-entry -->
       <!-- workspace-sign-out -->
     </div>
   </header>
   <main class="wrap dashboard">
     <p id="status" class="workspace-status" role="status">Loading your workspace…</p>
+    <section id="workspace-configuration" class="configuration-view" aria-labelledby="configuration-title" hidden>
+      <header class="configuration-header">
+        <div>
+          <button class="configuration-back" id="configuration-back" type="button"><span aria-hidden="true">←</span> Back to chats</button>
+          <p class="configuration-kicker">WORKSPACE SETTINGS</p>
+          <h2 id="configuration-title" tabindex="-1">Configuration</h2>
+          <p class="configuration-intro">Choose how each agent connects to your chat apps and which backend it uses.</p>
+        </div>
+        <button id="configuration-refresh" type="button" hidden>Reload configuration</button>
+      </header>
+      <p id="configuration-status" class="configuration-notice" role="status"></p>
+      <div id="configuration-fields"></div>
+    </section>
     <div class="layout" id="workspace" hidden>
       <div class="panel sidebar-shell">
         <button id="toggle-conversations" type="button" aria-label="Agents" aria-controls="conversation-sidebar" aria-describedby="attention-announcement" aria-expanded="true" title="Hide agents">
@@ -235,6 +249,10 @@
               <div class="sr-only">
                 <p id="recipient"></p>
               </div>
+              <div id="chat-connection" class="draft-conflict sr-only">
+                <p id="chat-connection-status" role="status"></p>
+                <button id="retry-chat-connection" type="button" hidden>Retry connection</button>
+              </div>
               <div id="draft-conflict" class="draft-conflict" hidden>
                 <p id="draft-conflict-message" role="status">Chat changed on another device. Refresh before sending.</p>
                 <button id="draft-refresh" type="button">Refresh chat before sending</button>
@@ -257,6 +275,7 @@
                 <p id="image-names" role="status"></p>
                 <button id="clear-images" type="button">Clear attachments</button>
               </div>
+              <p id="send-feedback" class="draft-conflict" role="status" hidden></p>
               <p id="image-error" class="draft-conflict" role="status" hidden></p>
               <div class="composer-notes">
                 <p id="composer-help">Type <kbd>/</kbd> for commands · Shift+Enter for a new line</p>

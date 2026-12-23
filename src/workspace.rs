@@ -8,6 +8,24 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Clone, Debug, Default, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub peers: Vec<NetworkPeer>,
+}
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NetworkPeer {
+    pub agent: String,
+    pub conversation: uuid::Uuid,
+    pub backend: String,
+    pub allowed_senders: Vec<String>,
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -19,6 +37,14 @@ pub struct Config {
     pub(crate) tool_approvals: bool,
     #[serde(default, rename = "browserLogin")]
     browser_login: bool,
+    #[serde(
+        default,
+        rename = "configurationEditor",
+        deserialize_with = "optional_configuration_editor"
+    )]
+    configuration_editor: Option<bool>,
+    #[serde(default, rename = "agentNetwork")]
+    network: NetworkConfig,
     #[serde(default, rename = "goalStatus")]
     goal_status: Option<GoalStatusConfig>,
 }
@@ -41,11 +67,100 @@ impl GoalStatusConfig {
             && (origin.scheme() == "https"
                 || (origin.scheme() == "http"
                     && origin.host() == Some(url::Host::Ipv4(Ipv4Addr::LOCALHOST)))))
-            .then_some(origin)
+        .then_some(origin)
     }
 }
 
+fn optional_configuration_editor<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(deserializer).map(Some)
+}
+
 impl Config {
+    pub fn configuration_editor_required(&self) -> bool {
+        self.configuration_editor == Some(true)
+    }
+
+    pub fn configuration_editor_enabled(&self) -> Result<bool> {
+        Ok(self.configuration_editor != Some(false)
+            && self.browser_login
+            && self.listener_address()?.is_some())
+    }
+
+    pub fn agent_network(&self) -> &NetworkConfig {
+        &self.network
+    }
+
+    fn validate_network(&self, http_port: Option<u16>, agents: &[Agent]) -> Result<()> {
+        if !self.network.enabled {
+            return Ok(());
+        }
+        ensure!(
+            cfg!(feature = "agent-network"),
+            "Workspace Agent Network requires the agent-network build feature"
+        );
+        ensure!(
+            self.browser_login && http_port.is_some(),
+            "Workspace Agent Network requires authenticated direct loopback"
+        );
+        let peers = &self.network.peers;
+        ensure!(
+            (2..=32).contains(&peers.len()),
+            "Workspace Agent Network requires 2 to 32 peers"
+        );
+        let mut ids = std::collections::BTreeSet::new();
+        let mut conversations = std::collections::BTreeSet::new();
+        for peer in peers {
+            ensure!(
+                self.includes(&peer.agent)
+                    && ids.insert(peer.agent.as_str())
+                    && !peer.conversation.is_nil()
+                    && conversations.insert(peer.conversation),
+                "Workspace Agent Network peers must name distinct Workspace agents and conversations"
+            );
+            let agent = agents
+                .iter()
+                .find(|agent| agent.id == peer.agent)
+                .context("Unknown Workspace Agent Network agent")?;
+            ensure!(
+                matches!(peer.backend.as_str(), "opencode" | "codex"),
+                "Workspace Agent Network requires a configured Codex or OpenCode backend"
+            );
+            let acp = &agent.config["acp"];
+            let backend = acp["backends"]
+                .get(&peer.backend)
+                .filter(|profile| profile.is_object())
+                .or_else(|| (peer.backend == "opencode").then_some(acp))
+                .context("Missing Workspace Agent Network backend")?;
+            ensure!(
+                crate::backend::Transport::select(&peer.backend, backend)?
+                    == crate::backend::Transport::Acp,
+                "Workspace Agent Network requires ACP transport"
+            );
+            ensure!(
+                !backend["mcpServers"]
+                    .as_array()
+                    .is_some_and(|servers| servers
+                        .iter()
+                        .any(|server| server["name"] == "soulsteads_agents")),
+                "Workspace Agent Network backend already declares its reserved MCP server"
+            );
+        }
+        for peer in peers {
+            let mut distinct = std::collections::BTreeSet::new();
+            ensure!(
+                peer.allowed_senders
+                    .iter()
+                    .all(|sender| sender != &peer.agent
+                        && ids.contains(sender.as_str())
+                        && distinct.insert(sender)),
+                "Workspace Agent Network allowlists must contain distinct peer IDs, never the peer itself"
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn directory(&self) -> &Path {
         &self.directory
     }
@@ -112,6 +227,11 @@ impl Config {
     /// Return the reserved loopback port, if any, after validating the manifest.
     pub(crate) fn validate(&self, state_dir: &Path, agents: &[Agent]) -> Result<Option<u16>> {
         let http_port = self.listener_address()?.map(|address| address.port());
+        self.validate_network(http_port, agents)?;
+        ensure!(
+            !self.configuration_editor_required() || (http_port.is_some() && self.browser_login),
+            "The configuration editor requires loopback HTTP and browserLogin"
+        );
         ensure!(
             !self.directory.starts_with(state_dir) && !state_dir.starts_with(&self.directory),
             "privateWorkspace.directory must be separate from stateDir"
@@ -150,13 +270,17 @@ impl Config {
             let agent = agents
                 .iter()
                 .find(|agent| agent.id == goal.agent && self.includes(&agent.id))
-                .context("privateWorkspace.goalStatus.agent must identify an enabled Workspace agent")?;
+                .context(
+                    "privateWorkspace.goalStatus.agent must identify an enabled Workspace agent",
+                )?;
             let acp = &agent.config["acp"];
             let backend = &acp["backends"]["soulsteads"];
             ensure!(
                 agent.home_link.is_none()
                     && acp["defaultBackend"] == "soulsteads"
-                    && backend["command"].as_str().is_some_and(|command| !command.is_empty())
+                    && backend["command"]
+                        .as_str()
+                        .is_some_and(|command| !command.is_empty())
                     && crate::backend::Transport::select("soulsteads", backend)?
                         == crate::backend::Transport::Acp,
                 "privateWorkspace.goalStatus requires a configured soulsteads ACP agent"
@@ -177,6 +301,17 @@ impl Config {
     }
 
     /// Requires only verifier metadata; preflight never opens the verifier or journal.
+    /// Check the same verifier as Workspace::bind without opening a listener
+    /// or reading/recovering the conversation journal.
+    #[cfg(unix)]
+    pub fn check_startup_login_readiness(&self) -> Result<()> {
+        if self.browser_login {
+            let disk = Disk::open(&self.directory, login::VERIFIER_FILE, login::VERIFIER_LIMIT)?;
+            let _ = login::Login::load(&disk)?;
+        }
+        Ok(())
+    }
+
     #[cfg(unix)]
     pub fn check_login_readiness(&self) -> Result<()> {
         if self.browser_login {
@@ -215,6 +350,12 @@ fn validate_private_ancestry(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+mod configuration;
+#[cfg(unix)]
+mod configuration_fields;
+#[cfg(unix)]
+pub use configuration::ConfigurationEditor;
 #[cfg(unix)]
 mod login;
 #[cfg(unix)]

@@ -338,6 +338,20 @@ async fn matrix_slow_failed_receipt_never_blocks_initialization_prompt_or_final_
 
 #[tokio::test]
 async fn matrix_steering_snapshot_is_not_retargeted_during_a_read_receipt() {
+    check_matrix_steering("!agent", "/steer").await;
+}
+
+#[tokio::test]
+async fn matrix_steering_preserves_text_after_an_explicit_trigger() {
+    check_matrix_steering("/steer", "/steer /steer").await;
+}
+
+#[tokio::test]
+async fn matrix_steering_preserves_text_after_the_bot_address() {
+    check_matrix_steering("!agent", "@bot:local : /STEER").await;
+}
+
+async fn check_matrix_steering(trigger: &str, command: &str) {
     use std::{path::Path, sync::Arc, time::Duration};
     struct AwaitReceipt(BlockedReceipt);
     #[async_trait]
@@ -359,6 +373,7 @@ async fn matrix_steering_snapshot_is_not_retargeted_during_a_read_receipt() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("corrections.jsonl");
     let mut config = configuration(dir.path());
+    config["trigger"] = json!(trigger);
     config["matrix"]["threadIsolation"] = json!(true);
     config["acp"]["defaultBackend"] = json!("soulsteads");
     config["acp"]["backends"]["soulsteads"] = json!({
@@ -385,17 +400,31 @@ async fn matrix_steering_snapshot_is_not_retargeted_during_a_read_receipt() {
         },
     }
     let positive = Recorder::default();
+    let correction_text = "keep the reference to @bot:local";
     bridge
-        .handle(event("@bot:local /steer first correction"), &positive)
+        .handle(event(&format!("{command} {correction_text}")), &positive)
         .await
         .unwrap();
     let observed = positive.0.lock().await.clone();
-    assert!(observed.iter().any(|v| {
-        v["text"]
+    let encoded = std::fs::read_to_string(&log).unwrap();
+    let mut payloads = encoded
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap());
+    let payload = payloads.next().unwrap();
+    assert!(payloads.next().is_none());
+    assert_eq!(
+        payload["text"], correction_text,
+        "Address normalization must not change the correction"
+    );
+    let id = payload["followupId"].as_str().unwrap();
+    assert!(uuid::Uuid::parse_str(id).is_ok());
+    let prefix = format!("Correction queued (ID: {id}).");
+    assert!(
+        observed.iter().any(|v| v["text"]
             .as_str()
-            .is_some_and(|s| s.starts_with("Correction queued (ID:"))
-    }), "{observed:?}");
-    assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
+            .is_some_and(|text| text.starts_with(&prefix))),
+        "{observed:?}"
+    );
     let mut attachment = event("@bot:local : /STEER should not become a prompt");
     attachment
         .images

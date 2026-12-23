@@ -1,21 +1,16 @@
 #![cfg(unix)]
 
 use serde_json::{Value, json};
-use soulsteads_messaging::{config, gateway::Gateway, runtime::Bridge, web};
+use soulsteads_messaging::gateway::Gateway;
 use std::{
     collections::BTreeMap,
     fs,
-    future::IntoFuture,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::Path,
     process::Command,
-    sync::Arc,
     time::Duration,
 };
-use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{Error, client::IntoClientRequest},
-};
+
 
 fn private_directory(path: &Path) {
     fs::DirBuilder::new().mode(0o700).create(path).unwrap();
@@ -146,7 +141,7 @@ fn check_config_validates_agent_bindings_without_opening_state_or_connecting() {
         ("/agents", json!([]), "agents"),
         (
             "/agents/1/config",
-            json!({"acp": [], "web": {"enabled": true}}),
+            json!({"acp": []}),
             "acp must be an object",
         ),
         ("/agents/1/id", json!("research"), "Duplicate agent ID"),
@@ -200,137 +195,112 @@ fn check_config_validates_agent_bindings_without_opening_state_or_connecting() {
 }
 
 #[test]
-fn check_config_requires_exact_origins_for_enabled_gateway_web() {
+fn gateway_socket_connectors_share_the_workspace_with_independent_credentials() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let state = root.join("state");
+    private_directory(&state);
+    private_directory(&state.join("research"));
+    private_directory(&state.join("build"));
+    private_directory(&root.join("workspace"));
+    let env = BTreeMap::from([
+        ("RESEARCH_SLACK_BOT".into(), "xoxb-fixture-research".into()),
+        ("RESEARCH_SLACK_APP".into(), "xapp-fixture-research".into()),
+        (
+            "RESEARCH_DISCORD_BOT".into(),
+            "fixture-research-discord".into(),
+        ),
+        ("SLACK_BOT_TOKEN".into(), "fixture-unscoped".into()),
+        ("DISCORD_BOT_TOKEN".into(), "fixture-unscoped".into()),
+    ]);
+    let manifest = json!({
+        "stateDir":state,
+        "agents":[{"id":"research","config":{}}],
+        "privateWorkspace":{
+            "directory":root.join("workspace"),"owner":"fixture-owner",
+            "origin":"http://127.0.0.1:38201","browserLogin":true,"agents":["research"],
+        },
+    });
+    let slack = json!({"enabled":true,"allowedUsers":["U123"],"botToken":"{env:RESEARCH_SLACK_BOT}","appToken":"{env:RESEARCH_SLACK_APP}"});
+    let discord =
+        json!({"enabled":true,"allowedUsers":["123"],"botToken":"{env:RESEARCH_DISCORD_BOT}"});
+    let cases = [
+        json!({"slack":slack}),
+        json!({"discord":discord}),
+        json!({"slack":slack,"discord":discord}),
+    ];
+    for config in cases {
+        let mut input = manifest.clone();
+        input["agents"][0]["config"] = config.clone();
+        let checked = Gateway::load(input, &env).unwrap();
+        assert!(
+            checked
+                .workspace
+                .as_ref()
+                .is_some_and(|ws| ws.includes("research"))
+        );
+        let checked = &checked.agents[0].config;
+        assert_ne!(
+            checked["web"]["enabled"], true,
+            "No legacy Web listener needed"
+        );
+        if config["slack"]["enabled"] == true {
+            assert_eq!(checked["slack"]["botToken"], "xoxb-fixture-research");
+        }
+        if config["discord"]["enabled"] == true {
+            assert_eq!(checked["discord"]["botToken"], "fixture-research-discord");
+        }
+    }
+    let mut invalid = manifest.clone();
+    invalid["agents"][0]["config"]["slack"] = json!({"enabled":true,"allowedUsers":["U123"]});
+    let error = Gateway::load(invalid, &env).err().unwrap().to_string();
+    assert!(error.contains("slack.botToken"));
+    assert!(!error.contains("fixture-unscoped"));
+
+    for connector in ["slack", "discord"] {
+        let mut duplicate = manifest.clone();
+        let both = json!({"slack":slack,"discord":discord});
+        duplicate["agents"] = json!([
+            {"id":"research","config":{(connector):both[connector]}},
+            {"id":"build","config":{(connector):both[connector]}},
+        ]);
+        let error = Gateway::load(duplicate, &env).err().unwrap().to_string();
+        assert!(error.contains(&format!("Duplicate {connector}.botToken")));
+        assert!(!error.contains("fixture-research"));
+    }
+}
+
+#[tokio::test]
+async fn enabled_legacy_web_is_refused_before_binding_or_writing_state() {
     let root = tempfile::tempdir().unwrap();
     let state = root.path().canonicalize().unwrap().join("state");
     private_directory(&state);
     private_directory(&state.join("build"));
     let path = root.path().join("gateway.json");
-    let check = |supplied: Value| {
-        fs::write(&path, supplied.to_string()).unwrap();
-        Command::new(env!("CARGO_BIN_EXE_soulsteads-messaging"))
-            .current_dir(root.path())
-            .env_clear()
-            .env("WEB_ALLOWED_ORIGINS", "*")
-            .env("BROWSER_ORIGIN", "*")
-            .args(["--check-config", "--config"])
-            .arg(&path)
-            .output()
-            .unwrap()
-    };
-    let base = json!({"stateDir":state,"agents":[
-        {"id":"build","config":{"web":{"enabled":true}}}
-    ]});
-    let same_origin = json!("http://127.0.0.1:3420");
-    for (case, origins) in [
-        ("omitted", None),
-        ("wildcard", Some(json!([same_origin, "*"]))),
-        ("wildcard host", Some(json!(["https://*.example.org"]))),
-        (
-            "interpolated wildcard",
-            Some(json!(["{env:BROWSER_ORIGIN}"])),
-        ),
-        ("empty", Some(json!([]))),
-        ("null", Some(Value::Null)),
-        ("scalar", Some(same_origin.clone())),
-        ("mixed types", Some(json!([same_origin, 42]))),
-        ("opaque origin", Some(json!(["null"]))),
-        ("page URL", Some(json!(["http://127.0.0.1:3420/chat"]))),
+    let lease = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = lease.local_addr().unwrap();
+    drop(lease);
+    let web = json!({"enabled":true,"host":"127.0.0.1","port":address.port()});
+    for manifest in [
+        json!({"web":web}),
+        json!({"stateDir":state,"agents":[{"id":"build","config":{"web":web}}]}),
     ] {
-        let mut supplied = base.clone();
-        if let Some(origins) = origins {
-            supplied["agents"][0]["config"]["web"]["allowedOrigins"] = origins;
+        fs::write(&path, manifest.to_string()).unwrap();
+        for mode in ["--check-config", "--check-startup", "--serve"] {
+            let output = tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio::process::Command::new(env!("CARGO_BIN_EXE_soulsteads-messaging"))
+                    .current_dir(root.path()).env_clear()
+                    .args([mode, "--config"]).arg(&path).kill_on_drop(true).output(),
+            ).await.unwrap().unwrap();
+            let diagnostic = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{mode}: {diagnostic}");
+            assert!(diagnostic.contains("legacy-web-retired"), "{mode}: {diagnostic}");
+            assert!(diagnostic.contains("Private Workspace"), "{mode}: {diagnostic}");
+            assert_eq!(fs::read_dir(state.join("build")).unwrap().count(), 0);
+            assert!(std::net::TcpListener::bind(address).is_ok());
         }
-        let result = check(supplied);
-        assert!(!result.status.success(), "{case} origins were accepted");
-        let stderr = String::from_utf8_lossy(&result.stderr);
-        assert!(stderr.contains("web.allowedOrigins"), "{case}: {stderr}");
     }
-    let mut supplied = base;
-    supplied["agents"][0]["config"]["web"]["allowedOrigins"] =
-        json!([same_origin, "https://chat.example.org"]);
-    let result = check(supplied);
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    assert_eq!(fs::read_dir(state.join("build")).unwrap().count(), 0);
-}
-
-#[tokio::test]
-async fn gateway_web_upgrades_only_listed_browser_origins() {
-    let root = tempfile::tempdir().unwrap();
-    let state = root.path().canonicalize().unwrap().join("state");
-    private_directory(&state);
-    let agent_state = state.join("build");
-    private_directory(&agent_state);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let same_origin = format!("http://{address}");
-    let env = BTreeMap::from([("BROWSER_ORIGIN".to_owned(), same_origin.clone())]);
-    let gateway = Gateway::load(
-        json!({"stateDir":state,"agents":[{"id":"build","config":{"web":{
-            "enabled":true,"port":address.port(),"allowedOrigins":["{env:BROWSER_ORIGIN}"]
-        }}}]}),
-        &env,
-    )
-    .unwrap();
-    let config = &gateway.agents[0].config;
-    assert_eq!(config["web"]["host"], "127.0.0.1");
-    let bridge = Arc::new(
-        Bridge::new(
-            config.clone(),
-            BTreeMap::new(),
-            agent_state.join("sessions"),
-        )
-        .unwrap(),
-    );
-    let server = tokio::spawn(
-        axum::serve(listener, web::router(bridge.clone(), config["web"].clone())).into_future(),
-    );
-    let request = |origin: &str| {
-        let mut request = format!("ws://{address}/ws").into_client_request().unwrap();
-        request
-            .headers_mut()
-            .insert("origin", origin.parse().unwrap());
-        request
-    };
-    let (mut socket, response) =
-        tokio::time::timeout(Duration::from_secs(5), connect_async(request(&same_origin)))
-            .await
-            .unwrap()
-            .unwrap();
-    assert_eq!(response.status(), 101);
-    assert_eq!(
-        response.headers()["access-control-allow-origin"],
-        same_origin
-    );
-    socket.close(None).await.unwrap();
-    let denied = tokio::time::timeout(
-        Duration::from_secs(5),
-        connect_async(request("https://unlisted.example.org")),
-    )
-    .await
-    .unwrap();
-    let Err(Error::Http(response)) = denied else {
-        panic!("unlisted origin did not receive an HTTP rejection: {denied:?}");
-    };
-    assert_eq!(response.status(), 403);
-    assert!(
-        !response
-            .headers()
-            .contains_key("access-control-allow-origin")
-    );
-    server.abort();
-    assert!(server.await.unwrap_err().is_cancelled());
-    bridge.shutdown().await.unwrap();
-}
-
-#[test]
-fn single_agent_web_keeps_legacy_origin_default() {
-    let legacy = config::load(r#"{"web":{"enabled":true}}"#, &BTreeMap::new()).unwrap();
-    assert_eq!(legacy["web"]["allowedOrigins"], json!(["*"]));
 }
 
 #[test]
@@ -344,8 +314,8 @@ fn check_config_rejects_aliased_agent_state() {
     fs::write(
         &config,
         json!({"stateDir":state,"agents":[
-            {"id":"first","config":{"web":{"enabled":true,"port":4341,"allowedOrigins":["http://127.0.0.1:4341"]}}},
-            {"id":"second","config":{"web":{"enabled":true,"port":4342,"allowedOrigins":["http://127.0.0.1:4342"]}}}
+            {"id":"first","config":{"telegram":{"enabled":true,"token":"101:fixture-first","allowedUsers":["1"]}}},
+            {"id":"second","config":{"telegram":{"enabled":true,"token":"102:fixture-second","allowedUsers":["2"]}}}
         ]})
         .to_string(),
     )

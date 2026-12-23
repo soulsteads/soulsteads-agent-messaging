@@ -7,11 +7,29 @@ use super::{
         telegram_model_view,
     },
     finish_response, observe_response,
+    sessions::{BackendReplyDelivery, BackendSwitchIssue, CHAT_BACKENDS},
 };
 use crate::{backend::Client, config::boolean};
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 use std::{sync::Arc, time::Instant};
+
+/// Carries admission provenance independently of the display or prompt text.
+#[derive(Clone, Copy)]
+pub(super) enum HumanInput {
+    Chat,
+    WebCommands,
+    Attachment,
+}
+
+impl HumanInput {
+    fn command_text(self, text: &str) -> &str {
+        match self {
+            Self::Chat | Self::WebCommands => text,
+            Self::Attachment => "",
+        }
+    }
+}
 
 impl Bridge {
     pub(super) async fn process(
@@ -21,10 +39,10 @@ impl Bridge {
         conversation: &ConversationSlot,
         turn: Option<Arc<MatrixTurn>>,
         sink: &dyn Sink,
-        source_web_commands: bool,
+        source: HumanInput,
     ) -> Result<()> {
-        let mut command = event
-            .text
+        let command_text = source.command_text(&event.text);
+        let mut command = command_text
             .split_whitespace()
             .next()
             .unwrap_or("")
@@ -48,7 +66,7 @@ impl Bridge {
                 return Ok(());
             }
             if command == "/recover" {
-                if event.text.split_whitespace().count() != 1 {
+                if command_text.split_whitespace().count() != 1 {
                     return sink
                         .emit(
                             json!({"type":"notice","text":"Usage: /recover (without arguments)."}),
@@ -75,8 +93,7 @@ impl Bridge {
         if matches!(event.platform.as_str(), "matrix" | "cli") {
             state.last_activity = Instant::now();
         }
-        let argument = event
-            .text
+        let argument = command_text
             .split_once(char::is_whitespace)
             .map(|(_, tail)| tail.trim())
             .unwrap_or("");
@@ -84,8 +101,8 @@ impl Bridge {
             sink.emit(json!({"type":"response","text":"Mirror mode stopped."}))
                 .await?;
         }
-        if source_web_commands && event.text.starts_with('/') {
-            let normalized = event.text.to_lowercase();
+        if matches!(source, HumanInput::WebCommands) && command_text.starts_with('/') {
+            let normalized = command_text.to_lowercase();
             let name = normalized
                 .strip_prefix('/')
                 .unwrap_or("")
@@ -232,7 +249,7 @@ impl Bridge {
             return sink.emit(json!({"type":"response","text":text})).await;
         }
         if state.client.as_ref().is_some_and(Client::accepts_followups) {
-            if event.platform == "matrix" && !event.text.starts_with('/') {
+            if event.platform == "matrix" && !command_text.starts_with('/') {
                 if turn
                     .as_ref()
                     .is_some_and(|turn| turn.cancelled.load(std::sync::atomic::Ordering::SeqCst))
@@ -353,28 +370,44 @@ impl Bridge {
                 .await?;
             return Ok(());
         }
-        if event.platform == "matrix" && command == "/backend" {
+        if command == "/backend" {
             let arguments: Vec<_> = argument.split_whitespace().collect();
             if arguments.is_empty()
                 || (arguments.len() == 1 && matches!(arguments[0], "status" | "list"))
             {
-                let mut names = vec!["opencode".to_owned()];
-                if let Some(backends) = self.config["acp"]["backends"].as_object() {
-                    names.extend(
-                        backends
-                            .keys()
-                            .filter(|name| name.as_str() != "opencode")
-                            .cloned(),
-                    );
+                let mut configured = Vec::new();
+                let mut unavailable = Vec::new();
+                for name in CHAT_BACKENDS {
+                    match self.backend_switch_status(name) {
+                        Ok(()) => configured.push(name),
+                        Err(issue) => unavailable.push(format!("{name} ({})", issue.status())),
+                    }
                 }
-                return sink.emit(json!({"type":"notice","text":format!("Backend: {}; configured: {}", self.selected(&event.platform, context)?, names.join(", "))})).await;
+                let selected = self.selected(&event.platform, context)?;
+                let selected = if CHAT_BACKENDS.contains(&selected.as_str()) {
+                    selected.as_str()
+                } else {
+                    "unrecognized"
+                };
+                let describe = |names: &[&str]| {
+                    if names.is_empty() { "none".into() } else { names.join(", ") }
+                };
+                let unavailable_names: Vec<_> = unavailable.iter().map(String::as_str).collect();
+                let text = format!(
+                    "Backend: {selected}\nConfigured (not verified): {}\nUnavailable: {}",
+                    describe(&configured),
+                    describe(&unavailable_names)
+                );
+                let kind = if event.platform == "matrix" { "notice" } else { "response" };
+                return sink
+                    .emit(json!({"type":kind,"text":text}))
+                    .await
+                    .map_err(|error| error.context(BackendReplyDelivery::Status));
             }
             if arguments.len() != 1 {
-                bail!("Usage: /backend [name|status|list]");
+                return Err(BackendSwitchIssue::Usage.into());
             }
-        }
-        if command == "/backend" && argument.is_empty() {
-            return sink.emit(json!({"type":"response","text":format!("Backend: {}",self.selected(&event.platform,context)?)})).await;
+            self.backend_switch_status(arguments[0])?;
         }
         let backend = if command == "/backend" {
             argument.to_owned()
@@ -444,7 +477,8 @@ impl Bridge {
         if command == "/backend" {
             return sink
                 .emit(json!({"type":"response","text":format!("Backend selected: {backend}")}))
-                .await;
+                .await
+                .map_err(|error| error.context(BackendReplyDelivery::Selected));
         }
         if ["/model", "/models", "/effort", "/mode", "/agent", "/config"]
             .contains(&command.as_str())
@@ -634,7 +668,7 @@ impl Bridge {
                 return finish_response(sink, "Request cancelled.", observation, delivery.uploaded)
                     .await;
             }
-            if event.text.split_whitespace().next() == Some("/compact") {
+            if command_text.split_whitespace().next() == Some("/compact") {
                 let transport = client.transport_name();
                 let text = if result.stop_reason.as_deref() == Some("end_turn") {
                     format!("Compaction completed for this {transport} session.")
@@ -782,5 +816,18 @@ impl Bridge {
         } else {
             finish_response(sink, &text, observation, successful_images).await
         }
+    }
+}
+
+#[cfg(test)]
+mod provenance_tests {
+    use super::HumanInput;
+
+    #[test]
+    fn attachment_data_never_supplies_bridge_command_text() {
+        let caption = "Please summarize the attached meeting notes.";
+        assert_eq!(HumanInput::Attachment.command_text(caption), "");
+        assert_eq!(HumanInput::Chat.command_text(caption), caption);
+        assert_eq!(HumanInput::WebCommands.command_text(caption), caption);
     }
 }

@@ -245,13 +245,23 @@ pub(super) fn check_api_response(
 pub(super) async fn run(
     platform: Platform,
     bridge: Arc<Bridge>,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let app = bridge
         .env
         .get("SLACK_APP_TOKEN")
         .filter(|token| !token.trim().is_empty())
-        .context("Slack is enabled but SLACK_APP_TOKEN is missing")?;
+        .context("Slack is enabled but SLACK_APP_TOKEN is missing")?
+        .clone();
+    run_with_token(platform, bridge, shutdown, &app).await
+}
+
+pub(super) async fn run_with_token(
+    platform: Platform,
+    bridge: Arc<Bridge>,
+    mut shutdown: watch::Receiver<bool>,
+    app: &str,
+) -> Result<()> {
     let capacity = Arc::new(Semaphore::new(64));
     let mut tasks = JoinSet::new();
     let mut delay = 1;
@@ -329,12 +339,20 @@ async fn socket_once(
         };
         match envelope["type"].as_str() {
             Some("hello") => {
+                verify_gateway_app(platform.slack_app_id.as_deref(), &envelope)?;
                 *greeted = true;
                 idle.as_mut()
                     .reset(tokio::time::Instant::now() + Duration::from_secs(90));
             }
             Some("disconnect") => return Ok(()),
             _ => {}
+        }
+        if platform.slack_app_id.as_deref().is_some_and(|app| {
+            !*greeted
+                || (envelope["type"] == "events_api"
+                    && envelope["payload"]["api_app_id"].as_str() != Some(app))
+        }) {
+            continue;
         }
         let Some(id) = field(&envelope, "envelope_id").filter(|id| id.len() <= 256) else {
             continue;
@@ -364,6 +382,24 @@ async fn socket_once(
             );
         }
     }
+}
+
+fn verify_gateway_app(expected: Option<&str>, hello: &Value) -> Result<()> {
+    if let Some(expected) = expected
+        && hello["connection_info"]["app_id"].as_str() != Some(expected)
+    {
+        bail!(CredentialError("app identity not verified"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn gateway_app_requires_identity_in_hello() {
+    let hello = json!({"type":"hello","connection_info":{"app_id":"AFIXTURE"}});
+    verify_gateway_app(Some("AFIXTURE"), &hello).unwrap();
+    assert!(verify_gateway_app(Some("AFIXTURE"), &json!({"type":"hello"})).is_err());
+    verify_gateway_app(None, &json!({"type":"hello"})).unwrap();
 }
 
 fn destination(body: &mut Value, event: &Event) {
@@ -530,25 +566,25 @@ fn tool_activity_blocks(presentation: &Value) -> Option<Value> {
     };
     match field(presentation, "kind")? {
         "chat_tool_activity" => {
-            let blocks = grouped_tool_rows(presentation)?
-                .map(|(label, command, emphasized)| {
-                    let label = bound(&label, 160);
-                    let heading = if emphasized {
-                        json!({"type":"text","text":label,"style":{"bold":true}})
-                    } else {
-                        text(&label)
-                    };
-                    let mut row = vec![heading];
-                    if let Some(command) = command {
-                        row.push(text("\n"));
-                        row.push(
-                            json!({"type":"text","text":bound(command, 145),"style":{"code":true}}),
-                        );
-                    }
-                    rich_row(row)
-                })
-                .collect::<Vec<_>>();
-            (!blocks.is_empty()).then(|| json!(blocks))
+            let mut elements = Vec::new();
+            for (label, command, emphasized) in grouped_tool_rows(presentation)? {
+                if !elements.is_empty() {
+                    elements.push(text("\n"));
+                }
+                let label = bound(&label, 160);
+                elements.push(if emphasized {
+                    json!({"type":"text","text":label,"style":{"bold":true}})
+                } else {
+                    text(&label)
+                });
+                if let Some(command) = command {
+                    elements.push(text("\n"));
+                    elements.push(
+                        json!({"type":"text","text":bound(command, 145),"style":{"code":true}}),
+                    );
+                }
+            }
+            (!elements.is_empty()).then(|| json!([rich_row(elements)]))
         }
         "tool_page" => {
             let entries = presentation["entries"].as_array()?;
@@ -786,13 +822,22 @@ mod activity_presentation_tests {
         assert_eq!(edit["ts"], "123.000002");
         assert!(edit.get("thread_ts").is_none());
         assert_eq!(post["blocks"], edit["blocks"]);
-        let elems = |i: usize| &post["blocks"][i]["elements"][0]["elements"];
-        assert_eq!(elems(0)[2]["text"], "printf hello");
-        assert_eq!(elems(0)[2]["style"]["code"], true);
-        assert_eq!(elems(1)[0]["text"], "💻 terminal · failed");
-        assert_eq!(elems(2)[0]["text"], "💻 terminal · outcome unavailable");
-        assert_eq!(elems(3)[0]["text"], "<@fixture> & README.md");
-        assert_eq!(elems(3)[0]["type"], "text");
+        let blocks = post["blocks"].as_array().unwrap();
+        assert_eq!(blocks.len(), 1);
+        let sections = blocks[0]["elements"].as_array().unwrap();
+        assert_eq!(sections.len(), 1);
+        let elems = sections[0]["elements"].as_array().unwrap();
+        let lines = elems
+            .iter()
+            .map(|item| item["text"].as_str().unwrap())
+            .collect::<String>();
+        assert_eq!(
+            lines,
+            "💻 terminal · completed\nprintf hello\n💻 terminal · failed\nfalse\n💻 terminal · outcome unavailable\n<@fixture> & README.md"
+        );
+        assert_eq!(elems[2]["style"]["code"], true);
+        assert_eq!(elems[6]["style"]["code"], true);
+        assert_eq!(elems.last().unwrap()["type"], "text");
         assert!(
             post["text"]
                 .as_str()

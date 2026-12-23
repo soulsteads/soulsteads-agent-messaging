@@ -229,11 +229,18 @@ pub(super) fn tool_event(item: &Value, completed: bool) -> Result<Option<Value>>
     if tool_id.len() > 1024 {
         bail!("Codex tool ID exceeded limit");
     }
-    let title = item["command"]
-        .as_str()
-        .or_else(|| item["tool"].as_str())
-        .or_else(|| item["query"].as_str())
-        .unwrap_or(item["type"].as_str().unwrap_or("Codex tool"));
+    // ACP has one search kind for both files and the web. Preserve the
+    // explicit native web-search identity rather than using its query as a
+    // title; the query is available in rawInput subject to argument policy.
+    let title = if item["type"] == "webSearch" {
+        "web_search"
+    } else {
+        item["command"]
+            .as_str()
+            .or_else(|| item["tool"].as_str())
+            .or_else(|| item["query"].as_str())
+            .unwrap_or(item["type"].as_str().unwrap_or("Codex tool"))
+    };
     let mut event = json!({"sessionUpdate":if completed {"tool_call_update"} else {"tool_call"},"toolCallId":tool_id,"kind":kind,"title":bounded(title,4096),"status":if completed {if matches!(item["status"].as_str(),Some("failed"|"declined")) {"failed"} else {"completed"}} else {"in_progress"}});
     if !completed {
         let encoded = item.to_string();
@@ -353,4 +360,25 @@ pub(super) fn emit_tool_images(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tool_event;
+    use serde_json::json;
+
+    #[test]
+    fn native_web_search_keeps_its_identity_without_promoting_query_to_title() {
+        let item = json!({
+            "id":"search-1", "type":"webSearch", "status":"completed",
+            "query":"private query fixture"
+        });
+        let start = tool_event(&item, false).unwrap().unwrap();
+        assert_eq!(start["kind"], "search");
+        assert_eq!(start["title"], "web_search");
+        assert_eq!(start["rawInput"]["query"], "private query fixture");
+        let finish = tool_event(&item, true).unwrap().unwrap();
+        assert_eq!(finish["title"], "web_search");
+        assert!(!finish.to_string().contains("private query fixture"));
+    }
 }

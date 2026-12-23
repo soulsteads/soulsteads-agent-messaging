@@ -1,53 +1,20 @@
-# Set up the web interface
+# Move from legacy web chat to Private Workspace
 
-**[Agent Messaging](../README.md)**  /  [All guides](guide.md)
+**[Agent Messaging](../README.md)** / [All guides](guide.md)
 
-Follow [shared setup](SETUP.md#before-you-start) to install Soulsteads Messaging and configure an agent backend.
+[Private Workspace](PRIVATE-WORKSPACE.md#quickstart-private-browser-no-chat-bot) is the built-in, authenticated web chat for Agent Messaging. If you already use Private Workspace, keep using your configured Workspace URL. This retirement does not change its URL or sign-in method.
 
-The web interface is built in. You don't need to create a bot or app on another site. Start with a local bind and verify a reply before configuring remote access.
+Only the old web listener and its standalone `/chat` page, embedded widget, and raw WebSocket endpoint have been removed. If you used that listener, before upgrading:
 
-## Configure and open the browser chat
+1. Save any legacy browser transcript you need using the current version. Workspace conversations are separate; the upgrade does not read, import, or delete the old browser transcripts or relay histories.
+2. Disable or remove `web.enabled` in every agent configuration. Keep any `web.attachments`, `web.allowedUsers`, or `web.ignoreUsers` settings used by Workspace. The old `WEB_HOST`, `WEB_PORT`, `WEB_PUBLIC_URL`, and `WEB_ALLOWED_ORIGINS` overrides no longer configure a listener.
+3. Set up [Private Workspace](PRIVATE-WORKSPACE.md) and verify that the owner can sign in and get a reply. Replace any embeds or links to the old chat; the private chat does not provide a public embed or forward old connections.
 
-For signed-in conversations across devices, use the separate [private workspace](PRIVATE-WORKSPACE.md).
-Enabling the widget does not enable the private workspace or grant access to its conversations.
+If the old web listener is still enabled, `--serve`, `--check-config`, and `--check-startup` stop with a migration message before starting listeners. Fix the configuration and restart manually. Single-agent interactive and one-shot terminal commands do not start listeners and can still use the old configuration. No service or stored history is automatically rewritten.
 
-The built-in web chat page and widget are off by default.
+### Migrate local agent targets
 
-```json
-{
-  "web": {
-    "enabled": true,
-    "host": "127.0.0.1",
-    "port": 3420,
-    "allowedOrigins": ["http://127.0.0.1:3420", "http://localhost:3420"]
-  }
-}
-```
+If an older example set `agentMessaging.agents[].target.platform` to `"web"`, remove the retired agent entry or explicitly configure a replacement. Disabling `web.enabled` does not rebind the target.
 
-Start the bridge, then open `http://127.0.0.1:3420/chat` on the bridge host.
-The page address must match an entry in `allowedOrigins`. `WEB_HOST`, `WEB_PORT`,
-`WEB_PUBLIC_URL` and `WEB_ALLOWED_ORIGINS` can set the same options from your
-environment file.
-
-## Verify a first reply
-
-Send `Reply with OK.` and look for a reply in the browser. If the page loads
-but chat stays offline, check that the bridge is running and that the URL's
-scheme, host, and port match one of its `allowedOrigins`.
-
-## Reconnect or clear a conversation
-
-**Reconnect** reopens an idle browser connection or retries immediately during
-reconnection backoff. You can keep editing your draft while offline. Sending is
-available after the relay is online, and reconnecting never sends the draft for you.
-**Clear browser transcript** clears the saved messages for this browser origin
-and thumbnails saved in this tab. It keeps the draft and does not reset the
-relay conversation. Close other chat tabs before clearing; they can have copies
-in memory. To also reset the relay conversation, use **Reset relay conversation**
-in the chat header while connected. Neither control grants access to other chat
-surfaces.
-
-> [!CAUTION]
-> The web interface has no login of its own, and the defaults listen on all
-> network interfaces and allow any origin. Keep `host` on `127.0.0.1` and list
-> specific `allowedOrigins` unless you put your own authentication in front of it.
+- For standalone agent tools, follow the [Telegram example](AGENT-TOOLS.md#build-and-configure) using the new conversation's exact context and backend, and review `allowedSenders` before enabling it.
+- For browser-based agent tools, follow [Connect Workspace agents to each other](PRIVATE-WORKSPACE.md#connect-workspace-agents-to-each-other) to enroll the new Workspace conversations explicitly. Do not just rename `"web"` to `"workspace"` or reuse a legacy browser ID: those conversations are separate.
