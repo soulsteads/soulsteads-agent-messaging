@@ -306,6 +306,7 @@ async fn socket_connectors_share_one_authenticated_workspace() {
         bridge.bind_workspace_state(&agent.state).unwrap();
         let bridge = Arc::new(bridge);
         let agents = [ServiceAgent {
+            id: agent.id.clone(),
             socket_credentials: credentials,
             bridge: bridge.clone(),
             #[cfg(feature = "platform-sdks")]
