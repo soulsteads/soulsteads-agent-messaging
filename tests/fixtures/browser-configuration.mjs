@@ -311,6 +311,82 @@ try {
   assert.equal(await mobile.panel.getByLabel('Agent',{exact:true}).inputValue(),'build');
   assert.equal(await mobile.panel.getByLabel('Backend profile',{exact:true}).inputValue(),'soulsteads');
   assert.equal(await mobile.page.locator('#workspace').isVisible(),false);
+
+  // Leaving a scoped reload must free ordinary Configuration immediately.
+  // Hold both reads so the retired response settles while its successor is busy.
+  const retiredMarker = 'x-fixture-retired-configuration';
+  await mobile.page.evaluate(marker => {
+    const readJson = Response.prototype.json;
+    Response.prototype.json = async function (...args) {
+      const data = await readJson.apply(this, args);
+      if (this.headers.has(marker)) {
+        Response.prototype.json = readJson;
+        // The timer runs after the fetch/JSON promise continuations in the app.
+        setTimeout(() => { document.documentElement.dataset.retiredConfigurationRead = 'done'; }, 0);
+      }
+      return data;
+    };
+  }, retiredMarker);
+  const configurationReads = [false, true].map(current => ({
+    current, ready:Promise.withResolvers(), release:Promise.withResolvers(), done:Promise.withResolvers(),
+  }));
+  let nextRead = 0;
+  const holdConfigurationRead = async route => {
+    if (route.request().method() !== 'GET' || nextRead === configurationReads.length) return route.fallback();
+    const read = configurationReads[nextRead++];
+    try {
+      const response = await route.fetch({timeout:8000});
+      const data = await response.json();
+      if (!read.current) data.agents = [];
+      read.ready.resolve();
+      await read.release.promise;
+      await route.fulfill({response, json:data, headers:read.current ? response.headers() : {
+        ...response.headers(), [retiredMarker]:'1',
+      }});
+    } catch (error) {
+      read.error = error;
+      read.ready.resolve();
+    } finally {
+      read.done.resolve();
+    }
+  };
+  await mobile.page.route(configRoute, holdConfigurationRead);
+  const waitForConfigurationRead = () => mobile.page.waitForRequest(request =>
+    request.method() === 'GET' && new URL(request.url()).pathname === api);
+  const [retiredRead, ordinaryRead] = configurationReads;
+  try {
+    const refresh = mobile.panel.getByRole('button',{name:'Reload configuration'});
+    await Promise.all([waitForConfigurationRead(),refresh.click()]);
+    await retiredRead.ready.promise;
+    assert.ifError(retiredRead.error);
+    await mobile.panel.getByRole('button',{name:'Back to chats'}).click();
+    await Promise.all([waitForConfigurationRead(),mobile.entry.click()]);
+    await ordinaryRead.ready.promise;
+    assert.ifError(ordinaryRead.error);
+    retiredRead.release.resolve();
+    await retiredRead.done.promise;
+    assert.ifError(retiredRead.error);
+    await mobile.page.waitForFunction(() => document.documentElement.dataset.retiredConfigurationRead === 'done');
+    assert.equal(await refresh.isDisabled(),true,'Retired read cannot unlock the pending ordinary read');
+    assert.equal(await mobile.panel.getByText('Loading configuration…',{exact:true}).isVisible(),true);
+    assert.equal(await mobile.panel.locator('form').count(),0);
+    ordinaryRead.release.resolve();
+    await ordinaryRead.done.promise;
+    assert.ifError(ordinaryRead.error);
+    const agentPicker = mobile.panel.getByLabel('Agent',{exact:true});
+    await agentPicker.waitFor();
+    assert.equal(await agentPicker.inputValue(),'research','Ordinary Configuration opens with its own data');
+    assert.equal(await refresh.isEnabled(),true);
+  } finally {
+    for (const read of configurationReads) read.release.resolve();
+    await Promise.all(configurationReads.slice(0,nextRead).map(read => read.done.promise));
+    await mobile.page.unroute(configRoute, holdConfigurationRead);
+  }
+  await mobile.panel.getByRole('button',{name:'Back to chats'}).click();
+  await mobile.page.getByLabel('Message',{exact:true}).fill('/bridge-config soulsteads');
+  await mobile.page.getByRole('button',{name:'Send message'}).click();
+  await mobile.panel.getByRole('heading',{name:'Native Harness provider',exact:true}).waitFor();
+  assert.equal(await mobile.panel.getByLabel('Agent',{exact:true}).inputValue(),'build');
   assert.equal(JSON.stringify(await persisted()),beforeSlash,'Slash command cannot save configuration itself');
   assert.deepEqual(writes,[],'Slash command is a local owner navigation, not a prompt or mutation');
   mobile.page.off('request',observeSlash);

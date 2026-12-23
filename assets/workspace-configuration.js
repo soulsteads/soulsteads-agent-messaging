@@ -14,7 +14,12 @@
   const request = (method = 'GET', body) => api(endpoint, method, body);
   let model, busy = false, stale = false, attempted = false;
   let forms = [], updateCards = [], selectedAgent, selectedConnector, selectedProfile;
-  let requiredTarget;
+  let requiredTarget, activeLoad;
+  function retireLoad() {
+    if (!activeLoad) return;
+    activeLoad = undefined;
+    busy = false;
+  }
   const node = (tag, text) => {
     const element = document.createElement(tag);
     if (text !== undefined) element.textContent = text;
@@ -436,6 +441,7 @@
   }
   async function load() {
     if (busy || state.locked) return;
+    const owner = activeLoad = {};
     attempted = busy = true;
     const target = requiredTarget;
     const drafts = captureDrafts();
@@ -449,7 +455,7 @@
     sync();
     try {
       const next = await request();
-      if (state.locked || target !== requiredTarget) return false;
+      if (state.locked || activeLoad !== owner) return false;
       model = next;
       stale = false;
       if (!render(drafts)) {
@@ -459,15 +465,18 @@
       statusText(!model.agents.length ? 'No agents are available to configure.' : drafts.size ? 'Configuration reloaded. Review your retained edits before saving.' : model.pendingRestart ? 'Saved changes are waiting for a service restart.' : '');
       return true;
     } catch (error) {
-      if (state.locked || target !== requiredTarget) return false;
+      if (state.locked || activeLoad !== owner) return false;
       statusText(error.httpStatus === 404
         ? 'Configuration editing is not available in this workspace.'
         : 'Could not load configuration. Try reloading or ask the host administrator.');
       return false;
     } finally {
-      busy = false;
-      refresh.hidden = false;
-      sync();
+      // A retired read must not affect the controls for a newer read or save.
+      if (activeLoad === owner) {
+        retireLoad();
+        refresh.hidden = false;
+        sync();
+      }
     }
   }
   if (entry) {
@@ -511,6 +520,7 @@
     document.querySelector('#configuration-back').addEventListener('click', () => {
       if (requiredTarget) {
         captureDrafts();
+        retireLoad();
         requiredTarget = undefined;
         selectedAgent = selectedConnector = selectedProfile = undefined;
         forms = [];
@@ -526,6 +536,7 @@
     });
     refresh.addEventListener('click', () => { if (!panel.hidden) void load(); });
     document.addEventListener('workspace-access-cleared', () => {
+      retireLoad();
       model = undefined;
       requiredTarget = undefined;
       selectedConnector = selectedAgent = selectedProfile = undefined;
