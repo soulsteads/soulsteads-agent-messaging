@@ -11,7 +11,6 @@ use std::{
     time::Duration,
 };
 
-
 fn private_directory(path: &Path) {
     fs::DirBuilder::new().mode(0o700).create(path).unwrap();
 }
@@ -270,6 +269,114 @@ fn gateway_socket_connectors_share_the_workspace_with_independent_credentials() 
     }
 }
 
+#[test]
+fn all_five_gateway_bindings_and_workspace_validate_offline_without_secret_output() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let state = root.join("state");
+    let workspace = root.join("workspace");
+    private_directory(&state);
+    private_directory(&state.join("research"));
+    private_directory(&workspace);
+    let issued = Command::new(env!("CARGO_BIN_EXE_soulsteads-messaging"))
+        .current_dir(&root)
+        .env_clear()
+        .args(["workspace", "issue-key", "--directory"])
+        .arg(&workspace)
+        .output()
+        .unwrap();
+    assert!(issued.status.success(), "fixture key issuance failed");
+    let key = |directory: &Path| {
+        fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.file_name(), fs::read(entry.path()).unwrap())
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let before = key(&workspace);
+    let mut manifest = json!({
+        "stateDir": state,
+        "privateWorkspace": {
+            "directory": workspace, "owner":"fixture-owner",
+            "origin":"http://127.0.0.1:38201", "browserLogin":true,
+            "agents":["research"],
+        },
+        "agents":[{"id":"research","config":{
+            "telegram":{"enabled":true,"token":"{env:FIXTURE_TG}","allowedUsers":["1"]},
+            "matrix":{"enabled":true,"homeserver":"http://127.0.0.1:1","userId":"@bot:local",
+                "accessToken":"{env:FIXTURE_MX}","encryption":{"enabled":false},
+                "allowedUsers":["@human:local"],"allowedRooms":["!room:local"]},
+            "mattermost":{"enabled":true,"url":"http://127.0.0.1:1","token":"{env:FIXTURE_MM}",
+                "allowedUsers":["human"],"allowedChannels":["room"]},
+            "slack":{"enabled":true,"botToken":"{env:FIXTURE_SB}","appToken":"{env:FIXTURE_SA}",
+                "allowedUsers":["U123"]},
+            "discord":{"enabled":true,"botToken":"{env:FIXTURE_DC}","allowedUsers":["123"]},
+        }}],
+    });
+    let path = root.join("gateway.json");
+    fs::write(&path, manifest.to_string()).unwrap();
+    let credentials = [
+        ("FIXTURE_TG", "101:synthetic-credential-telegram"),
+        ("FIXTURE_MX", "synthetic-credential-matrix"),
+        ("FIXTURE_MM", "synthetic-credential-mattermost"),
+        ("FIXTURE_SB", "synthetic-credential-slack-bot"),
+        ("FIXTURE_SA", "synthetic-credential-slack-app"),
+        ("FIXTURE_DC", "synthetic-credential-discord"),
+    ];
+    let run = |missing: Option<&str>, unsupported_sdk: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_soulsteads-messaging"));
+        command
+            .current_dir(&root)
+            .env_clear()
+            .env("RUST_LOG", "trace");
+        for (name, value) in credentials {
+            if missing != Some(name) {
+                command.env(name, value);
+            }
+        }
+        let output = command
+            .args(["--check-config", "--config"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            !stdout.contains("synthetic-credential-") && !stderr.contains("synthetic-credential-")
+        );
+        if unsupported_sdk {
+            assert!(!output.status.success());
+            assert!(stdout.is_empty());
+            assert!(stderr.contains("Enabled connector requires platform-sdks build feature"));
+        } else if let Some(name) = missing {
+            assert!(!output.status.success(), "accepted missing {name}");
+            assert!(stdout.is_empty());
+            assert!(!stderr.is_empty(), "missing {name} yielded no diagnostic");
+        } else {
+            assert!(output.status.success(), "{stderr}");
+            assert!(stdout.contains("no connectors started"), "{stdout}");
+        }
+        assert_eq!(fs::read_dir(state.join("research")).unwrap().count(), 0);
+        assert!(key(&workspace) == before, "workspace state changed");
+    };
+    if !cfg!(feature = "platform-sdks") {
+        // The reduced binary must reject Matrix explicitly. Exercise the same
+        // other four bindings without it; hosted default-feature CI covers all five.
+        run(None, true);
+        manifest["agents"][0]["config"]["matrix"]["enabled"] = json!(false);
+        fs::write(&path, manifest.to_string()).unwrap();
+    }
+    run(None, false);
+    for (name, _) in credentials {
+        if cfg!(feature = "platform-sdks") || name != "FIXTURE_MX" {
+            run(Some(name), false);
+        }
+    }
+    assert_eq!(fs::read_to_string(path).unwrap(), manifest.to_string());
+}
+
 #[tokio::test]
 async fn enabled_legacy_web_is_refused_before_binding_or_writing_state() {
     let root = tempfile::tempdir().unwrap();
@@ -290,13 +397,26 @@ async fn enabled_legacy_web_is_refused_before_binding_or_writing_state() {
             let output = tokio::time::timeout(
                 Duration::from_secs(5),
                 tokio::process::Command::new(env!("CARGO_BIN_EXE_soulsteads-messaging"))
-                    .current_dir(root.path()).env_clear()
-                    .args([mode, "--config"]).arg(&path).kill_on_drop(true).output(),
-            ).await.unwrap().unwrap();
+                    .current_dir(root.path())
+                    .env_clear()
+                    .args([mode, "--config"])
+                    .arg(&path)
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
             let diagnostic = String::from_utf8_lossy(&output.stderr);
             assert_eq!(output.status.code(), Some(1), "{mode}: {diagnostic}");
-            assert!(diagnostic.contains("legacy-web-retired"), "{mode}: {diagnostic}");
-            assert!(diagnostic.contains("Private Workspace"), "{mode}: {diagnostic}");
+            assert!(
+                diagnostic.contains("legacy-web-retired"),
+                "{mode}: {diagnostic}"
+            );
+            assert!(
+                diagnostic.contains("Private Workspace"),
+                "{mode}: {diagnostic}"
+            );
             assert_eq!(fs::read_dir(state.join("build")).unwrap().count(), 0);
             assert!(std::net::TcpListener::bind(address).is_ok());
         }
