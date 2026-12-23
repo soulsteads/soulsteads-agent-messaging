@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import signal
 import shutil
 import sys
@@ -62,7 +63,7 @@ def run_interactive(args, env, timeout):
 
 
 def bootstrap_contract():
-    """Exercise the actual documented pipelines without network or a service."""
+    """Exercise the actual documented commands without network or a service."""
     root = SCRIPT.parent
     readme = (root / "README.md").read_text()
     guide = (root / "docs" / "PRIVATE-WORKSPACE.md").read_text()
@@ -70,40 +71,84 @@ def bootstrap_contract():
     url = "https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh"
     raw = f"curl -fsSL {url} | bash"
     foreground = raw + " -s -- --foreground"
-    strict = f"bash -o pipefail -c '{raw}'"
-    strict_foreground = f"bash -o pipefail -c '{foreground}'"
-    assert "\n" + raw + "\n" in readme
-    assert all("\n" + command + "\n" in guide for command in
-               (raw, foreground, strict, strict_foreground))
-    assert "\n" + strict + "\n" in deploy
+    def installer_blocks(markdown):
+        return [block.strip() for block in re.findall(r"^```bash\n(.*?)^```$", markdown, re.M | re.S)
+                if url in block]
+
+    assert installer_blocks(readme) == [raw]
+    guide_raw, guide_foreground, strict, strict_foreground = installer_blocks(guide)
+    assert (guide_raw, guide_foreground) == (raw, foreground)
+    assert installer_blocks(deploy) == [strict]
 
     with tempfile.TemporaryDirectory(prefix="messaging-bootstrap-") as tmp:
         scratch = Path(tmp)
+        downloads = scratch / "downloads"
+        downloads.mkdir()
         curl = scratch / "curl"
-        curl.write_text("#!/bin/sh\nprintf 'download failed\\n' >&2\nexit 22\n")
+        curl.write_text("""#!/bin/sh
+out=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -o) out=$2; shift 2 ;;
+        *) shift ;;
+    esac
+done
+if [ -n "${BOOTSTRAP_PAYLOAD:-}" ]; then
+    if [ -n "$out" ]; then cat "$BOOTSTRAP_PAYLOAD" > "$out"; else cat "$BOOTSTRAP_PAYLOAD"; fi
+fi
+if [ "$BOOTSTRAP_STATUS" -ne 0 ]; then printf 'download failed\\n' >&2; fi
+exit "$BOOTSTRAP_STATUS"
+""")
         curl.chmod(0o700)
         marker = scratch / "setup-started"
         binary = scratch / "soulsteads-messaging"
-        binary.write_text("#!/bin/sh\ntouch \"$BOOTSTRAP_MARKER\"\n")
+        binary.write_text("#!/bin/sh\n[ \"$3\" = --help ] && exit 0\n"
+                          "printf '%s\\n' \"$@\" > \"$BOOTSTRAP_MARKER\"\n"
+                          "exit \"$BOOTSTRAP_SETUP_STATUS\"\n")
         binary.chmod(0o700)
         env = {**os.environ, "HOME": str(scratch),
                "XDG_DATA_HOME": str(scratch / "data"),
                "XDG_CONFIG_HOME": str(scratch / "config"),
+               "TMPDIR": str(downloads),
                "PATH": str(scratch) + os.pathsep + os.environ["PATH"],
                "BOOTSTRAP_MARKER": str(marker)}
         for name in ("BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS"):
             env.pop(name, None)
+        def run(command, status, payload="", setup_status=0):
+            return subprocess.run(
+                ["bash", "--noprofile", "--norc", "-c", command],
+                env={**env, "BOOTSTRAP_STATUS": str(status), "BOOTSTRAP_PAYLOAD": str(payload),
+                     "BOOTSTRAP_SETUP_STATUS": str(setup_status)},
+                capture_output=True, timeout=5
+            )
+
         for command, expected in ((raw, 0), (foreground, 0),
                                   (strict, 22), (strict_foreground, 22)):
-            result = subprocess.run(
-                ["bash", "--noprofile", "--norc", "-c", command],
-                env=env, capture_output=True, timeout=5
-            )
+            result = run(command, 22)
             assert result.returncode == expected, (command, result)
             assert b"download failed" in result.stderr
             assert not marker.exists() and not (scratch / "data").exists()
             assert not (scratch / ".soulsteads-messaging-local").exists()
-        print("Documented installer: empty download starts no setup; strict commands return curl failure.")
+            assert not list(downloads.iterdir())
+
+        for command in (strict, strict_foreground):
+            result = run(command, 18, SCRIPT)
+            assert result.returncode == 18, (command, result)
+            assert b"download failed" in result.stderr
+            assert not marker.exists(), "Automation ran setup before curl confirmed success"
+            assert not list(downloads.iterdir())
+
+        for command, flags in ((raw, []), (foreground, ["--foreground"]),
+                               (strict, []), (strict_foreground, ["--foreground"])):
+            result = run(command, 0, SCRIPT)
+            assert result.returncode == 0, (command, result)
+            assert marker.read_text().splitlines() == ["workspace", "setup", *flags]
+            marker.unlink()
+            assert not list(downloads.iterdir())
+        result = run(strict, 0, SCRIPT, setup_status=7)
+        assert result.returncode == 7 and marker.exists(), result
+        assert not list(downloads.iterdir())
+        print("Documented installer: failed downloads never start automated setup; both modes forward arguments and preserve setup status.")
 
 
 def smoke():
