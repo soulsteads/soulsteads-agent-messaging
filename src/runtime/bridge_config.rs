@@ -4,7 +4,7 @@ use super::{Bridge, sessions::CHAT_BACKENDS};
 use anyhow::Result;
 
 const OPTIONS: [(&str, &str); 5] = [
-    ("model", "Model and provider"),
+    ("model", "Model defaults and reasoning effort"),
     ("endpoint", "Endpoint"),
     ("auth", "Sign-in or API key setup"),
     ("launcher", "Launcher and workspace"),
@@ -101,6 +101,7 @@ impl Bridge {
                         } else {
                             format!("Configure default models in {name}'s own profile on the host.")
                         };
+                        guidance.push_str(&format!(" To set Messaging defaults, enter `/bridge-config {name}` in authenticated Private Workspace, edit Model ID or Reasoning effort ID in the backend profile, then explicitly save and apply. These values are defaults, not verified provider choices."));
                         if selected == *name {
                             guidance.push_str(" To inspect models advertised by the current backend, send `/models`, then use `/model` to select one.");
                         } else {

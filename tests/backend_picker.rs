@@ -303,7 +303,8 @@ async fn backend_switch_contract_is_shared_by_the_chat_connectors() {
         assert!(responses[2]["text"].as_str().unwrap().contains("models.json"));
         assert!(responses[3]["text"].as_str().unwrap().contains("environment mapping"));
         assert!(responses[4]["text"].as_str().unwrap().contains("acp.backends.pi.env.PI_PATH"));
-        assert!(responses[5]["text"].as_str().unwrap().contains("/backend codex"));
+        let model = responses[5]["text"].as_str().unwrap();
+        assert!(model.contains("/backend codex") && model.contains("Model ID or Reasoning effort ID"), "{model}");
         assert!(responses[6]["text"].as_str().unwrap().contains("Private Workspace chat"));
         assert!(responses[7]["text"].as_str().unwrap().contains(&format!("Usage: {prefix}")));
         assert!(responses[8]["text"].as_str().unwrap().contains(&format!("Usage: {prefix}")));
