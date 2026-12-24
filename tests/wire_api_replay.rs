@@ -241,7 +241,7 @@ async fn endpoint(State(fixture): State<WireReplayFixture>, request: Request) ->
             .unwrap();
         serde_json::from_slice(&bytes).unwrap_or(Value::Null)
     };
-    {
+    let ordinal = {
         let mut requests = fixture.requests.lock().await;
         let ordinal = requests.len() + 1;
         requests.push(RecordedRequest {
@@ -250,7 +250,8 @@ async fn endpoint(State(fixture): State<WireReplayFixture>, request: Request) ->
             path: path.clone(),
             body: body.clone(),
         });
-    }
+        ordinal
+    };
     fixture.requests_changed.notify_waiters();
 
     let response = if path.ends_with("getUpdates") {
@@ -269,6 +270,8 @@ async fn endpoint(State(fixture): State<WireReplayFixture>, request: Request) ->
         json!({"ok": true, "url": fixture.base.replacen("http:", "ws:", 1) + "/socket"})
     } else if path.ends_with("gateway/bot") {
         json!({"url": fixture.base.replacen("http:", "ws:", 1) + "/socket"})
+    } else if path.ends_with("chat.postEphemeral") {
+        json!({"ok": true, "message_ts": format!("1740000003.{ordinal:06}")})
     } else if path.contains("chat.") {
         json!({"ok": true, "ts": "1740000002.000001"})
     } else {
@@ -713,6 +716,27 @@ impl RunningReplay {
         connector_settings: Option<(Value, u64)>,
         command_preview: bool,
     ) -> Result<(Self, tempfile::TempDir)> {
+        Self::start_with_backend(
+            case,
+            held,
+            cancellable_hold,
+            config_options,
+            connector_settings,
+            false,
+            command_preview,
+        )
+        .await
+    }
+
+    async fn start_with_backend(
+        case: &ProtocolCase,
+        held: bool,
+        cancellable_hold: bool,
+        config_options: Option<Value>,
+        connector_settings: Option<(Value, u64)>,
+        native_backend: bool,
+        command_preview: bool,
+    ) -> Result<(Self, tempfile::TempDir)> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let base = format!("http://{}", listener.local_addr()?);
         let mut fixture = WireReplayFixture::new(case.kind, base.clone());
@@ -778,6 +802,14 @@ impl RunningReplay {
         });
         if command_preview {
             settings["toolMessages"] = json!({"showCommandPreview":true});
+        }
+        if native_backend {
+            settings["acp"] = json!({
+                "transport":"native","command":"/usr/bin/python3",
+                "args":["-B",concat!(env!("CARGO_MANIFEST_DIR"),"/tests/fixtures/native_api.py")],
+                "agentHome":root.path(),
+                "env":{"NATIVE_FIXTURE_ROOT":root.path(),"NATIVE_FIXTURE_MODEL_REFRESH":"1"}
+            });
         }
         if let Some((connector, cooldown)) = connector_settings {
             settings[case.kind] = connector;

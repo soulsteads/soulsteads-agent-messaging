@@ -1,8 +1,10 @@
 //! Slack Events API and Web API behavior behind the shared transport.
 use super::http::Platform;
-use crate::runtime::{Bridge, Event, append_text_command_menu};
+use crate::runtime::{Bridge, Event, ModelSelection, append_text_command_menu};
+mod model;
 use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt};
+use model::{NativeModelSink, model_ephemeral, model_pick, native_model_scope};
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{
@@ -374,6 +376,16 @@ async fn socket_once(
             },
             None => None,
         };
+        let picked = match (*greeted)
+            .then(|| model_pick(platform, bridge, &envelope))
+            .flatten()
+        {
+            Some(pick) => match capacity.clone().try_acquire_owned() {
+                Ok(permit) => Some((pick, permit)),
+                Err(_) => continue,
+            },
+            None => None,
+        };
         let mut ack = json!({"envelope_id":id});
         if let Some(payload) = native_help.reply(platform, bridge, &envelope, *greeted) {
             ack["payload"] = payload;
@@ -383,7 +395,45 @@ async fn socket_once(
             .await
             .context("Slack socket acknowledgement timed out")?
             .map_err(|_| anyhow::anyhow!("Slack socket acknowledgement failed"))?;
+        if let Some((pick, permit)) = picked {
+            let bridge = bridge.clone();
+            let platform = platform.clone();
+            tasks.spawn(async move {
+                let _permit = permit;
+                if let ModelSelection::Finished(text) = bridge
+                    .select_chat_model(&pick.actor, &pick.installation, &pick.message, &pick.handle)
+                    .await
+                {
+                    let _ = model_ephemeral(&platform, &pick.actor, &text, None).await;
+                }
+            });
+        }
         if let Some((event, permit)) = admitted {
+            if *greeted
+                && native_model_scope(platform, bridge, &event)
+                && event.mentioned
+                && event.reply_to.is_some()
+                && event.text == "!model"
+                && envelope["payload"]["event"]["files"]
+                    .as_array()
+                    .is_none_or(Vec::is_empty)
+                && envelope["payload"]["is_ext_shared_channel"] != true
+            {
+                let bridge = bridge.clone();
+                let platform = platform.clone();
+                tasks.spawn(async move {
+                    let _permit = permit;
+                    let Ok(Some(event)) = prepare(&bridge, event).await else { return };
+                    let sink = NativeModelSink { platform: &platform, actor: &event, attempted: Default::default() };
+                    if bridge.claim_slack_model_open(&event, &sink).await
+                        && !bridge.offer_chat_model(&event, &sink).await
+                        && !sink.attempted.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        let _ = model_ephemeral(&platform, &event, "No model settings are available for this thread's active session. If the thread is busy, try again when it is idle.", None).await;
+                    }
+                });
+                continue;
+            }
             dispatch(
                 platform.clone(),
                 bridge.clone(),

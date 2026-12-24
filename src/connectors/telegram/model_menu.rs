@@ -92,7 +92,7 @@ pub(in crate::connectors) async fn send(
         .context("Invalid Telegram menu receipt")?;
     Ok(Some(ModelMenuReceipt {
         installation: platform.bot.clone(),
-        message,
+        message: message.to_string(),
     }))
 }
 
@@ -140,7 +140,7 @@ pub(super) async fn click(platform: &Platform, bridge: &Bridge, query: &Value) {
     actor.thread = topic.map(|id| id.to_string()).unwrap_or_default();
     actor.direct = true;
     match bridge
-        .select_telegram_model(&actor, &platform.bot, message_id, handle)
+        .select_chat_model(&actor, &platform.bot, &message_id.to_string(), handle)
         .await
     {
         ModelSelection::Ignored => {}

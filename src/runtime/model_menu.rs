@@ -3,6 +3,7 @@ use super::{Bridge, Conversation, ConversationSlot, Event, Sink, controls::confi
 use crate::backend::Client;
 use std::{
     collections::HashSet,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -19,7 +20,7 @@ pub struct ModelMenuButton {
 /// Receipt bound to the provider's identity and exact sent menu message.
 pub struct ModelMenuReceipt {
     pub installation: String,
-    pub message: i64,
+    pub message: String,
 }
 
 struct Choice {
@@ -136,8 +137,13 @@ pub(super) async fn offer(
     let current = current
         .or_else(|| model["currentValue"].as_str().map(label))
         .filter(|label| !label.is_empty());
+    let scope = if event.platform == "slack" {
+        "thread"
+    } else {
+        "chat"
+    };
     let mut text = format!(
-        "Current model: {}\nSelect a model for this chat:",
+        "Current model: {}\nSelect a model for this {scope}:",
         current.as_deref().unwrap_or("Not reported")
     );
     if truncated {
@@ -164,6 +170,20 @@ pub(super) async fn offer(
 }
 
 struct Exclusive<'a>(&'a ConversationSlot);
+impl<'a> Exclusive<'a> {
+    fn claim(slot: &'a ConversationSlot) -> Option<Self> {
+        let mut admission = slot.matrix_admission.lock().unwrap();
+        if admission.direct_owner
+            || admission.requests != 0
+            || admission.control_pending
+            || admission.turn.is_some()
+        {
+            return None;
+        }
+        admission.direct_owner = true;
+        Some(Self(slot))
+    }
+}
 impl Drop for Exclusive<'_> {
     fn drop(&mut self) {
         self.0.matrix_admission.lock().unwrap().direct_owner = false;
@@ -175,40 +195,103 @@ pub(crate) enum ModelSelection {
     Finished(String),
 }
 
+fn reopen(actor: &Event) -> &'static str {
+    match actor.platform.as_str() {
+        "slack" => "@Bot !model",
+        "discord" => "/messaging_model",
+        _ => "/model",
+    }
+}
+
 impl Bridge {
-    pub(crate) async fn select_telegram_model(
+    async fn model_menu_slot(&self, actor: &Event) -> Option<(String, Arc<ConversationSlot>)> {
+        if actor.room.is_empty() || actor.user.is_empty() || !self.user_allowed(actor) {
+            return None;
+        }
+        match actor.platform.as_str() {
+            "telegram" if actor.direct && self.config["telegram"]["nativeCommands"] == true => {}
+            "slack"
+                if !actor.direct
+                    && !actor.thread.is_empty()
+                    && self.config["slack"]["threadIsolation"] == true
+                    && self.config["slack"]["nativeModels"] == true => {}
+            // A Discord thread has its own channel ID. It is never resolved to its parent.
+            "discord" if !actor.direct && actor.thread.is_empty() => {}
+            _ => return None,
+        }
+        let context = self.context(actor);
+        let slot = self
+            .sessions
+            .lock()
+            .await
+            .get(&format!("{}\0{context}", actor.platform))
+            .cloned()?;
+        Some((context, slot))
+    }
+
+    /// Open a private picker without creating, loading, or replacing a backend session.
+    pub(crate) async fn offer_chat_model(&self, actor: &Event, sink: &dyn Sink) -> bool {
+        let Some((context, slot)) = self.model_menu_slot(actor).await else {
+            return false;
+        };
+        let Some(_exclusive) = Exclusive::claim(&slot) else {
+            return false;
+        };
+        let Ok(mut state) = slot.try_lock() else {
+            return false;
+        };
+        let Ok(_expiry) = slot.expiry_cleanup.try_lock() else {
+            return false;
+        };
+        let Some(client) = state.client.clone() else {
+            return false;
+        };
+        if self.selected(&actor.platform, &context).ok().as_ref() != Some(&state.backend) {
+            return false;
+        }
+        let session = client.session_id().await.unwrap_or_default();
+        if !client.model_session_available(&session).await {
+            return false;
+        }
+        state.model_menu = None;
+        let options = client.config_options().await;
+        offer(&mut state, actor, &client, session, &options, sink).await
+    }
+
+    pub(crate) async fn claim_slack_model_open(&self, actor: &Event, sink: &dyn Sink) -> bool {
+        if actor.id.is_empty() || !self.user_allowed(actor) {
+            return false;
+        }
+        {
+            let mut seen = self.dedup.lock().await;
+            seen.retain(|_, time| time.elapsed() < Duration::from_secs(600));
+            let key = format!("slack\0{}", actor.id);
+            if seen.len() >= 8192 || seen.contains_key(&key) {
+                return false;
+            }
+            seen.insert(key, Instant::now());
+        }
+        self.take_rate(actor, sink).await.unwrap_or(false)
+    }
+
+    pub(crate) async fn select_chat_model(
         &self,
         actor: &Event,
         installation: &str,
-        message: i64,
+        message: &str,
         handle: &str,
     ) -> ModelSelection {
-        if actor.platform != "telegram"
-            || !actor.direct
-            || !self.user_allowed(actor)
-            || self.config["telegram"]["nativeCommands"] != true
-        {
-            return ModelSelection::Ignored;
-        }
-        let context = self.context(actor);
-        let key = format!("telegram\0{context}");
-        let Some(slot) = self.sessions.lock().await.get(&key).cloned() else {
+        let Some((context, slot)) = self.model_menu_slot(actor).await else {
             return ModelSelection::Ignored;
         };
         // This is a direct control, not a synthetic chat message or tool approval.
-        let _exclusive = {
-            let mut admission = slot.matrix_admission.lock().unwrap();
-            if admission.direct_owner
-                || admission.requests != 0
-                || admission.control_pending
-                || admission.turn.is_some()
-            {
-                return ModelSelection::Ignored;
-            }
-            admission.direct_owner = true;
-            Exclusive(&slot)
+        let Some(_exclusive) = Exclusive::claim(&slot) else {
+            return ModelSelection::Ignored;
         };
         let Ok(mut state) = slot.try_lock() else {
+            return ModelSelection::Ignored;
+        };
+        let Ok(_expiry) = slot.expiry_cleanup.try_lock() else {
             return ModelSelection::Ignored;
         };
         let Some(menu) = state.model_menu.as_ref().filter(|menu| {
@@ -229,7 +312,7 @@ impl Bridge {
             return ModelSelection::Ignored;
         };
         if client.session_id().await.as_deref() != Some(&menu.session)
-            || self.selected("telegram", &context).as_deref().ok() != Some(&menu.backend)
+            || self.selected(&actor.platform, &context).as_deref().ok() != Some(&menu.backend)
         {
             return ModelSelection::Ignored;
         }
@@ -238,6 +321,14 @@ impl Bridge {
         let value = choice.value.clone();
         let name = choice.label.clone();
         let client = client.clone();
+        // Consume before dispatch. An uncertain outcome must not allow another click to retry.
+        state.model_menu = None;
+        if !client.model_session_available(&session).await {
+            return ModelSelection::Finished(format!(
+                "Model menu is no longer active. Open {} again.",
+                reopen(actor)
+            ));
+        }
         let options = client.config_options().await;
         let Some(model) = model_option(&options).filter(|o| o["id"] == option) else {
             return ModelSelection::Ignored;
@@ -248,13 +339,6 @@ impl Bridge {
         {
             return ModelSelection::Ignored;
         }
-        // Consume before dispatch. An uncertain outcome must not allow another click to retry.
-        state.model_menu = None;
-        if !client.model_session_available(&session).await {
-            return ModelSelection::Finished(
-                "Model menu is no longer active. Open /model again.".into(),
-            );
-        }
         if model["currentValue"] == value {
             return ModelSelection::Finished(format!("Current model: {name}."));
         }
@@ -262,9 +346,10 @@ impl Bridge {
             Ok(confirmed) if confirmed["currentValue"] == value => {
                 ModelSelection::Finished(format!("Model selected for this chat: {name}."))
             }
-            _ => {
-                ModelSelection::Finished("Model change not confirmed. Open /model to check.".into())
-            }
+            _ => ModelSelection::Finished(format!(
+                "Model change not confirmed. Open {} to check.",
+                reopen(actor)
+            )),
         }
     }
 }
