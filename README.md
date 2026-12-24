@@ -12,12 +12,16 @@
   <img src="https://img.shields.io/badge/status-early%20release-yellow" alt="Status: early release" />
 </p>
 
-**Talk to your coding agent from a chat app or a private browser workspace.**
+**Bring your coding agent into the conversations where your team already works.**
 
 Use the agent you already run on your own machine. Messaging gives it a front
 door in Telegram, Slack, Discord, and other chat apps, or in a private browser
 workspace that needs no chat bot. Your agent still does the work; Messaging
 carries the conversation and shows the progress your agent reports.
+
+For a small engineering team, Messaging is a self-hosted front door for existing coding agents: ask from a supported team channel, follow reported progress, or use a private workspace for your own conversations. You choose the agent runtime; Messaging does not replace it or share a single conversation across every chat app.
+
+*Part of [Soulsteads team agent infrastructure](https://github.com/soulsteads/soulsteads). Use it independently, or add Workboard when you need shared task ownership.*
 
 ## What you can do
 
