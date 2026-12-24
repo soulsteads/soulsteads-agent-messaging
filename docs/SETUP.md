@@ -195,12 +195,28 @@ For an existing private gateway manifest, use the same owner-only file that the 
 soulsteads-messaging workspace connectors --config /absolute/private/gateway.json
 ```
 
-Add `--json` for the saved configuration status of each enrolled agent. The
-Workspace connector cards and CLI identify required credentials individually
-(including Slack's two tokens), without revealing credential values or testing
-connections. WhatsApp uses account pairing instead of an API key. The browser
-Workspace has its own access key. This is a read-only saved-configuration
-inspection, not a live connection check or a configuration writer. Existing
+Add `--json` for each enrolled agent's saved setup fields and required
+credentials, including Slack's two tokens, the Matrix homeserver and Mattermost
+server URL, and an admitted-user policy. Values of credentials and host-owned
+destinations are not exposed. WhatsApp requires pairing rather than an API key;
+the browser Workspace has its own access key.
+
+The Workspace cards distinguish saved setup from the actual running connection.
+**Configured** means the required setup fields are present, not that a provider
+accepted the credential. **Connected** means the running transport acknowledged
+its connection or poll; it does not guarantee message delivery. An old or
+disconnected observation is not reported as working. Reload Configuration for
+the latest observation. The separate CLI live view uses the same authenticated
+loopback owner API:
+
+```sh
+soulsteads-messaging workspace connectors --access-key-stdin --config /absolute/private/gateway.json
+```
+
+Provide the Workspace key via trusted private non-terminal input, never as a
+command argument. Without that flag, status is read-only saved configuration
+only. Neither status path starts a second consumer or probes a provider.
+Credentials and provider destinations remain host-managed in this slice. Existing
 Workspace edits are still staged until restart; live credential setup and
 per-connector apply are tracked in [#274](https://github.com/soulsteads/soulsteads-agent-messaging/issues/274).
 
