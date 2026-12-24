@@ -38,7 +38,8 @@
     for (const update of updateCards) update();
     for (const form of forms) {
       form.fieldset.disabled = busy || state.locked;
-      form.save.disabled = busy || stale || !Object.keys(form.changes()).length;
+      const edits = form.changes();
+      form.save.disabled = busy || stale || !form.canSave(edits) || !Object.keys(edits).length;
     }
   }
   function control(field) {
@@ -60,7 +61,7 @@
     write(field.value);
     return {key: field.key, input, read, write};
   }
-  function addForm(parent, key, fields, makeBody) {
+  function addForm(parent, key, fields, makeBody, canSave = () => true) {
     const element = node('form'), fieldset = node('fieldset');
     const save = node('button', 'Save changes');
     save.type = 'submit';
@@ -68,7 +69,7 @@
     const baseline = new Map(fields.map(f => [f.key, f.read()]));
     const changes = () => Object.fromEntries(fields.filter(f => !equal(f.read(), baseline.get(f.key))).map(f => [f.key, f.read()]));
     const result = node('p'); result.setAttribute('role', 'status');
-    const form = {key, fields, baseline, changes, fieldset, save, result};
+    const form = {key, fields, baseline, changes, fieldset, save, result, canSave};
     for (const f of fields) {
       const label = node('label');
       if (f.input.type === 'checkbox') label.className = 'configuration-check';
@@ -97,7 +98,7 @@
     element.addEventListener('submit', async (event) => {
       event.preventDefault();
       const edits = changes();
-      if (state.locked || busy || stale || !Object.keys(edits).length || !element.reportValidity()) return;
+      if (state.locked || busy || stale || !canSave(edits) || !Object.keys(edits).length || !element.reportValidity()) return;
       busy = saving = true;
       result.textContent = 'Saving…';
       sync();
@@ -183,6 +184,55 @@
       cards.append(card);
     }
     parent.append(cards);
+  }
+  function addAgentDirectory(agent, parent) {
+    const directory = agent.directory;
+    if (!directory) return;
+    const section = node('section');
+    section.className = 'panel configuration-card configuration-backend';
+    section.append(node('h3', 'Agent directory'), node('p', 'Choose a host-approved working directory. Changes apply after a service restart. Backend overrides still take precedence. Restore the previous directory if an existing chat cannot resume.'));
+    const kinds = new Map([
+      ['soulsteads', 'Soulsteads Agent Home'], ['hermes', 'Hermes profile'],
+      ['openclaw', 'OpenClaw'], ['custom', 'Custom'], ['unconfirmed', 'Unconfirmed'],
+    ]);
+    if (directory.selected === null) {
+      section.append(node('p', 'Ask the host to make the current directory available as a choice before changing it here.'));
+      parent.append(section);
+      return;
+    }
+    const picker = node('select');
+    const fallback = node('option', 'Messaging default');
+    fallback.value = '@default';
+    picker.append(fallback);
+    const choices = new Map(directory.choices.map(choice => [choice.id, choice]));
+    for (const choice of choices.values()) {
+      const option = node('option', choice.id + (choice.available ? '' : ' (host setup required)'));
+      option.value = choice.id;
+      option.disabled = !choice.available;
+      picker.append(option);
+    }
+    picker.value = directory.selected ?? '';
+    const detection = node('p');
+    detection.setAttribute('role', 'status');
+    section.append(detection);
+    const confirmation = {...control({key: 'confirmed', kind: 'boolean', value: false}), label: 'Use this directory without a confirmed type'};
+    // A confirmation applies only to the currently displayed choice, not a retained draft.
+    confirmation.write = () => { confirmation.input.checked = false; };
+    const choice = () => choices.get(picker.value);
+    picker.addEventListener('input', () => { confirmation.input.checked = false; });
+    addForm(section, JSON.stringify([agent.id, 'directory']), [{
+      key: 'choice', label: 'Agent directory', input: picker, read: () => picker.value,
+      write: value => { if ([...picker.options].some(o => o.value === value && !o.disabled)) picker.value = value; },
+    }, confirmation], () => ({kind: 'agentDirectory', agent: agent.id, choice: picker.value, confirmed: confirmation.read()}),
+    edits => Object.hasOwn(edits, 'choice') && (picker.value === '@default'
+      || (choice()?.available && (choice().type !== 'unconfirmed' || confirmation.read()))));
+    updateCards.push(() => {
+      confirmation.input.closest('label').hidden = choice()?.type !== 'unconfirmed' || !choice().available;
+      const label = kinds.get(choice()?.type);
+      detection.textContent = label ? `Detected: ${label}` : choice() ? 'Directory unavailable. Check the host enrollment.' : '';
+      if (label && !choice().available) detection.textContent += '. A usable working directory must be approved on the host.';
+    });
+    parent.append(section);
   }
   function addBackend(agent, parent) {
     const section = node('section');
@@ -446,6 +496,7 @@
       toolbar.append(group, picker);
       container.append(toolbar);
       addConnectorCards(agent, container);
+      addAgentDirectory(agent, container);
       addBackend(agent, container);
       addBackendProfile(agent, container);
       addAgentNetwork(container);

@@ -674,6 +674,10 @@ async fn start_gateway(
     let mut agents = Vec::new();
     let mut workspace_agents = BTreeMap::new();
     for mut agent in gateway.agents {
+        #[cfg(unix)]
+        let guard_directory = gateway.workspace.as_ref().is_some_and(|workspace| {
+            workspace.guards_working_directory(&agent.id, &agent.config)
+        });
         let socket_credentials = GatewaySocketCredentials::resolve(&mut agent.config);
         #[allow(unused_mut)]
         let mut bridge = Bridge::new_for_gateway(
@@ -689,6 +693,10 @@ async fn start_gateway(
                 Failure::new(Phase::State, "bridge-initialization").into()
             }
         })?;
+        #[cfg(unix)]
+        if guard_directory {
+            bridge.guard_workspace_directory();
+        }
         if check_only {
             verify_backend_executable(&bridge, Some(&agent.id))?;
         }

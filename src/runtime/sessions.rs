@@ -608,6 +608,13 @@ impl Bridge {
         env.remove(LOCAL_TOOLS_GRANT);
         env.remove(REVIEW_TOOLS_GRANT);
         env.remove(crate::home_link::LAUNCH_ENV);
+        #[cfg(unix)]
+        if self.guard_workspace_directory
+            && self.config["acp"]["agentHome"].as_str().is_some_and(|path| directory == Path::new(path))
+        {
+            crate::workspace::directory_choices::check_working_directory(directory)?;
+            crate::workspace::directory_choices::check_launch(&command, |key| env.get(key).map(String::as_str))?;
+        }
         #[cfg(feature = "agent-network")]
         if backend == "codex"
             && let Some(server) = extra_server.as_ref()

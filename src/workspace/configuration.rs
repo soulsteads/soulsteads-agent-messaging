@@ -1,5 +1,5 @@
 //! Host-enrolled gateway configuration. Only typed, non-secret edits are exposed.
-use super::{Config, configuration_fields, validate_private_directory};
+use super::{Config, configuration_fields, directory_choices, validate_private_directory};
 use crate::{
     backend::{Transport, harness_provider::Catalog, session_defaults::SessionDefaults},
     gateway::{Agent, Gateway, PLATFORMS},
@@ -27,6 +27,7 @@ pub struct ConfigurationEditor {
     owner: String,
     origin: String,
     agents: Vec<String>,
+    directory_choices: directory_choices::Catalog,
     harness_provider_scopes: BTreeMap<String, Value>,
     environment: BTreeMap<String, String>,
     nonce: Uuid,
@@ -46,6 +47,13 @@ pub(super) enum Change {
         revision: String,
         agent: String,
         backend: String,
+    },
+    AgentDirectory {
+        revision: String,
+        agent: String,
+        choice: String,
+        #[serde(default)]
+        confirmed: bool,
     },
     BackendProfile {
         revision: String,
@@ -174,6 +182,7 @@ impl ConfigurationEditor {
             owner: workspace.owner.clone(),
             origin: workspace.origin.clone(),
             agents: workspace.agents.clone(),
+            directory_choices: workspace.directory_choices.clone(),
             harness_provider_scopes,
             environment,
             started: revision(nonce, &bytes),
@@ -224,6 +233,31 @@ impl ConfigurationEditor {
         Catalog::read(profile).ok()?
     }
 
+    fn directory_scope(&self, raw: &Value, agent: &str) -> Option<&directory_choices::Choices> {
+        let approved = self.directory_choices.get(agent)?;
+        let current = raw["privateWorkspace"]["directoryChoices"].get(agent)?;
+        // A host edit must not grant a running browser any new filesystem choice.
+        let current: directory_choices::Choices = serde_json::from_value(current.clone()).ok()?;
+        (current == *approved).then_some(approved)
+    }
+
+    fn directory_view(&self, raw: &Value, agent: &Agent) -> Option<Value> {
+        let choices = self.directory_scope(raw, &agent.id)?;
+        let configured = agent.config["acp"]["agentHome"].as_str()?;
+        let selected = directory_choices::selection(choices, configured);
+        let options: Vec<_> = choices
+            .iter()
+            .map(|(id, choice)| {
+                let (kind, available) = choice.inspect().map_or(
+                    ("unavailable", false),
+                    |(detected, usable)| (detected.kind, usable),
+                );
+                json!({"id": id, "type": kind, "available": available})
+            })
+            .collect();
+        Some(json!({"selected": selected, "choices": options}))
+    }
+
     fn view(&self, bytes: &[u8], raw: &Value, checked: Gateway) -> Value {
         let revision = revision(self.nonce, bytes);
         let mut network = checked
@@ -259,8 +293,12 @@ impl ConfigurationEditor {
                 }).collect();
                 let selected = acp["defaultBackend"].as_str().unwrap_or("opencode");
                 let selected = BACKENDS.iter().any(|(id, _)| *id == selected).then_some(selected);
-                Some(json!({"id":agent.id, "connectors":configuration_fields::connector_cards(&raw_agent["config"], &agent.config),
-                    "backends":backends, "defaultBackend":selected}))
+                let mut view = json!({"id":agent.id, "connectors":configuration_fields::connector_cards(&raw_agent["config"], &agent.config),
+                    "backends":backends, "defaultBackend":selected});
+                if let Some(directory) = self.directory_view(raw, &agent) {
+                    view["directory"] = directory;
+                }
+                Some(view)
             }).collect();
         json!({"pendingRestart": revision != self.started, "revision":revision, "agents":agents,
             "agentNetwork":{"supported":cfg!(feature = "agent-network"),"settings":network}})
@@ -300,6 +338,9 @@ impl ConfigurationEditor {
             | Change::Backend {
                 agent, revision, ..
             }
+            | Change::AgentDirectory {
+                agent, revision, ..
+            }
             | Change::BackendProfile {
                 agent, revision, ..
             }
@@ -314,6 +355,29 @@ impl ConfigurationEditor {
         if !self.agents.contains(agent) {
             return Err(Failure::UnknownAgent);
         }
+        let directory = match &change {
+            Change::AgentDirectory {
+                choice, confirmed, ..
+            } => {
+                let choices = self.directory_scope(&raw, agent).ok_or(Failure::InvalidField)?;
+                // The previous effective path must remain selectable for restoring existing chats.
+                let checked = Gateway::load(raw.clone(), &self.environment).map_err(|_| Failure::InvalidGateway)?;
+                let current = checked.agents.iter().find(|entry| &entry.id == agent).ok_or(Failure::UnknownAgent)?;
+                let current = current.config["acp"]["agentHome"].as_str().ok_or(Failure::InvalidGateway)?;
+                directory_choices::selection(choices, current).ok_or(Failure::InvalidField)?;
+                if choice == directory_choices::DEFAULT {
+                    None
+                } else {
+                    let choice = choices.get(choice).ok_or(Failure::InvalidField)?;
+                    let (detected, usable) = choice.inspect().map_err(|_| Failure::InvalidField)?;
+                    if !usable || detected.kind == "unconfirmed" && !confirmed {
+                        return Err(Failure::InvalidField);
+                    }
+                    Some(choice.workdir().to_owned())
+                }
+            }
+            _ => None,
+        };
         if matches!(&change, Change::HarnessProvider { .. }) {
             let checked = Gateway::load(raw.clone(), &self.environment).map_err(|_| Failure::InvalidGateway)?;
             let configured = checked.agents.iter().find(|entry| entry.id.as_str() == agent.as_str()).ok_or(Failure::UnknownAgent)?;
@@ -332,6 +396,27 @@ impl ConfigurationEditor {
         let agent_name = agent.clone();
         let before = row["config"].clone();
         let selected = match change {
+            Change::AgentDirectory { .. } => {
+                match directory {
+                    Some(path) => {
+                        let config = row["config"]
+                            .as_object_mut()
+                            .ok_or(Failure::InvalidGateway)?;
+                        config
+                            .entry("acp")
+                            .or_insert_with(|| json!({}))
+                            .as_object_mut()
+                            .ok_or(Failure::InvalidGateway)?
+                            .insert("agentHome".into(), Value::String(path));
+                    }
+                    None => {
+                        if let Some(acp) = row["config"]["acp"].as_object_mut() {
+                            acp.remove("agentHome");
+                        }
+                    }
+                }
+                None
+            }
             Change::Connector {
                 connector, values, ..
             } => {
@@ -511,6 +596,136 @@ fn executable_available(executable: &Path, path: Option<&std::ffi::OsStr>) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_choice_saves_only_the_selected_agents_working_directory() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        for name in ["agents", "agents/build", "agents/other", "workspace", "project"] {
+            let path = root.join(name);
+            fs::create_dir(&path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let raw = json!({
+            "stateDir": root.join("agents"),
+            "agents": [
+                {"id": "build", "config": {"acp": {"command": "/bin/false"}}},
+                {"id": "other", "config": {"acp": {"command": "/bin/false"}}}
+            ],
+            "privateWorkspace": {
+                "directory": root.join("workspace"), "owner": "fixture-owner",
+                "origin": "http://127.0.0.1:8787", "browserLogin": true,
+                "agents": ["build", "other"],
+                "directoryChoices": {"build": {"project": {"path": root.join("project")}}}
+            }
+        });
+        let environment = BTreeMap::new();
+        let manifest = root.join("gateway.json");
+        let original = serde_json::to_vec(&raw).unwrap();
+        fs::write(&manifest, &original).unwrap();
+        fs::set_permissions(&manifest, fs::Permissions::from_mode(0o600)).unwrap();
+        let checked = Gateway::load(raw.clone(), &environment).expect("admit the host's per-agent directory choice");
+        let mut relative_launcher = raw.clone();
+        relative_launcher["agents"][0]["config"]["acp"]["command"] = "./fixture-adapter".into();
+        assert!(Gateway::load(relative_launcher, &environment).err().unwrap().to_string()
+            .contains("independent of the working directory"));
+        for (backend, key) in [
+            ("opencode", "OPENCODE_PATH"), ("codex", "CODEX_PATH"),
+            ("claude", "CLAUDE_CODE_EXECUTABLE"), ("claude", "CLAUDE_PATH"),
+            ("pi", "PI_PATH"), ("pi", "PI_ACP_PI_COMMAND"),
+        ] {
+            for command in [format!("builtin:{backend}"), format!("/opt/bin/{backend}-acp-rust")] {
+                let mut settings = raw.clone();
+                settings["agents"][0]["config"]["acp"]["backends"][backend] = json!({
+                    "command": command, "args": [], "env": {key: "./local-backend"}
+                });
+                assert!(Gateway::load(settings.clone(), &environment).err().is_some_and(|error| error.to_string()
+                    .contains("independent of the working directory")), "{command}: {key}");
+                settings["agents"][0]["config"]["acp"]["backends"][backend]["env"][key] = "/bin/false".into();
+                assert!(Gateway::load(settings, &environment).is_ok(), "absolute {command}: {key}");
+            }
+        }
+        let mut builtin = raw.clone();
+        builtin["agents"][0]["config"]["acp"]["command"] = "builtin:opencode".into();
+        builtin["agents"][0]["config"]["acp"]["args"] = json!([]);
+        assert!(Gateway::load(builtin, &BTreeMap::from([("OPENCODE_PATH".into(), "./ignored".into())])).is_ok());
+        let editor = ConfigurationEditor::open(&manifest, checked.workspace.as_ref().unwrap(), environment, &raw).unwrap();
+        let before = editor.get().unwrap();
+        assert_eq!(before["agents"][0]["directory"]["choices"][0]["type"], "custom");
+        assert!(before["agents"][1].get("directory").is_none());
+        let change = |agent: &str, choice: &str| serde_json::from_value(json!({
+            "kind": "agentDirectory", "agent": agent, "revision": before["revision"], "choice": choice
+        })).unwrap();
+        assert!(editor.save(change("other", "project")).is_err());
+        assert!(editor.save(change("build", "unapproved")).is_err());
+        assert_eq!(fs::read(&manifest).unwrap(), original);
+        let saved = editor.save(change("build", "project")).unwrap();
+        assert_eq!(saved["pendingRestart"], true);
+        assert_eq!(saved["agents"][0]["directory"]["selected"], "project");
+        assert!(editor.save(change("build", "project")).is_err(), "stale revision");
+        let persisted: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        let mut expected = raw;
+        expected["agents"][0]["config"]["acp"]["agentHome"] = json!(root.join("project"));
+        assert_eq!(persisted, expected);
+        let reset = editor.save(serde_json::from_value(json!({
+            "kind": "agentDirectory", "agent": "build", "revision": saved["revision"], "choice": "@default"
+        })).unwrap()).unwrap();
+        assert_eq!(reset["agents"][0]["directory"]["selected"], "@default");
+        assert_eq!(serde_json::from_slice::<Value>(&fs::read(&manifest).unwrap()).unwrap(),
+            serde_json::from_slice::<Value>(&original).unwrap());
+
+        // Changing a host enrollment while serving must not give the browser a new target.
+        expected["privateWorkspace"]["directoryChoices"]["build"]["replacement"] =
+            json!({"path": root.join("workspace-source")});
+        let host_edit = serde_json::to_vec(&expected).unwrap();
+        fs::write(&manifest, &host_edit).unwrap();
+        let fresh = editor.get().unwrap();
+        assert!(fresh["agents"][0].get("directory").is_none());
+        assert!(editor.save(serde_json::from_value(json!({
+            "kind": "agentDirectory", "agent": "build", "revision": fresh["revision"], "choice": "replacement"
+        })).unwrap()).is_err());
+        assert_eq!(fs::read(&manifest).unwrap(), host_edit);
+    }
+
+    #[test]
+    fn existing_directory_requires_a_usable_rollback_choice() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        for name in ["agents", "agents/build", "workspace", "current", "target"] {
+            let path = root.join(name);
+            fs::create_dir(&path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let raw = json!({
+            "stateDir": root.join("agents"),
+            "agents": [{"id": "build", "config": {"acp": {"command": "/bin/false", "agentHome": "~/current"}}}],
+            "privateWorkspace": {
+                "directory": root.join("workspace"), "owner": "fixture-owner", "origin": "http://127.0.0.1:8787",
+                "browserLogin": true, "agents": ["build"], "directoryChoices": {"build": {
+                    "current": {"path": root.join("missing"), "workingDirectory": root.join("current")},
+                    "target": {"path": root.join("target")}
+                }}
+            }
+        });
+        let environment = BTreeMap::from([("HOME".into(), root.to_str().unwrap().to_owned())]);
+        let gateway = Gateway::load(raw.clone(), &environment).unwrap();
+        let manifest = root.join("gateway.json");
+        let original = serde_json::to_vec(&raw).unwrap();
+        fs::write(&manifest, &original).unwrap();
+        fs::set_permissions(&manifest, fs::Permissions::from_mode(0o600)).unwrap();
+        let editor = ConfigurationEditor::open(&manifest, gateway.workspace.as_ref().unwrap(), environment, &raw).unwrap();
+        let current = editor.get().unwrap();
+        assert_eq!(current["agents"][0]["directory"]["selected"], Value::Null);
+        let change = serde_json::from_value(json!({
+            "kind": "agentDirectory", "agent": "build", "revision": current["revision"], "choice": "target"
+        })).unwrap();
+        assert!(matches!(editor.save(change), Err(Failure::InvalidField)));
+        assert_eq!(fs::read(&manifest).unwrap(), original);
+    }
 
     #[test]
     fn enrolled_provider_configuration_rejects_incompatible_manifest_without_writing() {

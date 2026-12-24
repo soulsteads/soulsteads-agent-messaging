@@ -662,3 +662,4 @@ try {
 
 // Qualify the separate host-curated, immutable conversation selector through Chromium too.
 await import('./browser-backend-chat.mjs');
+await import('./browser-agent-directory.mjs');

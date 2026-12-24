@@ -36,6 +36,9 @@ pub struct Config {
     agents: Vec<String>,
     #[serde(default, rename = "backendChoices")]
     backend_choices: BTreeMap<String, Vec<String>>,
+    #[cfg(unix)]
+    #[serde(default, rename = "directoryChoices")]
+    directory_choices: directory_choices::Catalog,
     #[serde(default, rename = "toolApprovals")]
     pub(crate) tool_approvals: bool,
     #[serde(default, rename = "browserLogin")]
@@ -81,6 +84,68 @@ fn optional_configuration_editor<'de, D: serde::Deserializer<'de>>(
 }
 
 impl Config {
+    #[cfg(unix)]
+    pub(crate) fn check_selected_directory(
+        &self, agent: &str, raw: &serde_json::Value, state_dir: &Path,
+    ) -> Result<()> {
+        if let Some(choice) = self.selected_directory(agent, raw) {
+            ensure!(
+                self.directory_choices.get(agent).is_some_and(|choices| {
+                    directory_choices::valid_choices(choices, [state_dir, &self.directory])
+                }) && choice.inspect().is_ok_and(|(_, usable)| usable),
+                "Workspace directory choice is no longer usable; restore the approved directory or update the manifest before restarting"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn selected_directory(&self, agent: &str, config: &serde_json::Value) -> Option<&directory_choices::DirectoryChoice> {
+        let directory = config["acp"]["agentHome"].as_str()?;
+        self.directory_choices.get(agent)?.values().find(|choice| choice.workdir() == directory)
+    }
+
+    /// Whether the active agent's global cwd is a browser-enrolled directory.
+    #[cfg(unix)]
+    pub fn guards_working_directory(&self, agent: &str, config: &serde_json::Value) -> bool {
+        self.selected_directory(agent, config).is_some()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn check_directory_commands(
+        &self, agent: &str, config: &serde_json::Value, env: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        if !self.directory_choices.contains_key(agent) {
+            return Ok(());
+        }
+        let acp = &config["acp"];
+        for id in ["opencode", "codex", "claude", "pi", "copilot", "soulsteads"] {
+            let explicit = acp["backends"].get(id).filter(|profile| profile.is_object());
+            if explicit.is_some_and(|profile| profile.get("agentHome").is_some()) {
+                continue;
+            }
+            let profile = explicit.or_else(|| (id == "opencode").then_some(acp));
+            let Some((profile, command)) = profile.and_then(|profile| Some((profile, profile["command"].as_str()?))) else {
+                continue;
+            };
+            if command.is_empty() {
+                continue;
+            }
+            let opencode_path = env.get("OPENCODE_PATH")
+                .filter(|path| Path::new(path).is_file()).map(String::as_str);
+            let (command, _) = crate::adapters::launch::resolve(
+                id, command, crate::config::strings(profile, "args"), opencode_path,
+                crate::backend::Transport::select(id, profile)?,
+            )?;
+            directory_choices::check_launch(&command, |key| {
+                profile["env"][key].as_str().or_else(|| {
+                    if id == "opencode" { env.get(key).map(String::as_str) } else { None }
+                })
+            })?;
+        }
+        Ok(())
+    }
+
     pub fn configuration_editor_required(&self) -> bool {
         self.configuration_editor == Some(true)
     }
@@ -277,6 +342,25 @@ impl Config {
                 "Workspace owner must meet the selected agent's Web admission settings"
             );
         }
+        #[cfg(unix)]
+        if !self.directory_choices.is_empty() {
+            ensure!(
+                self.browser_login && http_port.is_some()
+                    && self.directory_choices.values().map(BTreeMap::len).sum::<usize>() <= 64,
+                "Workspace directory choices require authenticated direct loopback and at most 64 choices"
+            );
+            for (id, choices) in &self.directory_choices {
+                ensure!(
+                    self.includes(id) && agents.iter().any(|agent| &agent.id == id && agent.home_link.is_none())
+                        && !(self.network.enabled && self.network.peers.iter().any(|peer| &peer.agent == id)),
+                    "Workspace directory choices require a non-linked Workspace agent outside enabled Agent Network peers"
+                );
+                ensure!(
+                    directory_choices::valid_choices(choices, [state_dir, &self.directory]),
+                    "Invalid Workspace directory choices: use unique absolute paths outside gateway state"
+                );
+            }
+        }
         if !self.backend_choices.is_empty() {
             ensure!(self.browser_login && http_port.is_some() && !self.network.enabled,
                 "Workspace backend choices require authenticated direct loopback without Agent Network");
@@ -381,6 +465,8 @@ fn validate_private_ancestry(path: &Path) -> Result<()> {
 mod configuration;
 #[cfg(unix)]
 mod configuration_fields;
+#[cfg(unix)]
+pub(crate) mod directory_choices;
 #[cfg(unix)]
 pub use configuration::ConfigurationEditor;
 #[cfg(unix)]

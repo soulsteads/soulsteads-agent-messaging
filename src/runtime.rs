@@ -796,6 +796,8 @@ pub struct Bridge {
     pub env: BTreeMap<String, String>,
     home_link: Option<crate::gateway::HomeLink>,
     inherit_opencode_env: bool,
+    #[cfg(unix)]
+    guard_workspace_directory: bool,
     workspace: PathBuf,
     store: Arc<Store>,
     mattermost_receipts: Option<crate::mattermost_receipts::Store>,
@@ -999,6 +1001,11 @@ impl Bridge {
         bridge.home_link = home_link;
         Ok(bridge)
     }
+    /// Require an approved browser-selected cwd to remain usable at launch.
+    #[cfg(unix)]
+    pub fn guard_workspace_directory(&mut self) {
+        self.guard_workspace_directory = true;
+    }
     /// Pin the private agent state directory before admitting workspace traffic.
     #[cfg(unix)]
     pub fn bind_workspace_state(&mut self, state: &Path) -> Result<()> {
@@ -1060,6 +1067,8 @@ impl Bridge {
             env,
             home_link: None,
             inherit_opencode_env: true,
+            #[cfg(unix)]
+            guard_workspace_directory: false,
             workspace,
             store,
             mattermost_receipts,
