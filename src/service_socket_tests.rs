@@ -887,6 +887,7 @@ async fn test_enrolled_telegram_live_apply(reject_polling: bool, rotate_entry: b
         soulsteads_messaging::gateway::Gateway::load(raw.clone(), &BTreeMap::new()).unwrap();
     let config = gateway.workspace.take().unwrap();
     let mut agent = gateway.agents.pop().unwrap();
+    assert_eq!(agent.config["telegram"]["nativeCommands"], true);
     let credentials = GatewaySocketCredentials::resolve(&mut agent.config);
     let mut bridge = Bridge::new_for_gateway(
         agent.config,
@@ -984,7 +985,7 @@ async fn test_enrolled_telegram_live_apply(reject_polling: bool, rotate_entry: b
         }
     })
     .await
-    .unwrap();
+    .expect("enrolled Telegram must verify polling with the default native menu enabled");
     tokio::time::timeout(Duration::from_secs(4), async {
         loop {
             if fixture
@@ -1399,6 +1400,14 @@ async fn test_enrolled_telegram_live_apply(reject_polling: bool, rotate_entry: b
         .iter()
         .position(|(name, _)| *name == "new_poll")
         .unwrap();
+    for (name, body) in &*requests {
+        if matches!(*name, "old_poll" | "new_poll") {
+            assert_eq!(
+                body["allowed_updates"],
+                json!(["message", "callback_query"])
+            );
+        }
+    }
     assert!(
         requests[first_new..]
             .iter()

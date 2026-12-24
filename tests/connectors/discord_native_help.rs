@@ -49,7 +49,7 @@ async fn assert_scoped_help_through_resume(reconnect: Value) -> Result<()> {
         .find(|case| case.kind == "discord")
         .unwrap();
     let (mut run, root) =
-        RunningReplay::start_with_fixture(case, false, false, None, Some((config(true), 0)))
+        RunningReplay::start_with_fixture(case, false, false, None, Some((config(true), 0)), false)
             .await?;
     let valid = event(20, 0);
     let expected = format!(
@@ -184,7 +184,8 @@ async fn assert_help_inactive(discord: Value, app: &str) -> Result<()> {
         .find(|case| case.kind == "discord")
         .unwrap();
     let (mut run, root) =
-        RunningReplay::start_with_fixture(case, false, false, None, Some((discord, 0))).await?;
+        RunningReplay::start_with_fixture(case, false, false, None, Some((discord, 0)), false)
+            .await?;
     let mut slash = event(30, 0);
     slash["d"]["application_id"] = json!(app);
     run.fixture.enqueue_socket(slash).await;
@@ -265,7 +266,7 @@ async fn assert_fresh_session_after_invalidation(frame: Message, cause: &str) ->
         .find(|case| case.kind == "discord")
         .unwrap();
     let (mut run, root) =
-        RunningReplay::start_with_fixture(case, false, false, None, Some((config(true), 0)))
+        RunningReplay::start_with_fixture(case, false, false, None, Some((config(true), 0)), false)
             .await?;
     let has_callback = |request: &RecordedRequest, serial| {
         request
