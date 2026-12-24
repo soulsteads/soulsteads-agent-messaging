@@ -103,6 +103,23 @@ where the slash command is not available. The app registration determines
 where Slack displays the command; Messaging's allowlists govern replies, not
 menu visibility.
 
+### Private model picker in a thread
+
+On the same verified Socket Mode gateway, enable Slack app **Interactivity**
+(without adding an HTTP Request URL) and set `slack.nativeModels: true` and
+`slack.threadIsolation: true`. Set an explicit `allowedChannels` list. This
+uses the bot's existing `chat:write` permission; it does not install a slash
+command or broaden channel access. The picker is off when `nativeModels` is
+omitted or false.
+
+In an active thread in an allowlisted `C`-prefixed channel, send `@YourBot !model`
+using a real mention. Slack shows a private dropdown of models advertised by
+that thread's live backend. It won't start a new session. Only the requesting
+member can use it, for two minutes, in that thread. A selection is one-use;
+Messaging sends a separate private confirmation only after the backend confirms
+the change. If an old menu stays visible, open a fresh one. Use `@YourBot /models`
+or `@YourBot !model <id>` for the text controls.
+
 ## Optional channel traffic and files
 
 - The manifest subscribes only to DMs and mentions. To handle unmentioned thread

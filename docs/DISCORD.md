@@ -114,6 +114,34 @@ it produces no Agent Messaging reply in a channel or for a sender excluded
 by the local policy. The automated Gateway replay does not certify this
 client behavior.
 
+## Choose a model privately with `/messaging_model`
+
+To enable a native picker, provision a separate **guild-scoped chat-input command**
+named `messaging_model`, with no options, for the same Gateway-delivered application.
+Set its exact registration IDs in the `discord` block and restart Agent Messaging:
+
+```json
+"nativeModel": {
+  "applicationId": "111111111111111111",
+  "guildId": "222222222222222222",
+  "commandId": "444444444444444444"
+}
+```
+
+This is optional and independent of `nativeHelp`. It uses the existing bot identity,
+Gateway connection, and user and channel allowlists. It does not register a command,
+change permissions, or enable an HTTP interactions listener. It refuses global
+registrations and DMs, and requires a nonempty `allowedChannels` list. List the
+actual thread ID if you want the picker there; the parent channel is not a substitute.
+
+The requester sees model choices only if that channel or thread already has a live
+session with a model catalog. Opening the picker does not start a session or send
+a prompt. A selection is applied only to that session. The picker is private,
+expires after two minutes, and reports the result privately. Run `/messaging_model`
+again to check the current choice. The existing addressed `!model` text control
+remains available. Removing `nativeModel` disables the picker on restart without
+removing the command from Discord.
+
 ## Diagnose a bot that stays offline
 
 A running bridge process and a successful REST identity check do not mean

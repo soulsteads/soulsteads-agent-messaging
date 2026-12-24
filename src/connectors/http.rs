@@ -51,11 +51,11 @@ impl DiscordGatewayPhase {
 fn invalidate_discord_session(
     session_id: &mut String,
     sequence: &mut Value,
-    native_help: Option<&mut super::discord_help::NativeHelp>,
+    interactions: Option<&mut super::discord_help::NativeInteractions>,
 ) {
     session_id.clear();
     *sequence = Value::Null;
-    if let Some(help) = native_help {
+    if let Some(help) = interactions {
         // Retain interaction claims independent of the Gateway session.
         help.invalidate_session();
     }
@@ -722,11 +722,8 @@ impl Platform {
             let mut failures = 0u32;
             let mut session_id = String::new();
             let mut sequence = Value::Null;
-            let mut native_help = if self.kind == "discord" {
-                crate::config::discord_native_help(&bridge.config["discord"])
-                    .map_err(anyhow::Error::msg)?
-                    .map(super::discord_help::NativeHelp::new)
-                    .transpose()?
+            let mut interactions = if self.kind == "discord" {
+                super::discord_help::NativeInteractions::new(&bridge.config["discord"])?
             } else {
                 None
             };
@@ -744,7 +741,7 @@ impl Platform {
                         &mut session_id,
                         &mut sequence,
                         &mut discord_phase,
-                        native_help.as_mut(),
+                        interactions.as_mut(),
                     )
                     .await;
                 if *shutdown.borrow() {
@@ -787,7 +784,7 @@ impl Platform {
         session_id: &mut String,
         sequence: &mut Value,
         discord_phase: &mut DiscordGatewayPhase,
-        mut native_help: Option<&mut super::discord_help::NativeHelp>,
+        mut interactions: Option<&mut super::discord_help::NativeInteractions>,
     ) -> Result<()> {
         let address = match self.kind.as_str() {
             "mattermost" => {
@@ -860,7 +857,7 @@ impl Platform {
                                 let code: u16 = frame.code.into();
                                 // Invalid sequence and timed-out session require IDENTIFY.
                                 if matches!(code, 4007 | 4009) {
-                                    invalidate_discord_session(session_id, sequence, native_help.as_deref_mut());
+                                    invalidate_discord_session(session_id, sequence, interactions.as_deref_mut());
                                 }
                                 eprintln!("Discord Gateway: close code={code} at stage={phase}; reconnecting");
                             } else {
@@ -885,7 +882,7 @@ impl Platform {
                                 socket.send(payload.to_string().into()).await?;
                                 // Discord replays missed dispatches before RESUMED. Admit them
                                 // only after sending RESUME for a previously verified session.
-                                native_ready = !identify && native_help.as_deref()
+                                native_ready = !identify && interactions.as_deref()
                                     .is_some_and(|help| help.session_verified(session_id));
                             },
                             11=>awaiting_ack=false,
@@ -896,7 +893,7 @@ impl Platform {
                                     eprintln!("Discord Gateway: session may resume; reconnecting");
                                 } else {
                                     eprintln!("Discord Gateway: invalid session; reconnecting");
-                                    invalidate_discord_session(session_id, sequence, native_help.as_deref_mut());
+                                    invalidate_discord_session(session_id, sequence, interactions.as_deref_mut());
                                 }
                                 return Ok(());
                             },
@@ -906,7 +903,7 @@ impl Platform {
                         if value["t"]=="READY" {
                             *session_id = value["d"]["session_id"].as_str()
                                 .filter(|id| !id.is_empty()).context("Discord READY missing session ID")?.to_owned();
-                            if let Some(help) = native_help.as_deref_mut() {
+                            if let Some(help) = interactions.as_deref_mut() {
                                 help.invalidate_session();
                                 if matches!(discord_phase, DiscordGatewayPhase::Identify) {
                                     help.ready(&value, session_id, &self.bot);
@@ -920,7 +917,7 @@ impl Platform {
                             eprintln!("Discord Gateway: RESUMED; session established");
                         }
                         if value["t"] == "INTERACTION_CREATE" {
-                            if native_ready && let Some(help) = native_help.as_deref_mut() {
+                            if native_ready && let Some(help) = interactions.as_deref_mut() {
                                 help.dispatch(&value, self, &bridge, tasks);
                             }
                             while tasks.try_join_next().is_some() {}
@@ -1113,6 +1110,7 @@ mod tls_tests {
                     &mut session_id,
                     &mut sequence,
                     &mut discord_phase,
+                    None, // Mattermost does not use Discord interactions.
                 ),
                 witness
             )

@@ -179,7 +179,7 @@ impl Client {
         match self {
             Self::Acp(client) => !client.transport_closed(),
             Self::Native(client) => {
-                client.model_session_reachable(expected).await
+                client.refresh_bound_model(expected).await
                     && self.session_id().await.as_deref() == Some(expected)
             }
         }
