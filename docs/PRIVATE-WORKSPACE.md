@@ -174,13 +174,13 @@ account or token is needed.
 **Try it in this terminal** (no systemd required):
 
 ```bash
-(set -o pipefail; curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh | bash -s -- --foreground)
+curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh | bash -s -- --foreground
 ```
 
 **Keep it running in the background** (requires a systemd user session):
 
 ```bash
-(set -o pipefail; curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh | bash)
+curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh | bash
 ```
 
 1. Open the printed **Workspace** URL, usually `http://127.0.0.1:8787/`,
