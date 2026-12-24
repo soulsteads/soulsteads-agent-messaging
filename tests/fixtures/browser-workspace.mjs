@@ -750,7 +750,10 @@ try {
   assert.equal((await readChat()).id, null);
   await message.fill('/backend');
   await send.click();
-  await says(page, '#status', 'No host-approved backend choices for this chat.');
+  if (await page.locator('#open-configuration').count()) {
+    await page.getByLabel('Default backend',{exact:true}).waitFor();
+    await page.getByRole('button',{name:'Back to chats'}).click();
+  } else await says(page, '#status', 'No host-approved backend choices for this chat.');
   await message.fill('/backend status');
   await send.click();
   await says(page, '#status', 'Backend:');
@@ -769,7 +772,7 @@ try {
   assert.equal(await commands.isVisible(), true);
   assert.equal(await message.inputValue(), '/');
   assert.deepEqual(await commands.locator('button').evaluateAll(buttons => buttons.map(button => button.dataset.command)),
-    ['/search','/file','/status','/backend','/bridge-config','/stop','/help']);
+    ['/search','/file','/status','/backend','/model','/bridge-config','/stop','/help']);
   await commands.getByRole('button', {name: /\/search/}).click();
   assert.equal(await page.getByRole('searchbox', {name: 'Find chats or agents'}).evaluate(el => el === document.activeElement), true);
   assert.equal(await message.inputValue(), '');

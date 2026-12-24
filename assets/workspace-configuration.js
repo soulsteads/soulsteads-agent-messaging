@@ -341,6 +341,7 @@
     section.className = 'panel configuration-card configuration-backend';
     section.append(node('h3', 'Agent backend'), node('p', 'The default for new sessions. Existing chats keep their selected backend.'));
     const input = node('select');
+    input.id = 'configuration-default-backend';
     for (const backend of agent.backends) {
       const option = node('option', backend.label + (backend.available ? '' : ' (host setup required)'));
       option.value = backend.id;
@@ -859,7 +860,8 @@
       if (!(await load()) || state.locked || !model) return;
       // Only focus the enrolled preset selector if the owner requested the
       // model/endpoint shortcut and the reviewed target actually exposes it.
-      const target = ['model', 'endpoint'].includes(option) && backend === 'soulsteads'
+      const target = option === 'backend' ? container.querySelector('#configuration-default-backend')
+        : ['model', 'endpoint'].includes(option) && backend === 'soulsteads'
         ? container.querySelector('select[aria-label="Endpoint and model preset"]')
           ?? (option === 'model' ? container.querySelector('[data-configuration-session-default="model"]') : undefined)
         : option === 'model' ? container.querySelector('[data-configuration-session-default="model"]') : undefined;
