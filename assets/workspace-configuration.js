@@ -803,7 +803,7 @@
         if (!target && !model.agents.length) statusText('No agents are available to configure.');
         return false;
       }
-      statusText(!model.agents.length ? 'No agents are available to configure.' : drafts.size ? 'Configuration reloaded. Review your retained edits before saving.' : model.pendingRestart ? 'Saved changes are waiting for a service restart.' : '');
+      statusText(!model.agents.length ? 'No agents are available to configure.' : drafts.size ? 'Configuration reloaded. Review your retained edits before saving.' : model.pendingRestart ? 'Saved configuration differs from service startup. Changes explicitly applied live do not require a restart; other saved changes still do.' : '');
       return true;
     } catch (error) {
       if (state.locked || activeLoad !== owner) return false;
