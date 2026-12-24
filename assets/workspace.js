@@ -2103,7 +2103,8 @@ const workspaceCommands = [
   {name: '/search', detail: 'Find chats or agents'},
   {name: '/file', detail: 'Draft a request for a downloadable file'},
   {name: '/status', detail: 'Show the current turn status'},
-  {name: '/backend', detail: 'Show or choose a backend for a new chat'},
+  {name: '/backend', detail: 'Choose a backend for a new chat or configure defaults'},
+  {name: '/model', alias: '/models', detail: 'Configure the model for new sessions'},
   {name: '/bridge-config', alias: '/bridge_config', detail: 'Configure this agent’s backend and model'},
   {name: '/stop', alias: '/cancel', detail: 'Stop the active turn in this chat'},
   {name: '/help', alias: '/commands', detail: 'Show this command menu'},
@@ -2114,7 +2115,7 @@ const workspaceCommands = [
 // connector-only operation. Keep unknown native commands and file paths as
 // ordinary prompts, and mirror the reserved names at the HTTP admission edge.
 const unsupportedWorkspaceCommands = new Map([
-  ...['/model', '/models', '/effort'].map(name => [name, 'Changing or listing a live session’s model or reasoning effort is not supported in Workspace chat. Use /bridge-config <backend> model to configure defaults for new sessions.']),
+  ['/effort', 'Changing or listing a live session’s reasoning effort is not supported in Workspace chat. Use /bridge-config <backend> model to configure defaults for new sessions.'],
   ...['/mode', '/agent', '/config'].map(name => [name, 'Native session controls are not available in Workspace chat. Use /bridge-config to open the authenticated configuration editor.']),
   ['/compact', 'Compaction cannot be requested with a Workspace slash command. Use the backend’s native client.'],
   ...['/clear', '/reset'].map(name => [name, 'Workspace does not delete or reset chat history via slash commands. Use /backend to explicitly start a new approved chat and keep the original history.']),
@@ -2144,6 +2145,11 @@ function workspaceCommand(text) {
       option,
       invalid: (tokens.length > 2 && !option) || (tokens.length === 2 && ![...allowed, 'status', 'list'].includes(backend))
     };
+  }
+  if (['/model', '/models'].includes(tokens[0])) {
+    return {...workspaceCommands.find(command => command.name === '/model'),
+      modelStatus: tokens.length === 2 && tokens[1] === 'status',
+      invalid: tokens.length > 1 && !(tokens.length === 2 && tokens[1] === 'status')};
   }
   if (unsupportedWorkspaceCommands.has(tokens[0])) {
     return {name: tokens[0], unsupported: unsupportedWorkspaceCommands.get(tokens[0])};
@@ -2201,6 +2207,20 @@ function updateCommandInput() {
   syncSend();
 }
 
+function openCommandConfiguration({backend, option, unavailable}) {
+  const entry = $('open-configuration');
+  if (!entry || entry.hidden) {
+    status(unavailable);
+    $('message').focus();
+    return;
+  }
+  // Only navigate to the authenticated revision-checked editor. No config
+  // edit, credential, prompt or new conversation is submitted by this action.
+  document.dispatchEvent(new CustomEvent('workspace-configuration-request', {
+    detail: {agent: draftAgent(), backend, option}
+  }));
+}
+
 function runWorkspaceCommand(command) {
   if (state.busy || state.locked || !draftAgent()) return;
   const input = $('message');
@@ -2226,7 +2246,12 @@ function runWorkspaceCommand(command) {
     } else if (command.backend === 'status') {
       status(`Backend: ${current}. ${context?.backendChoiceUnavailable ? 'The selected backend is unavailable.' : 'Workspace does not verify account or model readiness.'} ${state.selected?.backendChoices?.length ? 'Use /backend list to see host-approved choices.' : 'No host-approved backend choices for this chat.'}`);
     } else if (!state.selected?.backendChoices?.length) {
-      status(`Backend: ${current}. No host-approved backend choices for this chat. Ask the Messaging operator to configure choices.`);
+      if (!command.backend || command.backend === 'list') {
+        openCommandConfiguration({option: 'backend',
+          unavailable: `Backend: ${current}. No host-approved backend choices for this chat. Configuration editing is disabled by the host; ask the Messaging operator to configure choices.`});
+        return;
+      }
+      status(`Backend: ${current}. No host-approved backend choices for this chat. Use /backend to configure the default for new sessions, or ask the Messaging operator to enroll choices.`);
     } else if (!backendChatAllowed()) {
       status('Wait for the current turn or refresh this chat before starting a new backend chat.');
     } else {
@@ -2234,6 +2259,28 @@ function runWorkspaceCommand(command) {
       return;
     }
     input.focus();
+    return;
+  }
+  if (command.name === '/model') {
+    const context = state.selected?.executionContext;
+    const backend = context?.backend;
+    if (command.invalid) {
+      status('Changing or listing a live session’s model is not supported in Workspace chat. Use /model to configure the default for new sessions.');
+      input.focus();
+      return;
+    }
+    if (state.chatReadFailure || state.directChanged || state.writeUnconfirmed || !backend || context?.backendChoiceUnavailable) {
+      status('The current backend could not be confirmed. Refresh this chat or restore its host configuration before configuring the model.');
+      input.focus();
+      return;
+    }
+    if (command.modelStatus) {
+      status('Workspace does not verify the active session’s model. Use /model to inspect or configure defaults for new sessions.');
+      input.focus();
+      return;
+    }
+    openCommandConfiguration({backend, option: 'model',
+      unavailable: 'Configuration editing is disabled by the host. Ask the Messaging operator to configure the model; existing sessions keep their settings.'});
     return;
   }
   if (command.name === '/bridge-config') {
@@ -2263,17 +2310,8 @@ function runWorkspaceCommand(command) {
       input.focus();
       return;
     }
-    const entry = $('open-configuration');
-    if (!entry || entry.hidden) {
-      status('Configuration editing is disabled by the host. Ask the Messaging operator to configure this backend.');
-      input.focus();
-      return;
-    }
-    // Navigate within the signed-in owner UI only. No prompt, mutation,
-    // credential, endpoint URL or native launcher is sent by this command.
-    document.dispatchEvent(new CustomEvent('workspace-configuration-request', {
-      detail: {agent: draftAgent(), backend: command.backend, option: command.option}
-    }));
+    openCommandConfiguration({backend: command.backend, option: command.option,
+      unavailable: 'Configuration editing is disabled by the host. Ask the Messaging operator to configure this backend.'});
     return;
   }
   if (command.invalid) {

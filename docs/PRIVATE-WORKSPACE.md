@@ -122,6 +122,8 @@ Type `/` in the message box to browse workspace commands. Use the arrow keys and
 - `/search` focuses **Find chats**, which searches agent names and earlier chat titles. Use Ctrl+K or Cmd+K from anywhere in the workspace. Press Enter to open a sole result, or use Down Arrow and Tab to browse multiple results.
 - `/file` drafts a request for a downloadable text file without sending it.
 - `/status` shows the current turn status. `/stop` (also `/cancel`) requests cancellation in the current chat, just like the **Stop** button.
+- `/backend` opens host-approved choices for a new chat. If none are enrolled, it opens the authenticated default-backend editor when enabled. Existing chats keep their backend.
+- `/model` (also `/models`) opens the authenticated model-default editor for the confirmed backend when enabled. Changes require a separate save and apply to new sessions, not the current live session. `/model status` explains the limits of live model verification.
 - `/help` (also `/commands`) shows the menu.
 
 The workspace handles these exact command names locally. Other slash-prefixed messages are sent to your selected agent like ordinary messages; agent-native command support depends on the backend. Matrix and Mattermost connector commands are not available in this workspace unless documented above.
