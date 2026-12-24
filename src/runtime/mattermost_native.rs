@@ -45,12 +45,13 @@ impl Bridge {
         let (context, slot) = self.mattermost_slot(event).await?;
         let state = slot.try_lock().ok()?;
         let client = state.client.as_ref()?;
-        if client.acp_transport_closed()
-            || self.selected("mattermost", &context).ok().as_ref() != Some(&state.backend)
-        {
+        if self.selected("mattermost", &context).ok().as_ref() != Some(&state.backend) {
             return None;
         }
         let session = client.session_id().await.filter(|s| !s.is_empty())?;
+        if !client.model_session_available(&session).await {
+            return None;
+        }
         let options = client.config_options().await;
         let model = model(&options)?;
         let option = model["id"].as_str().filter(|s| safe_id(s))?.to_owned();
@@ -146,8 +147,7 @@ impl Bridge {
         if state.created_at != target.generation
             || state.backend != target.backend
             || self.selected("mattermost", &context).ok().as_ref() != Some(&target.backend)
-            || client.acp_transport_closed()
-            || client.session_id().await.as_ref() != Some(&target.session)
+            || !client.model_session_available(&target.session).await
         {
             return STALE.into();
         }

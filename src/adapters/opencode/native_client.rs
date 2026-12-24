@@ -383,6 +383,15 @@ impl Client {
         }
         Ok(result["data"].clone())
     }
+
+    pub(crate) async fn model_session_reachable(&self, session: &str) -> bool {
+        // A cached model catalog and a live child are not a session receipt.
+        // Keep the read within chat-interaction deadlines, without retrying it.
+        matches!(
+            tokio::time::timeout(Duration::from_secs(1), self.info(session)).await,
+            Ok(Ok(_))
+        ) && !self.inner.closed.load(Ordering::SeqCst)
+    }
     async fn messages(&self, session: &str) -> Result<Vec<Value>> {
         let mut rows = vec![];
         let mut bytes = 0usize;

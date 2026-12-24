@@ -20,6 +20,9 @@ lock = threading.RLock()
 subscribers = []
 backlog = []
 auth = 'Basic ' + base64.b64encode(('opencode:' + os.environ['OPENCODE_PASSWORD']).encode()).decode()
+if os.environ.get('NATIVE_FIXTURE_MODEL_LIFETIME'):
+    with (root / 'native-model-starts').open('a') as starts:
+        starts.write(f'{os.getpid()}\n')
 
 def save():
     state_file.write_text(json.dumps(state))
@@ -471,5 +474,14 @@ if os.environ.get('NATIVE_FIXTURE_UNCERTAIN_INTERRUPT') or os.environ.get('NATIV
     with (root / 'backend-starts').open('a') as starts:
         starts.write('start\n')
 print(json.dumps({'url': 'http://127.0.0.1:' + str(server.server_port)}), flush=True)
+if os.environ.get('NATIVE_FIXTURE_MODEL_LIFETIME'):
+    def stop_for_model_test():
+        while not (root / 'native-model-stop').exists():
+            time.sleep(.01)
+        server.shutdown()
+        server.server_close()
+        (root / 'native-model-exited').touch()
+        os._exit(0)
+    threading.Thread(target=stop_for_model_test, daemon=True).start()
 sys.stdin.read()
 server.shutdown()
