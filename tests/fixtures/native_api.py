@@ -311,6 +311,14 @@ class Api(http.server.BaseHTTPRequestHandler):
                     save()
                     self.reply(status=204)
                 else:
+                    if os.environ.get('NATIVE_FIXTURE_MODEL_REFRESH'):
+                        manual = root / 'native-model-manual.json'
+                        if manual.is_file():
+                            change = json.loads(manual.read_text())
+                            assert session['info']['id'] == change['session']
+                            session['info']['model'] = change['model']
+                            manual.unlink()
+                            save()
                     if os.environ.get('NATIVE_FIXTURE_LATE_TERMINAL_MEDIA') and session['info'].get('outcome') == 'succeeded' and not session.get('lateMediaInjected'):
                         session['lateMediaInjected'] = True
                         tool = {'type': 'tool', 'id': 'call_late_media', 'name': 'fixture_media', 'state': {'status': 'completed', 'input': {}, 'content': [{'type': 'file', 'mime': 'image/png', 'uri': 'https://example.invalid/private'}]}}
@@ -400,6 +408,9 @@ class Api(http.server.BaseHTTPRequestHandler):
             elif parts[4] in ['agent', 'model']:
                 if parts[4] == 'model':
                     assert set(body['model']) <= {'providerID', 'id', 'variant'}, 'Model.Info is not Model.Ref'
+                    if os.environ.get('NATIVE_FIXTURE_MODEL_REFRESH'):
+                        with (root / 'native-model-writes.jsonl').open('a') as audit:
+                            audit.write(json.dumps({'session': parts[3], 'model': body['model']}) + '\n')
                 session['info'][parts[4]] = body[parts[4]]
                 if parts[4] == 'model' and os.environ.get('NATIVE_FIXTURE_NORMALIZE_MODEL_VARIANT'):
                     session['info']['model'].setdefault('variant', 'default')
