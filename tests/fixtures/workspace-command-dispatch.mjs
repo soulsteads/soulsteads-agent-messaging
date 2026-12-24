@@ -8,7 +8,7 @@ const source = readFileSync(new URL('../../assets/workspace.js', import.meta.url
 const start = source.indexOf('const workspaceCommands = [');
 const end = source.indexOf("$('message').addEventListener('input'", start);
 assert.ok(start >= 0 && end > start);
-function fixture({choices, editor = true, backend = 'opencode', stale = false} = {}) {
+function fixture({choices, editor = true, backend = 'opencode', homeLink, stale = false} = {}) {
   const events = [], notices = [], dialogs = [];
   function element() {
     return {value:'', children:[], dataset:{}, hidden:false, disabled:false, listeners:{},
@@ -19,7 +19,7 @@ function fixture({choices, editor = true, backend = 'opencode', stale = false} =
   }
   const ids = new Map(['message','command-launcher','workspace-commands','command-options','turn-state'].map(id => [id, element()]));
   if (editor) ids.set('open-configuration', element());
-  const state = {selected:{agent:'local',executionContext:{backend},backendChoices:choices},
+  const state = {selected:{agent:'local',executionContext:{backend,homeLink},backendChoices:choices},
     chatReadFailure:stale, draftFiles:[], commandsDismissed:false};
   const context = vm.createContext({state, $: id=>ids.get(id), node:element,
     draftAgent:()=>state.selected.agent, syncDraftWarning(){}, syncSend(){},
@@ -71,4 +71,17 @@ const expected = (backend,option) => ({type:'workspace-configuration-request',de
   assert.ok(!f.notices.join(' ').includes('private-fixture-value'));
   assert.equal(f.events.length,1);
 }
-console.log('Production command palette handlers: 5 cases passed; no network or configuration writes.');
+{
+  const f=fixture({backend:'codex',homeLink:'linked'});
+  f.click('/model');
+  f.submit('/models');
+  f.submit('/model status');
+  assert.deepEqual(f.events,[],'Home commands must not open the direct ACP editor');
+  assert.equal(f.notices.length,3);
+  for (const notice of f.notices) assert.match(notice,/review the Home profile/i);
+}
+{
+  const f=fixture({backend:'codex'}); f.click('/model');
+  assert.deepEqual(f.events,[expected('codex','model')]);
+}
+console.log('Production command palette handlers: 7 cases passed; no network or configuration writes.');
