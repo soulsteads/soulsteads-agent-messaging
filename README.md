@@ -49,13 +49,18 @@ and the full checklist are in [Before you start](docs/OVERVIEW.md#before-you-sta
 <a name="homebrew-macos-and-linux"></a><a name="private-workspace-installer-linux"></a>
 [Install with Homebrew](docs/install-and-deploy.md#homebrew-macos-and-linux) · [Private Workspace installer](docs/install-and-deploy.md#private-workspace-installer-linux)
 
-On x86-64 Linux (glibc 2.39+) with a systemd user session, after installing
-your agent, [download and inspect the installer](https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh)
-before running it with Bash, or use this quickstart:
+On x86-64 Linux (glibc 2.39+), install and sign in to your agent first. [Download and inspect the installer](https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh)
+before running it with Bash, or try the private browser workspace in this terminal:
 
 ```bash
-(set -o pipefail; curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh | bash)
+(set -o pipefail; curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh | bash -s -- --foreground)
 ```
+
+Open the URL it prints and sign in with the Workspace key from the indicated
+file. For background operation, see [setup with systemd](docs/PRIVATE-WORKSPACE.md#quickstart-private-browser-no-chat-bot).
+
+If the installer prints an `export PATH` command, run it before using
+Messaging by name. It also prints the exact CLI path for future sessions.
 
 ## What works with it?
 
