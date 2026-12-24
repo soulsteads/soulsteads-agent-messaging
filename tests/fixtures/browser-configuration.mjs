@@ -257,13 +257,14 @@ try {
   assert.equal((await persisted()).agents[0].config.web,undefined);
   assert.equal((await persisted()).agents[0].config.telegram.token,secretMarker);
 
-  await desktop.telegram.getByLabel('Native slash commands').check();
+  assert.equal(await desktop.telegram.getByLabel('Native slash commands').isChecked(),true,'Native commands default on');
+  await desktop.telegram.getByLabel('Native slash commands').uncheck();
   // A connector draft belongs to its agent and survives leaving the settings page.
   await desktop.panel.getByRole('button',{name:/All connectors/}).click();
   assert.equal(await desktop.page.getByRole('button',{name:'Configure Telegram'}).evaluate(el=>document.activeElement===el),true);
   await desktop.panel.getByLabel('Agent',{exact:true}).selectOption('build');
   desktop.telegram = await openTelegram(desktop);
-  assert.equal(await desktop.telegram.getByLabel('Native slash commands').isChecked(),false);
+  assert.equal(await desktop.telegram.getByLabel('Native slash commands').isChecked(),true,'The other agent keeps the default');
   await desktop.panel.getByRole('button',{name:/All connectors/}).click();
   await desktop.panel.getByLabel('Agent',{exact:true}).selectOption('research');
   await desktop.panel.getByRole('button',{name:'Back to chats'}).click();
@@ -273,7 +274,7 @@ try {
   await desktop.entry.click();
   await desktop.panel.getByRole('heading',{name:'Connectors',exact:true}).waitFor();
   desktop.telegram = await openTelegram(desktop);
-  assert.equal(await desktop.telegram.getByLabel('Native slash commands').isChecked(),true);
+  assert.equal(await desktop.telegram.getByLabel('Native slash commands').isChecked(),false,'The opt-out draft stays with research');
   assert.equal((await persisted()).agents[0].config.telegram.nativeCommands,undefined);
   await desktop.panel.getByRole('button',{name:'Back to chats'}).click();
   assert.equal(await desktop.page.getByLabel('Message',{exact:true}).inputValue(),'unsent chat draft');
@@ -281,7 +282,7 @@ try {
   const saveDesktop = desktop.page.waitForResponse(r => r.request().method() === 'PATCH' && new URL(r.url()).pathname === api);
   await desktop.telegram.getByRole('button',{name:'Save changes'}).click();
   assert.equal((await saveDesktop).status(),200);
-  assert.equal((await persisted()).agents[0].config.telegram.nativeCommands,true);
+  assert.equal((await persisted()).agents[0].config.telegram.nativeCommands,false);
   assert.equal((await stat(manifest)).mode & 0o777,0o600);
 
   const mobileToggle = mobile.telegram.getByLabel('Respond to mentions');
@@ -302,7 +303,7 @@ try {
   await mobile.telegram.getByRole('button',{name:'Save changes'}).click();
   assert.equal((await retry).status(),200);
   const config = (await persisted()).agents[0].config;
-  assert.equal(config.telegram.nativeCommands,true);
+  assert.equal(config.telegram.nativeCommands,false);
   assert.equal(config.telegram.respondToMentions,false);
   assert.equal(config.telegram.token,secretMarker);
 

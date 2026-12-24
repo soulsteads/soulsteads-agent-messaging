@@ -172,13 +172,19 @@ coding agent through this same Telegram setup.
 
 ## Optional Telegram settings
 
-Set `telegram.nativeCommands` to `true` to publish `/help`, `/status`,
-`/backend`, and `/model` in Telegram’s command menu. This defaults to `false`.
-Send a message in an authorized private chat to trigger registration. The
-gateway replaces the command list for that chat only; it does not change the
-bot-wide menu or group menus. This setting does not grant access or change how
-commands run. Turning it off stops synchronization but does not remove a menu
-already registered with Telegram.
+`telegram.nativeCommands` defaults to `true`. Send a message in an authorized
+private chat to make `/help`, `/status`, `/backend`, `/bridge_config`, and
+`/model` available in Telegram's command menu. The gateway writes only for
+that chat and its reported ISO 639-1 language, and only when it confirms
+there is no existing chat, all-private, or bot-wide menu for that language.
+When Telegram doesn't supply a supported language or an existing menu takes
+precedence, the gateway leaves registration untouched. You can still type the
+commands. Registration never changes access, group menus, or approval policy.
+
+Set `telegram.nativeCommands` to `false` and restart Messaging to stop menu
+writes. That does not remove menus already saved by Telegram. Telegram's Bot
+API does not offer a conditional write. Complete the restart before editing
+menus externally to avoid a concurrent change between a read and write.
 
 The grouped events view displays tool status by default. Set
 `toolMessages.showCommandPreview: true` to opt into shortened command
