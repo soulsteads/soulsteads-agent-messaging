@@ -84,6 +84,25 @@ direct message, send `!help` on its own. Status, backend setup, and model
 commands also have plain-text forms such as `@YourBot !model`. These work
 without a Slack slash-command registration and use the existing access rules.
 
+### Native `/messaging_help` in a named-agent gateway
+
+For a linked Slack app in a [named-agent gateway](SETUP.md), an operator can
+register `/messaging_help` under **Slash Commands** in the Slack app settings.
+Use the `commands` scope as required by Slack for that registration. Messaging
+never registers the command or adds permissions. The gateway must already be
+able to verify the bot's app ID with `bots.info` (`users:read`) and the Socket
+Mode `hello`. The command is handled automatically on this verified connection;
+standalone single-agent connections keep the `!help` fallback.
+
+Invoke `/messaging_help` without arguments from a top-level conversation in an
+explicitly allowlisted `C`-prefixed channel. The existing member allow/ignore
+rules still apply. The command returns a private command list without starting
+an agent turn. It does not support DMs, group DMs, legacy `G` channels, threads,
+or organization-wide installations. Use `!help` in supported message contexts
+where the slash command is not available. The app registration determines
+where Slack displays the command; Messaging's allowlists govern replies, not
+menu visibility.
+
 ## Optional channel traffic and files
 
 - The manifest subscribes only to DMs and mentions. To handle unmentioned thread
@@ -106,8 +125,7 @@ without a Slack slash-command registration and use the existing access rules.
 - To accept private text attachments, add `files:read`. Slack input supports up to four
   UTF-8 text, JSON, or XML attachments with a combined 256 KiB limit (the bridge's
   prompt length limit also applies). The files must be hosted by Slack. Slack
-  binary/image input and native Slack slash commands or interactive forms are not
-  supported.
+  binary/image input and native interactive forms are not supported.
 - To let the agent send files to the same conversation, add `files:write`. Outbound
   files are limited to 20 MiB each. Slack doesn't require a public upload endpoint.
 
