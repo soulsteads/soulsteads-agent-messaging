@@ -185,6 +185,289 @@ enum PollStart {
     Resume(ResumeCursor),
 }
 
+/// One owner-admitted logical connector. Requests must be staged and
+/// validated by the configuration editor; this handle never persists secrets.
+#[derive(Clone)]
+pub struct Control {
+    requests: mpsc::Sender<ApplyRequest>,
+    pending: Arc<AtomicBool>,
+    retiring: Arc<AtomicBool>,
+    verified: Arc<AtomicBool>,
+}
+
+pub struct ControlReceiver {
+    requests: mpsc::Receiver<ApplyRequest>,
+    retiring: Arc<AtomicBool>,
+    verified: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControlStatus {
+    pub pending: bool,
+    pub retiring: bool,
+    pub polling_verified: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApplyOutcome {
+    Busy,
+    Stale,
+    Unsupported,
+    CandidateUnverified,
+    Deferred,
+    Starting,
+    Unavailable,
+}
+
+struct ApplyRequest {
+    token: String,
+    still_current: Arc<dyn Fn() -> bool + Send + Sync>,
+    response: oneshot::Sender<ApplyOutcome>,
+    _pending: PendingApply,
+}
+struct PendingApply(Arc<AtomicBool>, Arc<AtomicBool>);
+impl Drop for PendingApply {
+    fn drop(&mut self) {
+        self.1.store(false, Ordering::Release);
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+pub fn control_channel() -> (Control, ControlReceiver) {
+    let (requests, receiver) = mpsc::channel(1);
+    let pending = Arc::new(AtomicBool::new(false));
+    let retiring = Arc::new(AtomicBool::new(false));
+    let verified = Arc::new(AtomicBool::new(false));
+    (
+        Control {
+            requests,
+            pending,
+            retiring: retiring.clone(),
+            verified: verified.clone(),
+        },
+        ControlReceiver {
+            requests: receiver,
+            retiring,
+            verified,
+        },
+    )
+}
+
+impl Control {
+    pub fn status(&self) -> ControlStatus {
+        ControlStatus {
+            pending: self.pending.load(Ordering::Acquire),
+            retiring: self.retiring.load(Ordering::Acquire),
+            polling_verified: self.verified.load(Ordering::Acquire),
+        }
+    }
+    /// The caller supplies a saved, owner-reviewed candidate and a checker
+    /// for the same manifest revision and runtime policy. A disconnected
+    /// requester never owns the retirement once the consumer has accepted it.
+    pub async fn apply_saved(
+        &self,
+        token: String,
+        still_current: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> ApplyOutcome {
+        if !crate::connectors::http::valid_telegram_token(&token) {
+            return ApplyOutcome::CandidateUnverified;
+        }
+        if self
+            .pending
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return ApplyOutcome::Busy;
+        }
+        let (response, result) = oneshot::channel();
+        let request = ApplyRequest {
+            token,
+            still_current,
+            response,
+            _pending: PendingApply(self.pending.clone(), self.retiring.clone()),
+        };
+        if self.requests.try_send(request).is_err() {
+            return ApplyOutcome::Unavailable;
+        }
+        result.await.unwrap_or(ApplyOutcome::Unavailable)
+    }
+}
+
+pub(super) fn control_supported(bridge: &Bridge) -> Result<bool> {
+    Ok(skill_reviews::settings(&bridge.config)?.is_none()
+        && bridge.config["telegram"]["nativeCommands"] != true
+        && !bridge
+            .env
+            .get("TELEGRAM_DROP_PENDING")
+            .is_some_and(|value| value == "1"))
+}
+
+fn retired_start(current: &Platform, offset: i64) -> Result<PollStart> {
+    Ok(PollStart::Resume(ResumeCursor {
+        identity: VerifiedBot {
+            id: current.bot.parse::<i64>()?,
+            origin: url::Url::parse(&current.base)?
+                .origin()
+                .ascii_serialization(),
+        },
+        next_offset: offset,
+    }))
+}
+
+async fn current_revision(check: &Arc<dyn Fn() -> bool + Send + Sync>) -> bool {
+    let check = check.clone();
+    tokio::task::spawn_blocking(move || check())
+        .await
+        .unwrap_or(false)
+}
+
+/// Own one polling generation at a time. The JoinSet is retained even when
+/// the HTTP caller disappears; dropping the supervisor aborts its child.
+pub(super) async fn run_controlled(
+    mut platform: Platform,
+    bridge: Arc<Bridge>,
+    shutdown: watch::Receiver<bool>,
+    mut control: ControlReceiver,
+) -> Result<()> {
+    anyhow::ensure!(
+        control_supported(&bridge)?,
+        "Telegram live handoff unsupported"
+    );
+    anyhow::ensure!(
+        platform.kind == "telegram" && platform.bot.parse::<i64>().is_ok_and(|id| id > 0),
+        "Telegram live handoff requires an admitted bot identity"
+    );
+    struct ClearVerified(Arc<AtomicBool>);
+    impl Drop for ClearVerified {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let _clear = ClearVerified(control.verified.clone());
+    let mut start = PollStart::Boot;
+    let mut generations = tokio::task::JoinSet::new();
+    'generation: loop {
+        if *shutdown.borrow() {
+            return Ok(());
+        }
+        let (retire, requests) = mpsc::channel(1);
+        let running = platform.clone();
+        let bridge = bridge.clone();
+        let mut stop = shutdown.clone();
+        control.verified.store(false, Ordering::Release);
+        let verified = control.verified.clone();
+        generations.spawn(async move {
+            let mut handlers = tokio::task::JoinSet::new();
+            poll_updates(
+                running,
+                bridge,
+                &mut stop,
+                &Arc::new(Semaphore::new(64)),
+                &mut handlers,
+                None,
+                Some(requests),
+                start,
+                Some(verified),
+            )
+            .await
+        });
+        loop {
+            let Some(request) = (tokio::select! {
+                ended = generations.join_next() => {
+                    control.verified.store(false, Ordering::Release);
+                    return ended.expect("Telegram generation exists")?;
+                },
+                request = control.requests.recv() => request,
+            }) else {
+                return generations
+                    .join_next()
+                    .await
+                    .expect("Telegram generation exists")?;
+            };
+            if !current_revision(&request.still_current).await {
+                let _ = request.response.send(ApplyOutcome::Stale);
+                continue;
+            }
+            let candidate = Platform::new("telegram", &platform.base, &request.token, "", "");
+            let Some(candidate) = prepare_replacement(&platform, candidate).await else {
+                let _ = request.response.send(ApplyOutcome::CandidateUnverified);
+                continue;
+            };
+            if !current_revision(&request.still_current).await {
+                let _ = request.response.send(ApplyOutcome::Stale);
+                continue;
+            }
+            let (prepared, mut accepted) = oneshot::channel();
+            let (response, mut decision) = oneshot::channel();
+            if retire
+                .send(RetirementRequest { prepared, response })
+                .await
+                .is_err()
+            {
+                let _ = request.response.send(ApplyOutcome::Unavailable);
+                return generations
+                    .join_next()
+                    .await
+                    .expect("Telegram generation exists")?;
+            }
+            // Do not time out or abandon the accepted handoff: the old poll
+            // can return a cursor immediately before its receiver disappears.
+            let outcome = tokio::select! {
+                result = &mut accepted => {
+                    if result.is_ok() { control.retiring.store(true, Ordering::Release); }
+                    decision.await
+                }
+                result = &mut decision => result,
+            };
+            let Ok(decision) = outcome else {
+                let _ = request.response.send(ApplyOutcome::Unavailable);
+                return generations
+                    .join_next()
+                    .await
+                    .expect("Telegram generation exists")?;
+            };
+            match decision {
+                Retirement::Busy => {
+                    let _ = request.response.send(ApplyOutcome::Busy);
+                }
+                Retirement::Unsupported => {
+                    let _ = request.response.send(ApplyOutcome::Unsupported);
+                }
+                Retirement::Uncertain => {
+                    let _ = request.response.send(ApplyOutcome::Deferred);
+                }
+                Retirement::Idle { next_offset } => {
+                    generations
+                        .join_next()
+                        .await
+                        .expect("Telegram generation exists")??;
+                    control.verified.store(false, Ordering::Release);
+                    if *shutdown.borrow() {
+                        let _ = request.response.send(ApplyOutcome::Unavailable);
+                        return Ok(());
+                    }
+                    if !current_revision(&request.still_current).await {
+                        start = retired_start(&platform, next_offset)?;
+                        let _ = request.response.send(ApplyOutcome::Stale);
+                    } else {
+                        let (replacement, resume) = candidate
+                            .resume(Retirement::Idle { next_offset })
+                            .expect("idle handoff");
+                        platform = replacement;
+                        start = resume;
+                        // A new task has not yet established its first polling
+                        // response. Never call this connected or delivery-tested.
+                        let _ = request.response.send(ApplyOutcome::Starting);
+                    }
+                    continue 'generation;
+                }
+            }
+        }
+    }
+}
+
 async fn next_retirement(requests: &mut Option<RetirementRequests>) -> Option<RetirementRequest> {
     match requests {
         Some(requests) => requests.recv().await,
@@ -230,7 +513,7 @@ pub(crate) async fn poll(
     let notice_platform = platform.clone();
     let notice_bridge = bridge.clone();
     tokio::select! {
-        result = poll_updates(platform, bridge, shutdown, capacity, tasks, reviews, None, PollStart::Boot) => result,
+        result = poll_updates(platform, bridge, shutdown, capacity, tasks, reviews, None, PollStart::Boot, None) => result,
         _ = async {
             match notices {
                 Some(reviews) => reviews.notices(&notice_platform, &notice_bridge, notice_shutdown).await,
@@ -249,6 +532,7 @@ async fn poll_updates(
     reviews: Option<Arc<skill_reviews::SkillReviews>>,
     mut retirement: Option<RetirementRequests>,
     start: PollStart,
+    verified: Option<Arc<AtomicBool>>,
 ) -> Result<()> {
     let drop_pending = bridge
         .env
@@ -322,11 +606,20 @@ async fn poll_updates(
         }
         reap_updates(tasks, &uncertain);
         let updates = {
-            let poll = platform.api(
-                "POST",
-                "getUpdates",
-                json!({"offset":offset,"timeout":30,"allowed_updates":["message"]}),
-            );
+            let poll = async {
+                let (updates, acknowledged) = platform
+                    .api_with_telegram_ack(
+                        "POST",
+                        "getUpdates",
+                        json!({"offset":offset,"timeout":30,"allowed_updates":["message"]}),
+                    )
+                    .await?;
+                anyhow::ensure!(
+                    verified.is_none() || (acknowledged && updates.is_array()),
+                    "Telegram polling response could not be verified"
+                );
+                Ok::<_, anyhow::Error>(updates)
+            };
             tokio::pin!(poll);
             let mut pending_retirement: Option<oneshot::Sender<Retirement>> = None;
             loop {
@@ -366,6 +659,12 @@ async fn poll_updates(
                 }
             }
         };
+        if let Some(status) = &verified {
+            status.store(
+                updates.as_ref().is_ok_and(serde_json::Value::is_array),
+                Ordering::Release,
+            );
+        }
         match updates {
             Ok(updates) => {
                 failures = 0;
@@ -691,12 +990,14 @@ mod retirement_tests {
             body["offset"].as_i64(),
         ));
         let result = match action.as_str() {
-            "getMe" if token == "botbad" => return Json(json!({"ok":false,"error_code":401})),
+            "getMe" if ["botbad", "bot99:bad"].contains(&token.as_str()) => {
+                return Json(json!({"ok":false,"error_code":401}));
+            }
             "getMe" => {
-                json!({"id":if token == "botwrong" { 100 } else { 99 },"is_bot":true,"username":"fixture"})
+                json!({"id":if ["botwrong","bot99:wrong"].contains(&token.as_str()) { 100 } else { 99 },"is_bot":true,"username":"fixture"})
             }
             "getWebhookInfo" => {
-                json!({"url":if token == "botwebhook" {"https://example.invalid/webhook"} else {""}})
+                json!({"url":if ["botwebhook","bot99:webhook"].contains(&token.as_str()) {"https://example.invalid/webhook"} else {""}})
             }
             "deleteWebhook" if token == "botold" => json!(true),
             "getUpdates" if token == "botold" => {
@@ -708,7 +1009,7 @@ mod retirement_tests {
                     json!([{"update_id":43,"message":{"message_id":43,"chat":{"id":9,"type":"private"},"from":{"id":8},"text":"unclaimed"}}])
                 }
             }
-            "getUpdates" if token == "botnew" => {
+            "getUpdates" if ["botnew", "bot99:new"].contains(&token.as_str()) => {
                 if fixture.new_polls.fetch_add(1, Ordering::SeqCst) == 0 {
                     json!([{"update_id":43,"message":{"message_id":43,"chat":{"id":9,"type":"private"},"from":{"id":8},"text":"next"}}])
                 } else {
@@ -756,6 +1057,7 @@ mod retirement_tests {
                 None,
                 Some(rx),
                 PollStart::Boot,
+                None,
             )
             .await;
             assert!(tasks.is_empty());
@@ -815,6 +1117,7 @@ mod retirement_tests {
                 None,
                 None,
                 start,
+                None,
             )
             .await
         });
@@ -851,6 +1154,123 @@ mod retirement_tests {
             .unwrap()
             .unwrap();
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn controlled_consumer_owns_retirement_after_requester_disconnects_and_checks_revision() {
+        for stale in [false, true] {
+            let fixture = HandoffFixture::default();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(
+                axum::serve(
+                    listener,
+                    Router::new()
+                        .fallback(any(handoff_endpoint))
+                        .with_state(fixture.clone()),
+                )
+                .into_future(),
+            );
+            let directory = tempfile::tempdir().unwrap();
+            let config = crate::config::load(&json!({"telegram":{"allowedUsers":["7"]},"sessionStorePath":directory.path().join("sessions.json")}).to_string(), &BTreeMap::new()).unwrap();
+            let bridge = Arc::new(
+                Bridge::new(config, BTreeMap::new(), directory.path().join("sessions")).unwrap(),
+            );
+            let (control, receiver) = control_channel();
+            let (stop, shutdown) = watch::channel(false);
+            let old = Platform::new("telegram", &base, "old", "99", "fixture");
+            let runner = tokio::spawn(run_controlled(old, bridge, shutdown, receiver));
+            tokio::time::timeout(Duration::from_secs(2), fixture.old_waiting.notified())
+                .await
+                .unwrap();
+            assert!(control.status().polling_verified);
+            assert_eq!(
+                control
+                    .apply_saved("99:wrong".into(), Arc::new(|| true))
+                    .await,
+                ApplyOutcome::CandidateUnverified
+            );
+            assert_eq!(fixture.new_polls.load(Ordering::SeqCst), 0);
+            let revision = Arc::new(AtomicBool::new(true));
+            let check = revision.clone();
+            let owner = control.clone();
+            let applying = tokio::spawn(async move {
+                owner
+                    .apply_saved(
+                        "99:new".into(),
+                        Arc::new(move || check.load(Ordering::Acquire)),
+                    )
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !control.status().retiring {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(control.status().pending);
+            assert_eq!(
+                control
+                    .apply_saved("99:new".into(), Arc::new(|| true))
+                    .await,
+                ApplyOutcome::Busy
+            );
+            assert_eq!(fixture.new_polls.load(Ordering::SeqCst), 0);
+            if stale {
+                revision.store(false, Ordering::Release);
+            } else {
+                // Losing the requester must not strand an accepted old generation.
+                applying.abort();
+            }
+            fixture.old_release.notify_one();
+            if stale {
+                assert_eq!(applying.await.unwrap(), ApplyOutcome::Stale);
+                tokio::time::timeout(Duration::from_secs(2), fixture.old_waiting.notified())
+                    .await
+                    .unwrap();
+                assert_eq!(fixture.new_polls.load(Ordering::SeqCst), 0);
+                assert_eq!(fixture.old_polls.load(Ordering::SeqCst), 3);
+            } else {
+                tokio::time::timeout(Duration::from_secs(2), fixture.new_waiting.notified())
+                    .await
+                    .unwrap();
+                assert_eq!(fixture.old_polls.load(Ordering::SeqCst), 2);
+                assert!(control.status().polling_verified);
+            }
+            assert!(!control.status().pending);
+            let calls = fixture.calls.lock().unwrap().clone();
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|(_, op, _)| op == "deleteWebhook")
+                    .count(),
+                1
+            );
+            let resumed = calls
+                .iter()
+                .filter(|(token, op, _)| {
+                    op == "getUpdates" && token == if stale { "botold" } else { "bot99:new" }
+                })
+                .map(|(_, _, offset)| *offset)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                resumed,
+                if stale {
+                    vec![Some(0), Some(43), Some(43)]
+                } else {
+                    vec![Some(43), Some(44)]
+                }
+            );
+            stop.send(true).unwrap();
+            tokio::time::timeout(Duration::from_secs(2), runner)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(!control.status().polling_verified);
+            server.abort();
+        }
     }
 
     #[test]
@@ -908,6 +1328,7 @@ mod retirement_tests {
                 None,
                 Some(rx),
                 PollStart::Boot,
+                None,
             )
             .await;
             assert!(tasks.is_empty());
@@ -993,6 +1414,7 @@ mod retirement_tests {
                 None,
                 Some(rx),
                 PollStart::Boot,
+                None,
             )
             .await
         });

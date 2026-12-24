@@ -127,10 +127,17 @@ pub async fn test_telegram_readiness(token: &str) -> TelegramReadiness {
     if token.is_empty() {
         return TelegramReadiness::MissingCredential;
     }
-    // Reject path separators, controls and non-token syntax before forming
-    // Telegram's credential-bearing API path.
-    if token.len() > 512
-        || !token.split_once(':').is_some_and(|(id, key)| {
+    if !valid_telegram_token(token) {
+        return TelegramReadiness::CredentialOrConnectionFailed;
+    }
+    let platform = Platform::new("telegram", "https://api.telegram.org", token, "", "");
+    crate::connectors::telegram::check_readiness(&platform).await
+}
+
+// Fixed Telegram credential path syntax; never send a path-shaped token.
+pub(super) fn valid_telegram_token(token: &str) -> bool {
+    token.len() <= 512
+        && token.split_once(':').is_some_and(|(id, key)| {
             !id.is_empty()
                 && id.bytes().all(|b| b.is_ascii_digit())
                 && !key.is_empty()
@@ -138,11 +145,16 @@ pub async fn test_telegram_readiness(token: &str) -> TelegramReadiness {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         })
-    {
-        return TelegramReadiness::CredentialOrConnectionFailed;
-    }
-    let platform = Platform::new("telegram", "https://api.telegram.org", token, "", "");
-    crate::connectors::telegram::check_readiness(&platform).await
+}
+
+pub use crate::connectors::telegram::{
+    ApplyOutcome as TelegramApplyOutcome, Control as TelegramControl,
+    ControlReceiver as TelegramControlReceiver, ControlStatus as TelegramControlStatus,
+    control_channel as telegram_control_channel,
+};
+
+pub fn telegram_control_supported(bridge: &Bridge) -> Result<bool> {
+    crate::connectors::telegram::control_supported(bridge)
 }
 
 impl Platform {
@@ -708,6 +720,15 @@ impl Platform {
             "Verified Slack gateway app required"
         );
         slack::run_with_token(self, bridge, shutdown, &app_token).await
+    }
+
+    pub async fn run_identified_telegram_controlled(
+        self,
+        bridge: Arc<Bridge>,
+        shutdown: watch::Receiver<bool>,
+        control: TelegramControlReceiver,
+    ) -> Result<()> {
+        crate::connectors::telegram::run_controlled(self, bridge, shutdown, control).await
     }
 
     pub async fn run_identified(

@@ -26,6 +26,7 @@ pub struct ConfigurationEditor {
     disk: Mutex<Disk>,
     owner: String,
     origin: String,
+    telegram_live_apply: bool,
     agents: Vec<String>,
     directory_choices: directory_choices::Catalog,
     harness_provider_scopes: BTreeMap<String, Value>,
@@ -211,6 +212,194 @@ impl ConfigurationEditor {
         Ok(crate::config::string(&config.config["telegram"], "token").to_owned())
     }
 
+    /// CLI uses precisely the same signed-in owner API as the browser. Never
+    /// opens the writer lock, accepts a provider URL, or sends a token in argv.
+    pub async fn apply_saved_telegram_cli(
+        path: &Path,
+        environment: BTreeMap<String, String>,
+        agent: &str,
+        access_key: &str,
+    ) -> Result<Value> {
+        Self::validate_manifest_path(path)?;
+        let parent = path.parent().context("Missing manifest directory")?;
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("Invalid manifest name")?;
+        let bytes =
+            Disk::read_snapshot(parent, name, LIMIT)?.context("Gateway manifest is missing")?;
+        let raw = crate::settings::parse_object(std::str::from_utf8(&bytes)?)
+            .map_err(|_| anyhow::anyhow!("Invalid gateway manifest"))?;
+        let environment =
+            crate::config::settings_environment(&std::env::current_dir()?, environment)?;
+        let gateway = Gateway::load(raw, &environment)
+            .map_err(|_| anyhow::anyhow!("Invalid gateway manifest; run --check-config"))?;
+        let workspace = gateway
+            .workspace
+            .context("Private Workspace is not configured")?;
+        ensure!(
+            workspace.telegram_live_apply_enabled()? && workspace.includes(agent),
+            "Live Telegram apply is not enrolled for this agent"
+        );
+        ensure!(
+            !access_key.trim().is_empty() && access_key.len() <= 4096,
+            "Expected Workspace access key on private input"
+        );
+        let origin = &workspace.origin;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(90))
+            .build()?;
+        let login = client
+            .post(format!("{origin}/login"))
+            .header("origin", origin)
+            .form(&[("access_key", access_key)])
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("Cannot reach the authenticated local Workspace"))?;
+        ensure!(
+            login.status() == reqwest::StatusCode::SEE_OTHER,
+            "Workspace sign-in failed"
+        );
+        let cookie = login
+            .headers()
+            .get("set-cookie")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .filter(|v| v.contains('='))
+            .context("Workspace sign-in returned no session")?
+            .to_owned();
+        let outcome = async {
+            let response = client
+                .get(format!("{origin}/api/configuration"))
+                .header("cookie", &cookie)
+                .send()
+                .await
+                .map_err(|_| anyhow::anyhow!("Cannot read live configuration"))?;
+            ensure!(
+                response.status().is_success(),
+                "Could not read live configuration"
+            );
+            let state: Value = response
+                .json()
+                .await
+                .map_err(|_| anyhow::anyhow!("Invalid configuration status"))?;
+            ensure!(
+                state["agents"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|row| row["id"].as_str() == Some(agent)
+                        && row.get("telegramLiveApply").is_some()),
+                "No running Telegram live apply binding for this agent"
+            );
+            let revision = state["revision"]
+                .as_str()
+                .context("Invalid configuration revision")?;
+            let response = client
+                .post(format!("{origin}/api/configuration/apply-telegram"))
+                .header("cookie", &cookie)
+                .header("origin", origin)
+                .json(&json!({"agent":agent,"revision":revision}))
+                .send()
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "Live apply outcome unconfirmed; check Workspace status before retrying"
+                    )
+                })?;
+            ensure!(
+                response.status().is_success(),
+                "Live apply refused; check saved configuration and enrollment"
+            );
+            let value: Value = response
+                .json()
+                .await
+                .map_err(|_| anyhow::anyhow!("Live apply outcome unavailable"))?;
+            // Do not return remote raw text or any unexpected response fields.
+            let outcome = value["outcome"]
+                .as_str()
+                .filter(|value| {
+                    [
+                        "busy",
+                        "stale",
+                        "unsupported",
+                        "candidate_unverified",
+                        "deferred",
+                        "starting",
+                        "unavailable",
+                    ]
+                    .contains(value)
+                })
+                .context("Unknown live apply outcome")?;
+            Ok(json!({"outcome":outcome,"connection":{
+                "pending":value["connection"]["pending"].as_bool().unwrap_or(true),
+                "retiring":value["connection"]["retiring"].as_bool().unwrap_or(false),
+                "pollingVerified":value["connection"]["pollingVerified"].as_bool().unwrap_or(false)
+            }}))
+        }
+        .await;
+        // This is the CLI-created session only, not the user's browser session.
+        let _ = client
+            .post(format!("{origin}/logout"))
+            .header("cookie", &cookie)
+            .header("origin", origin)
+            .timeout(std::time::Duration::from_secs(3))
+            .send()
+            .await;
+        outcome
+    }
+
+    // Never generalize an existing read-only editor into credential authority.
+    // The owner may apply a token already saved by the host, but no API input
+    // can write the token or change the running admission policy.
+    pub(super) fn telegram_apply_candidate(
+        &self,
+        agent: &str,
+        expected: &str,
+        runtime_policy: &Value,
+    ) -> std::result::Result<String, Failure> {
+        if !self.telegram_live_apply {
+            return Err(Failure::Unavailable);
+        }
+        let disk = self.disk.lock().map_err(|_| Failure::Unavailable)?;
+        let (bytes, raw) = self.read(&disk)?;
+        if raw["privateWorkspace"]["telegramLiveApply"] != true {
+            return Err(Failure::Unavailable);
+        }
+        if revision(self.nonce, &bytes) != expected {
+            return Err(Failure::Changed);
+        }
+        if !self.agents.iter().any(|id| id == agent) {
+            return Err(Failure::UnknownAgent);
+        }
+        let gateway = Gateway::load(raw, &self.environment).map_err(|_| Failure::InvalidGateway)?;
+        let agent = gateway
+            .agents
+            .iter()
+            .find(|entry| entry.id == agent)
+            .ok_or(Failure::UnknownAgent)?;
+        let saved = &agent.config["telegram"];
+        if saved["enabled"] != true || runtime_policy["enabled"] != true {
+            return Err(Failure::InvalidField);
+        }
+        let mut saved_policy = saved.clone();
+        let mut running_policy = runtime_policy.clone();
+        saved_policy
+            .as_object_mut()
+            .ok_or(Failure::InvalidField)?
+            .remove("token");
+        running_policy
+            .as_object_mut()
+            .ok_or(Failure::InvalidField)?
+            .remove("token");
+        if saved_policy != running_policy {
+            return Err(Failure::InvalidField);
+        }
+        Ok(crate::config::string(saved, "token").to_owned())
+    }
+
     pub fn open(
         path: &Path,
         workspace: &Config,
@@ -252,6 +441,7 @@ impl ConfigurationEditor {
             disk: Mutex::new(disk),
             owner: workspace.owner.clone(),
             origin: workspace.origin.clone(),
+            telegram_live_apply: workspace.telegram_live_apply_enabled()?,
             agents: workspace.agents.clone(),
             directory_choices: workspace.directory_choices.clone(),
             harness_provider_scopes,
@@ -375,6 +565,7 @@ impl ConfigurationEditor {
                 Some(view)
             }).collect();
         json!({"pendingRestart": revision != self.started, "revision":revision, "agents":agents,
+            "telegramLiveApplyEnrolled": self.telegram_live_apply && raw["privateWorkspace"]["telegramLiveApply"] == true,
             "agentNetwork":{"supported":cfg!(feature = "agent-network"),"settings":network}})
     }
 
@@ -810,6 +1001,113 @@ mod tests {
         })).unwrap();
         assert!(matches!(editor.save(change), Err(Failure::InvalidField)));
         assert_eq!(fs::read(&manifest).unwrap(), original);
+    }
+
+    #[test]
+    fn live_telegram_saved_candidate_preserves_host_enrollment_and_admission_policy() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for name in ["agents", "agents/build", "workspace"] {
+            let path = root.join(name);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut raw = json!({"stateDir":root.join("agents"),"agents":[{"id":"build","config":{
+            "telegram":{"enabled":true,"token":"12345:old-fixture","allowedUsers":["123"]},
+            "acp":{"command":"/bin/true"}
+        }}],"privateWorkspace":{"directory":root.join("workspace"),"owner":"fixture-owner",
+            "origin":"http://127.0.0.1:8787","browserLogin":true,"agents":["build"]}});
+        let manifest = root.join("gateway.json");
+        let write = |raw: &Value| {
+            std::fs::write(&manifest, serde_json::to_vec_pretty(raw).unwrap()).unwrap()
+        };
+        write(&raw);
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let environment = BTreeMap::new();
+        let initial = Gateway::load(raw.clone(), &environment).unwrap();
+        let policy = initial.agents[0].config["telegram"].clone();
+        let editor = ConfigurationEditor::open(
+            &manifest,
+            initial.workspace.as_ref().unwrap(),
+            environment.clone(),
+            &raw,
+        )
+        .unwrap();
+        let revision = editor.get().unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(matches!(
+            editor.telegram_apply_candidate("build", &revision, &policy),
+            Err(Failure::Unavailable)
+        ));
+        raw["privateWorkspace"]["telegramLiveApply"] = true.into();
+        write(&raw);
+        let revision = editor.get().unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(matches!(
+            editor.telegram_apply_candidate("build", &revision, &policy),
+            Err(Failure::Unavailable)
+        ));
+        drop(editor);
+        let checked = Gateway::load(raw.clone(), &environment).unwrap();
+        let editor = ConfigurationEditor::open(
+            &manifest,
+            checked.workspace.as_ref().unwrap(),
+            environment,
+            &raw,
+        )
+        .unwrap();
+        let old_revision = editor.get().unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        raw["agents"][0]["config"]["telegram"]["token"] = "12345:new-fixture".into();
+        write(&raw);
+        let expected = editor.get().unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(matches!(
+            editor.telegram_apply_candidate("build", &old_revision, &policy),
+            Err(Failure::Changed)
+        ));
+        assert!(matches!(
+            editor.telegram_apply_candidate("other", &expected, &policy),
+            Err(Failure::UnknownAgent)
+        ));
+        let bytes = std::fs::read(&manifest).unwrap();
+        assert_eq!(
+            editor
+                .telegram_apply_candidate("build", &expected, &policy)
+                .unwrap(),
+            "12345:new-fixture"
+        );
+        assert_eq!(std::fs::read(&manifest).unwrap(), bytes);
+        raw["agents"][0]["config"]["telegram"]["allowedUsers"] = json!(["456"]);
+        write(&raw);
+        let changed = editor.get().unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(matches!(
+            editor.telegram_apply_candidate("build", &changed, &policy),
+            Err(Failure::InvalidField)
+        ));
+        raw["privateWorkspace"]["telegramLiveApply"] = false.into();
+        write(&raw);
+        let opted_out = editor.get().unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(matches!(
+            editor.telegram_apply_candidate("build", &opted_out, &policy),
+            Err(Failure::Unavailable)
+        ));
     }
 
     #[test]
