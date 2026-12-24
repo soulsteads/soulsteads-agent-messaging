@@ -329,7 +329,7 @@ pub(super) fn matrix_command_menu() -> String {
     append_text_command_menu(&mut menu);
     menu
 }
-fn config_choices(options: &Value) -> Vec<&Value> {
+pub(super) fn config_choices(options: &Value) -> Vec<&Value> {
     fn collect<'a>(options: &'a Value, choices: &mut Vec<&'a Value>, depth: usize) {
         if depth > 32 {
             return;

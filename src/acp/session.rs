@@ -172,9 +172,9 @@ impl Client {
         let confirmed = options
             .iter()
             .find(|item| item["id"] == id && item["currentValue"] == value)
-            .context("Configuration switch was not confirmed")?
-            .clone();
+            .cloned();
+        // The response describes the session even if it didn't apply this value.
         replace_config_options(&mut *self.inner.state.lock().await, options.clone());
-        Ok(confirmed)
+        confirmed.context("Configuration switch was not confirmed")
     }
 }
