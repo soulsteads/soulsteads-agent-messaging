@@ -751,7 +751,7 @@ try {
   await message.fill('/backend');
   await send.click();
   if (await page.locator('#open-configuration').count()) {
-    await page.getByLabel('Default backend',{exact:true}).waitFor();
+    await page.getByRole('combobox',{name:'Default backend',exact:true}).waitFor();
     await page.getByRole('button',{name:'Back to chats'}).click();
   } else await says(page, '#status', 'No host-approved backend choices for this chat.');
   await message.fill('/backend status');

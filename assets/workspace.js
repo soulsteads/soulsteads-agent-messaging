@@ -2274,6 +2274,11 @@ function runWorkspaceCommand(command) {
       input.focus();
       return;
     }
+    if (context.homeLink) {
+      status('The model for this chat is managed by its Home profile, not the direct backend defaults. Review the Home profile or ask the Messaging operator to update it.');
+      input.focus();
+      return;
+    }
     if (command.modelStatus) {
       status('Workspace does not verify the active session’s model. Use /model to inspect or configure defaults for new sessions.');
       input.focus();
