@@ -69,6 +69,8 @@ impl Gateway {
         let mut socket_tokens = BTreeSet::new();
         let mut whatsapp_enabled = false;
         let mut result = Vec::with_capacity(agents.len());
+        #[cfg(unix)]
+        let launch_environment = agent_environment(environment);
         for AgentConfig {
             id,
             config,
@@ -81,6 +83,10 @@ impl Gateway {
             );
             ensure!(ids.insert(id.clone()), "Duplicate agent ID: {id}");
             let state = state_dir.join(&id);
+            #[cfg(unix)]
+            if let Some(workspace) = &private_workspace {
+                workspace.check_selected_directory(&id, &config, &state_dir)?;
+            }
             let config = prepare_agent(
                 config,
                 &state,
@@ -89,6 +95,10 @@ impl Gateway {
                     .as_ref()
                     .is_some_and(|workspace| workspace.includes(&id)),
             )?;
+            #[cfg(unix)]
+            if let Some(workspace) = &private_workspace {
+                workspace.check_directory_commands(&id, &config, &launch_environment)?;
+            }
             if let Some(link) = &home_link {
                 link.validate()?;
                 let workspace = private_workspace

@@ -457,6 +457,55 @@ Credentials, executable paths, unrestricted access policies, and listener
 addresses stay on the host. See [gateway bindings](SETUP.md#run-multiple-agents-in-one-gateway)
 for Slack/Discord token references and host-side WhatsApp pairing.
 
+### Agent directory (host enrollment)
+
+Add `directoryChoices` to the existing `privateWorkspace` object to offer
+specific directories for an agent. Each key under an agent is a short display
+label (lowercase letters, digits, and hyphens). Only the signed-in loopback
+Configuration editor can choose an entry; it cannot browse the gateway's files
+or enter arbitrary paths. Agents without entries remain host-managed.
+
+```json
+"directoryChoices": {
+  "research": {
+    "project": {"path": "/srv/approved/research"},
+    "reviewer": {
+      "path": "/srv/approved/hermes-reviewer",
+      "workingDirectory": "/srv/approved/reviewer-project"
+    }
+  }
+}
+```
+
+Provide existing absolute paths without symlinks, controlled by the service
+user or root and separate from Messaging's state directories. Stop the gateway
+before editing directory enrollment on the host, then start it again. Browser
+edits are serialized with other browser edits, not concurrent manual file
+edits. Use backend executables, native executable overrides, and `PATH` entries
+that do not depend on the working directory. Review workspace-dependent arguments or scripts
+before approving a directory. If the agent already has a working directory,
+enroll that directory too so the previous setting can be restored from the UI.
+In **Configuration → Agent directory**, select a
+choice and check the detected type before saving, or choose **Messaging
+default** to use the normal session directories. Detection uses file names
+and directory layout only. It does not read config contents, import data,
+switch backends, or launch anything. Shared Markdown files do not prove an
+OpenClaw workspace; when the type cannot be confirmed, the editor asks before
+saving. A Hermes profile or OpenClaw state directory needs an explicitly
+approved separate `workingDirectory`; Messaging won't use a detected profile
+or state directory itself as the launch directory.
+
+Saving changes only the selected agent's `acp.agentHome`. Existing per-backend
+`agentHome` overrides still win. The change applies after a service restart.
+Existing transcripts and bindings are not moved or deleted. A session bound to
+another directory cannot resume there. Restore the previous directory to resume
+it; a new chat is an option only where **Start a new backend chat** is already
+configured. If the saved directory has become unsafe or unavailable, the gateway
+refuses to start with that choice. Restore the directory or correct the manifest
+on the host before restarting. Agents using a reviewed `homeLink` and active
+Agent Network peers keep their host-managed setup. Directory selection is not a
+filesystem sandbox.
+
 ### Native Harness endpoint and model presets (host enrollment)
 
 The native Harness reads its provider settings from its own operator configuration.
