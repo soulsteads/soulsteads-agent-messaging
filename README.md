@@ -2,7 +2,7 @@
 
 ![Agent Messaging — Take your agent into chat.](assets/masthead.svg)
 
-**[Get started](#get-started) · [Private Workspace](docs/PRIVATE-WORKSPACE.md) · [All guides](docs/guide.md)**
+**[Get started](#get-started) · [Before you start](#before-you-start) · [Private Workspace](docs/PRIVATE-WORKSPACE.md) · [All guides](docs/guide.md)**
 
 <p>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License: Apache 2.0" /></a>
@@ -46,9 +46,13 @@ other chat apps.
 <a name="homebrew-macos-and-linux"></a><a name="private-workspace-installer-linux"></a>
 [Install with Homebrew](docs/install-and-deploy.md#homebrew-macos-and-linux) · [Private Workspace installer](docs/install-and-deploy.md#private-workspace-installer-linux)
 
-On x86-64 Linux (glibc 2.39+) with a systemd user session, install and sign in
-to your agent first. [Download and inspect the installer](https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh)
-before running it with Bash, or use this quickstart:
+### Before you start
+
+- **Bring an agent:** install and sign in to a [supported agent](#what-works-with-it) first. Messaging does not run the model.
+- **Choose your platform:** the one-command web workspace below needs x86-64 Linux (glibc 2.39+) and a systemd user session. On macOS or ARM64 Linux, use [Homebrew and the setup guide](docs/install-and-deploy.md#homebrew-macos-and-linux). No Windows package is published.
+- **Start privately:** use a test chat or channel, restrict allowed users and channels, and keep bot tokens out of chat and Git.
+
+[Download and inspect the installer](https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh) before running it with Bash, or use the Linux quickstart:
 
 ```bash
 (set -o pipefail; curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh | bash)
@@ -57,13 +61,7 @@ before running it with Bash, or use this quickstart:
 If the installer prints an `export PATH` command, run it before using
 Messaging by name. It also prints the exact CLI path for future sessions.
 
-## Check a gateway before starting
-
-On the published v0.7.0 release, run `soulsteads-messaging --check-config --config /path/to/gateway.json`. This checks configuration, not live startup readiness. It does not replace a startup or first-reply test.
-
-For builds that list `--check-startup` in `soulsteads-messaging --help` (including current source builds), run `soulsteads-messaging --check-startup --config /path/to/gateway.json` as the same user and in the same image or environment used for `--serve`. It checks local prerequisites, including the gateway state lock, bridge session store, Workspace login verifier, connector settings, and default ACP executable. It does not spawn adapters, contact chat services, bind listeners, or check provider login or Matrix SDK database migrations. For a gateway that is already running on that state directory, use `--check-config` instead; that mode does not acquire the gateway state lock.
-
-Builds with startup diagnostics report fixed phase and category labels, with a platform label for connector failures. For example, `phase=state category=gateway-in-use` means another process holds the state lock. Stop that process before retrying a cutover.
+**First success (released v0.7.0):** open the printed local Workspace address, sign in using the access-key file it names, choose your agent, send a harmless question and receive a reply. For a chat connector, verify a reply in your private test chat instead.
 
 ## What works with it?
 
@@ -119,11 +117,19 @@ When your host enables approvals, the agent can pause and show the exact command
 | 🔐 **Matrix encryption** | Encrypted replies are not yet qualified for interoperability. |
 | 🧵 **Sessions** | Chat sessions are separate from your terminal session; terminal history is not transferred. |
 
+## Check a gateway before starting
+
+On the published v0.7.0 release, run `soulsteads-messaging --check-config --config /path/to/gateway.json`. This checks configuration, not live startup readiness. It does not replace a startup or first-reply test.
+
+For builds that list `--check-startup` in `soulsteads-messaging --help` (including current source builds), run `soulsteads-messaging --check-startup --config /path/to/gateway.json` as the same user and in the same image or environment used for `--serve`. It checks local prerequisites, including the gateway state lock, bridge session store, Workspace login verifier, connector settings, and default ACP executable. It does not spawn adapters, contact chat services, bind listeners, or check provider login or Matrix SDK database migrations. For a gateway that is already running on that state directory, use `--check-config` instead; that mode does not acquire the gateway state lock.
+
+Builds with startup diagnostics report fixed phase and category labels, with a platform label for connector failures. For example, `phase=state category=gateway-in-use` means another process holds the state lock. Stop that process before retrying a cutover.
+
 ## More documentation
 
 Use Messaging on its own or pair it with a shared task board. Part of [Soulsteads team agent infrastructure](https://github.com/soulsteads/soulsteads).
 
-[Setup and deployment](docs/install-and-deploy.md) · [All guides](docs/guide.md)
+[Setup and deployment](docs/install-and-deploy.md) · [Operate, upgrade, and remove](docs/MANUAL-SERVICE.md#operate-upgrade-and-remove) · [All guides](docs/guide.md)
 
 <a name="release-downloads"></a><a name="the-easy-way-ask-your-agent"></a>
 [Release downloads](docs/RELEASES.md) · [Ask your agent to help set it up](docs/install-and-deploy.md#the-easy-way-ask-your-agent)
