@@ -358,6 +358,9 @@ mod manager_tests {
             .unwrap();
         let login = Login {
             verifier,
+            owner: Mutex::new(Ok(None)),
+            owner_work: Arc::new(tokio::sync::Semaphore::new(1)),
+            owner_last_attempt: Mutex::default(),
             sessions: Mutex::default(),
             tickets: Mutex::default(),
         };
