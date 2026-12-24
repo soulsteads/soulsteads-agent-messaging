@@ -222,10 +222,11 @@ async fn poll_updates(
                             }
                         };
                         if let Some(queue) = menu_queue
-                            && let Some(chat_id) = commands::private_chat_id(&update, &event.room)
+                            && let Some(target) =
+                                commands::private_menu_target(&update, &event.room)
                         {
                             // Full queues and Telegram registration failures never block a turn.
-                            let _ = queue.try_send(chat_id);
+                            let _ = queue.try_send(target);
                         }
                         observe(scope, "handler_started");
                         let sink = PlatformSink::new(platform, event.clone())
