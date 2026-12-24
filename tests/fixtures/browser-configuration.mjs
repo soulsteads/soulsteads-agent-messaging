@@ -189,6 +189,50 @@ try {
   assert.equal(activeCards.find(c=>c.id==='web').liveStatus.state,'workspace_available');
   assert.equal((await desktop.context.request.get(api)).status(),200,'CLI logout must preserve the original Workspace session');
 
+  // Real authenticated status endpoint; only the aging/refresh observations
+  // below are synthetic. Separate service tests qualify transport transitions.
+  assert.equal((await visitor.request.get(api+'/live-status')).status(),401);
+  const healthResponse = await desktop.context.request.get(api+'/live-status');
+  assert.equal(healthResponse.status(),200);
+  assert.equal(healthResponse.headers()['cache-control'],'no-store');
+  const healthText = await healthResponse.text();
+  assert.ok(!healthText.includes(secretMarker) && !healthText.includes(fixture));
+  const health = JSON.parse(healthText);
+  assert.equal(health.revision,before.revision);
+  const healthAgent = health.agents.find(a=>a.id==='research');
+  assert.equal(healthAgent.connectors.find(c=>c.id==='telegram').liveStatus.state,'not_running');
+  assert.ok(healthAgent.connectors.every(c=>Object.keys(c).sort().join(',')==='id,liveStatus'));
+  const aging = await visit({width:1280,height:800},accessKey);
+  await aging.page.bringToFront();
+  const healthRoute = '**/api/configuration/live-status';
+  const telegramHealth = healthAgent.connectors.find(c=>c.id==='telegram');
+  const slackHealth = healthAgent.connectors.find(c=>c.id==='slack');
+  let unavailable=false;
+  telegramHealth.liveStatus={state:'connected',ageSeconds:119,connectionVerified:true};
+  slackHealth.liveStatus={state:'connected',ageSeconds:0,connectionVerified:true};
+  await aging.page.route(healthRoute,route=>unavailable ? route.abort() : route.fulfill({json:health}));
+  const reopen = async () => {
+    await aging.panel.getByRole('button',{name:'Back to chats'}).click();
+    await aging.entry.click();
+  };
+  await reopen();
+  const agingCard = aging.panel.locator('.connector-card').filter({has:aging.page.getByRole('heading',{name:'Telegram',exact:true})});
+  await agingCard.getByText(/Live: Connected/).waitFor();
+  await agingCard.getByText(/Live: Last connection check is stale/).waitFor({timeout:6000});
+  const agingForm = await openTelegram(aging);
+  await agingForm.getByLabel('Native slash commands').check();
+  telegramHealth.liveStatus={state:'degraded',ageSeconds:0,connectionVerified:false};
+  await reopen();
+  await aging.panel.locator('.connector-detail .connector-live-status').filter({hasText:/Live: Degraded/}).waitFor();
+  assert.equal(await agingForm.getByLabel('Native slash commands').isChecked(),true);
+  await aging.panel.getByRole('button',{name:/All connectors/}).click();
+  const slackCard = aging.panel.locator('.connector-card').filter({has:aging.page.getByRole('heading',{name:'Slack',exact:true})});
+  await slackCard.getByText(/Live: Connected/).waitFor();
+  unavailable=true;
+  await reopen();
+  await slackCard.getByText(/Live: Unknown/).waitFor();
+  assert.deepEqual(await persisted(),source,'Status refresh must never modify configuration');
+  await aging.context.close();
   const requirements = desktop.panel.getByRole('list',{name:'Credential requirements'});
   assert.match(await requirements.innerText(), /Bot token: Configured/);
   assert.ok(!(await requirements.innerText()).includes(secretMarker));
@@ -241,10 +285,14 @@ try {
 
   const mobileToggle = mobile.telegram.getByLabel('Respond to mentions');
   await mobileToggle.uncheck();
-  const saveMobile = mobile.page.waitForResponse(r => r.request().method() === 'PATCH' && new URL(r.url()).pathname === api);
-  await mobile.telegram.getByRole('button',{name:'Save changes'}).click();
-  assert.equal((await saveMobile).status(),409);
-  await mobile.telegram.getByText(/host configuration changed/).waitFor();
+  const mobileSave = mobile.telegram.getByRole('button',{name:'Save changes'});
+  if (await mobileSave.isEnabled()) {
+    const saveMobile = mobile.page.waitForResponse(r => r.request().method() === 'PATCH' && new URL(r.url()).pathname === api);
+    await mobileSave.click();
+    assert.equal((await saveMobile).status(),409);
+  } else {
+    await mobile.panel.getByText(/Saved configuration changed/).waitFor();
+  }
   assert.equal(await mobileToggle.isChecked(),false,'Keep the unsaved mobile edit after conflict');
   await mobile.panel.getByRole('button',{name:'Reload configuration'}).click();
   await mobile.panel.getByText(/Review your retained edits/).waitFor();

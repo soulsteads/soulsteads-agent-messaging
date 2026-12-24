@@ -205,8 +205,11 @@ The Workspace cards distinguish saved setup from the actual running connection.
 **Configured** means the required setup fields are present, not that a provider
 accepted the credential. **Connected** means the running transport acknowledged
 its connection or poll; it does not guarantee message delivery. An old or
-disconnected observation is not reported as working. Reload Configuration for
-the latest observation. The separate CLI live view uses the same authenticated
+disconnected observation is not reported as working. The open Configuration
+panel refreshes observations every ten seconds and when reopened, without
+changing unsaved edits. A connected observation expires after 120 seconds;
+failed status reads show Unknown. Reload explicitly to refresh saved settings.
+The separate CLI live view uses the same authenticated
 loopback owner API:
 
 ```sh
