@@ -9,6 +9,9 @@ mod gateway_network;
 pub use gateway_network::GatewayNetwork;
 mod human_turn;
 mod ingress;
+mod model_menu;
+pub use model_menu::{ModelMenuButton, ModelMenuReceipt};
+pub(crate) use model_menu::ModelSelection;
 pub(crate) use ingress::ChatFileInput;
 mod maintenance;
 mod sessions;
@@ -312,6 +315,10 @@ pub trait Sink: Send + Sync {
 
     async fn emit(&self, event: Value) -> Result<()>;
 
+    async fn send_model_menu(&self, _text: &str, _buttons: &[ModelMenuButton]) -> Result<Option<ModelMenuReceipt>> {
+        Ok(None)
+    }
+
     /// A browser may still show history tied to the current backend binding.
     fn preserve_established_web_session(&self) -> bool {
         false
@@ -518,6 +525,7 @@ struct Conversation {
     picker: Vec<Value>,
     selected_cwd: Option<String>,
     mirror: Option<Mirror>,
+    model_menu: Option<model_menu::PendingModelMenu>,
     #[cfg(feature = "agent-network")]
     agent_tools: Option<Arc<crate::delivery::agent_tools::AgentToolSession>>,
 }
@@ -704,6 +712,7 @@ impl Default for Conversation {
             picker: vec![],
             selected_cwd: None,
             mirror: None,
+            model_menu: None,
             #[cfg(feature = "agent-network")]
             agent_tools: None,
         }

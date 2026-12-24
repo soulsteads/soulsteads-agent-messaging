@@ -17,14 +17,10 @@ pub(super) fn telegram_model_view(options: &[Value]) -> String {
         text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(64).collect()
     }
 
-    fn choices(option: &Value) -> &[Value] {
-        option["options"].as_array().map(Vec::as_slice).unwrap_or_default()
-    }
-
     fn current(option: &Value) -> Option<String> {
         let value = option["currentValue"].as_str()?;
-        let label = choices(option)
-            .iter()
+        let label = config_choices(&option["options"])
+            .into_iter()
             .find(|choice| choice["value"].as_str() == Some(value))
             .and_then(|choice| choice["name"].as_str())
             .unwrap_or(value);
@@ -46,8 +42,8 @@ pub(super) fn telegram_model_view(options: &[Value]) -> String {
     if let Some(effort) = find("thought_level").or_else(|| find("reasoning_effort")).and_then(current) {
         lines.push(format!("Reasoning effort: {effort}"));
     }
-    let available: Vec<_> = choices(model)
-        .iter()
+    let available: Vec<_> = config_choices(&model["options"])
+        .into_iter()
         .filter_map(|choice| {
             let value = choice["value"].as_str()?;
             if value.is_empty() || value.len() > 96 || value.chars().any(|c| c.is_whitespace() || c.is_control()) {

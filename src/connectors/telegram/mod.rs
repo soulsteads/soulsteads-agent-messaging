@@ -15,6 +15,7 @@ use anyhow::{Result, bail};
 use serde_json::json;
 
 mod commands;
+pub(super) mod model_menu;
 
 #[derive(Clone, Copy)]
 struct ReceiptScope {
@@ -93,6 +94,10 @@ async fn poll_updates(
         menu_worker.spawn(commands::sync_menus(platform.clone(), rx));
         tx
     });
+    let has_choices = menu_queue.is_some() && !reviews.as_ref().is_some_and(|reviews| reviews.reviews_only);
+    let updates = if has_choices { json!(["message", "callback_query"]) } else { json!(["message"]) };
+    let model_controls = Arc::new(Semaphore::new(8));
+    let mut model_tasks = tokio::task::JoinSet::new();
     let drop_pending = bridge
         .env
         .get("TELEGRAM_DROP_PENDING")
@@ -105,7 +110,7 @@ async fn poll_updates(
     if drop_pending {
         let pending = tokio::select! {
             _=shutdown.changed()=>return Ok(()),
-            pending=platform.api("POST","getUpdates",json!({"timeout":0,"allowed_updates":["message"]}))=>pending,
+            pending=platform.api("POST","getUpdates",json!({"timeout":0,"allowed_updates":updates}))=>pending,
         };
         if let Ok(pending) = pending {
             offset = pending
@@ -122,10 +127,11 @@ async fn poll_updates(
     // One random scope per poller lifetime; never derive it from bot credentials or IDs.
     let connector_id = uuid::Uuid::new_v4();
     'telegram: loop {
+        while model_tasks.try_join_next().is_some() {}
         if *shutdown.borrow() {
             break;
         }
-        let updates = tokio::select! { _=shutdown.changed()=>break, updates=platform.api("POST","getUpdates",json!({"offset":offset,"timeout":30,"allowed_updates":["message"]}))=>updates };
+        let updates = tokio::select! { _=shutdown.changed()=>break, updates=platform.api("POST","getUpdates",json!({"offset":offset,"timeout":30,"allowed_updates":updates}))=>updates };
         match updates {
             Ok(updates) => {
                 failures = 0;
@@ -162,6 +168,21 @@ async fn poll_updates(
                     if reviews.as_ref().is_some_and(|reviews| reviews.reviews_only) {
                         if let Some(id) = update["update_id"].as_i64() {
                             offset = offset.max(id.saturating_add(1));
+                        }
+                        continue;
+                    }
+                    if let Some(query) = update.get("callback_query") {
+                        if let Some(id) = update_id {
+                            offset = offset.max(id.saturating_add(1));
+                        }
+                        if has_choices && let Ok(permit) = model_controls.clone().try_acquire_owned() {
+                            let platform = platform.clone();
+                            let bridge = bridge.clone();
+                            let query = query.clone();
+                            model_tasks.spawn(async move {
+                                let _permit = permit;
+                                model_menu::click(&platform, &bridge, &query).await;
+                            });
                         }
                         continue;
                     }

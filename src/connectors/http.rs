@@ -1349,6 +1349,12 @@ impl Drop for PlatformSink {
 
 #[async_trait]
 impl Sink for PlatformSink {
+    async fn send_model_menu(
+        &self, text: &str, buttons: &[crate::runtime::ModelMenuButton],
+    ) -> Result<Option<crate::runtime::ModelMenuReceipt>> {
+        super::telegram::model_menu::send(&self.platform, &self.event, text, buttons).await
+    }
+
     async fn finish_typing(&self) {
         self.stop_typing().await;
     }

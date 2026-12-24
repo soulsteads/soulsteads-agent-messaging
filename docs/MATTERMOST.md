@@ -111,9 +111,10 @@ Mattermost dropdown inside a thread that already has a running agent session.
 It marks the current model and lists up to 24 models advertised by that backend.
 A selection affects only that session and is reported as selected only when
 the backend confirms it. In the channel composer, the model command asks you
-to open the thread first; it does not create a channel-wide session. Neither
-command starts a prompt or grants tool approval. The addressed text commands
-still work with or without native controls.
+to open the thread first; it does not create a channel-wide session. If the
+thread's backend session is unavailable, the command does not show cached choices
+or start a replacement session. Neither command starts a prompt or grants tool
+approval. The addressed text commands still work with or without native controls.
 
 Native controls are off by default and currently supported in a dedicated
 single-agent service, not in a multi-agent gateway manifest. To opt in:
