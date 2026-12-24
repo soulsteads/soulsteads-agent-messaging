@@ -119,6 +119,32 @@ pub struct Platform {
     pub(super) slack_app_id: Option<String>,
 }
 
+pub use crate::connectors::telegram::Readiness as TelegramReadiness;
+
+/// Test a saved token only against Telegram's official API. No caller-supplied
+/// endpoint, credential echo or consuming startup operation is accepted.
+pub async fn test_telegram_readiness(token: &str) -> TelegramReadiness {
+    if token.is_empty() {
+        return TelegramReadiness::MissingCredential;
+    }
+    // Reject path separators, controls and non-token syntax before forming
+    // Telegram's credential-bearing API path.
+    if token.len() > 512
+        || !token.split_once(':').is_some_and(|(id, key)| {
+            !id.is_empty()
+                && id.bytes().all(|b| b.is_ascii_digit())
+                && !key.is_empty()
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        })
+    {
+        return TelegramReadiness::CredentialOrConnectionFailed;
+    }
+    let platform = Platform::new("telegram", "https://api.telegram.org", token, "", "");
+    crate::connectors::telegram::check_readiness(&platform).await
+}
+
 impl Platform {
     async fn admit(&self, bridge: &Bridge, message: &Value) -> Result<Option<Event>> {
         if self.kind == "telegram" {
@@ -174,7 +200,8 @@ impl Platform {
                 && bridge
                     .has_active_session("mattermost", &bridge.context(&event))
                     .await?;
-            if (event.text.trim().is_empty() && super::mattermost_attachment::file_ids(&body).is_none())
+            if (event.text.trim().is_empty()
+                && super::mattermost_attachment::file_ids(&body).is_none())
                 || !(event.direct
                     || event.mentioned
                     || config["respondToAllMessages"] == true
@@ -1568,7 +1595,11 @@ fn spawn_event(
         sink.mattermost_typing = mattermost_typing;
         if let Some(ids) = mattermost_files {
             let file_origin = event.clone();
-            let loader = Box::pin(super::mattermost_attachment::load(&platform, &file_origin, ids));
+            let loader = Box::pin(super::mattermost_attachment::load(
+                &platform,
+                &file_origin,
+                ids,
+            ));
             let _ = bridge.handle_mattermost_files(event, &sink, loader).await;
         } else {
             let _ = bridge.handle(event, &sink).await;

@@ -176,8 +176,14 @@ impl Document {
         let mut native_bindings = BTreeSet::new();
         for row in &self.conversations {
             if let Some(backend) = &row.backend {
-                ensure!(row.home_link.is_none() && matches!(backend.as_str(), "opencode" | "codex" | "claude" | "pi" | "copilot" | "soulsteads"),
-                    "Invalid explicit Workspace backend binding");
+                ensure!(
+                    row.home_link.is_none()
+                        && matches!(
+                            backend.as_str(),
+                            "opencode" | "codex" | "claude" | "pi" | "copilot" | "soulsteads"
+                        ),
+                    "Invalid explicit Workspace backend binding"
+                );
             }
             if let Some(link) = &row.home_link {
                 link.validate()?;
@@ -272,11 +278,41 @@ fn workspace_control_prompt(text: &str) -> bool {
     };
     matches!(
         token.to_ascii_lowercase().as_str(),
-        "/" | "/search" | "/file" | "/status" | "/backend" | "/bridge-config" | "/bridge_config"
-        | "/stop" | "/cancel" | "/help" | "/commands" | "/h" | "/model" | "/models" | "/effort"
-        | "/mode" | "/agent" | "/config" | "/compact" | "/clear" | "/reset" | "/restart"
-        | "/p" | "/projects" | "/s" | "/sessions" | "/m" | "/mirror" | "/r" | "/reload"
-        | "/d" | "/detach" | "/resume" | "/recover" | "/approve" | "/deny"
+        "/" | "/search"
+            | "/file"
+            | "/status"
+            | "/backend"
+            | "/bridge-config"
+            | "/bridge_config"
+            | "/stop"
+            | "/cancel"
+            | "/help"
+            | "/commands"
+            | "/h"
+            | "/model"
+            | "/models"
+            | "/effort"
+            | "/mode"
+            | "/agent"
+            | "/config"
+            | "/compact"
+            | "/clear"
+            | "/reset"
+            | "/restart"
+            | "/p"
+            | "/projects"
+            | "/s"
+            | "/sessions"
+            | "/m"
+            | "/mirror"
+            | "/r"
+            | "/reload"
+            | "/d"
+            | "/detach"
+            | "/resume"
+            | "/recover"
+            | "/approve"
+            | "/deny"
     )
 }
 
@@ -286,9 +322,17 @@ fn workspace_reserves_shared_bridge_commands_at_both_boundaries() {
     for &(name, _) in crate::runtime::BRIDGE_CHAT_COMMANDS {
         let command = format!("/{name}");
         assert!(workspace_control_prompt(&command), "{command}");
-        assert!(script.contains(&format!("'{command}'")), "{command} missing in Workspace UI");
+        assert!(
+            script.contains(&format!("'{command}'")),
+            "{command} missing in Workspace UI"
+        );
     }
-    for prompt in ["/fixture-native argument", "/some/path", "Explain /backend", "/backend-other"] {
+    for prompt in [
+        "/fixture-native argument",
+        "/some/path",
+        "Explain /backend",
+        "/backend-other",
+    ] {
         assert!(!workspace_control_prompt(prompt), "{prompt}");
     }
 }
@@ -537,8 +581,17 @@ fn migrate_home_links(
     let mut document = tx.load(&config.owner)?;
     let mut migrated = BTreeSet::new();
     for row in &mut document.conversations {
-        if config.agent_network().enabled && config.agent_network().peers.iter().any(|peer| peer.conversation == row.id) {
-            ensure!(!row.archived && row.backend.is_none(), "Workspace peer enrollment requires an active legacy direct chat");
+        if config.agent_network().enabled
+            && config
+                .agent_network()
+                .peers
+                .iter()
+                .any(|peer| peer.conversation == row.id)
+        {
+            ensure!(
+                !row.archived && row.backend.is_none(),
+                "Workspace peer enrollment requires an active legacy direct chat"
+            );
         }
         if row.home_link.is_some() || row.backend.is_some() {
             continue;
@@ -707,6 +760,10 @@ impl Workspace {
                 get(gateway_configuration)
                     .patch(save_gateway_configuration)
                     .layer(DefaultBodyLimit::max(32 * 1024)),
+            )
+            .route(
+                "/api/configuration/test-telegram",
+                post(test_telegram_configuration).layer(DefaultBodyLimit::max(4096)),
             )
             .route("/api/attention", get(attention))
             .route("/api/agents/{agent}/chat", get(chat))
@@ -1056,7 +1113,12 @@ fn workspace_image_budget(
     )
 }
 
-fn image_options(bridge: &Bridge, id: Option<Uuid>, home: Option<&WorkspaceHomeLink>, backend: Option<&str>) -> Value {
+fn image_options(
+    bridge: &Bridge,
+    id: Option<Uuid>,
+    home: Option<&WorkspaceHomeLink>,
+    backend: Option<&str>,
+) -> Value {
     let limits = &bridge.config["web"]["attachments"];
     if limits["enabled"] != true {
         return Value::Null;
@@ -1077,7 +1139,12 @@ async fn workspace(State(app): State<App>) -> Json<Value> {
     let agent_options: BTreeMap<_, _> = app
         .agents
         .iter()
-        .map(|(id, bridge)| (id, json!({"images": image_options(bridge, None, None, None)})))
+        .map(|(id, bridge)| {
+            (
+                id,
+                json!({"images": image_options(bridge, None, None, None)}),
+            )
+        })
         .collect();
     Json(
         json!({"agents": app.agents.keys().collect::<Vec<_>>(), "agentOptions": agent_options, "scope":"private workspace"}),
@@ -1170,6 +1237,39 @@ async fn gateway_configuration(State(app): State<App>) -> Api<Json<Value>> {
         .map_err(configuration_failure)?;
     network_candidates(&app, &mut value).await?;
     Ok(Json(value))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TelegramProbe {
+    agent: String,
+    revision: String,
+}
+
+async fn test_telegram_configuration(
+    State(app): State<App>,
+    Json(input): Json<TelegramProbe>,
+) -> Api<Json<Value>> {
+    if app.stopping.load(Ordering::SeqCst) {
+        return Err(STOPPING);
+    }
+    let editor = app.editor.clone().ok_or(EDITOR_DISABLED)?;
+    let check = editor.clone();
+    let agent = input.agent.clone();
+    let revision = input.revision.clone();
+    let token = tokio::task::spawn_blocking(move || check.telegram_probe_token(&agent, &revision))
+        .await
+        .map_err(|_| STORAGE)?
+        .map_err(configuration_failure)?;
+    let status = crate::connectors::http::test_telegram_readiness(&token).await;
+    // Do not label newer settings with a test of an older credential.
+    tokio::task::spawn_blocking(move || editor.telegram_probe_token(&input.agent, &input.revision))
+        .await
+        .map_err(|_| STORAGE)?
+        .map_err(configuration_failure)?;
+    Ok(Json(
+        json!({"source":"saved_manifest","status":status,"consumerStarted":false}),
+    ))
 }
 
 async fn save_gateway_configuration(
@@ -1388,11 +1488,21 @@ async fn chat(
                 }).collect::<Vec<_>>());
             }
         }
-        if let Some(backend) = backend && (!config.approves_backend(&agent, backend)
-            || !bridge.workspace_backend_choice_available(backend)
-            || !bridge.workspace_execution(id, home, Some(backend)).is_ok_and(|execution| !matches!(execution.binding, crate::runtime::WorkspaceBinding::Unverified))) {
+        if let Some(backend) = backend
+            && (!config.approves_backend(&agent, backend)
+                || !bridge.workspace_backend_choice_available(backend)
+                || !bridge
+                    .workspace_execution(id, home, Some(backend))
+                    .is_ok_and(|execution| {
+                        !matches!(
+                            execution.binding,
+                            crate::runtime::WorkspaceBinding::Unverified
+                        )
+                    }))
+        {
             value["imageLimits"] = Value::Null;
-            value["executionContext"] = json!({"backend":backend,"binding":"unverified","backendChoiceUnavailable":true});
+            value["executionContext"] =
+                json!({"backend":backend,"binding":"unverified","backendChoiceUnavailable":true});
         } else {
             value["imageLimits"] = image_options(&bridge, id, home, backend);
             value["executionContext"] = execution::view(&bridge, id, home, backend);
@@ -1425,10 +1535,14 @@ async fn chat(
     Ok(response)
 }
 
-const BACKEND_CHOICE_DENIED: Error = (StatusCode::UNPROCESSABLE_ENTITY,
-    "Choose an existing host-approved Workspace backend.");
-const BACKEND_CHOICE_REVOKED: Error = (StatusCode::FAILED_DEPENDENCY,
-    "Message not sent. This chat's selected backend is no longer approved or available. Restore its configuration or explicitly start a new approved chat; history is retained.");
+const BACKEND_CHOICE_DENIED: Error = (
+    StatusCode::UNPROCESSABLE_ENTITY,
+    "Choose an existing host-approved Workspace backend.",
+);
+const BACKEND_CHOICE_REVOKED: Error = (
+    StatusCode::FAILED_DEPENDENCY,
+    "Message not sent. This chat's selected backend is no longer approved or available. Restore its configuration or explicitly start a new approved chat; history is retained.",
+);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1606,7 +1720,9 @@ async fn home_change(
     app.journal_with(move |doc, tx| {
         let row = direct_chat(doc, &agent);
         let current = row.map(|row| row.id);
-        if row.is_some_and(|row| row.backend.is_some()) { return Err(HOME_DIRECT_HISTORY); }
+        if row.is_some_and(|row| row.backend.is_some()) {
+            return Err(HOME_DIRECT_HISTORY);
+        }
         if input.conversation != current
             || input.revision != row.map_or(0, |row| row.revision)
             || tx
@@ -2300,7 +2416,8 @@ async fn send(
         return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
             "Workspace control commands must be handled in the Workspace UI. Use its command menu.",
-        ).into());
+        )
+            .into());
     }
     let cooldown = app.cooldowns.get(&agent).ok_or(NOT_FOUND)?.clone();
     // Give a known, definitely-unsent rejection priority over worker capacity.
@@ -2350,12 +2467,23 @@ async fn send(
             &core,
             agent,
             bridge.config["web"]["attachments"].clone(),
-            move |id, selection, backend| workspace_image_budget(&budget_bridge, id, selection, backend),
+            move |id, selection, backend| {
+                workspace_image_budget(&budget_bridge, id, selection, backend)
+            },
             turn_id,
             input,
             move |conversation, selection, approved_backend| {
-                if approved_backend.is_some_and(|backend| !check_backend.workspace_backend_choice_available(backend)
-                    || !check_backend.workspace_execution(conversation, selection, Some(backend)).is_ok_and(|execution| !matches!(execution.binding, crate::runtime::WorkspaceBinding::Unverified))) {
+                if approved_backend.is_some_and(|backend| {
+                    !check_backend.workspace_backend_choice_available(backend)
+                        || !check_backend
+                            .workspace_execution(conversation, selection, Some(backend))
+                            .is_ok_and(|execution| {
+                                !matches!(
+                                    execution.binding,
+                                    crate::runtime::WorkspaceBinding::Unverified
+                                )
+                            })
+                }) {
                     return Err(BACKEND_CHOICE_REVOKED);
                 }
                 let backend = check_backend
@@ -2378,7 +2506,10 @@ async fn send(
                 *last = Some(Instant::now());
                 drop(last);
                 let _ = ack.send(Ok((StatusCode::ACCEPTED, Json(turn.clone()))));
-                run_turn(worker, turn, bridge, images, selection, backend, &sink, receiver).await;
+                run_turn(
+                    worker, turn, bridge, images, selection, backend, &sink, receiver,
+                )
+                .await;
             }
             Err(error) => {
                 let _ = ack.send(Err(error.into()));
@@ -2398,7 +2529,9 @@ async fn reserve(
     + 'static,
     turn_id: Uuid,
     input: NewTurn,
-    check_backend: impl FnOnce(Option<Uuid>, Option<&WorkspaceHomeLink>, Option<&str>) -> Api<()> + Send + 'static,
+    check_backend: impl FnOnce(Option<Uuid>, Option<&WorkspaceHomeLink>, Option<&str>) -> Api<()>
+    + Send
+    + 'static,
 ) -> Api<(Turn, Vec<Value>, Option<WorkspaceHomeLink>, Option<String>)> {
     let config = core.config.clone();
     core.journal_with(move |doc, tx| {
