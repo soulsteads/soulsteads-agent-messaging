@@ -646,7 +646,10 @@ try {
   delete draft.agents[0].config.telegram.token;
   await writeFile(manifest, JSON.stringify(draft));
   const probeRoute = api+'/test-telegram';
+  const applyRoute = api+'/apply-telegram';
   const probeSnapshot = await (await recovered.context.request.get(api)).json();
+  assert.equal(probeSnapshot.telegramLiveApplyEnrolled,false);
+  assert.equal((await recovered.context.request.post(applyRoute,{headers:{Origin:origin},data:{agent:'research',revision:probeSnapshot.revision}})).status(),404);
   assert.equal((await visitor.request.post(probeRoute,{headers:{Origin:origin},data:{agent:'research',revision:probeSnapshot.revision}})).status(),401);
   assert.equal((await recovered.context.request.post(probeRoute,{headers:{Origin:origin},data:{agent:'research',revision:probeSnapshot.revision,token:'unexpected-field'}})).status(),422);
   assert.equal((await recovered.context.request.post(probeRoute,{headers:{Origin:'https://other.example'},data:{agent:'research',revision:probeSnapshot.revision}})).status(),403);
