@@ -1,6 +1,7 @@
 use super::{
     Config,
     login::{AttemptError, Login},
+    owner::Mode,
     recovery,
 };
 use crate::{
@@ -772,6 +773,8 @@ impl Workspace {
             .route("/", get(page))
             .route("/help", get(help::page))
             .route("/login", get(login_page).post(sign_in))
+            .route("/owner/enroll", post(enroll_owner).layer(DefaultBodyLimit::max(4096)))
+            .route("/owner/login", post(sign_in_owner).layer(DefaultBodyLimit::max(4096)))
             .route("/login.css", get(login_styles))
             .route("/logout", post(sign_out))
             .route(manager_login::REDEEM, post(manager_login::redeem))
@@ -948,13 +951,13 @@ async fn admit(State(app): State<App>, request: Request, next: Next) -> Response
         .is_none_or(|host| {
             exact_header(request.headers(), "host", host) && request.uri().authority().is_none()
         });
-    let browser_document = matches!(path, "/" | "/login");
+    let browser_document = matches!(path, "/" | "/login" | "/owner/enroll" | "/owner/login");
     let mut response = if *app.stop.borrow() || app.stop.has_changed().is_err() {
         (StatusCode::SERVICE_UNAVAILABLE, "Workspace is stopping").into_response()
     } else if !host_allowed {
         (StatusCode::FORBIDDEN, "Workspace host denied").into_response()
     } else if let Some(login) = &app.login {
-        let public = manager_redeem || matches!(path, "/login" | "/login.css" | "/logout");
+        let public = manager_redeem || matches!(path, "/login" | "/login.css" | "/logout" | "/owner/enroll" | "/owner/login");
         let admitted = !public && login.admitted(request.headers());
         if !origin_allowed {
             (StatusCode::FORBIDDEN, "Workspace origin denied").into_response()
@@ -1027,22 +1030,30 @@ async fn page(State(app): State<App>) -> Html<String> {
     )
 }
 
-fn login_view(status: StatusCode, message: &'static str) -> Response {
+fn login_view(status: StatusCode, message: &'static str, mode: Mode) -> Response {
+    let (title, description, fields) = match mode {
+        Mode::Legacy => ("Sign in", "Enter the access key generated for this private workspace.", include_str!("../../assets/workspace-login-key.html")),
+        Mode::Enrollment => ("Create the first owner account", "Enter the one-time enrollment code from the Messaging host to create your username and password.", include_str!("../../assets/workspace-owner-enroll.html")),
+        Mode::Account => ("Sign in", "Sign in with your owner username and password.", include_str!("../../assets/workspace-owner-login.html")),
+        Mode::Unavailable => ("Sign-in unavailable", "The private owner state could not be confirmed. Ask the local host operator to check it before retrying.", ""),
+    };
     (
         status,
         Html(
             include_str!("../../assets/workspace-login.html")
-                .replace("<!-- login-feedback -->", message),
+                .replace("<!-- login-title -->", title)
+                .replace("<!-- login-description -->", description)
+                .replace("<!-- login-feedback -->", message)
+                .replace("<!-- login-fields -->", fields),
         ),
-    )
-        .into_response()
+    ).into_response()
 }
 
 async fn login_page(State(app): State<App>, headers: HeaderMap) -> Response {
     match &app.login {
         None => StatusCode::NOT_FOUND.into_response(),
         Some(login) if login.admitted(&headers) => Redirect::to("/").into_response(),
-        Some(_) => login_view(StatusCode::OK, ""),
+        Some(login) => login_view(StatusCode::OK, "", login.owner_mode()),
     }
 }
 
@@ -1073,12 +1084,94 @@ async fn sign_in(
     };
     match login.attempt(&input.access_key, &headers) {
         Ok(cookie) => ([("set-cookie", cookie)], Redirect::to("/")).into_response(),
-        Err(AttemptError::Invalid) => login_view(StatusCode::UNAUTHORIZED, INVALID_LOGIN),
+        Err(AttemptError::Invalid) => login_view(StatusCode::UNAUTHORIZED, INVALID_LOGIN, login.owner_mode()),
 
         Err(AttemptError::Unavailable) => login_view(
             StatusCode::SERVICE_UNAVAILABLE,
             r#"<p role="alert">Sign-in is temporarily unavailable.</p>"#,
+            login.owner_mode(),
         ),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnerEnrollment {
+    code: String,
+    username: String,
+    password: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnerCredentials {
+    username: String,
+    password: String,
+}
+
+const BUSY_AUTH: &str = r#"<p role="alert">Please wait a moment and try again.</p>"#;
+const OWNER_UNAVAILABLE: &str = r#"<p role="alert">Owner sign-in is temporarily unavailable. Check private host setup.</p>"#;
+
+async fn enroll_owner(State(app): State<App>, Form(input): Form<OwnerEnrollment>) -> Response {
+    let Some(login) = &app.login else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if login.owner_mode() != Mode::Enrollment {
+        return login_view(StatusCode::CONFLICT, r#"<p role="alert">First-owner enrollment is not available. Check the local host setup or sign in.</p>"#, login.owner_mode());
+    }
+    let Some(slot) = login.owner_slot() else {
+        return login_view(StatusCode::TOO_MANY_REQUESTS, BUSY_AUTH, login.owner_mode());
+    };
+    let core = app.core.clone();
+    let prepared = tokio::task::spawn_blocking(move || {
+        let value = core.login.as_ref().ok_or(AttemptError::Unavailable)
+            .and_then(|login| login.prepare_owner(&input.code, &input.username, &input.password));
+        (slot, value)
+    }).await;
+    let (slot, pending, account) = match prepared {
+        Ok((slot, Ok((pending, account)))) => (slot, pending, account),
+        Ok((_, Err(AttemptError::Invalid))) => return login_view(StatusCode::UNAUTHORIZED,
+            r#"<p role="alert">Enrollment was not accepted. Check your code, username and password. If the code expired, the host operator can issue another before an owner exists.</p>"#, login.owner_mode()),
+        _ => return login_view(StatusCode::SERVICE_UNAVAILABLE, OWNER_UNAVAILABLE, login.owner_mode()),
+    };
+    // Only the short publication transaction needs the existing durable
+    // workspace writer. Once started it retains its permit and owned guard.
+    let disk = app.disk.clone().lock_owned().await;
+    if app.stopping.load(Ordering::Acquire) || *app.stop.borrow() {
+        return login_view(StatusCode::SERVICE_UNAVAILABLE, OWNER_UNAVAILABLE, login.owner_mode());
+    }
+    let core = app.core.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let _keep_slot = slot;
+        let login = core.login.as_ref().ok_or(AttemptError::Unavailable)?;
+        login.commit_owner(disk.owner_disk(), pending, account)
+    }).await;
+    match result {
+        Ok(Ok(())) => Redirect::to("/login").into_response(),
+        _ => login_view(StatusCode::SERVICE_UNAVAILABLE, OWNER_UNAVAILABLE, login.owner_mode()),
+    }
+}
+
+async fn sign_in_owner(State(app): State<App>, headers: HeaderMap, Form(input): Form<OwnerCredentials>) -> Response {
+    let Some(login) = &app.login else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if login.owner_mode() != Mode::Account {
+        return login_view(StatusCode::CONFLICT, r#"<p role="alert">Owner sign-in is not configured.</p>"#, login.owner_mode());
+    }
+    let Some(slot) = login.owner_slot() else {
+        return login_view(StatusCode::TOO_MANY_REQUESTS, BUSY_AUTH, login.owner_mode());
+    };
+    let core = app.core.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let _keep_slot = slot;
+        let login = core.login.as_ref().ok_or(AttemptError::Unavailable)?;
+        login.attempt_password(&input.username, &input.password, &headers)
+    }).await;
+    match result {
+        Ok(Ok(cookie)) => ([("set-cookie", cookie)], Redirect::to("/")).into_response(),
+        Ok(Err(AttemptError::Invalid)) => login_view(StatusCode::UNAUTHORIZED,
+            r#"<p role="alert">Username or password not accepted.</p>"#, login.owner_mode()),
+        _ => login_view(StatusCode::SERVICE_UNAVAILABLE, OWNER_UNAVAILABLE, login.owner_mode()),
     }
 }
 

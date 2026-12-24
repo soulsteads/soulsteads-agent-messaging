@@ -470,6 +470,35 @@ devices, use the optional private HTTPS ingress below instead.
 
 ## Browser sign-in
 
+### Optional one-time owner enrollment
+
+For a Workspace with built-in browser sign-in already configured, prepare a
+separate owner login while Messaging is stopped. On the host, in a private
+terminal, use the existing private Workspace directory (the
+`privateWorkspace.directory` in your manifest):
+
+```sh
+soulsteads-messaging workspace issue-enrollment --directory /var/lib/messaging-workspace
+```
+
+Start the same Messaging service and open its private Workspace. Enter the
+**One-time enrollment code** first, then choose a username and password (at
+least 15 characters). After creating the owner, sign in normally. The code
+expires after 30 minutes and may be reissued while stopped and before the
+first owner is created. Creating an owner twice or replacing an enrolled
+owner is not supported. There is no public registration or browser password
+reset.
+
+Existing key-only and trusted-proxy installations remain unchanged unless
+the host explicitly opts in. The existing Workspace access key remains
+valid for its established trusted integration/CLI path; the enrollment code
+cannot be used as that key. Normal browser sign-in uses username/password
+after enrollment. This does not configure an agent, chat-app credential or
+external account. The setup installer still prepares the existing access
+key; owner enrollment is an explicit separate step in this increment.
+
+### Existing Workspace access key
+
 Set `"browserLogin": true` inside `privateWorkspace` for direct loopback HTTP or to use Messaging's own sign-in page over private HTTPS. The configured `owner` still identifies the workspace and its history; you do not enter a username. While the gateway is stopped, run this command from a trusted terminal as the Messaging service user against the existing mode-`0700` workspace directory:
 
 ```sh

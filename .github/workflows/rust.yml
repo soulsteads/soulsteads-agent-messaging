@@ -76,6 +76,7 @@ jobs:
         node tests/fixtures/matrix-compact-activity.cjs
         node tests/fixtures/browser-workspace-cooldown.mjs
         node tests/fixtures/browser-workspace.mjs
+        node tests/fixtures/browser-owner-enrollment.mjs
         node tests/fixtures/browser-backend-chat.mjs
         node tests/fixtures/browser-configuration.mjs
         SOULSTEADS_ROTATION_BROWSER=1 cargo test --locked --bin soulsteads-messaging enrolled_write_only_telegram_rotation_preserves_other_connectors -- --nocapture
