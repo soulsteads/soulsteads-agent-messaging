@@ -742,6 +742,7 @@ impl Platform {
         let capacity = Arc::new(Semaphore::new(64));
         let mut tasks = tokio::task::JoinSet::new();
         if self.kind == "telegram" {
+            let health_bridge = bridge.clone();
             let result = crate::connectors::telegram::poll(
                 self,
                 bridge,
@@ -751,6 +752,14 @@ impl Platform {
             )
             .await;
             tasks.abort_all();
+            health_bridge.observe_connector(
+                "telegram",
+                if result.is_ok() {
+                    crate::runtime::ConnectorHealth::Stopped
+                } else {
+                    crate::runtime::ConnectorHealth::Degraded
+                },
+            );
             return result;
         }
         {
@@ -776,6 +785,7 @@ impl Platform {
                 if *shutdown.borrow() {
                     break;
                 }
+                bridge.observe_connector(&self.kind, crate::runtime::ConnectorHealth::Reconnecting);
                 if self.kind == "discord"
                     && let Err(error) = &result
                 {
@@ -802,6 +812,7 @@ impl Platform {
             }
         }
         tasks.abort_all();
+        bridge.observe_connector(&self.kind, crate::runtime::ConnectorHealth::Stopped);
         Ok(())
     }
     async fn socket_once(
@@ -852,6 +863,7 @@ impl Platform {
         );
         let mut awaiting_ack = false;
         let mut hello_received = self.kind != "discord";
+        let mut mattermost_authenticated = false;
         let (typing_tx, mut typing_rx) = mpsc::channel::<MattermostTyping>(64);
         let mut typing_seq = 2u64; // 1 is reserved for authentication.
         loop {
@@ -889,6 +901,9 @@ impl Platform {
                         }
                         return Ok(());
                     }
+                    if message.is_pong() && mattermost_authenticated {
+                        bridge.observe_connector("mattermost", crate::runtime::ConnectorHealth::Connected);
+                    }
                     if !message.is_text(){continue;}
                     if message.len()>2*1024*1024{bail!("Platform event too large");}
                     let value:Value=serde_json::from_str(message.to_text()?)?;
@@ -904,7 +919,12 @@ impl Platform {
                                 let payload=if identify{json!({"op":2,"d":{"token":self.token,"intents":37377,"properties":{"os":"linux","browser":"soulsteads-messaging-rust","device":"soulsteads-messaging-rust"}}})}else{json!({"op":6,"d":{"token":self.token,"session_id":session_id,"seq":sequence}})};
                                 socket.send(payload.to_string().into()).await?;
                             },
-                            11=>awaiting_ack=false,
+                            11=>{
+                                awaiting_ack=false;
+                                if matches!(*discord_phase, DiscordGatewayPhase::Ready) {
+                                    bridge.observe_connector("discord", crate::runtime::ConnectorHealth::Connected);
+                                }
+                            },
                             1=>{socket.send(json!({"op":1,"d":sequence}).to_string().into()).await?;awaiting_ack=true;},
                             7=>{eprintln!("Discord Gateway: server requested reconnect");return Ok(());},
                             9=>{eprintln!("Discord Gateway: invalid session; reconnecting");session_id.clear();return Ok(());},
@@ -915,10 +935,21 @@ impl Platform {
                             *session_id = value["d"]["session_id"].as_str()
                                 .filter(|id| !id.is_empty()).context("Discord READY missing session ID")?.to_owned();
                             *discord_phase = DiscordGatewayPhase::Ready;
+                            bridge.observe_connector("discord", crate::runtime::ConnectorHealth::Connected);
                             eprintln!("Discord Gateway: READY; session established");
                         } else if value["t"]=="RESUMED" {
                             *discord_phase = DiscordGatewayPhase::Ready;
+                            bridge.observe_connector("discord", crate::runtime::ConnectorHealth::Connected);
                             eprintln!("Discord Gateway: RESUMED; session established");
+                        }
+                    }
+                    if self.kind == "mattermost" && value["seq_reply"] == 1 {
+                        if value["status"] == "OK" {
+                            mattermost_authenticated = true;
+                            bridge.observe_connector("mattermost", crate::runtime::ConnectorHealth::Connected);
+                        } else {
+                            bridge.observe_connector("mattermost", crate::runtime::ConnectorHealth::Degraded);
+                            mattermost_authenticated = false;
                         }
                     }
                     let event = self.prepare(&bridge, &value).await?;

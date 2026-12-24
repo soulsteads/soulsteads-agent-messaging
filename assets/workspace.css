@@ -622,6 +622,9 @@ pre, .message { white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0
 .connector-card { padding: .95rem; display: grid; align-content: start; gap: .35rem; }
 .connector-card h4 { margin: .25rem 0 0; font-size: 1rem; }
 .connector-card p { font-size: .85rem; }
+.connector-card .connector-live-status { font-size: .75rem; font-weight: 650; color: var(--muted); }
+.connector-card .connector-live-status[data-tone=ready] { color: var(--brand-strong); }
+.connector-card .connector-live-status[data-tone=attention] { color: #775000; }
 .connector-card button { justify-self: start; margin-top: .35rem; }
 .connector-card-top, .connector-title-row { display: flex; align-items: center; gap: .55rem; }
 .connector-card-top { justify-content: space-between; }

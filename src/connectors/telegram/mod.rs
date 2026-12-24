@@ -9,7 +9,7 @@ pub(crate) mod skill_reviews;
 
 use crate::{
     connectors::http::{Platform, PlatformSink},
-    runtime::{Bridge, Sink},
+    runtime::{Bridge, ConnectorHealth, Sink},
 };
 use anyhow::{Result, bail};
 use serde_json::json;
@@ -353,6 +353,7 @@ pub(super) async fn run_controlled(
     control: ControlReceiver,
 ) -> Result<()> {
     let degraded = control.degraded.clone();
+    let observed_bridge = bridge.clone();
     let result = run_controlled_inner(platform, bridge, shutdown.clone(), control).await;
     if result
         .as_ref()
@@ -362,6 +363,7 @@ pub(super) async fn run_controlled(
         // dropped; no further apply can be accepted by the closed receiver.
         // Do not mask panics, invariant errors, or unrelated failures.
         degraded.store(true, Ordering::Release);
+        observed_bridge.observe_connector("telegram", ConnectorHealth::Degraded);
         eprintln!(
             "Telegram polling stopped after its retry limit; other connectors remain running"
         );
@@ -370,8 +372,17 @@ pub(super) async fn run_controlled(
                 break;
             }
         }
+        observed_bridge.observe_connector("telegram", ConnectorHealth::Stopped);
         return Ok(());
     }
+    observed_bridge.observe_connector(
+        "telegram",
+        if result.is_ok() {
+            ConnectorHealth::Stopped
+        } else {
+            ConnectorHealth::Degraded
+        },
+    );
     result
 }
 
@@ -409,6 +420,7 @@ async fn run_controlled_inner(
         let bridge = bridge.clone();
         let mut stop = shutdown.clone();
         control.verified.store(false, Ordering::Release);
+        bridge.observe_connector("telegram", ConnectorHealth::Starting);
         let verified = control.verified.clone();
         generations.spawn(async move {
             let mut handlers = tokio::task::JoinSet::new();
@@ -666,6 +678,11 @@ async fn poll_updates(
                         json!({"offset":offset,"timeout":30,"allowed_updates":["message"]}),
                     )
                     .await?;
+                if acknowledged && updates.is_array() {
+                    bridge.observe_connector("telegram", ConnectorHealth::Connected);
+                } else {
+                    bridge.observe_connector("telegram", ConnectorHealth::Reconnecting);
+                }
                 anyhow::ensure!(
                     verified.is_none() || (acknowledged && updates.is_array()),
                     "Telegram polling response could not be verified"
@@ -842,6 +859,7 @@ async fn poll_updates(
                 }
             }
             Err(_) => {
+                bridge.observe_connector("telegram", ConnectorHealth::Reconnecting);
                 failures += 1;
                 if failures >= 10 {
                     return Err(PollingRetryExhausted.into());

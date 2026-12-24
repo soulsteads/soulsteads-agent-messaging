@@ -319,6 +319,35 @@ pub async fn run(bot: Bot, mut shutdown: tokio::sync::watch::Receiver<bool>) -> 
     Ok(())
 }
 
+/// Observe the already-running local SDK state; never initiate another login,
+/// read credential storage, or expose pairing material.
+pub async fn run_observed(
+    bot: Bot,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    bridge: Arc<Bridge>,
+) -> Result<()> {
+    let client = bot.client();
+    let running = bot.run();
+    tokio::pin!(running);
+    let mut ticks = tokio::time::interval(std::time::Duration::from_secs(1));
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => { client.disconnect().await; break; },
+            () = &mut running => break,
+            _ = ticks.tick() => {
+                let state = if client.is_connected() && client.is_logged_in() {
+                    crate::runtime::ConnectorHealth::Connected
+                } else {
+                    crate::runtime::ConnectorHealth::AwaitingConnection
+                };
+                bridge.observe_connector("whatsapp", state);
+            }
+        }
+    }
+    bridge.observe_connector("whatsapp", crate::runtime::ConnectorHealth::Stopped);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{WhatsAppSink, WhatsAppTransport, event_from_message, render_activity, reply_text};
