@@ -143,6 +143,74 @@ impl ConfigurationEditor {
         )
     }
 
+    /// Probe the saved credential for one locally owned Workspace agent.
+    /// No new credential is accepted and the manifest is never modified.
+    pub async fn test_saved_telegram(
+        path: &Path,
+        environment: BTreeMap<String, String>,
+        agent: &str,
+    ) -> Result<crate::connectors::http::TelegramReadiness> {
+        Self::validate_manifest_path(path)?;
+        let parent = path
+            .parent()
+            .context("Gateway manifest path has no directory")?;
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("Invalid manifest filename")?;
+        let bytes =
+            Disk::read_snapshot(parent, name, LIMIT)?.context("Gateway manifest is missing")?;
+        let raw = crate::settings::parse_object(std::str::from_utf8(&bytes)?)
+            .map_err(|_| anyhow::anyhow!("Invalid gateway manifest"))?;
+        let environment =
+            crate::config::settings_environment(&std::env::current_dir()?, environment)?;
+        let gateway = Gateway::load(raw, &environment)
+            .map_err(|_| anyhow::anyhow!("Invalid gateway manifest; run --check-config"))?;
+        let workspace = gateway
+            .workspace
+            .as_ref()
+            .context("Private Workspace is not configured")?;
+        ensure!(workspace.includes(agent), "Agent is not in this Workspace");
+        let config = gateway
+            .agents
+            .iter()
+            .find(|entry| entry.id == agent)
+            .context("Unknown Workspace agent")?;
+        let status = crate::connectors::http::test_telegram_readiness(crate::config::string(
+            &config.config["telegram"],
+            "token",
+        ))
+        .await;
+        // The result describes one snapshot, not newer configuration.
+        ensure!(
+            Disk::read_snapshot(parent, name, LIMIT)?.as_deref() == Some(bytes.as_slice()),
+            "Gateway manifest changed during test. Reload and retry."
+        );
+        Ok(status)
+    }
+
+    pub(super) fn telegram_probe_token(
+        &self,
+        agent: &str,
+        expected: &str,
+    ) -> std::result::Result<String, Failure> {
+        let disk = self.disk.lock().map_err(|_| Failure::Unavailable)?;
+        let (bytes, raw) = self.read(&disk)?;
+        if revision(self.nonce, &bytes) != expected {
+            return Err(Failure::Changed);
+        }
+        if !self.agents.iter().any(|id| id == agent) {
+            return Err(Failure::UnknownAgent);
+        }
+        let gateway = Gateway::load(raw, &self.environment).map_err(|_| Failure::InvalidGateway)?;
+        let config = gateway
+            .agents
+            .iter()
+            .find(|entry| entry.id == agent)
+            .ok_or(Failure::UnknownAgent)?;
+        Ok(crate::config::string(&config.config["telegram"], "token").to_owned())
+    }
+
     pub fn open(
         path: &Path,
         workspace: &Config,
@@ -170,9 +238,12 @@ impl ConfigurationEditor {
         // when its host changes enrollment, credentials, or launch settings.
         let mut harness_provider_scopes = BTreeMap::new();
         for row in raw["agents"].as_array().into_iter().flatten() {
-            if let Some(id) = row["id"].as_str().filter(|id| workspace.agents.iter().any(|agent| agent.as_str() == *id))
+            if let Some(id) = row["id"]
+                .as_str()
+                .filter(|id| workspace.agents.iter().any(|agent| agent.as_str() == *id))
                 && row.get("homeLink").is_none_or(Value::is_null)
-                && let Some(scope) = Catalog::scope(&row["config"]["acp"]["backends"]["soulsteads"])?
+                && let Some(scope) =
+                    Catalog::scope(&row["config"]["acp"]["backends"]["soulsteads"])?
             {
                 harness_provider_scopes.insert(id.to_owned(), scope);
             }
@@ -219,7 +290,10 @@ impl ConfigurationEditor {
     fn harness_catalog(&self, row: &Value, agent: &Agent) -> Option<Catalog> {
         // Phase one is confined to a dedicated Workspace-only non-linked agent.
         // Connector histories and local-agent collaboration cannot inherit a new endpoint.
-        if agent.home_link.is_some() || PLATFORMS.iter().any(|platform| agent.config[*platform]["enabled"] == true)
+        if agent.home_link.is_some()
+            || PLATFORMS
+                .iter()
+                .any(|platform| agent.config[*platform]["enabled"] == true)
             || agent.config["agentMessaging"]["tools"]["enabled"] == true
             || valid_backend(&agent.config, "soulsteads", &self.environment).is_err()
         {
@@ -379,13 +453,24 @@ impl ConfigurationEditor {
             _ => None,
         };
         if matches!(&change, Change::HarnessProvider { .. }) {
-            let checked = Gateway::load(raw.clone(), &self.environment).map_err(|_| Failure::InvalidGateway)?;
-            let configured = checked.agents.iter().find(|entry| entry.id.as_str() == agent.as_str()).ok_or(Failure::UnknownAgent)?;
-            let row = raw["agents"].as_array().and_then(|rows| rows.iter().find(|row| row["id"].as_str() == Some(agent.as_str())))
+            let checked = Gateway::load(raw.clone(), &self.environment)
+                .map_err(|_| Failure::InvalidGateway)?;
+            let configured = checked
+                .agents
+                .iter()
+                .find(|entry| entry.id.as_str() == agent.as_str())
+                .ok_or(Failure::UnknownAgent)?;
+            let row = raw["agents"]
+                .as_array()
+                .and_then(|rows| {
+                    rows.iter()
+                        .find(|row| row["id"].as_str() == Some(agent.as_str()))
+                })
                 .ok_or(Failure::UnknownAgent)?;
             // The exact host enrollment is checked before mutating the raw manifest,
             // including all provider environment bindings other than the selected URL.
-            self.harness_catalog(row, configured).ok_or(Failure::InvalidField)?;
+            self.harness_catalog(row, configured)
+                .ok_or(Failure::InvalidField)?;
         }
         let row = raw["agents"]
             .as_array_mut()
@@ -734,7 +819,13 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-        for name in ["agents", "agents/build", "workspace", "harness-cwd", "harness-home"] {
+        for name in [
+            "agents",
+            "agents/build",
+            "workspace",
+            "harness-cwd",
+            "harness-home",
+        ] {
             let path = root.join(name);
             std::fs::create_dir(&path).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -770,8 +861,12 @@ mod tests {
 
         let checked = Gateway::load(raw.clone(), &environment).unwrap();
         let editor = ConfigurationEditor::open(
-            &manifest, checked.workspace.as_ref().unwrap(), environment.clone(), &raw
-        ).unwrap();
+            &manifest,
+            checked.workspace.as_ref().unwrap(),
+            environment.clone(),
+            &raw,
+        )
+        .unwrap();
         let before = editor.get().unwrap();
         let expected = before["revision"].as_str().unwrap().to_owned();
 
@@ -780,30 +875,49 @@ mod tests {
         // Workspace-only provider invariant, not incomplete fixture settings.
         let mut ordinary = raw.clone();
         ordinary["agents"][0]["config"]["acp"]["backends"]["soulsteads"]
-            .as_object_mut().unwrap().remove("workspaceHarnessProvider");
+            .as_object_mut()
+            .unwrap()
+            .remove("workspaceHarnessProvider");
         ordinary["agents"][0]["config"]["telegram"]["enabled"] = true.into();
         Gateway::load(ordinary, &environment).unwrap();
 
         let values = json!({"enabled":true}).as_object().unwrap().clone();
         assert!(matches!(
             editor.save(Change::Connector {
-                revision: expected.clone(), agent: "build".into(),
-                connector: "telegram".into(), values,
+                revision: expected.clone(),
+                agent: "build".into(),
+                connector: "telegram".into(),
+                values,
             }),
             Err(Failure::InvalidGateway)
         ));
         assert_eq!(std::fs::read(&manifest).unwrap(), initial);
         assert_eq!(editor.get().unwrap()["revision"], expected);
-        assert_eq!(editor.get().unwrap()["agents"][0]["backends"]
-            .as_array().unwrap().iter().find(|backend| backend["id"] == "soulsteads")
-            .unwrap()["harnessProvider"]["selected"], "local");
+        assert_eq!(
+            editor.get().unwrap()["agents"][0]["backends"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|backend| backend["id"] == "soulsteads")
+                .unwrap()["harnessProvider"]["selected"],
+            "local"
+        );
 
         // An allowed, Workspace-local setting still saves normally.
-        let settings = json!({"attachments.enabled":true}).as_object().unwrap().clone();
-        assert!(editor.save(Change::Connector {
-            revision: expected, agent: "build".into(),
-            connector: "web".into(), values: settings,
-        }).is_ok());
+        let settings = json!({"attachments.enabled":true})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert!(
+            editor
+                .save(Change::Connector {
+                    revision: expected,
+                    agent: "build".into(),
+                    connector: "web".into(),
+                    values: settings,
+                })
+                .is_ok()
+        );
     }
 
     #[test]
