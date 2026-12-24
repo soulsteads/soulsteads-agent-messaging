@@ -99,6 +99,14 @@ enum WorkspaceCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Apply the host-saved token to the same running Telegram bot.
+    ApplyTelegram {
+        #[arg(long)]
+        agent: String,
+        /// Read the Workspace access key from private non-terminal input.
+        #[arg(long, required = true)]
+        access_key_stdin: bool,
+    },
     /// Generate a private browser access key while the gateway is stopped.
     IssueKey {
         /// Existing absolute privateWorkspace.directory (owned by you, mode 0700).
@@ -936,6 +944,11 @@ async fn prepare_agent_tasks(
     receiver: tokio::sync::watch::Receiver<bool>,
     identities: &mut std::collections::BTreeSet<(String, String, String)>,
     connector_stops: &mut ConnectorStops,
+    live_telegram: bool,
+    telegram_controls: &mut BTreeMap<
+        String,
+        soulsteads_messaging::connectors::http::TelegramControl,
+    >,
 ) -> Result<Vec<PreparedTask>> {
     let bridge = &agent.bridge;
     let configuration = &bridge.config;
@@ -975,7 +988,25 @@ async fn prepare_agent_tasks(
             {
                 return Err(Failure::new(phase, "identity-missing-or-duplicate").into());
             }
-            if platform == "slack" {
+            if platform == "telegram"
+                && live_telegram
+                && soulsteads_messaging::connectors::http::telegram_control_supported(&bridge)?
+            {
+                let (control, requests) =
+                    soulsteads_messaging::connectors::http::telegram_control_channel();
+                anyhow::ensure!(
+                    telegram_controls
+                        .insert(agent.id.clone(), control)
+                        .is_none(),
+                    "Duplicate Telegram control binding"
+                );
+                tasks.push(PreparedTask::connector(key, receiver.clone(), async move {
+                    connector
+                        .run_identified_telegram_controlled(bridge, receiver, requests)
+                        .await
+                        .startup(phase, "consumer-failed")
+                }));
+            } else if platform == "slack" {
                 let app = agent
                     .socket_credentials
                     .slack_app
@@ -1141,11 +1172,17 @@ async fn serve_agents_until(
         let mut pending = Vec::new();
         let mut connector_stops = ConnectorStops::default();
         let mut identities = std::collections::BTreeSet::new();
+        let mut telegram_controls = BTreeMap::new();
         for agent in agents {
             let has_workspace = workspace.as_ref().is_some_and(|(_, bindings, _)| {
                 bindings
                     .values()
                     .any(|bridge| Arc::ptr_eq(bridge, &agent.bridge))
+            });
+            let live_telegram = workspace.as_ref().is_some_and(|(config, _, editor)| {
+                editor.is_some()
+                    && config.includes(&agent.id)
+                    && config.telegram_live_apply_enabled().unwrap_or(false)
             });
             pending.extend(
                 prepare_agent_tasks(
@@ -1156,6 +1193,8 @@ async fn serve_agents_until(
                     receiver.clone(),
                     &mut identities,
                     &mut connector_stops,
+                    live_telegram,
+                    &mut telegram_controls,
                 )
                 .await?,
             );
@@ -1180,7 +1219,9 @@ async fn serve_agents_until(
                     })
                     .startup(Phase::Connector("workspace"), "bind-failed")?;
                 let workspace = if let Some(editor) = editor {
-                    workspace.with_configuration_editor(editor)
+                    workspace
+                        .with_configuration_editor(editor)
+                        .with_telegram_controls(telegram_controls)
                 } else {
                     workspace
                 };
@@ -1387,6 +1428,39 @@ async fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
                 Ok(())
             } else {
                 bail!("Telegram readiness check not successful")
+            }
+        }
+        #[cfg(unix)]
+        Command::Workspace {
+            command:
+                WorkspaceCommand::ApplyTelegram {
+                    agent,
+                    access_key_stdin,
+                },
+        } => {
+            use std::io::{IsTerminal, Read};
+            let path = std::env::current_dir()?
+                .join(config.context("workspace apply-telegram requires --config PATH")?);
+            anyhow::ensure!(
+                access_key_stdin && !std::io::stdin().is_terminal(),
+                "Supply the Workspace access key from private standard input; do not put it in command arguments"
+            );
+            let mut key = String::new();
+            std::io::stdin().take(4097).read_to_string(&mut key)?;
+            anyhow::ensure!(key.len() <= 4096, "Invalid access key input");
+            let status =
+                soulsteads_messaging::workspace::ConfigurationEditor::apply_saved_telegram_cli(
+                    &path,
+                    std::env::vars().collect(),
+                    &agent,
+                    key.trim_end_matches(['\r', '\n']),
+                )
+                .await?;
+            println!("{status}");
+            if status["outcome"] == "starting" {
+                Ok(())
+            } else {
+                bail!("Telegram live apply did not select a new generation")
             }
         }
         #[cfg(unix)]

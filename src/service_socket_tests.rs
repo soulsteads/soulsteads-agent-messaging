@@ -709,3 +709,374 @@ fn whatsapp_gateway_derives_a_private_store_without_creating_it_during_checks() 
     }
     Gateway::load(input, &BTreeMap::new()).unwrap();
 }
+
+#[tokio::test]
+async fn enrolled_telegram_live_apply_uses_owner_api_and_preserves_workspace() {
+    const NEW: &str = "123:fixture-telegram-new";
+    let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = provider.local_addr().unwrap();
+    let origin = format!("http://{addr}");
+    let fixture = Fixture {
+        ws: format!("ws://{addr}"),
+        requests: Arc::default(),
+    };
+    let router = Router::new()
+        .route(
+            &format!("/bot{TELEGRAM_BOT}/getMe"),
+            post(telegram_identity),
+        )
+        .route(
+            &format!("/bot{TELEGRAM_BOT}/deleteWebhook"),
+            post(|State(f): State<Fixture>| async move {
+                f.requests.lock().await.push(("old_delete", Value::Null));
+                Json(json!({"ok":true,"result":true}))
+            }),
+        )
+        .route(
+            &format!("/bot{TELEGRAM_BOT}/getUpdates"),
+            post(
+                |State(f): State<Fixture>, Json(body): Json<Value>| async move {
+                    f.requests.lock().await.push(("old_poll", body));
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    Json(json!({"ok":true,"result":[]}))
+                },
+            ),
+        )
+        .route(&format!("/bot{NEW}/getMe"), post(telegram_identity))
+        .route(
+            &format!("/bot{NEW}/getWebhookInfo"),
+            post(|| async { Json(json!({"ok":true,"result":{"url":""}})) }),
+        )
+        .route(
+            &format!("/bot{NEW}/getUpdates"),
+            post(
+                |State(f): State<Fixture>, Json(body): Json<Value>| async move {
+                    f.requests.lock().await.push(("new_poll", body));
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    Json(json!({"ok":true,"result":[]}))
+                },
+            ),
+        )
+        .route("/api/auth.test", post(slack_identity))
+        .route("/api/bots.info", get(slack_bot_info))
+        .route("/api/apps.connections.open", post(slack_open))
+        .route("/api/chat.postMessage", post(slack_reply))
+        .route("/slack", get(slack_ws))
+        .with_state(fixture.clone());
+    let provider_task = tokio::spawn(async move { axum::serve(provider, router).await.unwrap() });
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().canonicalize().unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for name in ["agents", "agents/build", "workspace"] {
+        let path = root.join(name);
+        std::fs::create_dir(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let reserve = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let workspace_origin = format!("http://{}", reserve.local_addr().unwrap());
+    drop(reserve);
+    let mut raw = json!({"stateDir":root.join("agents"),"privateWorkspace":{
+    "directory":root.join("workspace"),"origin":workspace_origin,"owner":"fixture-owner","browserLogin":true,"agents":["build"],"telegramLiveApply":true},
+    "agents":[{"id":"build","config":{
+        "telegram":{"enabled":true,"token":TELEGRAM_BOT,"allowedUsers":["901"]},
+        "slack":{"enabled":true,"botToken":SLACK_BOT,"appToken":SLACK_APP,"allowedUsers":["UHUMAN"]},
+        "acp":{"command":fixture_path::acp_fixture(),"args":["--echo-prompt"]}
+    }}]});
+    let mut gateway =
+        soulsteads_messaging::gateway::Gateway::load(raw.clone(), &BTreeMap::new()).unwrap();
+    let config = gateway.workspace.take().unwrap();
+    let mut agent = gateway.agents.pop().unwrap();
+    let credentials = GatewaySocketCredentials::resolve(&mut agent.config);
+    let mut bridge = Bridge::new_for_gateway(
+        agent.config,
+        BTreeMap::new(),
+        agent.state.join("sessions"),
+        agent.home_link,
+    )
+    .unwrap();
+    bridge.bind_workspace_state(&agent.state).unwrap();
+    let bridge = Arc::new(bridge);
+    let agents = [ServiceAgent {
+        id: agent.id.clone(),
+        socket_credentials: credentials,
+        bridge: bridge.clone(),
+        #[cfg(feature = "platform-sdks")]
+        matrix_storage: agent.state.join("matrix"),
+        #[cfg(feature = "platform-sdks")]
+        gateway_state: Some(agent.state),
+    }];
+    let key =
+        soulsteads_messaging::workspace::issue_access_key(&root.join("workspace"), false).unwrap();
+    let manifest = root.join("gateway.json");
+    std::fs::write(&manifest, raw.to_string()).unwrap();
+    std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let editor = WorkspaceEditor::open(&manifest, &config, BTreeMap::new(), &raw).unwrap();
+    let (stop, stopped) = oneshot::channel();
+    let mut service = tokio::spawn(async move {
+        serve_agents_until(
+            &agents,
+            true,
+            Some((
+                config,
+                BTreeMap::from([("build".into(), bridge)]),
+                Some(editor),
+            )),
+            ProviderOrigins {
+                fixture: Some(origin),
+            },
+            async {
+                let _ = stopped.await;
+                Ok(())
+            },
+        )
+        .await
+    });
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let login = format!("{workspace_origin}/login");
+    tokio::select! {
+        result = &mut service => panic!("Gateway ended before Workspace readiness: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if client.get(&login).send().await.is_ok_and(|r|r.status()==StatusCode::OK) { break; }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }) => result.unwrap(),
+    }
+    let response = client
+        .post(&login)
+        .header("origin", &workspace_origin)
+        .form(&[("access_key", &key)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let cookie = response.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let config_url = format!("{workspace_origin}/api/configuration");
+    let route = format!("{config_url}/apply-telegram");
+    let get = || async {
+        client
+            .get(&config_url)
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            if get().await["agents"][0]["telegramLiveApply"]["pollingVerified"] == true {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            if fixture
+                .requests
+                .lock()
+                .await
+                .iter()
+                .any(|(name, _)| *name == "slack_ack")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let before = get().await;
+    let old_revision = before["revision"].as_str().unwrap();
+    let request = json!({"agent":"build","revision":old_revision});
+    assert_eq!(
+        client
+            .post(&route)
+            .header("origin", &workspace_origin)
+            .json(&request)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .post(&route)
+            .header("origin", "https://other.invalid")
+            .header("cookie", &cookie)
+            .json(&request)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    raw["agents"][0]["config"]["telegram"]["token"] = NEW.into();
+    std::fs::write(&manifest, raw.to_string()).unwrap();
+    assert_eq!(
+        client
+            .post(&route)
+            .header("origin", &workspace_origin)
+            .header("cookie", &cookie)
+            .json(&request)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let saved = std::fs::read(&manifest).unwrap();
+    use tokio::io::AsyncWriteExt;
+    let binary = fixture_path::acp_fixture().with_file_name(format!(
+        "soulsteads-messaging{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    assert!(
+        binary.is_file(),
+        "build the Messaging CLI before testing live apply"
+    );
+    let mut cli = tokio::process::Command::new(binary)
+        .current_dir(&root)
+        .env_clear()
+        .args([
+            "workspace",
+            "apply-telegram",
+            "--agent",
+            "build",
+            "--access-key-stdin",
+            "--config",
+        ])
+        .arg(&manifest)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = cli.stdin.take().unwrap();
+    input.write_all(key.as_bytes()).await.unwrap();
+    input.write_all(b"\n").await.unwrap();
+    drop(input);
+    let output = cli.wait_with_output().await.unwrap();
+    assert!(
+        output.status.success(),
+        "CLI failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let outcome: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(outcome["outcome"], "starting");
+    assert!(!outcome.to_string().contains(NEW));
+
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let live = get().await;
+            if live["agents"][0]["telegramLiveApply"]["pollingVerified"] == true
+                && fixture
+                    .requests
+                    .lock()
+                    .await
+                    .iter()
+                    .any(|(name, _)| *name == "new_poll")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(&manifest).unwrap(), saved);
+    let requests = fixture.requests.lock().await;
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|(name, _)| *name == "old_delete")
+            .count(),
+        1
+    );
+    let first_new = requests
+        .iter()
+        .position(|(name, _)| *name == "new_poll")
+        .unwrap();
+    assert!(
+        requests[first_new..]
+            .iter()
+            .all(|(name, _)| *name != "old_poll")
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|(name, _)| *name == "slack_ack")
+            .count(),
+        1
+    );
+    drop(requests);
+    assert_eq!(
+        client
+            .get(format!("{workspace_origin}/api/workspace"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let chat = format!("{workspace_origin}/api/agents/build/chat");
+    let current: Value = client
+        .get(&chat)
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let turn=client.post(format!("{chat}/turns")).header("cookie",&cookie).header("origin",&workspace_origin)
+        .json(&json!({"revision":current["revision"],"text":"Workspace still works after Telegram apply","images":[]})).send().await.unwrap();
+    assert_eq!(turn.status(), StatusCode::ACCEPTED);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let state: Value = client
+                .get(&chat)
+                .header("cookie", &cookie)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if state["turns"]
+                .as_array()
+                .and_then(|rows| rows.last())
+                .is_some_and(|last| last["state"] == "completed")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!service.is_finished());
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), service)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    provider_task.abort();
+}
