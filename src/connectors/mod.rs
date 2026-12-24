@@ -1,6 +1,7 @@
 mod discord_help;
 pub mod http;
 mod mattermost_attachment;
+pub mod mattermost_native;
 mod markdown_split;
 mod activity_markdown;
 #[cfg(feature = "platform-sdks")]

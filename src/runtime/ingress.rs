@@ -1,4 +1,7 @@
 //! Human connector admission before command or prompt dispatch.
+#[path = "mattermost_native.rs"]
+mod mattermost_native;
+
 
 use super::human_turn::{HumanInput, RequestStage};
 use super::{
