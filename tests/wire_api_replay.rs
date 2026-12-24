@@ -53,7 +53,8 @@ struct WireReplayFixture {
     requests: Arc<Mutex<Vec<RecordedRequest>>>,
     socket_inputs: Arc<Mutex<Vec<Value>>>,
     telegram_updates: Arc<Mutex<VecDeque<Value>>>,
-    socket_updates: Arc<Mutex<VecDeque<Value>>>,
+    socket_updates: Arc<Mutex<VecDeque<Message>>>,
+    discord_handshake_dispatches: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<Vec<Value>>>>>,
     requests_changed: Arc<Notify>,
     socket_changed: Arc<Notify>,
     telegram_changed: Arc<Notify>,
@@ -70,6 +71,7 @@ impl WireReplayFixture {
             socket_inputs: Arc::default(),
             telegram_updates: Arc::default(),
             socket_updates: Arc::default(),
+            discord_handshake_dispatches: Arc::default(),
             requests_changed: Arc::new(Notify::new()),
             socket_changed: Arc::new(Notify::new()),
             telegram_changed: Arc::new(Notify::new()),
@@ -89,7 +91,11 @@ impl WireReplayFixture {
     }
 
     async fn enqueue_socket(&self, event: Value) {
-        self.socket_updates.lock().await.push_back(event);
+        self.enqueue_frame(Message::Text(event.to_string().into())).await;
+    }
+
+    async fn enqueue_frame(&self, frame: Message) {
+        self.socket_updates.lock().await.push_back(frame);
         self.socket_changed.notify_waiters();
     }
 
@@ -103,7 +109,7 @@ impl WireReplayFixture {
         }
     }
 
-    async fn next_socket(&self) -> Value {
+    async fn next_socket(&self) -> Message {
         loop {
             let notified = self.socket_changed.notified();
             if let Some(event) = self.socket_updates.lock().await.pop_front() {
@@ -167,6 +173,13 @@ impl WireReplayFixture {
     where
         F: Fn(&Value) -> bool,
     {
+        self.wait_for_socket_input_after(name, 0, predicate).await
+    }
+
+    async fn wait_for_socket_input_after<F>(&self, name: &str, start: usize, predicate: F) -> Result<Value>
+    where
+        F: Fn(&Value) -> bool,
+    {
         timeout(Duration::from_secs(5), async {
             loop {
                 let notified = self.socket_changed.notified();
@@ -175,6 +188,7 @@ impl WireReplayFixture {
                     .lock()
                     .await
                     .iter()
+                    .skip(start)
                     .find(|value| predicate(value))
                     .cloned()
                 {
@@ -281,15 +295,34 @@ async fn socket_conversation(mut socket: WebSocket, fixture: WireReplayFixture) 
             ))
             .await
             .unwrap();
+        let mut resume_from = None;
         if let Some(Ok(message)) = socket.next().await
             && let Ok(text) = message.to_text()
-            && let Ok(value) = serde_json::from_str(text)
+            && let Ok(value) = serde_json::from_str::<Value>(text)
         {
+            if value["op"] == 6 {
+                resume_from = Some(value["d"]["seq"].as_u64().expect("resume sequence"));
+            }
             fixture.record_socket(value).await;
         }
+        let mut sequence = resume_from.unwrap_or(0);
+        let pending = fixture.discord_handshake_dispatches.lock().await.take();
+        if let Some(pending) = pending {
+            let Ok(events) = pending.await else { return };
+            for mut event in events {
+                sequence += 1;
+                event["s"] = json!(sequence);
+                if socket.send(Message::Text(event.to_string().into())).await.is_err() {
+                    return;
+                }
+            }
+        }
+        let session = format!("wire-replay-{}", fixture.socket_inputs.lock().await.len());
         socket
             .send(Message::Text(
-                json!({"op": 0, "t": "READY", "s": 1, "d": {"session_id": "wire-replay"}})
+                json!({"op": 0, "t": if resume_from.is_some() { "RESUMED" } else { "READY" }, "s": sequence + 1, "d": {
+                    "session_id": session, "user":{"id":"BOT"}, "application":{"id":"70001"}
+                }})
                     .to_string()
                     .into(),
             ))
@@ -307,8 +340,9 @@ async fn socket_conversation(mut socket: WebSocket, fixture: WireReplayFixture) 
     fixture.socket_ready.notify_waiters();
     loop {
         tokio::select! {
-            event = fixture.next_socket() => {
-                if socket.send(Message::Text(event.to_string().into())).await.is_err() {
+            frame = fixture.next_socket() => {
+                let closes = matches!(frame, Message::Close(_));
+                if socket.send(frame).await.is_err() || closes {
                     return;
                 }
             }
@@ -331,6 +365,9 @@ struct ProtocolCase {
     activity_path: &'static str,
     typing_path: Option<&'static str>,
 }
+
+#[path = "connectors/discord_native_help.rs"]
+mod discord_native_help;
 
 const PROTOCOLS: [ProtocolCase; 4] = [
     ProtocolCase {
@@ -840,6 +877,75 @@ const COMMON_LOCAL_COMMANDS: &[(u64, &str, &str)] = &[
     (10, "/restart", "Restart is not enabled."),
 ];
 
+#[tokio::test]
+async fn chat_command_menu_fallback_works_on_threaded_socket_connectors() -> Result<()> {
+    for case in PROTOCOLS.iter().filter(|case| case.kind != "telegram") {
+        let (mut running, root) = RunningReplay::start(case, false).await?;
+        let result: Result<()> = async {
+            for (id, command, expected) in [
+                (801, "!help", "Bridge commands:"),
+                (802, "!status", "No active session."),
+                (803, "!backend", "Backend: opencode"),
+            ] {
+                running.dispatch(case, command, id).await;
+                let response = running.fixture.wait_for_request(command, |request| {
+                    is_output(case, request)
+                        && output_text(case, request).is_some_and(|text| text.contains(expected))
+                }).await?;
+                assert_routing(case, &response, id)?;
+                if command == "!help" {
+                    let text = output_text(case, &response).unwrap();
+                    let (_, aliases) = text.split_once("Plain-text commands (address the bot as usual):\n")
+                        .context("Greeting has no plain-text command section")?;
+                    let names: Vec<_> = aliases.lines()
+                        .take_while(|line| line.starts_with("- "))
+                        .map(|line| line[2..].split(" - ").next().unwrap()).collect();
+                    assert_eq!(names, ["!help", "!status", "!backend", "!bridge-config", "!model"], "{} menu lists non-alias commands", case.kind);
+                }
+            }
+            Ok(())
+        }.await;
+        let requests = running.cleanup().await;
+        result?;
+        assert_eq!(requests?.iter().filter(|request| is_output(case, request)).count(), 3);
+        assert!(rpc_audit(&root.path().join("rpc-audit.jsonl"), true)?.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn discord_file_caption_does_not_invoke_the_text_model_alias() -> Result<()> {
+    discord_caption_remains_prompt("!model two").await
+}
+
+#[tokio::test]
+async fn discord_file_caption_does_not_invoke_the_slash_model_control() -> Result<()> {
+    discord_caption_remains_prompt("/model two").await
+}
+
+async fn discord_caption_remains_prompt(text: &str) -> Result<()> {
+    let case = PROTOCOLS.iter().find(|case| case.kind == "discord").unwrap();
+    let options = json!([{"id":"backend-model","category":"model","currentValue":"one","options":[{"value":"one"},{"value":"two"}]}]);
+    let (mut running, root) = RunningReplay::start_with_controls(case, options).await?;
+    let mut caption = discord_wire(text, 805);
+    caption["d"]["attachments"] = json!([{
+        "id":"900001", "filename":"fixture.txt", "size":5,
+        "url":"https://attachment-fixture.invalid/fixture.txt"
+    }]);
+    running.fixture.enqueue_socket(caption).await;
+    let response = running.fixture.wait_for_request("Discord caption outcome", |r| is_output(case, r)).await;
+    let requests = running.cleanup().await?;
+    let response = response?;
+    assert_routing(case, &response, 805)?;
+    let audit = rpc_audit(&root.path().join("rpc-audit.jsonl"), false)?;
+    let prompts: Vec<_> = audit.iter().filter(|r| r["method"] == "session/prompt").collect();
+    assert_eq!(prompts.len(), 1, "Discord caption did not reach the original prompt path: {audit:?}");
+    assert_eq!(prompts[0]["params"]["prompt"][0]["text"], text);
+    assert!(!audit.iter().any(|r| r["method"] == "session/set_config_option"));
+    assert!(!requests.iter().any(|r| r.path.contains("fixture.txt")));
+    Ok(())
+}
+
 async fn common_local_commands(case: &ProtocolCase) -> Result<()> {
     let (mut running, root) = RunningReplay::start(case, false).await?;
     let result: Result<()> = async {
@@ -940,8 +1046,15 @@ async fn advertised_controls(case: &ProtocolCase) -> Result<()> {
         {"id":"reasoning","category":"thought_level","currentValue":"low","options":[{"value":"low"},{"value":"high"}]}
     ]);
     let (mut running, root) = RunningReplay::start_with_controls(case, options).await?;
+    let mut controls = CONTROL_COMMANDS.to_vec();
+    if case.kind != "telegram" {
+        controls.extend([
+            (27, "!model two", "Current model:"),
+            (28, "!model", "Current model:"),
+        ]);
+    }
     let result: Result<()> = async {
-        for &(id, command, expected) in CONTROL_COMMANDS {
+        for &(id, command, expected) in &controls {
             let expected = match (case.kind, command) {
                 ("telegram", "/model two") => "Current model: two",
                 ("slack" | "discord" | "mattermost", "/model two") => "Current model:",
@@ -964,14 +1077,14 @@ async fn advertised_controls(case: &ProtocolCase) -> Result<()> {
                 })
                 .await?;
             assert_routing(case, &response, id)?;
-            if command == "/model two" {
+            if matches!(command, "/model two" | "!model two" | "!model") {
                 let reply = output_text(case, &response).context("Missing model reply")?;
                 ensure!(reply.lines().next().is_some_and(|line| line.contains("two")), "{reply}");
                 ensure!(!reply.contains("currentValue"), "{reply}");
             }
         }
         if case.kind == "slack" {
-            for &(id, _, _) in CONTROL_COMMANDS {
+            for &(id, _, _) in &controls {
                 running
                     .fixture
                     .wait_for_socket_input("Slack envelope acknowledgement", |value| {
@@ -991,7 +1104,7 @@ async fn advertised_controls(case: &ProtocolCase) -> Result<()> {
             .iter()
             .filter(|request| is_output(case, request))
             .count()
-            == CONTROL_COMMANDS.len(),
+            == controls.len(),
         "controls produced an unexpected outbound response count for {}: {requests:?}",
         case.kind
     );

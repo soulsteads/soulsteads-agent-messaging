@@ -1,3 +1,4 @@
+mod discord_help;
 pub mod http;
 mod mattermost_attachment;
 mod markdown_split;

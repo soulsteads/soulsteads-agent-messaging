@@ -332,6 +332,40 @@ pub(crate) fn discord_channel_ids(value: &Value) -> Option<&[Value]> {
     })
 }
 
+pub(crate) struct DiscordNativeHelp {
+    pub application: String,
+    pub guild: String,
+    pub command: String,
+}
+
+pub(crate) fn discord_native_help(
+    discord: &Value,
+) -> std::result::Result<Option<DiscordNativeHelp>, &'static str> {
+    if discord["enabled"] != true || discord["nativeHelp"].is_null() {
+        return Ok(None);
+    }
+    let binding = discord["nativeHelp"]
+        .as_object()
+        .filter(|object| object.len() == 3)
+        .ok_or("discord.nativeHelp must contain applicationId, guildId, and commandId")?;
+    let id = |key| {
+        binding
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|id| discord_channel_id(id))
+            .map(str::to_owned)
+            .ok_or("discord.nativeHelp IDs must be canonical Discord ID strings")
+    };
+    if !discord_channel_ids(&discord["allowedChannels"]).is_some_and(|ids| !ids.is_empty()) {
+        return Err("discord.nativeHelp requires a nonempty discord.allowedChannels list");
+    }
+    Ok(Some(DiscordNativeHelp {
+        application: id("applicationId")?,
+        guild: id("guildId")?,
+        command: id("commandId")?,
+    }))
+}
+
 pub(crate) fn validate_connector_conversations(
     config: &Value,
 ) -> std::result::Result<(), &'static str> {
@@ -347,6 +381,7 @@ pub(crate) fn validate_connector_conversations(
     {
         return Err("discord.allowedChannels must be an array of Discord channel ID strings");
     }
+    discord_native_help(&config["discord"])?;
     Ok(())
 }
 
