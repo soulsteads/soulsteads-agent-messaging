@@ -61,6 +61,51 @@ def run_interactive(args, env, timeout):
         os.close(master)
 
 
+def bootstrap_contract():
+    """Exercise the actual documented pipelines without network or a service."""
+    root = SCRIPT.parent
+    readme = (root / "README.md").read_text()
+    guide = (root / "docs" / "PRIVATE-WORKSPACE.md").read_text()
+    deploy = (root / "docs" / "install-and-deploy.md").read_text()
+    url = "https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh"
+    raw = f"curl -fsSL {url} | bash"
+    foreground = raw + " -s -- --foreground"
+    strict = f"bash -o pipefail -c '{raw}'"
+    strict_foreground = f"bash -o pipefail -c '{foreground}'"
+    assert "\n" + raw + "\n" in readme
+    assert all("\n" + command + "\n" in guide for command in
+               (raw, foreground, strict, strict_foreground))
+    assert "\n" + strict + "\n" in deploy
+
+    with tempfile.TemporaryDirectory(prefix="messaging-bootstrap-") as tmp:
+        scratch = Path(tmp)
+        curl = scratch / "curl"
+        curl.write_text("#!/bin/sh\nprintf 'download failed\\n' >&2\nexit 22\n")
+        curl.chmod(0o700)
+        marker = scratch / "setup-started"
+        binary = scratch / "soulsteads-messaging"
+        binary.write_text("#!/bin/sh\ntouch \"$BOOTSTRAP_MARKER\"\n")
+        binary.chmod(0o700)
+        env = {**os.environ, "HOME": str(scratch),
+               "XDG_DATA_HOME": str(scratch / "data"),
+               "XDG_CONFIG_HOME": str(scratch / "config"),
+               "PATH": str(scratch) + os.pathsep + os.environ["PATH"],
+               "BOOTSTRAP_MARKER": str(marker)}
+        for name in ("BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS"):
+            env.pop(name, None)
+        for command, expected in ((raw, 0), (foreground, 0),
+                                  (strict, 22), (strict_foreground, 22)):
+            result = subprocess.run(
+                ["bash", "--noprofile", "--norc", "-c", command],
+                env=env, capture_output=True, timeout=5
+            )
+            assert result.returncode == expected, (command, result)
+            assert b"download failed" in result.stderr
+            assert not marker.exists() and not (scratch / "data").exists()
+            assert not (scratch / ".soulsteads-messaging-local").exists()
+        print("Documented installer: empty download starts no setup; strict commands return curl failure.")
+
+
 def smoke():
     with tempfile.TemporaryDirectory(prefix="messaging-quickstart-") as scratch:
         scratch = Path(scratch)
@@ -335,5 +380,11 @@ def download_path():
 
 
 if __name__ == "__main__":
-    download_path()
-    smoke()
+    if sys.argv[1:] == ["--bootstrap-only"]:
+        bootstrap_contract()
+    elif len(sys.argv) == 1:
+        bootstrap_contract()
+        download_path()
+        smoke()
+    else:
+        raise SystemExit("Usage: workspace-quickstart.py [--bootstrap-only]")
