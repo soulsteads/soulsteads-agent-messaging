@@ -798,6 +798,10 @@ impl Workspace {
                 "/api/configuration/apply-telegram",
                 post(apply_telegram_configuration).layer(DefaultBodyLimit::max(4096)),
             )
+            .route(
+                "/api/configuration/rotate-telegram",
+                post(rotate_telegram_configuration).layer(DefaultBodyLimit::max(4096)),
+            )
             .route("/api/attention", get(attention))
             .route("/api/agents/{agent}/chat", get(chat))
             .route("/api/agents/{agent}/chat/new", post(new_backend_chat))
@@ -1294,6 +1298,8 @@ fn decorate_telegram_controls(app: &App, value: &mut Value) {
             .and_then(|id| app.telegram_controls.get(id))
         {
             agent["telegramLiveApply"] = json!(control.status());
+        } else {
+            agent["telegramCredentialWriteAllowed"] = false.into();
         }
     }
 }
@@ -1411,6 +1417,78 @@ async fn apply_telegram_configuration(
     let outcome = control.apply_saved(token, still_current).await;
     Ok(Json(
         json!({"outcome":outcome,"connection":control.status(),"source":"saved_manifest"}),
+    ))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TelegramRotation {
+    agent: String,
+    revision: String,
+    token: String,
+}
+
+async fn rotate_telegram_configuration(
+    State(app): State<App>,
+    input: std::result::Result<Json<TelegramRotation>, axum::extract::rejection::JsonRejection>,
+) -> Api<Json<Value>> {
+    let Json(input) = input.map_err(|_| {
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Invalid Telegram credential request",
+        )
+    })?;
+    if app.stopping.load(Ordering::SeqCst) {
+        return Err(STOPPING);
+    }
+    let editor = app.editor.clone().ok_or(EDITOR_DISABLED)?;
+    let control = app.telegram_controls.get(&input.agent).cloned().ok_or((
+        StatusCode::NOT_FOUND,
+        "Live Telegram apply is not enrolled for this running connector.",
+    ))?;
+    let bridge = app.agents.get(&input.agent).ok_or((
+        StatusCode::NOT_FOUND,
+        "The agent is not configured for this workspace.",
+    ))?;
+    let policy = bridge.config["telegram"].clone();
+    let check_editor = editor.clone();
+    let check_agent = input.agent.clone();
+    let check_revision = input.revision.clone();
+    let check_token = input.token.clone();
+    let check_policy = policy.clone();
+    tokio::task::spawn_blocking(move || {
+        check_editor.validate_telegram_rotation(
+            &check_agent,
+            &check_revision,
+            &check_policy,
+            &check_token,
+        )
+    })
+    .await
+    .map_err(|_| STORAGE)?
+    .map_err(configuration_failure)?;
+    let current_editor = editor.clone();
+    let current_agent = input.agent.clone();
+    let current_revision = input.revision.clone();
+    let current_policy = policy.clone();
+    let current_token = input.token.clone();
+    let still_current = Arc::new(move || {
+        current_editor
+            .validate_telegram_rotation(
+                &current_agent,
+                &current_revision,
+                &current_policy,
+                &current_token,
+            )
+            .is_ok()
+    });
+    let publish_token = input.token.clone();
+    let publish = Box::new(move || {
+        editor.publish_telegram_rotation(&input.agent, &input.revision, &policy, &publish_token)
+    });
+    let outcome = control.apply_new(input.token, still_current, publish).await;
+    Ok(Json(
+        json!({"outcome":outcome,"connection":control.status(),"source":"owner_credential_rotation"}),
     ))
 }
 
