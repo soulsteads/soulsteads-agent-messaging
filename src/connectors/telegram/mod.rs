@@ -15,6 +15,7 @@ use anyhow::{Result, bail};
 use serde_json::json;
 
 mod commands;
+pub(super) mod model_menu;
 
 #[derive(Clone, Copy)]
 struct ReceiptScope {
@@ -346,7 +347,6 @@ impl Control {
 
 pub(super) fn control_supported(bridge: &Bridge) -> Result<bool> {
     Ok(skill_reviews::settings(&bridge.config)?.is_none()
-        && bridge.config["telegram"]["nativeCommands"] != true
         && !bridge
             .env
             .get("TELEGRAM_DROP_PENDING")
@@ -706,9 +706,7 @@ async fn poll_updates(
         .is_some_and(|value| value == "1");
     if matches!(&start, PollStart::Resume(_)) {
         anyhow::ensure!(
-            reviews.is_none()
-                && bridge.config["telegram"]["nativeCommands"] != true
-                && !drop_pending,
+            reviews.is_none() && !drop_pending,
             "Telegram handoff does not support auxiliary or destructive startup modes"
         );
     }
@@ -717,11 +715,17 @@ async fn poll_updates(
     let controls = Arc::new(Semaphore::new(1));
     // Separate from handler capacity; dropping this set stops sync on shutdown.
     let mut menu_worker = tokio::task::JoinSet::new();
-    let menu_queue = (bridge.config["telegram"]["nativeCommands"] == true).then(|| {
-        let (tx, rx) = tokio::sync::mpsc::channel(32);
-        menu_worker.spawn(commands::sync_menus(platform.clone(), rx));
-        tx
-    });
+    let menu_queue = (bridge.config["telegram"]["nativeCommands"] == true)
+        .then(|| commands::MenuQueue::start(platform.clone(), &mut menu_worker));
+    let has_choices =
+        menu_queue.is_some() && !reviews.as_ref().is_some_and(|reviews| reviews.reviews_only);
+    let allowed_updates = if has_choices {
+        json!(["message", "callback_query"])
+    } else {
+        json!(["message"])
+    };
+    let model_controls = Arc::new(Semaphore::new(8));
+
     let boot = matches!(&start, PollStart::Boot);
     let mut offset = match start {
         PollStart::Boot => {
@@ -746,7 +750,7 @@ async fn poll_updates(
     if boot && drop_pending {
         let pending = tokio::select! {
             _=shutdown.changed()=>return Ok(()),
-            pending=platform.api("POST","getUpdates",json!({"timeout":0,"allowed_updates":["message"]}))=>pending,
+            pending=platform.api("POST","getUpdates",json!({"timeout":0,"allowed_updates":allowed_updates}))=>pending,
         };
         if let Ok(pending) = pending {
             offset = pending
@@ -763,7 +767,7 @@ async fn poll_updates(
     let uncertain = Arc::new(AtomicBool::new(false));
     // Do not retire a poller with untracked auxiliary activity or a destructive
     // startup policy. Future handoff support must explicitly handle these modes.
-    let retire_supported = reviews.is_none() && menu_queue.is_none() && !drop_pending;
+    let retire_supported = reviews.is_none() && !drop_pending;
     // One random scope per poller lifetime; never derive it from bot credentials or IDs.
     let connector_id = uuid::Uuid::new_v4();
     'telegram: loop {
@@ -777,7 +781,7 @@ async fn poll_updates(
                     .api_with_telegram_ack(
                         "POST",
                         "getUpdates",
-                        json!({"offset":offset,"timeout":30,"allowed_updates":["message"]}),
+                        json!({"offset":offset,"timeout":30,"allowed_updates":allowed_updates}),
                     )
                     .await?;
                 if acknowledged && updates.is_array() {
@@ -802,7 +806,13 @@ async fn poll_updates(
                             pending_retirement = None;
                         }
                         reap_updates(tasks, &uncertain);
-                        let decision = retirement_decision(retire_supported, tasks.is_empty() && pending_retirement.is_none(), uncertain.load(Ordering::Acquire), offset);
+                        reap_updates(&mut menu_worker, &uncertain);
+                        // Empty handlers includes model callbacks; once they're reaped,
+                        // nothing can enqueue new menu work until we take another batch.
+                        let idle = tasks.is_empty()
+                            && menu_queue.as_ref().is_none_or(commands::MenuQueue::is_idle)
+                            && pending_retirement.is_none();
+                        let decision = retirement_decision(retire_supported, idle, uncertain.load(Ordering::Acquire), offset);
                         if matches!(decision, Retirement::Idle { .. }) {
                             // Do not cancel a live long poll. Its completion is
                             // the only local evidence that no request remains in flight.
@@ -822,7 +832,15 @@ async fn poll_updates(
                                 Retirement::Idle { next_offset: offset }
                             } else { Retirement::Uncertain };
                             let idle = matches!(decision, Retirement::Idle { .. });
-                            if reply.send(decision).is_ok() && idle { break 'telegram; }
+                            if reply.send(decision).is_ok() && idle {
+                                // The controller joins this poller before publishing a
+                                // credential. Close and join its now-idle menu worker too.
+                                drop(menu_queue);
+                                while let Some(worker) = menu_worker.join_next().await {
+                                    worker?;
+                                }
+                                break 'telegram;
+                            }
                             // Refusal or canceled request: process the original batch normally.
                         }
                         break updates;
@@ -872,6 +890,23 @@ async fn poll_updates(
                     if reviews.as_ref().is_some_and(|reviews| reviews.reviews_only) {
                         if let Some(id) = update["update_id"].as_i64() {
                             offset = offset.max(id.saturating_add(1));
+                        }
+                        continue;
+                    }
+                    if let Some(query) = update.get("callback_query") {
+                        if let Some(id) = update_id {
+                            offset = offset.max(id.saturating_add(1));
+                        }
+                        if has_choices
+                            && let Ok(permit) = model_controls.clone().try_acquire_owned()
+                        {
+                            let platform = platform.clone();
+                            let bridge = bridge.clone();
+                            let query = query.clone();
+                            tasks.spawn(async move {
+                                let _permit = permit;
+                                model_menu::click(&platform, &bridge, &query).await;
+                            });
                         }
                         continue;
                     }
@@ -934,10 +969,11 @@ async fn poll_updates(
                             }
                         };
                         if let Some(queue) = menu_queue
-                            && let Some(chat_id) = commands::private_chat_id(&update, &event.room)
+                            && let Some(target) =
+                                commands::private_menu_target(&update, &event.room)
                         {
                             // Full queues and Telegram registration failures never block a turn.
-                            let _ = queue.try_send(chat_id);
+                            queue.try_sync(target);
                         }
                         observe(scope, "handler_started");
                         let sink = PlatformSink::new(platform, event.clone())

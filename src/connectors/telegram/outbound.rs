@@ -11,6 +11,7 @@ enum TelegramApiRejectionKind {
     InvalidFormatting,
     ReplyTargetMissing,
     EditTargetMissing,
+    EditNotPermitted,
     Unchanged,
     DeleteTargetMissing,
 }
@@ -52,6 +53,9 @@ pub(crate) fn classify_api_rejection(
         ("editMessageText", "Bad Request: message to edit not found") => {
             TelegramApiRejectionKind::EditTargetMissing
         }
+        ("editMessageText", "Bad Request: message can't be edited") => {
+            TelegramApiRejectionKind::EditNotPermitted
+        }
         ("editMessageText", "Bad Request: message is not modified")
         | (
             "editMessageText",
@@ -63,6 +67,18 @@ pub(crate) fn classify_api_rejection(
         _ => return None,
     };
     Some(Error::new(TelegramApiRejection { kind }))
+}
+
+pub(super) fn model_outcome_edit_refused(error: &Error) -> bool {
+    error
+        .downcast_ref::<TelegramApiRejection>()
+        .is_some_and(|rejection| {
+            matches!(
+                rejection.kind,
+                TelegramApiRejectionKind::EditTargetMissing
+                    | TelegramApiRejectionKind::EditNotPermitted
+            )
+        })
 }
 
 #[derive(Clone, PartialEq, Eq)]

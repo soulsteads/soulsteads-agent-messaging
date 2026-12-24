@@ -20,6 +20,9 @@ lock = threading.RLock()
 subscribers = []
 backlog = []
 auth = 'Basic ' + base64.b64encode(('opencode:' + os.environ['OPENCODE_PASSWORD']).encode()).decode()
+if os.environ.get('NATIVE_FIXTURE_MODEL_LIFETIME'):
+    with (root / 'native-model-starts').open('a') as starts:
+        starts.write(f'{os.getpid()}\n')
 
 def save():
     state_file.write_text(json.dumps(state))
@@ -308,6 +311,14 @@ class Api(http.server.BaseHTTPRequestHandler):
                     save()
                     self.reply(status=204)
                 else:
+                    if os.environ.get('NATIVE_FIXTURE_MODEL_REFRESH'):
+                        manual = root / 'native-model-manual.json'
+                        if manual.is_file():
+                            change = json.loads(manual.read_text())
+                            assert session['info']['id'] == change['session']
+                            session['info']['model'] = change['model']
+                            manual.unlink()
+                            save()
                     if os.environ.get('NATIVE_FIXTURE_LATE_TERMINAL_MEDIA') and session['info'].get('outcome') == 'succeeded' and not session.get('lateMediaInjected'):
                         session['lateMediaInjected'] = True
                         tool = {'type': 'tool', 'id': 'call_late_media', 'name': 'fixture_media', 'state': {'status': 'completed', 'input': {}, 'content': [{'type': 'file', 'mime': 'image/png', 'uri': 'https://example.invalid/private'}]}}
@@ -397,6 +408,9 @@ class Api(http.server.BaseHTTPRequestHandler):
             elif parts[4] in ['agent', 'model']:
                 if parts[4] == 'model':
                     assert set(body['model']) <= {'providerID', 'id', 'variant'}, 'Model.Info is not Model.Ref'
+                    if os.environ.get('NATIVE_FIXTURE_MODEL_REFRESH'):
+                        with (root / 'native-model-writes.jsonl').open('a') as audit:
+                            audit.write(json.dumps({'session': parts[3], 'model': body['model']}) + '\n')
                 session['info'][parts[4]] = body[parts[4]]
                 if parts[4] == 'model' and os.environ.get('NATIVE_FIXTURE_NORMALIZE_MODEL_VARIANT'):
                     session['info']['model'].setdefault('variant', 'default')
@@ -471,5 +485,14 @@ if os.environ.get('NATIVE_FIXTURE_UNCERTAIN_INTERRUPT') or os.environ.get('NATIV
     with (root / 'backend-starts').open('a') as starts:
         starts.write('start\n')
 print(json.dumps({'url': 'http://127.0.0.1:' + str(server.server_port)}), flush=True)
+if os.environ.get('NATIVE_FIXTURE_MODEL_LIFETIME'):
+    def stop_for_model_test():
+        while not (root / 'native-model-stop').exists():
+            time.sleep(.01)
+        server.shutdown()
+        server.server_close()
+        (root / 'native-model-exited').touch()
+        os._exit(0)
+    threading.Thread(target=stop_for_model_test, daemon=True).start()
 sys.stdin.read()
 server.shutdown()
