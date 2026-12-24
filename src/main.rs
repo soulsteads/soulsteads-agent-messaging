@@ -110,6 +110,14 @@ enum WorkspaceCommand {
         #[arg(long, required = true)]
         access_key_stdin: bool,
     },
+    /// Validate and apply a new token for the same enrolled Telegram bot.
+    RotateTelegram {
+        #[arg(long)]
+        agent: String,
+        /// Read a private JSON object containing accessKey and token on non-terminal stdin.
+        #[arg(long, required = true)]
+        credentials_stdin: bool,
+    },
     /// Generate a private browser access key while the gateway is stopped.
     IssueKey {
         /// Existing absolute privateWorkspace.directory (owned by you, mode 0700).
@@ -1499,6 +1507,47 @@ async fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
                 Ok(())
             } else {
                 bail!("Telegram live apply did not select a new generation")
+            }
+        }
+        #[cfg(unix)]
+        Command::Workspace {
+            command:
+                WorkspaceCommand::RotateTelegram {
+                    agent,
+                    credentials_stdin,
+                },
+        } => {
+            use std::io::{IsTerminal, Read};
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct Credentials {
+                access_key: String,
+                token: String,
+            }
+            anyhow::ensure!(
+                credentials_stdin && !std::io::stdin().is_terminal(),
+                "Supply accessKey and token in a private JSON object on non-terminal input"
+            );
+            let mut input = String::new();
+            std::io::stdin().take(8193).read_to_string(&mut input)?;
+            anyhow::ensure!(input.len() <= 8192, "Invalid credential input");
+            let credentials: Credentials = serde_json::from_str(&input)
+                .map_err(|_| anyhow::anyhow!("Invalid credential input"))?;
+            let path = std::env::current_dir()?
+                .join(config.context("workspace rotate-telegram requires --config PATH")?);
+            let status = soulsteads_messaging::workspace::ConfigurationEditor::rotate_telegram_cli(
+                &path,
+                std::env::vars().collect(),
+                &agent,
+                &credentials.access_key,
+                &credentials.token,
+            )
+            .await?;
+            println!("{status}");
+            if status["outcome"] == "starting" {
+                Ok(())
+            } else {
+                bail!("Telegram credential rotation did not select a new generation")
             }
         }
         #[cfg(unix)]
