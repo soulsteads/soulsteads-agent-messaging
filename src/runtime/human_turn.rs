@@ -3,7 +3,7 @@
 use super::{
     Bridge, Conversation, ConversationSlot, Event, MatrixTurn, SessionOpen, Sink,
     controls::{
-        MATRIX_COMMAND_MENU, effort_config_option, matrix_session_control, model_settings_messages,
+        effort_config_option, matrix_command_menu, matrix_session_control, model_settings_messages,
         telegram_model_view,
     },
     finish_response, observe_response,
@@ -44,7 +44,7 @@ pub(super) enum HumanInput {
 }
 
 impl HumanInput {
-    fn command_text(self, text: &str) -> &str {
+    pub(super) fn command_text(self, text: &str) -> &str {
         match self {
             Self::Chat | Self::WebCommands => text,
             Self::Attachment => "",
@@ -263,7 +263,7 @@ impl Bridge {
         }
         if event.platform == "matrix" && matches!(command.as_str(), "/help" | "/h") {
             return sink
-                .emit(json!({"type":"notice","text":MATRIX_COMMAND_MENU}))
+                .emit(json!({"type":"notice","text":matrix_command_menu()}))
                 .await;
         }
         if event.platform != "matrix"

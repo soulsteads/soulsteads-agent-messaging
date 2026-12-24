@@ -77,6 +77,13 @@ In `soulsteads-messaging.json`, enable Slack and allowlist the people who may ru
 3. Look for an actual reply in the channel thread or DM. A connected socket alone
    doesn't prove that Slack delivered the message or that the bot could reply.
 
+## Find commands in a thread
+
+Mention the bot with `!help` (for example, `@YourBot !help`). In an allowed
+direct message, send `!help` on its own. Status, backend setup, and model
+commands also have plain-text forms such as `@YourBot !model`. These work
+without a Slack slash-command registration and use the existing access rules.
+
 ## Optional channel traffic and files
 
 - The manifest subscribes only to DMs and mentions. To handle unmentioned thread

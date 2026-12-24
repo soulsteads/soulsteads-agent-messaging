@@ -48,6 +48,32 @@ fn audit(directory: &Path) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn matrix_addressed_help_lists_text_controls_without_opening_acp() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = configuration(root.path(), json!([]), json!({}));
+    cfg["matrix"]["respondToAllMessages"] = json!(false);
+    cfg["matrix"]["allowedRooms"] = json!(["!room:local"]);
+    cfg["matrix"]["allowedUsers"] = json!(["@user:local"]);
+    let bridge = Bridge::new(cfg, BTreeMap::new(), root.path().join("sessions")).unwrap();
+    let sink = Recorder::default();
+    let mut foreign = event("!oc !help");
+    foreign.room = "!foreign:local".into();
+    let mut denied = event("!oc !help");
+    denied.user = "@denied:local".into();
+    for rejected in [event("!help"), foreign, denied] {
+        bridge.handle(rejected, &sink).await.unwrap();
+    }
+    assert!(sink.0.lock().await.is_empty());
+    bridge.handle(event("!oc !help"), &sink).await.unwrap();
+    bridge.handle(event("!oc !status"), &sink).await.unwrap();
+    let entries = sink.0.lock().await;
+    let replies: Vec<_> = entries.iter().filter_map(|row| row["text"].as_str()).collect();
+    assert!(replies.iter().any(|text| text.contains("Matrix commands:") && text.contains("!bridge-config") && text.contains("!model")), "{replies:?}");
+    assert!(replies.iter().any(|text| text.starts_with("Backend: opencode\nMessages: 0")), "{replies:?}");
+    assert!(!root.path().join("audit.jsonl").exists(), "text menu opened ACP");
+}
+
+#[tokio::test]
 async fn matrix_intentional_mention_routes_the_original_text() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = configuration(dir.path(), json!([{"text":"fixture reply"}]), json!({}));
