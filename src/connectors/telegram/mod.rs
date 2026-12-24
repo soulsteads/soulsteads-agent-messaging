@@ -71,6 +71,52 @@ struct RetirementRequest {
 }
 type RetirementRequests = mpsc::Receiver<RetirementRequest>;
 
+/// A bounded, non-consuming check of the saved Telegram token. This does not
+/// start a consumer, mutate webhook settings, or claim any messages.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Readiness {
+    MissingCredential,
+    CredentialOrConnectionFailed,
+    WebhookConflict,
+    VerifiedForPolling,
+}
+
+pub(super) async fn check_readiness(platform: &Platform) -> Readiness {
+    if platform.token.trim().is_empty() {
+        return Readiness::MissingCredential;
+    }
+    let checked = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let (identity, acknowledged) = platform
+            .api_with_telegram_ack("POST", "getMe", json!({}))
+            .await
+            .ok()?;
+        if !acknowledged
+            || identity["is_bot"] != true
+            || !identity["id"].as_i64().is_some_and(|id| id > 0)
+        {
+            return None;
+        }
+        let (webhook, acknowledged) = platform
+            .api_with_telegram_ack("POST", "getWebhookInfo", json!({}))
+            .await
+            .ok()?;
+        if !acknowledged {
+            return None;
+        }
+        Some(if webhook["url"].as_str()?.is_empty() {
+            Readiness::VerifiedForPolling
+        } else {
+            Readiness::WebhookConflict
+        })
+    })
+    .await;
+    checked
+        .ok()
+        .flatten()
+        .unwrap_or(Readiness::CredentialOrConnectionFailed)
+}
+
 async fn next_retirement(requests: &mut Option<RetirementRequests>) -> Option<RetirementRequest> {
     match requests {
         Some(requests) => requests.recv().await,
@@ -425,6 +471,97 @@ mod retirement_tests {
             .await
             .unwrap()
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn public_readiness_refuses_untrusted_token_path_syntax_before_network() {
+        for malformed in [
+            "123:../foo",
+            "123:abc/def",
+            "x:abc",
+            "123:",
+            "123:abc?query",
+            "123:a\n",
+        ] {
+            assert_eq!(
+                crate::connectors::http::test_telegram_readiness(malformed).await,
+                Readiness::CredentialOrConnectionFailed
+            );
+        }
+        assert_eq!(
+            crate::connectors::http::test_telegram_readiness("").await,
+            Readiness::MissingCredential
+        );
+    }
+
+    #[tokio::test]
+    async fn readiness_is_non_consuming_and_requires_verified_bot_and_webhook_state() {
+        for (identity, webhook, expected, count) in [
+            (
+                json!({"ok":true,"result":{"is_bot":true,"id":11}}),
+                json!({"ok":true,"result":{"url":""}}),
+                Readiness::VerifiedForPolling,
+                2,
+            ),
+            (
+                json!({"ok":true,"result":{"is_bot":true,"id":11}}),
+                json!({"ok":true,"result":{"url":"https://example.invalid/webhook"}}),
+                Readiness::WebhookConflict,
+                2,
+            ),
+            (
+                json!({"ok":false,"error_code":401}),
+                json!({}),
+                Readiness::CredentialOrConnectionFailed,
+                1,
+            ),
+            (
+                json!({"result":{"is_bot":true,"id":11}}),
+                json!({}),
+                Readiness::CredentialOrConnectionFailed,
+                1,
+            ),
+            (
+                json!({"ok":true,"result":{"is_bot":true,"id":11}}),
+                json!({"ok":true,"result":{}}),
+                Readiness::CredentialOrConnectionFailed,
+                2,
+            ),
+        ] {
+            let calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let seen = calls.clone();
+            let server = Router::new().fallback(any(move |request: Request| {
+                let identity = identity.clone();
+                let webhook = webhook.clone();
+                let seen = seen.clone();
+                async move {
+                    let path = request.uri().path().rsplit('/').next().unwrap().to_owned();
+                    seen.lock().unwrap().push(path.clone());
+                    Json(match path.as_str() {
+                        "getMe" => identity,
+                        "getWebhookInfo" => webhook,
+                        _ => panic!("readiness made a consuming request"),
+                    })
+                }
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(axum::serve(listener, server).into_future());
+            assert_eq!(
+                check_readiness(&Platform::new("telegram", &base, "fixture", "", "")).await,
+                expected
+            );
+            assert_eq!(calls.lock().unwrap().len(), count);
+            if count == 2 {
+                assert_eq!(*calls.lock().unwrap(), vec!["getMe", "getWebhookInfo"]);
+            }
+            assert_eq!(
+                check_readiness(&Platform::new("telegram", &base, "", "", "")).await,
+                Readiness::MissingCredential
+            );
+            assert_eq!(calls.lock().unwrap().len(), count);
+            server.abort();
+        }
     }
 
     #[test]

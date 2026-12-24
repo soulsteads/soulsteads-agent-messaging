@@ -412,10 +412,47 @@
       }
       if (typeof current.credentialConfigured === 'boolean') {
         const info = node('p', current.credentialConfigured
-          ? 'Credentials are configured on the host. Connection not tested here.'
+          ? (current.id === 'telegram' ? 'Credentials are configured on the host. Use the test below to verify the saved connection.' : 'Credentials are configured on the host. Connection not tested here.')
           : 'Add credentials on the host before enabling this connector.');
         info.className = 'connector-instructions';
         card.append(info);
+      }
+      if (current.id === 'telegram') {
+        const test = node('button', 'Test saved Telegram connection');
+        test.type = 'button';
+        test.dataset.configurationNavigation = '';
+        const result = node('p');
+        result.setAttribute('role', 'status');
+        card.append(test, result);
+        updateCards.push(() => { test.disabled = busy || stale || state.locked; });
+        test.addEventListener('click', async () => {
+          if (busy || stale || state.locked) return;
+          busy = saving = true;
+          result.textContent = 'Checking saved credentials and polling mode…';
+          sync();
+          try {
+            const response = await api(endpoint + '/test-telegram', 'POST', {agent: agent.id, revision: model.revision});
+            if (state.locked || !result.isConnected) return;
+            const messages = {
+              missing_credential: 'Telegram bot token is missing.',
+              credential_or_connection_failed: 'Telegram credentials could not be verified or the API could not be reached.',
+              webhook_conflict: 'Token verified, but an existing webhook prevents polling. No webhook was changed.',
+              verified_for_polling: 'Credentials and polling mode verified. No consumer started; delivery not tested.',
+            };
+            result.textContent = messages[response.status] || 'The status could not be verified.';
+          } catch (error) {
+            if (state.locked || !result.isConnected) return;
+            if (error.httpStatus === 409) {
+              stale = true;
+              result.textContent = 'Configuration changed during the test. Reload and retry.';
+            } else {
+              result.textContent = 'Could not test the saved configuration.';
+            }
+          } finally {
+            busy = saving = false;
+            sync();
+          }
+        });
       }
       if (current.setupGuidance) {
         const guidance = node('p', current.setupGuidance);

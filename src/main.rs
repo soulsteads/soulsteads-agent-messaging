@@ -92,6 +92,13 @@ enum WorkspaceCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Check a saved Telegram credential and webhook state without starting a consumer.
+    TestTelegram {
+        #[arg(long)]
+        agent: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Generate a private browser access key while the gateway is stopped.
     IssueKey {
         /// Existing absolute privateWorkspace.directory (owned by you, mode 0700).
@@ -1338,6 +1345,41 @@ async fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
                 }
             }
             Ok(())
+        }
+        #[cfg(unix)]
+        Command::Workspace {
+            command: WorkspaceCommand::TestTelegram { agent, json },
+        } => {
+            let path = config.context("workspace test-telegram requires --config PATH")?;
+            let path = std::env::current_dir()?.join(path);
+            let status = soulsteads_messaging::workspace::ConfigurationEditor::test_saved_telegram(
+                &path, std::env::vars().collect(), &agent,
+            ).await.map_err(|_| anyhow::anyhow!("Telegram test unavailable; check the owner-only gateway manifest and agent selection."))?;
+            use soulsteads_messaging::connectors::http::TelegramReadiness::*;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"source":"saved_manifest","status":status,"consumerStarted":false})
+                );
+            } else {
+                println!(
+                    "{}",
+                    match status {
+                        MissingCredential => "Telegram bot token is missing.",
+                        CredentialOrConnectionFailed =>
+                            "Telegram credentials could not be verified or the API could not be reached.",
+                        WebhookConflict =>
+                            "Telegram token verified, but an existing webhook prevents polling. No webhook was changed.",
+                        VerifiedForPolling =>
+                            "Telegram credentials and polling mode verified. No consumer started; delivery not tested.",
+                    }
+                );
+            }
+            if status == VerifiedForPolling {
+                Ok(())
+            } else {
+                bail!("Telegram readiness check not successful")
+            }
         }
         #[cfg(unix)]
         Command::Workspace {

@@ -204,6 +204,20 @@ inspection, not a live connection check or a configuration writer. Existing
 Workspace edits are still staged until restart; live credential setup and
 per-connector apply are tracked in [#274](https://github.com/soulsteads/soulsteads-agent-messaging/issues/274).
 
+To explicitly check a **saved Telegram credential** from the CLI:
+
+```sh
+soulsteads-messaging workspace test-telegram --agent research --config /absolute/private/gateway.json
+```
+
+Or select Telegram in the authenticated Workspace Configuration and choose
+**Test saved Telegram connection**. This checks the official Bot API identity
+and whether a webhook conflicts with polling; it does not remove the webhook
+or read/acknowledge messages. A successful check does not mean a consumer is
+active or that messages have been delivered. Credential entry and activation
+without restarting remain separate work under #274. The CLI returns a nonzero
+exit status if the credential or polling readiness cannot be verified.
+
 ### Inspect and validate settings locally
 
 ```sh
