@@ -17,6 +17,13 @@ const TELEGRAM: &[Field] = &[
     ("threadIsolation", "Isolate threads", "boolean"),
     ("attachments.enabled", "Allow attachments", "boolean"),
     ("attachments.maxFileBytes", "Maximum file bytes", "number"),
+    (
+        "attachments.maxFilesPerMessage",
+        "Maximum files per message",
+        "number",
+    ),
+    ("ignoreChats", "Ignored chats", "list"),
+    ("ignoreUsers", "Ignored users", "list"),
 ];
 const MATRIX: &[Field] = &[
     ("enabled", "Enabled", "boolean"),
@@ -31,12 +38,26 @@ const MATRIX: &[Field] = &[
         "Respond to thread replies",
         "boolean",
     ),
+    ("ignoreRooms", "Ignored rooms", "list"),
+    ("ignoreUsers", "Ignored users", "list"),
+    (
+        "respondToAllMessages",
+        "Respond to all admitted messages",
+        "boolean",
+    ),
     ("formatHtml", "Formatted HTML", "boolean"),
     ("encryption.enabled", "End-to-end encryption", "boolean"),
 ];
 const MATTERMOST: &[Field] = &[
     ("enabled", "Enabled", "boolean"),
     ("teamName", "Team name", "text"),
+    ("ignoreChannels", "Ignored channels", "list"),
+    ("ignoreUsers", "Ignored users", "list"),
+    (
+        "respondToAllMessages",
+        "Respond to all admitted messages",
+        "boolean",
+    ),
     ("allowedUsers", "Allowed users", "list"),
     ("respondToMentions", "Respond to mentions", "boolean"),
     (
@@ -50,6 +71,13 @@ const SLACK: &[Field] = &[
     ("enabled", "Enabled", "boolean"),
     ("allowedUsers", "Allowed users", "list"),
     ("allowDirectMessages", "Allow direct messages", "boolean"),
+    ("allowedChannels", "Allowed channels (optional)", "list"),
+    ("ignoreUsers", "Ignored users", "list"),
+    (
+        "respondToAllMessages",
+        "Respond to all admitted messages",
+        "boolean",
+    ),
     (
         "respondToThreadReplies",
         "Respond to thread replies",
@@ -89,6 +117,39 @@ fn fields(id: &str) -> Option<(&'static [Field], &'static [&'static str])> {
     })
 }
 
+fn endpoint_configured(value: &Value) -> bool {
+    value
+        .as_str()
+        .filter(|s| !s.contains("{env:"))
+        .is_some_and(|s| {
+            url::Url::parse(s).is_ok_and(|url| {
+                matches!(url.scheme(), "http" | "https")
+                    && url.host().is_some()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+            })
+        })
+}
+
+fn setup_requirements(id: &str, effective: &Value) -> Vec<Value> {
+    if id == "web" {
+        return Vec::new();
+    }
+    let connector = &effective[id];
+    let mut requirements = vec![json!({
+        "key":"allowedUsers","label":"Allowed users or explicit host allow-all policy",
+        "configured": connector["allowAllUsers"] == true || connector["allowedUsers"].as_array().is_some_and(|users|
+            users.iter().any(|user| user.as_str().is_some_and(|s| !s.trim().is_empty() && !s.contains("{env:")))),
+        "hostManaged": connector["allowAllUsers"] == true
+    })];
+    match id {
+        "matrix" => requirements.push(json!({"key":"homeserver","label":"Homeserver URL","configured":endpoint_configured(&connector["homeserver"]),"hostManaged":true})),
+        "mattermost" => requirements.push(json!({"key":"url","label":"Mattermost server URL","configured":endpoint_configured(&connector["url"]),"hostManaged":true})),
+        _ => {}
+    }
+    requirements
+}
+
 fn credential_label(key: &str) -> &'static str {
     match key {
         "token" => "Bot token",
@@ -105,16 +166,16 @@ fn setup_guidance(id: &str) -> &'static str {
             "Create or select a Telegram bot and enroll its bot token on the host. Set the allowed users before enabling."
         }
         "matrix" => {
-            "Enroll the Matrix homeserver, bot account, and access token on the host. Review allowed users and rooms before enabling."
+            "Enroll the Matrix homeserver and gateway access token on the host. Messaging resolves the account and device from that token. Review allowed users and rooms before enabling."
         }
         "mattermost" => {
-            "Enroll the Mattermost server URL and bot token on the host. Review allowed users before enabling."
+            "Enroll the Mattermost server URL and bot token on the host. Team name is optional; review allowed users before enabling."
         }
         "slack" => {
             "Enroll both the bot token and app-level Socket Mode token on the host. Review allowed users before enabling."
         }
         "discord" => {
-            "Enroll the Discord bot token on the host. Review allowed users before enabling."
+            "Enroll the Discord bot token on the host. Review allowed users and the optional host-managed channel-ID restriction before enabling."
         }
         "whatsapp" => {
             "WhatsApp uses account pairing, not an API key. Pair on the host after enabling; this screen cannot verify pairing."
@@ -218,6 +279,14 @@ pub(super) fn connector_cards(raw: &Value, effective: &Value) -> Value {
                 json!(requirements.iter().all(|item| item["configured"] == true));
             card["credentialRequirements"] = json!(requirements);
         }
+        let requirements = setup_requirements(id, effective);
+        let prerequisites = requirements.iter().all(|row| row["configured"] == true);
+        card["setupRequirements"] = json!(requirements);
+        card["setupConfigured"] =
+            json!(prerequisites && card["credentialConfigured"].as_bool().unwrap_or(true));
+        card["usesPairing"] = json!(id == "whatsapp");
+        // Inspecting a manifest alone must never claim a live connection.
+        card["liveStatus"] = json!({"state":"not_checked","connectionVerified":false});
         result.push(card);
     }
     Value::Array(result)
@@ -328,6 +397,64 @@ mod tests {
         );
         assert_eq!(raw["telegram"], before["telegram"]);
         assert_eq!(raw["acp"], before["acp"]);
+    }
+
+    #[test]
+    fn complete_saved_setup_is_not_live_and_missing_server_or_admission_is_flagged() {
+        let raw = json!({
+            "telegram":{"token":"123:fixture-token","allowedUsers":["1"]},
+            "matrix":{"homeserver":"https://private.example","accessToken":"private-matrix-token","allowedUsers":["@user:example"]},
+            "mattermost":{"token":"private-mm-token","allowedUsers":["1"]},
+            "slack":{"botToken":"private-slack-bot","appToken":"private-slack-app"},
+            "discord":{"botToken":"private-discord-token","allowedUsers":["2"]}
+        });
+        let effective = crate::config::normalize(raw.clone(), &Default::default()).unwrap();
+        let cards = connector_cards(&raw, &effective);
+        let card = |id: &str| {
+            cards
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|card| card["id"] == id)
+                .unwrap()
+        };
+        for id in ["telegram", "matrix", "discord"] {
+            assert_eq!(card(id)["setupConfigured"], true);
+            assert_eq!(card(id)["liveStatus"]["state"], "not_checked");
+            assert_eq!(card(id)["connectionVerified"], false);
+        }
+        assert_eq!(card("mattermost")["setupConfigured"], false);
+        assert_eq!(card("slack")["setupConfigured"], false);
+        assert!(
+            card("mattermost")["setupRequirements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["key"] == "url" && r["configured"] == false && r["hostManaged"] == true)
+        );
+        assert!(
+            card("slack")["setupRequirements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["key"] == "allowedUsers" && r["configured"] == false)
+        );
+        let output = cards.to_string();
+        for secret in [
+            "private.example",
+            "fixture-token",
+            "private-matrix-token",
+            "private-mm-token",
+            "private-slack-bot",
+            "private-slack-app",
+            "private-discord-token",
+        ] {
+            assert!(!output.contains(secret));
+        }
+        if cfg!(feature = "platform-sdks") {
+            assert_eq!(card("whatsapp")["usesPairing"], true);
+            assert_eq!(card("whatsapp")["connectionVerified"], false);
+        }
     }
 
     #[test]
