@@ -1,0 +1,25 @@
+# Include inside a dedicated private HTTPS server block. Replace the example
+# source address with the exact address of the Mattermost server as seen by Nginx.
+# Do not use a public listener or put the key in this tracked file.
+
+location ~ ^/mattermost/native/(slash|action)$ {
+    allow 192.0.2.10;
+    deny all;
+
+    limit_except POST {
+        deny all;
+    }
+
+    # Protect this file; it contains exactly this directive with the real key:
+    # proxy_set_header X-Messaging-Mattermost-Key "REPLACE_WITH_THE_PRIVATE_KEY";
+    # proxy_set_header replaces any client-provided header of the same name.
+    include /etc/nginx/secrets/mattermost-native-proxy-key.conf;
+
+    # No URI suffix: keep the native endpoint path and request body unchanged.
+    proxy_pass http://127.0.0.1:17432;
+}
+
+# This virtual host has no other application or proxy routes.
+location / {
+    return 404;
+}
