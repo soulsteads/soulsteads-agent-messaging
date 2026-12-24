@@ -351,6 +351,7 @@ struct App {
 struct Core {
     config: Arc<Config>,
     editor: Option<Arc<super::ConfigurationEditor>>,
+    telegram_controls: BTreeMap<String, crate::connectors::http::TelegramControl>,
     login: Option<Login>,
     agents: Arc<BTreeMap<String, Arc<Bridge>>>,
     cooldowns: BTreeMap<String, Arc<Mutex<Option<Instant>>>>,
@@ -724,6 +725,7 @@ impl Workspace {
             core: Arc::new(Core {
                 config: Arc::new(config),
                 editor: None,
+                telegram_controls: BTreeMap::new(),
                 login,
                 cooldowns: agents
                     .keys()
@@ -747,6 +749,16 @@ impl Workspace {
         Arc::get_mut(&mut self.core)
             .expect("Workspace has not started")
             .editor = Some(Arc::new(editor));
+        self
+    }
+
+    pub fn with_telegram_controls(
+        mut self,
+        controls: BTreeMap<String, crate::connectors::http::TelegramControl>,
+    ) -> Self {
+        Arc::get_mut(&mut self.core)
+            .expect("Workspace has not started")
+            .telegram_controls = controls;
         self
     }
 
@@ -777,6 +789,10 @@ impl Workspace {
             .route(
                 "/api/configuration/test-telegram",
                 post(test_telegram_configuration).layer(DefaultBodyLimit::max(4096)),
+            )
+            .route(
+                "/api/configuration/apply-telegram",
+                post(apply_telegram_configuration).layer(DefaultBodyLimit::max(4096)),
             )
             .route("/api/attention", get(attention))
             .route("/api/agents/{agent}/chat", get(chat))
@@ -1242,6 +1258,20 @@ async fn network_candidates(app: &App, value: &mut Value) -> Result<(), Error> {
     Ok(())
 }
 
+fn decorate_telegram_controls(app: &App, value: &mut Value) {
+    if value["telegramLiveApplyEnrolled"] != true {
+        return;
+    }
+    for agent in value["agents"].as_array_mut().into_iter().flatten() {
+        if let Some(control) = agent["id"]
+            .as_str()
+            .and_then(|id| app.telegram_controls.get(id))
+        {
+            agent["telegramLiveApply"] = json!(control.status());
+        }
+    }
+}
+
 async fn gateway_configuration(State(app): State<App>) -> Api<Json<Value>> {
     let editor = app.editor.clone().ok_or(EDITOR_DISABLED)?;
     let mut value = tokio::task::spawn_blocking(move || editor.get())
@@ -1249,6 +1279,7 @@ async fn gateway_configuration(State(app): State<App>) -> Api<Json<Value>> {
         .map_err(|_| STORAGE)?
         .map_err(configuration_failure)?;
     network_candidates(&app, &mut value).await?;
+    decorate_telegram_controls(&app, &mut value);
     Ok(Json(value))
 }
 
@@ -1282,6 +1313,46 @@ async fn test_telegram_configuration(
         .map_err(configuration_failure)?;
     Ok(Json(
         json!({"source":"saved_manifest","status":status,"consumerStarted":false}),
+    ))
+}
+
+async fn apply_telegram_configuration(
+    State(app): State<App>,
+    Json(input): Json<TelegramProbe>,
+) -> Api<Json<Value>> {
+    if app.stopping.load(Ordering::SeqCst) {
+        return Err(STOPPING);
+    }
+    let editor = app.editor.clone().ok_or(EDITOR_DISABLED)?;
+    let control = app.telegram_controls.get(&input.agent).cloned().ok_or((
+        StatusCode::NOT_FOUND,
+        "Live Telegram apply is not enrolled for this running connector.",
+    ))?;
+    let bridge = app.agents.get(&input.agent).ok_or((
+        StatusCode::NOT_FOUND,
+        "The agent is not configured for this workspace.",
+    ))?;
+    let policy = bridge.config["telegram"].clone();
+    let checker = editor.clone();
+    let agent = input.agent.clone();
+    let revision = input.revision.clone();
+    let current = policy.clone();
+    let token = tokio::task::spawn_blocking(move || {
+        checker.telegram_apply_candidate(&agent, &revision, &current)
+    })
+    .await
+    .map_err(|_| STORAGE)?
+    .map_err(configuration_failure)?;
+    // The request body holds only the enrolled agent and revision. The
+    // running consumer owns the handoff if the browser disconnects.
+    let still_current = Arc::new(move || {
+        editor
+            .telegram_apply_candidate(&input.agent, &input.revision, &policy)
+            .is_ok()
+    });
+    let outcome = control.apply_saved(token, still_current).await;
+    Ok(Json(
+        json!({"outcome":outcome,"connection":control.status(),"source":"saved_manifest"}),
     ))
 }
 
@@ -1322,6 +1393,7 @@ async fn save_gateway_configuration(
         .map_err(|_| STORAGE)?
         .map_err(configuration_failure)?;
     network_candidates(&app, &mut value).await?;
+    decorate_telegram_controls(&app, &mut value);
     Ok(Json(value))
 }
 
