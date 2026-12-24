@@ -82,19 +82,24 @@ pub enum Readiness {
     VerifiedForPolling,
 }
 
-pub(super) async fn check_readiness(platform: &Platform) -> Readiness {
+// Internal proof of a non-consuming check against the candidate provider.
+// Never serialize or expose identity details through the readiness endpoint.
+struct VerifiedBot {
+    id: i64,
+    origin: String,
+}
+
+async fn verify_bot(platform: &Platform) -> std::result::Result<VerifiedBot, Readiness> {
     if platform.token.trim().is_empty() {
-        return Readiness::MissingCredential;
+        return Err(Readiness::MissingCredential);
     }
     let checked = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let (identity, acknowledged) = platform
             .api_with_telegram_ack("POST", "getMe", json!({}))
             .await
             .ok()?;
-        if !acknowledged
-            || identity["is_bot"] != true
-            || !identity["id"].as_i64().is_some_and(|id| id > 0)
-        {
+        let id = identity["id"].as_i64().filter(|id| *id > 0)?;
+        if !acknowledged || identity["is_bot"] != true {
             return None;
         }
         let (webhook, acknowledged) = platform
@@ -105,16 +110,79 @@ pub(super) async fn check_readiness(platform: &Platform) -> Readiness {
             return None;
         }
         Some(if webhook["url"].as_str()?.is_empty() {
-            Readiness::VerifiedForPolling
+            let origin = url::Url::parse(&platform.base)
+                .ok()?
+                .origin()
+                .ascii_serialization();
+            Ok(VerifiedBot { id, origin })
         } else {
-            Readiness::WebhookConflict
+            Err(Readiness::WebhookConflict)
         })
     })
     .await;
     checked
         .ok()
         .flatten()
-        .unwrap_or(Readiness::CredentialOrConnectionFailed)
+        .unwrap_or(Err(Readiness::CredentialOrConnectionFailed))
+}
+
+pub(super) async fn check_readiness(platform: &Platform) -> Readiness {
+    match verify_bot(platform).await {
+        Ok(_) => Readiness::VerifiedForPolling,
+        Err(reason) => reason,
+    }
+}
+
+// A candidate must be verified without polling or deleting its webhook. Bind
+// the cursor to the existing admitted bot and exact provider origin; different
+// identities cannot inherit a cursor or existing conversation state.
+struct Replacement {
+    platform: Platform,
+    identity: VerifiedBot,
+}
+
+async fn prepare_replacement(current: &Platform, mut candidate: Platform) -> Option<Replacement> {
+    if current.kind != "telegram" || candidate.kind != "telegram" || current.base != candidate.base
+    {
+        return None;
+    }
+    let identity = verify_bot(&candidate).await.ok()?;
+    if current.bot.parse::<i64>().ok() != Some(identity.id) {
+        return None;
+    }
+    candidate.bot = current.bot.clone();
+    candidate.username = current.username.clone();
+    Some(Replacement {
+        platform: candidate,
+        identity,
+    })
+}
+
+impl Replacement {
+    /// The caller must join the old consumer before using this binding. A
+    /// prepared receipt, failure, or unknown cursor cannot start a replacement.
+    fn resume(self, retirement: Retirement) -> Option<(Platform, PollStart)> {
+        let Retirement::Idle { next_offset } = retirement else {
+            return None;
+        };
+        Some((
+            self.platform,
+            PollStart::Resume(ResumeCursor {
+                identity: self.identity,
+                next_offset,
+            }),
+        ))
+    }
+}
+
+struct ResumeCursor {
+    identity: VerifiedBot,
+    next_offset: i64,
+}
+
+enum PollStart {
+    Boot,
+    Resume(ResumeCursor),
 }
 
 async fn next_retirement(requests: &mut Option<RetirementRequests>) -> Option<RetirementRequest> {
@@ -162,7 +230,7 @@ pub(crate) async fn poll(
     let notice_platform = platform.clone();
     let notice_bridge = bridge.clone();
     tokio::select! {
-        result = poll_updates(platform, bridge, shutdown, capacity, tasks, reviews, None) => result,
+        result = poll_updates(platform, bridge, shutdown, capacity, tasks, reviews, None, PollStart::Boot) => result,
         _ = async {
             match notices {
                 Some(reviews) => reviews.notices(&notice_platform, &notice_bridge, notice_shutdown).await,
@@ -180,7 +248,20 @@ async fn poll_updates(
     tasks: &mut tokio::task::JoinSet<()>,
     reviews: Option<Arc<skill_reviews::SkillReviews>>,
     mut retirement: Option<RetirementRequests>,
+    start: PollStart,
 ) -> Result<()> {
+    let drop_pending = bridge
+        .env
+        .get("TELEGRAM_DROP_PENDING")
+        .is_some_and(|value| value == "1");
+    if matches!(&start, PollStart::Resume(_)) {
+        anyhow::ensure!(
+            reviews.is_none()
+                && bridge.config["telegram"]["nativeCommands"] != true
+                && !drop_pending,
+            "Telegram handoff does not support auxiliary or destructive startup modes"
+        );
+    }
     // Keep one bounded lane for approvals so 64 permission-waiting
     // prompts cannot prevent their own approval or denial.
     let controls = Arc::new(Semaphore::new(1));
@@ -191,16 +272,28 @@ async fn poll_updates(
         menu_worker.spawn(commands::sync_menus(platform.clone(), rx));
         tx
     });
-    let drop_pending = bridge
-        .env
-        .get("TELEGRAM_DROP_PENDING")
-        .is_some_and(|value| value == "1");
-    let _ = tokio::select! {
-        _=shutdown.changed()=>return Ok(()),
-        result=platform.api("POST","deleteWebhook",json!({"drop_pending_updates":drop_pending}))=>result,
+    let boot = matches!(&start, PollStart::Boot);
+    let mut offset = match start {
+        PollStart::Boot => {
+            let _ = tokio::select! {
+                _=shutdown.changed()=>return Ok(()),
+                result=platform.api("POST","deleteWebhook",json!({"drop_pending_updates":drop_pending}))=>result,
+            };
+            0
+        }
+        PollStart::Resume(cursor) => {
+            anyhow::ensure!(
+                platform.bot.parse::<i64>().ok() == Some(cursor.identity.id)
+                    && url::Url::parse(&platform.base)?
+                        .origin()
+                        .ascii_serialization()
+                        == cursor.identity.origin,
+                "Telegram handoff identity differs"
+            );
+            cursor.next_offset
+        }
     };
-    let mut offset = 0;
-    if drop_pending {
+    if boot && drop_pending {
         let pending = tokio::select! {
             _=shutdown.changed()=>return Ok(()),
             pending=platform.api("POST","getUpdates",json!({"timeout":0,"allowed_updates":["message"]}))=>pending,
@@ -564,6 +657,202 @@ mod retirement_tests {
         }
     }
 
+    #[derive(Clone, Default)]
+    struct HandoffFixture {
+        calls: Arc<std::sync::Mutex<Vec<(String, String, Option<i64>)>>>,
+        old_polls: Arc<AtomicUsize>,
+        new_polls: Arc<AtomicUsize>,
+        old_waiting: Arc<Notify>,
+        old_release: Arc<Notify>,
+        new_waiting: Arc<Notify>,
+    }
+
+    async fn handoff_endpoint(
+        State(fixture): State<HandoffFixture>,
+        request: Request,
+    ) -> Json<serde_json::Value> {
+        let parts = request
+            .uri()
+            .path()
+            .trim_start_matches('/')
+            .split('/')
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let [token, action] = parts.as_slice() else {
+            panic!("invalid fixture path")
+        };
+        let bytes = axum::body::to_bytes(request.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        fixture.calls.lock().unwrap().push((
+            token.clone(),
+            action.clone(),
+            body["offset"].as_i64(),
+        ));
+        let result = match action.as_str() {
+            "getMe" if token == "botbad" => return Json(json!({"ok":false,"error_code":401})),
+            "getMe" => {
+                json!({"id":if token == "botwrong" { 100 } else { 99 },"is_bot":true,"username":"fixture"})
+            }
+            "getWebhookInfo" => {
+                json!({"url":if token == "botwebhook" {"https://example.invalid/webhook"} else {""}})
+            }
+            "deleteWebhook" if token == "botold" => json!(true),
+            "getUpdates" if token == "botold" => {
+                if fixture.old_polls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    json!([{"update_id":42,"message":{"message_id":42,"chat":{"id":9,"type":"private"},"from":{"id":8},"text":"old"}}])
+                } else {
+                    fixture.old_waiting.notify_one();
+                    fixture.old_release.notified().await;
+                    json!([{"update_id":43,"message":{"message_id":43,"chat":{"id":9,"type":"private"},"from":{"id":8},"text":"unclaimed"}}])
+                }
+            }
+            "getUpdates" if token == "botnew" => {
+                if fixture.new_polls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    json!([{"update_id":43,"message":{"message_id":43,"chat":{"id":9,"type":"private"},"from":{"id":8},"text":"next"}}])
+                } else {
+                    fixture.new_waiting.notify_one();
+                    std::future::pending::<serde_json::Value>().await
+                }
+            }
+            _ => panic!("candidate attempted an unexpected consuming operation"),
+        };
+        Json(json!({"ok":true,"result":result}))
+    }
+
+    #[tokio::test]
+    async fn verified_same_identity_handoff_resumes_exact_cursor_without_bootstrap() {
+        let fixture = HandoffFixture::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(
+            axum::serve(
+                listener,
+                Router::new()
+                    .fallback(any(handoff_endpoint))
+                    .with_state(fixture.clone()),
+            )
+            .into_future(),
+        );
+        let old = Platform::new("telegram", &base, "old", "99", "fixture");
+        let directory = tempfile::tempdir().unwrap();
+        let config = crate::config::load(&json!({"telegram":{"allowedUsers":["7"]},"sessionStorePath":directory.path().join("sessions.json")}).to_string(), &BTreeMap::new()).unwrap();
+        let bridge = Arc::new(
+            Bridge::new(config, BTreeMap::new(), directory.path().join("sessions")).unwrap(),
+        );
+        let (_stop, mut old_shutdown) = watch::channel(false);
+        let (tx, rx) = mpsc::channel(1);
+        let running = old.clone();
+        let old_bridge = bridge.clone();
+        let old_task = tokio::spawn(async move {
+            let mut tasks = tokio::task::JoinSet::new();
+            let result = poll_updates(
+                running,
+                old_bridge,
+                &mut old_shutdown,
+                &Arc::new(Semaphore::new(64)),
+                &mut tasks,
+                None,
+                Some(rx),
+                PollStart::Boot,
+            )
+            .await;
+            assert!(tasks.is_empty());
+            result
+        });
+        tokio::time::timeout(Duration::from_secs(2), fixture.old_waiting.notified())
+            .await
+            .unwrap();
+        for token in ["bad", "wrong", "webhook"] {
+            assert!(
+                prepare_replacement(&old, Platform::new("telegram", &base, token, "", ""))
+                    .await
+                    .is_none()
+            );
+        }
+        let candidate = prepare_replacement(&old, Platform::new("telegram", &base, "new", "", ""))
+            .await
+            .unwrap();
+        assert_eq!(fixture.old_polls.load(Ordering::SeqCst), 2);
+        assert_eq!(fixture.new_polls.load(Ordering::SeqCst), 0);
+        let retired = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let (reply, response) = oneshot::channel();
+                let (prepared, accepted) = oneshot::channel();
+                tx.send(RetirementRequest {
+                    prepared,
+                    response: reply,
+                })
+                .await
+                .unwrap();
+                if accepted.await.is_ok() {
+                    fixture.old_release.notify_one();
+                    break response.await.unwrap();
+                }
+                assert_eq!(response.await.unwrap(), Retirement::Busy);
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(retired, Retirement::Idle { next_offset: 43 });
+        tokio::time::timeout(Duration::from_secs(2), old_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let (replacement, start) = candidate.resume(retired).unwrap();
+        let (stop, mut shutdown) = watch::channel(false);
+        let new_task = tokio::spawn(async move {
+            let mut tasks = tokio::task::JoinSet::new();
+            poll_updates(
+                replacement,
+                bridge,
+                &mut shutdown,
+                &Arc::new(Semaphore::new(64)),
+                &mut tasks,
+                None,
+                None,
+                start,
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), fixture.new_waiting.notified())
+            .await
+            .unwrap();
+        let calls = fixture.calls.lock().unwrap().clone();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(_, op, _)| op == "deleteWebhook")
+                .count(),
+            1
+        );
+        let new_offsets = calls
+            .iter()
+            .filter(|(token, op, _)| token == "botnew" && op == "getUpdates")
+            .map(|(_, _, offset)| *offset)
+            .collect::<Vec<_>>();
+        assert_eq!(new_offsets, vec![Some(43), Some(44)]);
+        assert_eq!(fixture.old_polls.load(Ordering::SeqCst), 2);
+        assert!(
+            calls
+                .iter()
+                .filter(
+                    |(token, _, _)| ["botbad", "botwrong", "botwebhook"].contains(&token.as_str())
+                )
+                .all(|(_, op, _)| ["getMe", "getWebhookInfo"].contains(&op.as_str()))
+        );
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), new_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        server.abort();
+    }
+
     #[test]
     fn untracked_activity_or_uncertainty_never_yields_a_cursor() {
         assert_eq!(
@@ -618,6 +907,7 @@ mod retirement_tests {
                 &mut tasks,
                 None,
                 Some(rx),
+                PollStart::Boot,
             )
             .await;
             assert!(tasks.is_empty());
@@ -702,6 +992,7 @@ mod retirement_tests {
                 &mut tasks,
                 None,
                 Some(rx),
+                PollStart::Boot,
             )
             .await
         });
