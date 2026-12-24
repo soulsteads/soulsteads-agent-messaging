@@ -43,15 +43,18 @@ other chat apps.
 <a name="homebrew-macos-and-linux"></a><a name="private-workspace-installer-linux"></a>
 [Install with Homebrew](docs/install-and-deploy.md#homebrew-macos-and-linux) · [Private Workspace installer](docs/install-and-deploy.md#private-workspace-installer-linux)
 
-On x86-64 Linux (glibc 2.39+) with a systemd user session, install and sign in to your agent first. [Download and inspect the installer](https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh)
+On x86-64 Linux (glibc 2.39+) with a systemd user session, install and sign in
+to your agent first. [Download and inspect the installer](https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh)
 before running it with Bash, or use this quickstart:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh | bash
 ```
 
-Open the URL it prints and sign in with the Workspace key from the indicated
-file. To run without systemd, follow the [foreground setup](docs/PRIVATE-WORKSPACE.md#quickstart-private-browser-no-chat-bot).
+Open the printed Workspace URL and sign in using the key from the indicated
+file. If no URL is displayed, check the installer output before continuing.
+For setup without systemd, or for scripts that need reliable failure exit codes,
+see the [Workspace setup guide](docs/PRIVATE-WORKSPACE.md#quickstart-private-browser-no-chat-bot).
 
 If the installer prints an `export PATH` command, run it before using
 Messaging by name. It also prints the exact CLI path for future sessions.
