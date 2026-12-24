@@ -171,6 +171,19 @@ impl Client {
     pub(crate) fn acp_transport_closed(&self) -> bool {
         matches!(self, Self::Acp(client) if client.transport_closed())
     }
+    /// Check the already-bound session without opening, recovering, or modifying it.
+    pub(crate) async fn model_session_available(&self, expected: &str) -> bool {
+        if expected.is_empty() || self.session_id().await.as_deref() != Some(expected) {
+            return false;
+        }
+        match self {
+            Self::Acp(client) => !client.transport_closed(),
+            Self::Native(client) => {
+                client.model_session_reachable(expected).await
+                    && self.session_id().await.as_deref() == Some(expected)
+            }
+        }
+    }
     pub async fn session_id(&self) -> Option<String> {
         dispatch_async!(self, session_id)
     }

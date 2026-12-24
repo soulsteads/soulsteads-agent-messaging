@@ -9,6 +9,9 @@ use serde_json::{Value, json};
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{net::TcpListener, process::Command};
 
+#[path = "support/native_model.rs"]
+mod native_model;
+
 const TEAM: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaa";
 const CHANNEL: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbb";
 const USER: &str = "cccccccccccccccccccccccccc";
@@ -90,6 +93,12 @@ async fn unconfirmed_model_change_refreshes_current_choice_without_a_second_writ
     exercise_receiver(true, SetOutcome::DifferentModel).await
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn native_exit_invalidates_mattermost_dropdown_and_reopen() -> Result<()> {
+    exercise_receiver(true, SetOutcome::NativeClosed).await
+}
+
 #[test]
 fn receiver_config_fails_closed_without_exposing_credentials() -> Result<()> {
     use soulsteads_messaging::connectors::mattermost_native::Settings;
@@ -140,10 +149,12 @@ enum SetOutcome {
     Applied,
     Rejected,
     DifferentModel,
+    NativeClosed,
 }
 
 async fn exercise_receiver(enabled: bool, outcome: SetOutcome) -> Result<()> {
     let reject = matches!(outcome, SetOutcome::Rejected);
+    let native_closed = matches!(outcome, SetOutcome::NativeClosed);
     let config_id = if reject { "model" } else { "backend-model" };
     let root = tempfile::tempdir()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -156,13 +167,16 @@ async fn exercise_receiver(enabled: bool, outcome: SetOutcome) -> Result<()> {
         )
         .route(
             "/api/v4/websocket",
-            get(|socket: WebSocketUpgrade| async {
-                socket.on_upgrade(|mut ws| async move {
+            get(move |socket: WebSocketUpgrade| async move {
+                socket.on_upgrade(move |mut ws| async move {
                     if ws.recv().await.is_some() {
                         for (root, id) in [
                             (ROOT, "iiiiiiiiiiiiiiiiiiiiiiiiii"),
                             (SIBLING, "jjjjjjjjjjjjjjjjjjjjjjjjjj"),
                         ] {
+                            if native_closed && root == SIBLING {
+                                continue;
+                            }
                             let _ = ws
                                 .send(Message::Text(fixture_post(root, id).to_string().into()))
                                 .await;
@@ -210,6 +224,9 @@ async fn exercise_receiver(enabled: bool, outcome: SetOutcome) -> Result<()> {
     if matches!(outcome, SetOutcome::DifferentModel) {
         settings["acp"]["env"]["ACP_FIXTURE_EFFECTIVE_MODEL"] = json!("three");
     }
+    if native_closed {
+        settings["acp"] = native_model::backend(root.path());
+    }
     std::fs::write(&config, settings.to_string())?;
     let mut child = Command::new(env!("CARGO_BIN_EXE_soulsteads-messaging"))
         .arg("--serve")
@@ -230,17 +247,20 @@ async fn exercise_receiver(enabled: bool, outcome: SetOutcome) -> Result<()> {
     let client = Client::builder().timeout(Duration::from_secs(5)).build()?;
     let result: Result<()> = async {
         let mut threads = std::collections::BTreeSet::new();
-        for _ in 0..2 {
+        for _ in 0..if native_closed { 1 } else { 2 } {
             let reply = tokio::time::timeout(Duration::from_secs(5),posted.recv()).await?.context("socket reply missing")?;
-            assert!(reply["message"].as_str().is_some_and(|text|text.contains("Model One")));
+            let label = if native_closed { "fake" } else { "Model One" };
+            assert!(reply["message"].as_str().is_some_and(|text|text.contains(label)));
             threads.insert(reply["root_id"].as_str().unwrap().to_owned());
         }
-        assert_eq!(threads,std::collections::BTreeSet::from([ROOT.into(), SIBLING.into()]));
+        let expected: std::collections::BTreeSet<_> = if native_closed { vec![ROOT] } else { vec![ROOT, SIBLING] }.into_iter().map(str::to_owned).collect();
+        assert_eq!(threads, expected);
         if !enabled {
             assert!(tokio::net::TcpStream::connect(("127.0.0.1",port)).await.is_err());
             return Ok(());
         }
         #[cfg(target_os = "linux")]
+        if !native_closed
         {
             let pid: u32 = std::fs::read_to_string(root.path().join("acp.pid"))?.parse()?;
             let environ = std::fs::read(format!("/proc/{pid}/environ"))?;
@@ -283,6 +303,20 @@ async fn exercise_receiver(enabled: bool, outcome: SetOutcome) -> Result<()> {
         assert_eq!(click["type"],"select");
         assert_eq!(click["integration"]["url"],format!("https://private-fixture.example.test{ACTION}"));
         let options = click["options"].as_array().context("model command returned text, not a Mattermost dropdown")?;
+        if native_closed {
+            let current = options.iter().find(|row| row["text"] == "✓ fake").context("missing live native choice")?;
+            let mut context = click["integration"]["context"].clone();
+            context["selected_option"] = current["value"].clone();
+            native_model::disconnect(root.path()).await?;
+            let action = json!({"user_id":USER,"channel_id":CHANNEL,"team_id":TEAM,"post_id":POST,"type":"select","context":context});
+            let reply: Value = client.post(format!("{base}{ACTION}")).header("x-messaging-mattermost-key",INGRESS).json(&action).send().await?.error_for_status()?.json().await?;
+            assert_eq!(reply["ephemeral_text"],"That model menu is no longer current. Run /messaging_model again.");
+            let reopened: Value = slash(&client,&base,MODEL_TOKEN,&slash_form("/messaging_model",MODEL_TOKEN,ROOT,"menu-after-exit")).send().await?.error_for_status()?.json().await?;
+            assert_eq!(reopened["response_type"], "ephemeral");
+            assert!(reopened["attachments"].is_null());
+            assert!(reopened["text"].as_str().unwrap().starts_with("No model choices are available for this thread."));
+            return native_model::assert_original_session_unchanged(root.path());
+        }
         assert_eq!(options[0]["text"],"✓ Model One");
         assert_eq!(options[1]["text"],"Model Two");
         assert_ne!(options[1]["value"],"two");
@@ -323,6 +357,7 @@ async fn exercise_receiver(enabled: bool, outcome: SetOutcome) -> Result<()> {
             SetOutcome::Applied => "Model Two",
             SetOutcome::Rejected => "Model One",
             SetOutcome::DifferentModel => "Model Three",
+            SetOutcome::NativeClosed => unreachable!(),
         };
         assert_eq!(updated["text"], format!("Current model: {expected_current}"));
         assert!(sibling["text"].as_str().unwrap_or_default().contains("Model One"));
@@ -356,7 +391,14 @@ async fn exercise_receiver(enabled: bool, outcome: SetOutcome) -> Result<()> {
             "could not signal the owned fixture gateway"
         );
         let status = tokio::time::timeout(Duration::from_secs(8), child.wait()).await??;
-        ensure!(status.success(), "fixture gateway shutdown: {status}");
+        if native_closed {
+            // The dead HTTP server cannot acknowledge shutdown's interrupt.
+            // The gateway reports that failure but still reaps its child.
+            ensure!(status.code() == Some(1), "unexpected shutdown status: {status}");
+            native_model::assert_reaped(root.path())?;
+        } else {
+            ensure!(status.success(), "fixture gateway shutdown: {status}");
+        }
         assert!(
             tokio::net::TcpStream::connect(("127.0.0.1", port))
                 .await
