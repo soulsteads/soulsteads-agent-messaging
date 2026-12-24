@@ -336,7 +336,8 @@ impl ConfigurationEditor {
             Ok(json!({"outcome":outcome,"connection":{
                 "pending":value["connection"]["pending"].as_bool().unwrap_or(true),
                 "retiring":value["connection"]["retiring"].as_bool().unwrap_or(false),
-                "pollingVerified":value["connection"]["pollingVerified"].as_bool().unwrap_or(false)
+                "pollingVerified":value["connection"]["pollingVerified"].as_bool().unwrap_or(false),
+                "degraded":value["connection"]["degraded"].as_bool().unwrap_or(false)
             }}))
         }
         .await;
