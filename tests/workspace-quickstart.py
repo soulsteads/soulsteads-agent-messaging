@@ -76,12 +76,16 @@ def smoke():
         base = f"http://127.0.0.1:{port}"
         args = ["bash", str(SCRIPT)]
         opts = ["--directory", str(trial), "--port", str(port)]
-        truncated = SCRIPT.read_bytes().rsplit(b'\nmain "$@"', 1)[0]
-        incomplete = subprocess.run(
-            ["bash", "-s", "--", "--prepare", *opts], input=truncated,
-            env=env, capture_output=True, check=True, timeout=5
-        )
-        assert not trial.exists() and not incomplete.stdout
+        script = SCRIPT.read_bytes()
+        guarded_call = b'{\n  main "$@"\n}\n'
+        assert script.endswith(guarded_call), "Installer invocation must be guarded through EOF"
+        for truncated in (script[:-len(guarded_call)], script[:-2]):
+            incomplete = subprocess.run(
+                ["bash", "-s", "--", "--prepare", *opts], input=truncated,
+                env=env, capture_output=True, timeout=5
+            )
+            assert not trial.exists() and not incomplete.stdout
+        assert incomplete.returncode != 0, "Bash accepted an unclosed installer guard"
         # A user-created private root is not a previously prepared Workspace.
         # Refuse it before writing a manifest, child directories or a key.
         for populated in (False, True):
