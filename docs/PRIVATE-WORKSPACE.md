@@ -212,12 +212,31 @@ PATH command in a new shell).
 The simple interactive pipeline above may return zero if curl fails before
 it supplies any script bytes to Bash. Check the printed output and open
 the Workspace URL instead of treating that exit status alone as proof of an
-installation. In automation, use either of these Bash commands (background
-or foreground); they propagate a failed download as a nonzero exit status.
+installation. A streaming command can also start setup before curl reports a
+late transfer error, even with `pipefail`. For automation, choose one of the
+Bash blocks below. Each waits for the download to succeed before invoking
+Bash and returns a nonzero status if the download or setup fails.
+
+**Background** (requires a systemd user session):
 
 ```bash
-bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh | bash'
-bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh | bash -s -- --foreground'
+(
+  installer=$(mktemp) || exit
+  trap 'rm -f -- "$installer"' EXIT
+  curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh -o "$installer" &&
+    bash "$installer"
+)
+```
+
+**Foreground** (without systemd):
+
+```bash
+(
+  installer=$(mktemp) || exit
+  trap 'rm -f -- "$installer"' EXIT
+  curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh -o "$installer" &&
+    bash "$installer" --foreground
+)
 ```
 
 The installer checks the release archive and does not start setup until the

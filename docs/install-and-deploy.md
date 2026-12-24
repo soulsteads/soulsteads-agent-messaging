@@ -38,12 +38,17 @@ To run the exact copy you review, download it first, review it, then run
 `bash install.sh` instead.
 
 ```bash
-bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh | bash'
+(
+  installer=$(mktemp) || exit
+  trap 'rm -f -- "$installer"' EXIT
+  curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh -o "$installer" &&
+    bash "$installer"
+)
 ```
 
-This form also propagates a failed initial download. The shorter interactive
-command in the main README does not guarantee a nonzero pipeline status if
-no script bytes arrive; verify the printed URL and use the guarded form for automation.
+This form waits for the download to succeed before running the installer.
+The shorter interactive command in the main README can return zero when
+no script bytes arrive; verify the printed URL and use the block above for automation.
 
 The script uses a compatible Messaging binary on `PATH`, or downloads and
 checks the latest stable Linux release. Then it sets up private browser chat
