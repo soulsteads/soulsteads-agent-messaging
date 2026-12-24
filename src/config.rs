@@ -278,10 +278,18 @@ pub(crate) fn apply_runtime_overrides_with(
     Ok(())
 }
 
+// These integration credentials are for the gateway, never its child harnesses.
+pub(crate) const MATTERMOST_NATIVE_CREDENTIALS: [&str; 3] = [
+    "MATTERMOST_NATIVE_PROXY_KEY",
+    "MATTERMOST_NATIVE_HELP_TOKEN",
+    "MATTERMOST_NATIVE_MODEL_TOKEN",
+];
+
 /// Refuse ambiguous remote access at the service boundary. An empty allowlist
 /// must never accidentally expose a native harness to every chat participant.
 pub fn validate_connector_access(config: &Value, env: &BTreeMap<String, String>) -> Result<()> {
     mattermost_receipt_dir(config)?;
+    crate::connectors::mattermost_native::Settings::read(config, env)?;
     crate::connectors::telegram::skill_reviews::settings(config)?;
     validate_connector_conversations(config).map_err(anyhow::Error::msg)?;
     for platform in [
