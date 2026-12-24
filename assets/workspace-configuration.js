@@ -29,6 +29,7 @@
   };
   const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   const statusText = (message) => { notice.textContent = message; };
+  const clearCredentialInput = () => { const input=container.querySelector('#telegram-replacement-token'); if (input) input.value=''; const submit=container.querySelector('#telegram-rotate-token'); if (submit) submit.disabled=true; };
   function sync() {
     container.setAttribute('aria-busy', String(busy));
     refresh.disabled = busy || state.locked;
@@ -601,6 +602,8 @@
         const updateConnectionSummary = () => {
           summary.textContent = connection.unavailable
             ? 'The enrolled live connector is unavailable. Reload configuration.'
+            : connection.credentialWriteUncertain
+              ? 'The replacement credential could not be durably confirmed. Telegram is stopped for safe recovery; other connectors remain running. Do not retry or restart blindly.'
             : connection.degraded
               ? 'Telegram polling stopped after repeated failures. Other chat connections remain running. Check the saved token and ask the host operator to recover this connector; live apply is unavailable because its last cursor may be uncertain.'
             : connection.pending
@@ -650,6 +653,63 @@
             else { connection.pending=true; result.textContent='Could not confirm the operation. Reload configuration to check pending status; do not retry blindly.'; }
           } finally { busy=saving=false; sync(); }
         });
+        if (agent.telegramCredentialWriteAllowed) {
+          const label = node('label', 'Replacement Telegram bot token');
+          const token = node('input');
+          token.type = 'password';
+          token.autocomplete = 'off';
+          token.spellcheck = false;
+          token.maxLength = 512;
+          token.id = 'telegram-replacement-token';
+          label.htmlFor = token.id;
+          const rotate = node('button','Save and apply replacement token');
+          rotate.id = 'telegram-rotate-token';
+          rotate.type = 'button';
+          rotate.dataset.configurationNavigation = '';
+          const rotationResult = node('p');
+          rotationResult.setAttribute('role','status');
+          card.append(node('p','Only the same enrolled bot can be replaced; the token is write-only and never shown again.'),label,token,rotate,rotationResult);
+          const syncRotation = () => {
+            const blocked = busy || stale || state.locked || connection.pending || connection.degraded || connection.unavailable;
+            token.disabled = blocked;
+            rotate.disabled = blocked || !token.value.trim();
+          };
+          updateCards.push(syncRotation);
+          token.addEventListener('input',syncRotation);
+          rotate.addEventListener('click',async () => {
+            if (rotate.disabled) return;
+            const candidate = token.value;
+            token.value = '';
+            busy=saving=true;
+            rotationResult.textContent='Verifying the replacement and waiting for an idle connector…';
+            sync();
+            try {
+              const response=await api(endpoint+'/rotate-telegram','POST',{agent:agent.id,revision:model.revision,token:candidate},undefined,AbortSignal.timeout(90000));
+              if (state.locked || !rotationResult.isConnected) return;
+              Object.assign(connection,response.connection);
+              const messages={
+                busy:'The connector has active work; nothing was changed.',
+                stale:'Configuration changed. Reload before trying again.',
+                unsupported:'This connector mode does not support live rotation.',
+                candidate_unverified:'The token could not be verified for the same bot. Nothing was saved or switched.',
+                deferred:'The old poll could not settle safely. Nothing was saved.',
+                persistence_failed:'The replacement was not saved. The old connector resumed its settled cursor.',
+                persistence_uncertain:'Credential publication could not be confirmed. Telegram is stopped for safe recovery. Do not retry blindly.',
+                starting:'Replacement saved and selected. Reload configuration to check its first verified poll.',
+                unavailable:'The running connector is unavailable.',
+              };
+              rotationResult.textContent=messages[response.outcome]||'Credential outcome unavailable. Reload before retrying.';
+              if (['starting','stale','persistence_uncertain'].includes(response.outcome)) stale=true;
+              if (response.outcome==='persistence_uncertain') { connection.credentialWriteUncertain=true; connection.degraded=true; }
+            } catch(error) {
+              if (state.locked || !rotationResult.isConnected) return;
+              stale=true;
+              rotationResult.textContent=error.httpStatus===409 ? 'Configuration changed. Reload before retrying.'
+                : error.httpStatus===422 || error.httpStatus===404 || error.httpStatus===503 ? 'Credential rotation was refused. Check the saved policy and host enrollment.'
+                : 'The operation could not be confirmed. Reload configuration; do not retry blindly.';
+            } finally { busy=saving=false; sync(); }
+          });
+        }
       }
       if (current.setupGuidance) {
         const guidance = node('p', current.setupGuidance);
@@ -720,6 +780,7 @@
   }
   async function load() {
     if (busy || state.locked) return;
+    clearCredentialInput();
     const owner = activeLoad = {};
     attempted = busy = true;
     const target = requiredTarget;
@@ -806,6 +867,7 @@
     });
     back.addEventListener('click', () => {
       if (saving || state.locked) return;
+      clearCredentialInput();
       if (requiredTarget) {
         captureDrafts();
         retireLoad();
@@ -827,6 +889,7 @@
     setInterval(() => { if (!panel.hidden && !state.locked && !busy && model) for (const update of updateCards) update(); },1000);
     setInterval(() => { void refreshConnectorHealth(); },10000);
     document.addEventListener('workspace-access-cleared', () => {
+      clearCredentialInput();
       retireLoad();
       liveRead=undefined;
       model = undefined;
