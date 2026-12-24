@@ -8,9 +8,16 @@ async fn slack_native_model_reads_live_selection_and_preserves_its_variant() -> 
     };
     let settings = json!({"allowedChannels":[CHANNEL],"allowedUsers":[ACTOR],
         "threadIsolation":true,"nativeModels":true});
-    let (mut run, root) =
-        RunningReplay::start_with_backend(&case, false, false, None, Some((settings, 0)), true)
-            .await?;
+    let (mut run, root) = RunningReplay::start_with_backend(
+        &case,
+        false,
+        false,
+        None,
+        Some((settings, 0)),
+        true,
+        false,
+    )
+    .await?;
     let ledger = root.path().join("native-state.json");
     let result: Result<()> = async {
         acknowledge(&run, model_command("/models", 501)).await?;
@@ -89,9 +96,15 @@ async fn slack_native_model_is_private_scoped_and_single_use() -> Result<()> {
         "options":[{"value":"one","name":"Model One"},{"value":"two","name":"Model Two"}]}]);
     let settings = json!({"allowedChannels":[CHANNEL],"allowedUsers":[ACTOR,"UALLOWED"],
         "threadIsolation":true,"nativeModels":true});
-    let (mut run, root) =
-        RunningReplay::start_with_fixture(&case, false, false, Some(options), Some((settings, 0)))
-            .await?;
+    let (mut run, root) = RunningReplay::start_with_fixture(
+        &case,
+        false,
+        false,
+        Some(options),
+        Some((settings, 0)),
+        false,
+    )
+    .await?;
     let audit = root.path().join("rpc-audit.jsonl");
     let result: Result<()> = async {
         acknowledge(&run, model_command("/models", 200)).await?;
@@ -187,7 +200,8 @@ async fn slack_native_model_does_not_open_a_backend_for_an_empty_thread() -> Res
     let settings = json!({"allowedChannels":[CHANNEL],"allowedUsers":[ACTOR],
         "threadIsolation":true,"nativeModels":true});
     let (mut run, root) =
-        RunningReplay::start_with_fixture(&case, false, false, None, Some((settings, 0))).await?;
+        RunningReplay::start_with_fixture(&case, false, false, None, Some((settings, 0)), false)
+            .await?;
     let result: Result<()> = async {
         acknowledge(&run, model_command("!model", 300)).await?;
         let unavailable = ephemeral_after(&run, 0).await?;
@@ -233,6 +247,7 @@ async fn slack_native_model_is_opt_in_and_needs_a_verified_app() -> Result<()> {
             false,
             Some(options),
             Some((settings, 0)),
+            false,
         )
         .await?;
         let result: Result<()> = async {

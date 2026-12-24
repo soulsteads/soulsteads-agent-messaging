@@ -41,7 +41,7 @@ async fn start(
         "allowDirectMessages": true,
         "allowedUsers":[ACTOR,"UIGNORED","UBOT"], "ignoreUsers":["UIGNORED"]
     });
-    RunningReplay::start_with_fixture(&case, false, false, None, Some((settings, 0))).await
+    RunningReplay::start_with_fixture(&case, false, false, None, Some((settings, 0)), false).await
 }
 
 fn no_turn(root: &Path, requests: &[RecordedRequest]) -> Result<()> {

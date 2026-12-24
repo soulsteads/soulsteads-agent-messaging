@@ -181,6 +181,11 @@ When Telegram doesn't supply a supported language or an existing menu takes
 precedence, the gateway leaves registration untouched. You can still type the
 commands. Registration never changes access, group menus, or approval policy.
 
+The default menu works with separately enrolled [live credential rotation](PRIVATE-WORKSPACE.md).
+If a menu sync, model selection, or chat turn is still running, wait for it to
+finish before retrying rotation. Rotation does not enable credential writes for
+unenrolled agents or change the bot's menu settings.
+
 ### Choose a model in a private chat
 
 Select `/model` from the native command menu or send it without arguments.

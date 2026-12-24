@@ -1,9 +1,10 @@
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use tokio::{
-    sync::mpsc,
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
+    task::JoinSet,
     time::{Instant, timeout},
 };
 
@@ -16,6 +17,36 @@ const CACHE_CAPACITY: usize = 256;
 const RETRY_AFTER: Duration = Duration::from_secs(30);
 const REFRESH_AFTER: Duration = Duration::from_secs(3600);
 const REQUEST_BUDGET: Duration = Duration::from_secs(5);
+const MENU_CAPACITY: usize = 32;
+
+#[derive(Clone)]
+pub(super) struct MenuQueue {
+    jobs: mpsc::Sender<(MenuTarget, OwnedSemaphorePermit)>,
+    capacity: Arc<Semaphore>,
+}
+
+impl MenuQueue {
+    pub(super) fn start(platform: Platform, workers: &mut JoinSet<()>) -> Self {
+        let (jobs, queue) = mpsc::channel(MENU_CAPACITY);
+        workers.spawn(sync_menus(platform, queue));
+        Self {
+            jobs,
+            capacity: Arc::new(Semaphore::new(MENU_CAPACITY)),
+        }
+    }
+
+    pub(super) fn try_sync(&self, target: MenuTarget) {
+        if let Ok(permit) = self.capacity.clone().try_acquire_owned() {
+            let _ = self.jobs.try_send((target, permit));
+        }
+    }
+
+    // The permit covers queued work and the worker's current reconciliation.
+    // A channel can be empty while a menu write is still in flight.
+    pub(super) fn is_idle(&self) -> bool {
+        self.capacity.available_permits() == MENU_CAPACITY
+    }
+}
 
 // Telegram's menu API takes ISO 639-1, while an update can carry an IETF
 // language tag. Use the assigned alpha-2 values from the Library of Congress
@@ -131,10 +162,13 @@ async fn reconcile(platform: &Platform, target: &MenuTarget, commands: &Value) -
     Ok(())
 }
 
-pub(super) async fn sync_menus(platform: Platform, mut queue: mpsc::Receiver<MenuTarget>) {
+async fn sync_menus(
+    platform: Platform,
+    mut queue: mpsc::Receiver<(MenuTarget, OwnedSemaphorePermit)>,
+) {
     let commands = command_list();
     let mut next_sync = HashMap::<MenuTarget, Instant>::new();
-    while let Some(target) = queue.recv().await {
+    while let Some((target, _permit)) = queue.recv().await {
         let now = Instant::now();
         if next_sync
             .get(&target)
@@ -233,6 +267,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn menu_worker_stays_busy_after_dequeue_until_provider_reply() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let app = Router::new().route(
+            "/botfixture/getMyCommands",
+            post({
+                let started = started.clone();
+                let release = release.clone();
+                move || {
+                    let started = started.clone();
+                    let release = release.clone();
+                    async move {
+                        started.notify_one();
+                        release.notified().await;
+                        Json(json!({"ok":true,"result":[{"command":"custom","description":"Existing menu"}]}))
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut workers = JoinSet::new();
+        let queue = MenuQueue::start(
+            Platform::new("telegram", &base, "fixture", "", ""),
+            &mut workers,
+        );
+        assert!(queue.is_idle());
+        queue.try_sync(menu_target(42));
+        assert!(!queue.is_idle(), "queued work is not idle");
+        timeout(Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
+        assert_eq!(queue.jobs.capacity(), MENU_CAPACITY);
+        assert!(
+            !queue.is_idle(),
+            "dequeued work still uses the old credential"
+        );
+        release.notify_one();
+        timeout(Duration::from_secs(2), async {
+            while !queue.is_idle() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(queue);
+        workers.join_next().await.unwrap().unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn only_writes_the_exact_chat_locale_and_reuses_an_existing_menu() {
         let (platform, stub, server) = fixture().await;
         let commands = command_list();
@@ -286,12 +372,13 @@ mod tests {
     async fn rejected_registration_does_not_stop_worker_or_cause_retry_storm() {
         let (platform, stub, server) = fixture().await;
         stub.lock().unwrap().reject_write = true;
-        let (tx, rx) = mpsc::channel(4);
+        let mut workers = JoinSet::new();
+        let queue = MenuQueue::start(platform, &mut workers);
         for chat in [42, 42, 43] {
-            tx.try_send(menu_target(chat)).unwrap();
+            queue.try_sync(menu_target(chat));
         }
-        drop(tx);
-        sync_menus(platform, rx).await;
+        drop(queue);
+        workers.join_next().await.unwrap().unwrap();
         let state = stub.lock().unwrap();
         assert!(state.registered.is_none());
         assert_eq!(
