@@ -186,7 +186,8 @@ enum PollStart {
 }
 
 /// One owner-admitted logical connector. Requests must be staged and
-/// validated by the configuration editor; this handle never persists secrets.
+/// validated by the configuration editor; only an explicitly supplied owner
+/// publication callback can persist a replacement after idle retirement.
 #[derive(Clone)]
 pub struct Control {
     requests: mpsc::Sender<ApplyRequest>,
@@ -194,6 +195,7 @@ pub struct Control {
     retiring: Arc<AtomicBool>,
     verified: Arc<AtomicBool>,
     degraded: Arc<AtomicBool>,
+    credential_write_uncertain: Arc<AtomicBool>,
 }
 
 pub struct ControlReceiver {
@@ -201,6 +203,7 @@ pub struct ControlReceiver {
     retiring: Arc<AtomicBool>,
     verified: Arc<AtomicBool>,
     degraded: Arc<AtomicBool>,
+    credential_write_uncertain: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
@@ -210,6 +213,7 @@ pub struct ControlStatus {
     pub retiring: bool,
     pub polling_verified: bool,
     pub degraded: bool,
+    pub credential_write_uncertain: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
@@ -221,12 +225,23 @@ pub enum ApplyOutcome {
     CandidateUnverified,
     Deferred,
     Starting,
+    PersistenceFailed,
+    PersistenceUncertain,
     Unavailable,
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CredentialPublication {
+    Committed,
+    Unchanged,
+    Uncertain,
+}
+type PublishCredential = Box<dyn FnOnce() -> CredentialPublication + Send>;
 
 struct ApplyRequest {
     token: String,
     still_current: Arc<dyn Fn() -> bool + Send + Sync>,
+    publication: Option<PublishCredential>,
     response: oneshot::Sender<ApplyOutcome>,
     _pending: PendingApply,
 }
@@ -244,6 +259,7 @@ pub fn control_channel() -> (Control, ControlReceiver) {
     let retiring = Arc::new(AtomicBool::new(false));
     let verified = Arc::new(AtomicBool::new(false));
     let degraded = Arc::new(AtomicBool::new(false));
+    let credential_write_uncertain = Arc::new(AtomicBool::new(false));
     (
         Control {
             requests,
@@ -251,12 +267,14 @@ pub fn control_channel() -> (Control, ControlReceiver) {
             retiring: retiring.clone(),
             verified: verified.clone(),
             degraded: degraded.clone(),
+            credential_write_uncertain: credential_write_uncertain.clone(),
         },
         ControlReceiver {
             requests: receiver,
             retiring,
             verified,
             degraded,
+            credential_write_uncertain,
         },
     )
 }
@@ -268,6 +286,7 @@ impl Control {
             retiring: self.retiring.load(Ordering::Acquire),
             polling_verified: self.verified.load(Ordering::Acquire),
             degraded: self.degraded.load(Ordering::Acquire),
+            credential_write_uncertain: self.credential_write_uncertain.load(Ordering::Acquire),
         }
     }
     /// The caller supplies a saved, owner-reviewed candidate and a checker
@@ -277,6 +296,25 @@ impl Control {
         &self,
         token: String,
         still_current: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> ApplyOutcome {
+        self.request_apply(token, still_current, None).await
+    }
+
+    pub(crate) async fn apply_new(
+        &self,
+        token: String,
+        still_current: Arc<dyn Fn() -> bool + Send + Sync>,
+        publication: PublishCredential,
+    ) -> ApplyOutcome {
+        self.request_apply(token, still_current, Some(publication))
+            .await
+    }
+
+    async fn request_apply(
+        &self,
+        token: String,
+        still_current: Arc<dyn Fn() -> bool + Send + Sync>,
+        publication: Option<PublishCredential>,
     ) -> ApplyOutcome {
         if self.degraded.load(Ordering::Acquire) {
             return ApplyOutcome::Unavailable;
@@ -295,6 +333,7 @@ impl Control {
         let request = ApplyRequest {
             token,
             still_current,
+            publication,
             response,
             _pending: PendingApply(self.pending.clone(), self.retiring.clone()),
         };
@@ -342,6 +381,14 @@ impl std::fmt::Display for PollingRetryExhausted {
     }
 }
 impl std::error::Error for PollingRetryExhausted {}
+#[derive(Debug)]
+struct CredentialPublicationUncertain;
+impl std::fmt::Display for CredentialPublicationUncertain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Telegram credential publication could not be confirmed")
+    }
+}
+impl std::error::Error for CredentialPublicationUncertain {}
 
 /// A known provider-local polling failure must not shut down unrelated
 /// connectors. Keep the logical task alive until requested shutdown, but do
@@ -353,20 +400,32 @@ pub(super) async fn run_controlled(
     control: ControlReceiver,
 ) -> Result<()> {
     let degraded = control.degraded.clone();
+    let uncertain = control.credential_write_uncertain.clone();
     let observed_bridge = bridge.clone();
     let result = run_controlled_inner(platform, bridge, shutdown.clone(), control).await;
-    if result
-        .as_ref()
-        .is_err_and(|error| error.is::<PollingRetryExhausted>())
-    {
+    if result.as_ref().is_err_and(|error| {
+        error.is::<PollingRetryExhausted>() || error.is::<CredentialPublicationUncertain>()
+    }) {
         // The inner supervisor and its poll/handler JoinSets have been
         // dropped; no further apply can be accepted by the closed receiver.
         // Do not mask panics, invariant errors, or unrelated failures.
+        uncertain.store(
+            result
+                .as_ref()
+                .is_err_and(|error| error.is::<CredentialPublicationUncertain>()),
+            Ordering::Release,
+        );
         degraded.store(true, Ordering::Release);
         observed_bridge.observe_connector("telegram", ConnectorHealth::Degraded);
-        eprintln!(
-            "Telegram polling stopped after its retry limit; other connectors remain running"
-        );
+        if uncertain.load(Ordering::Acquire) {
+            eprintln!(
+                "Telegram credential publication uncertain; connector stopped for safe recovery"
+            );
+        } else {
+            eprintln!(
+                "Telegram polling stopped after its retry limit; other connectors remain running"
+            );
+        }
         while !*shutdown.borrow_and_update() {
             if shutdown.changed().await.is_err() {
                 break;
@@ -516,6 +575,49 @@ async fn run_controlled_inner(
                         start = retired_start(&platform, next_offset)?;
                         let _ = request.response.send(ApplyOutcome::Stale);
                     } else {
+                        // A long poll may have taken time to settle. For a new
+                        // credential, recheck the same identity and polling mode
+                        // immediately before the owner-only publication.
+                        if request.publication.is_some()
+                            && !verify_bot(&candidate.platform).await.is_ok_and(|identity| {
+                                identity.id == candidate.identity.id
+                                    && identity.origin == candidate.identity.origin
+                            })
+                        {
+                            start = retired_start(&platform, next_offset)?;
+                            let _ = request.response.send(ApplyOutcome::CandidateUnverified);
+                            continue 'generation;
+                        }
+                        if *shutdown.borrow() {
+                            let _ = request.response.send(ApplyOutcome::Unavailable);
+                            return Ok(());
+                        }
+                        // Publication belongs to the service-owned handoff,
+                        // not the HTTP client's lifetime. It occurs only once
+                        // after a verified same-bot candidate and a joined idle poll.
+                        let outcome = if let Some(publication) = request.publication {
+                            tokio::task::spawn_blocking(publication)
+                                .await
+                                .unwrap_or(CredentialPublication::Uncertain)
+                        } else {
+                            CredentialPublication::Committed
+                        };
+                        match outcome {
+                            CredentialPublication::Unchanged => {
+                                start = retired_start(&platform, next_offset)?;
+                                let _ = request.response.send(ApplyOutcome::PersistenceFailed);
+                                continue 'generation;
+                            }
+                            CredentialPublication::Uncertain => {
+                                control
+                                    .credential_write_uncertain
+                                    .store(true, Ordering::Release);
+                                control.degraded.store(true, Ordering::Release);
+                                let _ = request.response.send(ApplyOutcome::PersistenceUncertain);
+                                return Err(CredentialPublicationUncertain.into());
+                            }
+                            CredentialPublication::Committed => {}
+                        }
                         let (replacement, resume) = candidate
                             .resume(Retirement::Idle { next_offset })
                             .expect("idle handoff");
@@ -1341,6 +1443,73 @@ mod retirement_tests {
             assert!(!control.status().polling_verified);
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn uncertain_credential_publication_never_starts_or_replays_a_poller() {
+        let fixture = HandoffFixture::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(
+            axum::serve(
+                listener,
+                Router::new()
+                    .fallback(any(handoff_endpoint))
+                    .with_state(fixture.clone()),
+            )
+            .into_future(),
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let config=crate::config::load(&json!({"telegram":{"allowedUsers":["7"]},"sessionStorePath":directory.path().join("sessions.json")}).to_string(), &BTreeMap::new()).unwrap();
+        let bridge = Arc::new(
+            Bridge::new(config, BTreeMap::new(), directory.path().join("sessions")).unwrap(),
+        );
+        let (control, receiver) = control_channel();
+        let (stop, shutdown) = watch::channel(false);
+        let old = Platform::new("telegram", &base, "old", "99", "fixture");
+        let runner = tokio::spawn(run_controlled(old, bridge.clone(), shutdown, receiver));
+        tokio::time::timeout(Duration::from_secs(2), fixture.old_waiting.notified())
+            .await
+            .unwrap();
+        let owner = control.clone();
+        let applying = tokio::spawn(async move {
+            owner
+                .apply_new(
+                    "99:new".into(),
+                    Arc::new(|| true),
+                    Box::new(|| CredentialPublication::Uncertain),
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !control.status().retiring {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        fixture.old_release.notify_one();
+        assert_eq!(applying.await.unwrap(), ApplyOutcome::PersistenceUncertain);
+        assert!(control.status().degraded && control.status().credential_write_uncertain);
+        assert_eq!(fixture.new_polls.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.old_polls.load(Ordering::SeqCst), 2);
+        assert!(
+            !runner.is_finished(),
+            "Uncertain publication must park only this connector"
+        );
+        assert_eq!(
+            control
+                .apply_saved("99:new".into(), Arc::new(|| true))
+                .await,
+            ApplyOutcome::Unavailable
+        );
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), runner)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        server.abort();
     }
 
     #[test]

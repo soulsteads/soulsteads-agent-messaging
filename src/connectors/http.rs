@@ -135,7 +135,7 @@ pub async fn test_telegram_readiness(token: &str) -> TelegramReadiness {
 }
 
 // Fixed Telegram credential path syntax; never send a path-shaped token.
-pub(super) fn valid_telegram_token(token: &str) -> bool {
+pub(crate) fn valid_telegram_token(token: &str) -> bool {
     token.len() <= 512
         && token.split_once(':').is_some_and(|(id, key)| {
             !id.is_empty()
@@ -150,7 +150,7 @@ pub(super) fn valid_telegram_token(token: &str) -> bool {
 pub use crate::connectors::telegram::{
     ApplyOutcome as TelegramApplyOutcome, Control as TelegramControl,
     ControlReceiver as TelegramControlReceiver, ControlStatus as TelegramControlStatus,
-    control_channel as telegram_control_channel,
+    CredentialPublication, control_channel as telegram_control_channel,
 };
 
 pub fn telegram_control_supported(bridge: &Bridge) -> Result<bool> {

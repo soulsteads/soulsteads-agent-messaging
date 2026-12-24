@@ -159,6 +159,7 @@ try {
   }
   desktop.telegram = await openTelegram(desktop);
   mobile.telegram = await openTelegram(mobile);
+  assert.equal(await desktop.panel.getByLabel('Replacement Telegram bot token',{exact:true}).count(),0,'unenrolled owners cannot gain credential entry');
   for (const view of [desktop,mobile]) {
     const logo = view.panel.locator('.connector-detail .connector-mark[data-connector="telegram"] img');
     await logo.evaluate(img=>img.decode());

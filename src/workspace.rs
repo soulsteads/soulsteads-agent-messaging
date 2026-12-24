@@ -53,6 +53,8 @@ pub struct Config {
     configuration_editor: Option<bool>,
     #[serde(default, rename = "telegramLiveApply")]
     telegram_live_apply: bool,
+    #[serde(default, rename = "telegramCredentialWrite")]
+    telegram_credential_write: bool,
     #[serde(default, rename = "agentNetwork")]
     network: NetworkConfig,
     #[serde(default, rename = "goalStatus")]
@@ -188,6 +190,10 @@ impl Config {
 
     pub fn telegram_live_apply_enabled(&self) -> Result<bool> {
         Ok(self.telegram_live_apply && self.configuration_editor_enabled()?)
+    }
+
+    pub fn telegram_credential_write_enabled(&self) -> Result<bool> {
+        Ok(self.telegram_credential_write && self.telegram_live_apply_enabled()?)
     }
 
     pub fn agent_network(&self) -> &NetworkConfig {
