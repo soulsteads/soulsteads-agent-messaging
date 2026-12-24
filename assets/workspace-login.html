@@ -10,20 +10,11 @@
   <main aria-labelledby="title">
     <header>
       <p class="brand"><svg aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4H18Q21 4 21 7V14Q21 17 18 17H11L5 21V17Q3 16.5 3 14V7Q3 4 6 4ZM8 9H16M8 12.5H13"/></svg> Soulsteads · Agent Messaging</p>
-      <h1 id="title">Sign in</h1>
-      <p>Enter the access key generated for this private workspace.</p>
+      <h1 id="title"><!-- login-title --></h1>
+      <p><!-- login-description --></p>
     </header>
     <!-- login-feedback -->
-    <form method="post">
-      <label for="access-key">Workspace access key</label>
-      <input id="access-key" name="access_key" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" required>
-      <button type="submit">Sign in</button>
-    </form>
-    <details class="key-help">
-      <summary>Where do I find my key?</summary>
-      <p>If you set up Messaging yourself, look in the terminal where you ran setup. It shows where the key was saved. For a default local setup, that file is <code>~/.soulsteads-messaging-local/login-key</code>.</p>
-      <p>This is not your agent or chat app password. If someone else set up this workspace, contact them. If you manage it and lost the key, follow the <a href="https://github.com/soulsteads/soulsteads-agent-messaging/blob/main/docs/PRIVATE-WORKSPACE.md#browser-sign-in" rel="noreferrer">key rotation instructions</a>.</p>
-    </details>
+    <!-- login-fields -->
   </main>
 </body>
 </html>

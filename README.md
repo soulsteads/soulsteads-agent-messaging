@@ -91,7 +91,9 @@ Sign in, choose an agent, and continue the same direct conversation without
 starting over. Read Markdown replies, download generated text files, follow
 tool activity, and approve supported tool actions from chat.
 [How it works](docs/OVERVIEW.md#web-chat-private-workspace) ·
-[Setup](docs/PRIVATE-WORKSPACE.md)
+[Setup](docs/PRIVATE-WORKSPACE.md) ·
+[One-time owner enrollment](docs/PRIVATE-WORKSPACE.md#optional-one-time-owner-enrollment)
+(builds with `workspace issue-enrollment`)
 
 ![Soulsteads Messaging showing the operations chat, a generated release-notes file, and a collapsed summary of two tool actions](assets/private-workspace-demo.png)
 

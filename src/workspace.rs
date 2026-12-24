@@ -533,6 +533,10 @@ pub use configuration::ConfigurationEditor;
 #[cfg(unix)]
 mod login;
 #[cfg(unix)]
+mod owner;
+#[cfg(unix)]
+pub use owner::issue_enrollment;
+#[cfg(unix)]
 pub(crate) mod recovery;
 #[cfg(unix)]
 pub use login::issue_access_key;

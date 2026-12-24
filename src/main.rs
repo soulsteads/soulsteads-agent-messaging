@@ -118,6 +118,11 @@ enum WorkspaceCommand {
         #[arg(long, required = true)]
         credentials_stdin: bool,
     },
+    /// Issue or reissue a one-time browser-owner enrollment code while stopped.
+    IssueEnrollment {
+        #[arg(long)]
+        directory: PathBuf,
+    },
     /// Generate a private browser access key while the gateway is stopped.
     IssueKey {
         /// Existing absolute privateWorkspace.directory (owned by you, mode 0700).
@@ -1447,6 +1452,19 @@ async fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
                     }
                 }
             }
+            Ok(())
+        }
+        #[cfg(unix)]
+        Command::Workspace {
+            command: WorkspaceCommand::IssueEnrollment { directory },
+        } => {
+            use std::io::IsTerminal;
+            anyhow::ensure!(config.is_none(), "workspace issue-enrollment takes --directory, not --config");
+            anyhow::ensure!(std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+                "Issue enrollment only in a private terminal");
+            let code = soulsteads_messaging::workspace::issue_enrollment(&directory)?;
+            println!("One-time enrollment code (valid for 30 minutes): {code}");
+            println!("Start Messaging and enter the code in the private Workspace to create your owner account.");
             Ok(())
         }
         #[cfg(unix)]
