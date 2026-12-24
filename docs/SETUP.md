@@ -238,7 +238,12 @@ The result distinguishes a new generation starting from a verified polling
 response; reload Configuration to see the current connection status. A
 verified poll does not establish message delivery. If the old token has
 already been revoked and the old poll cannot settle, the operation may be
-deferred; do not blindly retry or replay work.
+deferred; do not blindly retry or replay work. If a controlled Telegram poller
+exhausts its retry budget, its Configuration card reports that Telegram polling
+has stopped (degraded). Other connections keep running. Live apply is
+unavailable in this state: the host operator must recover the connector,
+reviewing the saved token and any uncertain prior work. No automatic cursor
+reset, credential rollback, or replay is attempted.
 
 The CLI calls the same owner-authenticated local Workspace operation:
 ```sh

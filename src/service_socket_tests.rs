@@ -27,6 +27,7 @@ const THREAD: &str = "1740000000.000001";
 struct Fixture {
     ws: String,
     requests: Arc<Mutex<Vec<(&'static str, Value)>>>,
+    followup: Option<Arc<tokio::sync::Notify>>,
 }
 
 fn auth(headers: &HeaderMap, value: &str) {
@@ -111,7 +112,35 @@ async fn slack_ws(State(f): State<Fixture>, upgrade: WebSocketUpgrade) -> Respon
             if let Some(ack) = receive(&mut socket).await {
                 f.requests.lock().await.push(("slack_ack", ack));
             }
-            while receive(&mut socket).await.is_some() {}
+            if let Some(followup) = &f.followup {
+                f.requests.lock().await.push(("slack_connection", Value::Null));
+                let mut ping = tokio::time::interval(Duration::from_secs(5));
+                loop {
+                    tokio::select! {
+                        _ = followup.notified() => {
+                            send(&mut socket, json!({
+                                "type":"events_api","envelope_id":"fixture-after-failure","payload":{
+                                    "type":"event_callback","team_id":"TFIXTURE","api_app_id":"AFIXTURE","event":{
+                                        "type":"message","channel_type":"channel","channel":"CROOM","user":"UHUMAN",
+                                        "text":"!oc Slack still works after Telegram failure","ts":"1740000003.000001","thread_ts":THREAD
+                                    }
+                                }
+                            })).await;
+                        }
+                        _ = ping.tick() => {
+                            if socket.send(Message::Ping(vec![1].into())).await.is_err() { break; }
+                        }
+                        message = receive(&mut socket) => {
+                            let Some(message) = message else { break; };
+                            if message["envelope_id"] == "fixture-after-failure" {
+                                f.requests.lock().await.push(("slack_followup_ack", message));
+                            }
+                        }
+                    }
+                }
+            } else {
+                while receive(&mut socket).await.is_some() {}
+            }
         })
         .into_response()
 }
@@ -213,6 +242,7 @@ async fn socket_connectors_share_one_authenticated_workspace() {
     let fixture = Fixture {
         ws: format!("ws://{provider_addr}"),
         requests: Arc::default(),
+        followup: None,
     };
     let router = Router::new()
         .route(
@@ -712,6 +742,15 @@ fn whatsapp_gateway_derives_a_private_store_without_creating_it_during_checks() 
 
 #[tokio::test]
 async fn enrolled_telegram_live_apply_uses_owner_api_and_preserves_workspace() {
+    test_enrolled_telegram_live_apply(false).await;
+}
+
+#[tokio::test]
+async fn enrolled_telegram_polling_exhaustion_preserves_other_connectors() {
+    test_enrolled_telegram_live_apply(true).await;
+}
+
+async fn test_enrolled_telegram_live_apply(reject_polling: bool) {
     const NEW: &str = "123:fixture-telegram-new";
     let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = provider.local_addr().unwrap();
@@ -719,6 +758,7 @@ async fn enrolled_telegram_live_apply_uses_owner_api_and_preserves_workspace() {
     let fixture = Fixture {
         ws: format!("ws://{addr}"),
         requests: Arc::default(),
+        followup: reject_polling.then(|| Arc::new(tokio::sync::Notify::new())),
     };
     let router = Router::new()
         .route(
@@ -750,10 +790,14 @@ async fn enrolled_telegram_live_apply_uses_owner_api_and_preserves_workspace() {
         .route(
             &format!("/bot{NEW}/getUpdates"),
             post(
-                |State(f): State<Fixture>, Json(body): Json<Value>| async move {
+                move |State(f): State<Fixture>, Json(body): Json<Value>| async move {
                     f.requests.lock().await.push(("new_poll", body));
-                    tokio::time::sleep(Duration::from_millis(80)).await;
-                    Json(json!({"ok":true,"result":[]}))
+                    if reject_polling {
+                        (StatusCode::UNAUTHORIZED, Json(json!({"ok":false}))).into_response()
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        Json(json!({"ok":true,"result":[]})).into_response()
+                    }
                 },
             ),
         )
@@ -778,6 +822,7 @@ async fn enrolled_telegram_live_apply_uses_owner_api_and_preserves_workspace() {
     let mut raw = json!({"stateDir":root.join("agents"),"privateWorkspace":{
     "directory":root.join("workspace"),"origin":workspace_origin,"owner":"fixture-owner","browserLogin":true,"agents":["build"],"telegramLiveApply":true},
     "agents":[{"id":"build","config":{
+        "rateLimitSeconds":0,
         "telegram":{"enabled":true,"token":TELEGRAM_BOT,"allowedUsers":["901"]},
         "slack":{"enabled":true,"botToken":SLACK_BOT,"appToken":SLACK_APP,"allowedUsers":["UHUMAN"]},
         "acp":{"command":fixture_path::acp_fixture(),"args":["--echo-prompt"]}
@@ -950,28 +995,31 @@ async fn enrolled_telegram_live_apply_uses_owner_api_and_preserves_workspace() {
         binary.is_file(),
         "build the Messaging CLI before testing live apply"
     );
-    let mut cli = tokio::process::Command::new(binary)
-        .current_dir(&root)
-        .env_clear()
-        .args([
-            "workspace",
-            "apply-telegram",
-            "--agent",
-            "build",
-            "--access-key-stdin",
-            "--config",
-        ])
-        .arg(&manifest)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut input = cli.stdin.take().unwrap();
-    input.write_all(key.as_bytes()).await.unwrap();
-    input.write_all(b"\n").await.unwrap();
-    drop(input);
-    let output = cli.wait_with_output().await.unwrap();
+    let invoke_cli = || async {
+        let mut cli = tokio::process::Command::new(&binary)
+            .current_dir(&root)
+            .env_clear()
+            .args([
+                "workspace",
+                "apply-telegram",
+                "--agent",
+                "build",
+                "--access-key-stdin",
+                "--config",
+            ])
+            .arg(&manifest)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = cli.stdin.take().unwrap();
+        input.write_all(key.as_bytes()).await.unwrap();
+        input.write_all(b"\n").await.unwrap();
+        drop(input);
+        cli.wait_with_output().await.unwrap()
+    };
+    let output = invoke_cli().await;
     assert!(
         output.status.success(),
         "CLI failed: {}",
@@ -981,26 +1029,144 @@ async fn enrolled_telegram_live_apply_uses_owner_api_and_preserves_workspace() {
     assert_eq!(outcome["outcome"], "starting");
     assert!(!outcome.to_string().contains(NEW));
 
-    tokio::time::timeout(Duration::from_secs(4), async {
-        loop {
-            let live = get().await;
-            if live["agents"][0]["telegramLiveApply"]["pollingVerified"] == true
-                && fixture
-                    .requests
-                    .lock()
-                    .await
-                    .iter()
-                    .any(|(name, _)| *name == "new_poll")
-            {
-                break;
+    if reject_polling {
+        // The replacement passed identity and webhook preflight, but the
+        // provider now refuses polling. Advance only the test runtime clock
+        // past each real backoff, with real socket I/O between advances.
+        for attempt in 1..=10u32 {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if fixture
+                        .requests
+                        .lock()
+                        .await
+                        .iter()
+                        .filter(|(name, _)| *name == "new_poll")
+                        .count()
+                        >= attempt as usize
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            // Let the rejected response reach the consumer before advancing.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if attempt < 10 {
+                tokio::time::pause();
+                tokio::time::advance(
+                    Duration::from_secs((1u64 << attempt.min(5)).min(30))
+                        + Duration::from_millis(100),
+                )
+                .await;
+                tokio::time::resume();
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
         }
-    })
-    .await
-    .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let live = get().await;
+                let connection = &live["agents"][0]["telegramLiveApply"];
+                if connection["degraded"] == true {
+                    assert_eq!(connection["pollingVerified"], false);
+                    assert_eq!(connection["pending"], false);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let current = get().await;
+        let refused: Value = client
+            .post(&route)
+            .header("origin", &workspace_origin)
+            .header("cookie", &cookie)
+            .json(&json!({"agent":"build","revision":current["revision"]}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(refused["outcome"], "unavailable");
+        assert_eq!(refused["connection"]["degraded"], true);
+        let cli_refused = invoke_cli().await;
+        assert!(!cli_refused.status.success());
+        let cli_status: Value = serde_json::from_slice(&cli_refused.stdout).unwrap();
+        assert_eq!(cli_status["outcome"], "unavailable");
+        assert_eq!(cli_status["connection"]["degraded"], true);
+        assert!(!cli_status.to_string().contains(NEW));
+        assert!(!service.is_finished());
+        fixture.followup.as_ref().unwrap().notify_one();
+        let followup_result = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                {
+                    let seen = fixture.requests.lock().await;
+                    if seen.iter().any(|(name, body)| {
+                        *name == "slack_followup_ack"
+                            && body["envelope_id"] == "fixture-after-failure"
+                    }) && seen.iter().any(|(name, body)| {
+                        *name == "slack"
+                            && body["text"].as_str().is_some_and(|text| {
+                                text.contains("Slack still works after Telegram failure")
+                            })
+                    }) {
+                        assert_eq!(
+                            seen.iter()
+                                .filter(|(name, _)| *name == "slack_connection")
+                                .count(),
+                            1
+                        );
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await;
+        assert!(
+            followup_result.is_ok(),
+            "Slack follow-up not delivered: {:?}",
+            fixture
+                .requests
+                .lock()
+                .await
+                .iter()
+                .map(|(name, body)| (*name, body["text"].as_str(), body["envelope_id"].as_str()))
+                .collect::<Vec<_>>()
+        );
+    } else {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let live = get().await;
+                if live["agents"][0]["telegramLiveApply"]["pollingVerified"] == true
+                    && fixture
+                        .requests
+                        .lock()
+                        .await
+                        .iter()
+                        .any(|(name, _)| *name == "new_poll")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
     assert_eq!(std::fs::read(&manifest).unwrap(), saved);
     let requests = fixture.requests.lock().await;
+    if reject_polling {
+        let attempts: Vec<_> = requests
+            .iter()
+            .filter(|(name, _)| *name == "new_poll")
+            .collect();
+        assert_eq!(attempts.len(), 10);
+        assert!(attempts.iter().all(|(_, body)| body["offset"] == 0));
+    }
     assert_eq!(
         requests
             .iter()
