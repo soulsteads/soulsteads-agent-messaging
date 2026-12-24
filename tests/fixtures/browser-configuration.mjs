@@ -509,8 +509,18 @@ try {
     await mobile.page.unroute(configRoute, holdConfigurationRead);
   }
   await mobile.panel.getByRole('button',{name:'Back to chats'}).click();
-  await mobile.page.getByLabel('Message',{exact:true}).fill('/bridge-config soulsteads model');
-  await mobile.page.getByRole('button',{name:'Send message'}).click();
+  // The menu selection must open a real, scoped editor, not consume the
+  // command silently or send it to a provider. This agent has no chat choices.
+  await mobile.page.getByLabel('Message',{exact:true}).fill('/back');
+  await mobile.page.getByRole('group',{name:'Workspace commands'}).getByRole('button',{name:/\/backend/}).click();
+  await mobile.panel.getByLabel('Default backend',{exact:true}).waitFor();
+  await mobile.page.waitForFunction(() => document.activeElement?.id === 'configuration-default-backend');
+  assert.equal(await mobile.panel.getByLabel('Agent',{exact:true}).inputValue(),'build');
+  assert.equal(await mobile.panel.getByLabel('Default backend',{exact:true}).inputValue(),'soulsteads');
+  assert.equal(JSON.stringify(await persisted()),beforeSlash);
+  await mobile.panel.getByRole('button',{name:'Back to chats'}).click();
+  await mobile.page.getByLabel('Message',{exact:true}).fill('/mod');
+  await mobile.page.getByRole('group',{name:'Workspace commands'}).getByRole('button',{name:/\/model/}).click();
   await mobile.panel.getByRole('heading',{name:'Native Harness provider',exact:true}).waitFor();
   await mobile.page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Endpoint and model preset');
   assert.equal(await mobile.panel.getByLabel('Agent',{exact:true}).inputValue(),'build');
