@@ -3,6 +3,9 @@ use super::*;
 const CHANNEL: &str = "CFIXTURE";
 const ACTOR: &str = "UFIXTURE";
 
+#[path = "slack_native_model.rs"]
+mod model;
+
 fn slash(envelope: &str, trigger: &str) -> Value {
     json!({
         "type":"slash_commands", "envelope_id":envelope, "accepts_response_payload":true,
