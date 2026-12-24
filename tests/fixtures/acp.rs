@@ -284,7 +284,13 @@ fn main() {
                 if let Some(options) = config_options.as_array_mut() {
                     for option in options {
                         if option["id"] == params["configId"] {
-                            option["currentValue"] = params["value"].clone();
+                            option["currentValue"] = if option["category"] == "model"
+                                && let Ok(effective) = std::env::var("ACP_FIXTURE_EFFECTIVE_MODEL")
+                            {
+                                json!(effective)
+                            } else {
+                                params["value"].clone()
+                            };
                         }
                     }
                     json!({"configOptions":config_options})

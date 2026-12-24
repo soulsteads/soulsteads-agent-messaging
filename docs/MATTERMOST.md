@@ -102,7 +102,69 @@ delivery, harness login, or actual sender and channel admission.
 
 Send `!oc !help` (replace `!oc` with your configured trigger). The reply
 lists plain-text forms for status, backend setup, and model commands such as
-`!oc !model`. No Mattermost custom slash command or callback URL is needed.
+`!oc !model`. This path needs no custom slash command or callback receiver.
+
+## Optional: native slash commands and model dropdown
+
+`/messaging_help` shows private help. `/messaging_model` opens a private
+Mattermost dropdown inside a thread that already has a running agent session.
+It marks the current model and lists up to 24 models advertised by that backend.
+A selection affects only that session and is reported as selected only when
+the backend confirms it. In the channel composer, the model command asks you
+to open the thread first; it does not create a channel-wide session. Neither
+command starts a prompt or grants tool approval. The addressed text commands
+still work with or without native controls.
+
+Native controls are off by default and currently supported in a dedicated
+single-agent service, not in a multi-agent gateway manifest. To opt in:
+
+1. Keep `threadIsolation: true` and explicit `allowedUsers` and
+   `allowedChannels` lists. Use the real Mattermost IDs and leave `allowAllUsers`
+   off. Under `mattermost`, add:
+
+   ```json
+   "nativeControls": {
+     "listenPort": 17432,
+     "callbackBase": "https://messaging-callback.internal.example.org",
+     "teamId": "REPLACE_WITH_MATTERMOST_TEAM_ID"
+   }
+   ```
+
+2. Keep the receiver private. Messaging binds only `127.0.0.1:17432` in this
+   example. Your private HTTPS proxy must accept connections for this origin
+   **only from the Mattermost server** (for example, on a private network with
+   an exact source-IP rule). Forward only `POST /mattermost/native/slash` and
+   `POST /mattermost/native/action` to the local receiver, without rewriting
+   their paths. Strip any incoming `X-Messaging-Mattermost-Key` and set it to
+   your own random shared value before forwarding. Preserve the slash request's
+   `Authorization` header. Do not expose these routes on a public virtual host,
+   forward the header from a browser, or log headers or bodies. If Mattermost
+   restricts integration requests to internal hosts, have its administrator
+   approve this exact host; do not open the server's general egress policy.
+3. In the configured team, create two **Custom Slash Commands** with triggers
+   `messaging_help` and `messaging_model`. Choose **POST** and use your private
+   HTTPS origin followed by `/mattermost/native/slash` as the Request URL for
+   both. Enable autocomplete for each. Mattermost may advertise the trigger to
+   the whole team; only the configured users and channels can use it. No command
+   is registered by Messaging on startup.
+4. Put the two Mattermost-issued tokens into the private service `.env` as
+   `MATTERMOST_NATIVE_HELP_TOKEN` and `MATTERMOST_NATIVE_MODEL_TOKEN`. Set
+   `MATTERMOST_NATIVE_PROXY_KEY` to the same random value used by the private
+   proxy (at least 32 ASCII letters, digits, hyphens, or underscores). All three
+   values must be distinct from one another and the bot token. The action
+   callback relies on the private proxy and the one-use, server-held menu
+   context, not on the slash tokens. Do not put any credentials in a URL or
+   grant the bot administrator or additional posting permissions.
+5. Run `--check-config` locally. After authorized activation, use the actual
+   Mattermost client to verify autocomplete, the private dropdown in one
+   thread, confirmed selection, and an unchanged sibling thread. Menus expire
+   after two minutes or are replaced when the same user opens a newer menu in
+   that thread. If a menu expires, the session changes, or the result is
+   unconfirmed, reopen `/messaging_model` to check. Keep live qualification
+   separate from loopback testing.
+
+To turn the receiver off, remove `nativeControls` and restart Messaging. The
+administrator can then remove the two custom commands and private proxy route.
 
 ## Send attachments to the agent
 

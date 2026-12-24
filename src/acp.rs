@@ -449,6 +449,9 @@ impl Client {
             }
         }
         command.envs(&options.env);
+        for key in crate::config::MATTERMOST_NATIVE_CREDENTIALS {
+            command.env_remove(key);
+        }
         let mut child = command
             .spawn()
             .context("starting configured ACP executable")?;

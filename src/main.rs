@@ -934,6 +934,42 @@ async fn prepare_agent_tasks(
         let connector = Platform::new(platform, &base, &token, "", "");
         let bridge = bridge.clone();
         let receiver = receiver.clone();
+        if platform == "mattermost"
+            && let Some(settings) = soulsteads_messaging::connectors::mattermost_native::Settings::read(
+                configuration,
+                &bridge.env,
+            )?
+        {
+            anyhow::ensure!(
+                !multi_agent,
+                "Mattermost native controls require a dedicated single-agent service"
+            );
+            let connector = connector
+                .identify()
+                .await
+                .startup(phase, "identity-check-failed")?;
+            let native = soulsteads_messaging::connectors::mattermost_native::Listener::bind(
+                settings,
+                &connector,
+                bridge.clone(),
+            )
+            .await
+            .startup(phase, "native-callback-bind-failed")?;
+            let stop = receiver.clone();
+            tasks.push(Box::pin(async move {
+                native
+                    .serve(stop)
+                    .await
+                    .startup(phase, "native-callback-receiver-failed")
+            }));
+            tasks.push(Box::pin(async move {
+                connector
+                    .run_identified(bridge, receiver)
+                    .await
+                    .startup(phase, "consumer-failed")
+            }));
+            continue;
+        }
         if multi_agent {
             let connector = if platform == "slack" {
                 connector.identify_gateway_slack().await
