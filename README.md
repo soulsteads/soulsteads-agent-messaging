@@ -53,8 +53,10 @@ curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messagi
 
 Open the printed Workspace URL and sign in using the key from the indicated
 file. If no URL is displayed, check the installer output before continuing.
-For setup without systemd, or for scripts that need reliable failure exit codes,
-see the [Workspace setup guide](docs/PRIVATE-WORKSPACE.md#quickstart-private-browser-no-chat-bot).
+If the download fails before Bash receives any bytes, this interactive pipeline
+can still return zero. For setup without systemd or automation that must wait
+for a successful download before running the installer, see the
+[Workspace setup guide](docs/PRIVATE-WORKSPACE.md#quickstart-private-browser-no-chat-bot).
 
 If the installer prints an `export PATH` command, run it before using
 Messaging by name. It also prints the exact CLI path for future sessions.
