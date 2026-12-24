@@ -126,6 +126,12 @@ try {
     assert.equal(await view.panel.getByRole('button',{name:'Configure Slack'}).count(),1);
     assert.equal(await view.panel.getByRole('button',{name:'Configure Discord'}).count(),1);
     assert.equal(await view.panel.getByRole('button',{name:'Configure WhatsApp'}).count(),1);
+    const telegramCard = view.panel.locator('.connector-card').filter({has:view.panel.getByRole('heading',{name:'Telegram',exact:true})});
+    assert.match(await telegramCard.innerText(), /Needs setup/);
+    assert.match(await telegramCard.innerText(), /Saved: Off · Live: Not running/);
+    const webCard = view.panel.locator('.connector-card').filter({has:view.panel.getByRole('heading',{name:'Web chat',exact:true})});
+    assert.match(await webCard.innerText(), /Saved: Built in · Live: Available/);
+
     assert.equal(await view.panel.getByLabel('Agent',{exact:true}).inputValue(),'research');
     for (const id of ['slack','discord','telegram','mattermost','matrix']) {
       const mark = view.panel.locator('.connector-card .connector-mark[data-connector="' + id + '"]');
@@ -169,6 +175,20 @@ try {
   const text = await snapshot.text();
   assert.ok(!text.includes(secretMarker) && !text.includes(fixture), 'Do not return credentials or host executable paths');
   const before = JSON.parse(text);
+  const telegramCard = before.agents.find(a=>a.id==='research').connectors.find(c=>c.id==='telegram');
+  assert.equal(telegramCard.setupConfigured,false,'Token presence alone is insufficient without admitted users');
+  assert.equal(telegramCard.liveStatus.state,'not_running');
+  assert.equal(telegramCard.connectionVerified,false);
+  assert.match(await desktop.panel.getByRole('list',{name:'Required connection settings'}).innerText(), /Allowed users.*Missing/);
+  const liveCliText = execFileSync(binary,['workspace','connectors','--access-key-stdin','--json','--config',manifest],{cwd:root,env:{},input:accessKey+'\n'}).toString();
+  assert.ok(!liveCliText.includes(accessKey)&&!liveCliText.includes(secretMarker));
+  const liveCli = JSON.parse(liveCliText);
+  assert.equal(liveCli.source,'saved_manifest_and_running_workspace');
+  const activeCards = liveCli.agents.find(a=>a.id==='research').connectors;
+  assert.equal(activeCards.find(c=>c.id==='telegram').liveStatus.state,'not_running');
+  assert.equal(activeCards.find(c=>c.id==='web').liveStatus.state,'workspace_available');
+  assert.equal((await desktop.context.request.get(api)).status(),200,'CLI logout must preserve the original Workspace session');
+
   const requirements = desktop.panel.getByRole('list',{name:'Credential requirements'});
   assert.match(await requirements.innerText(), /Bot token: Configured/);
   assert.ok(!(await requirements.innerText()).includes(secretMarker));
