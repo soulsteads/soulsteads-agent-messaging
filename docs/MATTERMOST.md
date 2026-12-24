@@ -106,6 +106,27 @@ lists plain-text forms for status, backend setup, and model commands such as
 
 ## Optional: native slash commands and model dropdown
 
+Mattermost does not discover these commands from the bot. The gateway callback
+and the team's command registrations are separate: autocomplete appears only
+after the commands exist in that team. An enabled `mattermost` connector alone
+does not enable native controls.
+
+Use the [Nginx example](examples/mattermost-native-callback.nginx) on a dedicated
+private HTTPS origin to expose only the two native POST routes. Replace the
+example source address with the Mattermost server's actual proxy-facing source
+and keep the proxy key in a separate, protected Nginx include. If Mattermost
+blocks requests to private addresses, a server operator should allow only the
+dedicated callback hostname in its outbound integration settings, not a subnet
+or the Mattermost application hostname. Do not change the bot's role just to
+register commands: use an operator with **Manage Slash Commands** in the team.
+
+After setup, list the team's commands and confirm both triggers appear once with
+POST and the exact callback URL. From the allowed channel, invoke
+`/messaging_help`; then open an existing agent thread and invoke
+`/messaging_model`. Seeing the autocomplete entry alone does not exercise the
+callback. Verify the proxy rejects other request paths and non-POST requests,
+and do not include token values in troubleshooting output.
+
 `/messaging_help` shows private help. `/messaging_model` opens a private
 Mattermost dropdown inside a thread that already has a running agent session.
 It marks the current model and lists up to 24 models advertised by that backend.
