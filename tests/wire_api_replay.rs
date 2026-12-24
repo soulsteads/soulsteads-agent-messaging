@@ -49,6 +49,7 @@ struct RecordedRequest {
 #[derive(Clone)]
 struct WireReplayFixture {
     kind: &'static str,
+    verified_slack: bool,
     base: String,
     requests: Arc<Mutex<Vec<RecordedRequest>>>,
     socket_inputs: Arc<Mutex<Vec<Value>>>,
@@ -66,6 +67,7 @@ impl WireReplayFixture {
     fn new(kind: &'static str, base: String) -> Self {
         Self {
             kind,
+            verified_slack: false,
             base,
             requests: Arc::default(),
             socket_inputs: Arc::default(),
@@ -260,7 +262,9 @@ async fn endpoint(State(fixture): State<WireReplayFixture>, request: Request) ->
     } else if path.ends_with("users/me") || path.ends_with("users/@me") {
         json!({"id": "BOT", "username": "bridge"})
     } else if path.ends_with("auth.test") {
-        json!({"ok": true, "user_id": "UBOT", "team_id": SLACK_TEAM})
+        json!({"ok": true, "user_id": "UBOT", "team_id": SLACK_TEAM, "bot_id":"BFIXTURE"})
+    } else if path.ends_with("bots.info") {
+        json!({"ok":true,"bot":{"id":"BFIXTURE","app_id":"AFIXTURE"}})
     } else if path.ends_with("apps.connections.open") {
         json!({"ok": true, "url": fixture.base.replacen("http:", "ws:", 1) + "/socket"})
     } else if path.ends_with("gateway/bot") {
@@ -328,6 +332,15 @@ async fn socket_conversation(mut socket: WebSocket, fixture: WireReplayFixture) 
             ))
             .await
             .unwrap();
+    } else if kind == "slack" && fixture.verified_slack {
+        let hello = json!({"type":"hello","connection_info":{"app_id":"AFIXTURE"}});
+        if socket
+            .send(Message::Text(hello.to_string().into()))
+            .await
+            .is_err()
+        {
+            return;
+        }
     } else if kind == "mattermost"
         && let Some(Ok(message)) = socket.next().await
         && let Ok(text) = message.to_text()
@@ -364,10 +377,13 @@ struct ProtocolCase {
     terminal_path: &'static str,
     activity_path: &'static str,
     typing_path: Option<&'static str>,
+    verified_slack: bool,
 }
 
 #[path = "connectors/discord_native_help.rs"]
 mod discord_native_help;
+#[path = "connectors/slack_native_help.rs"]
+mod slack_native_help;
 
 const PROTOCOLS: [ProtocolCase; 4] = [
     ProtocolCase {
@@ -376,6 +392,7 @@ const PROTOCOLS: [ProtocolCase; 4] = [
         terminal_path: "sendMessage",
         activity_path: "sendMessage",
         typing_path: Some("sendChatAction"),
+        verified_slack: false,
     },
     ProtocolCase {
         kind: "mattermost",
@@ -383,6 +400,7 @@ const PROTOCOLS: [ProtocolCase; 4] = [
         terminal_path: "/api/v4/posts",
         activity_path: "/api/v4/posts",
         typing_path: None,
+        verified_slack: false,
     },
     ProtocolCase {
         kind: "slack",
@@ -390,6 +408,7 @@ const PROTOCOLS: [ProtocolCase; 4] = [
         terminal_path: "chat.postMessage",
         activity_path: "chat.postMessage",
         typing_path: None,
+        verified_slack: false,
     },
     ProtocolCase {
         kind: "discord",
@@ -397,6 +416,7 @@ const PROTOCOLS: [ProtocolCase; 4] = [
         terminal_path: "/messages",
         activity_path: "/messages",
         typing_path: Some("/typing"),
+        verified_slack: false,
     },
 ];
 
@@ -695,7 +715,8 @@ impl RunningReplay {
     ) -> Result<(Self, tempfile::TempDir)> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let base = format!("http://{}", listener.local_addr()?);
-        let fixture = WireReplayFixture::new(case.kind, base.clone());
+        let mut fixture = WireReplayFixture::new(case.kind, base.clone());
+        fixture.verified_slack = case.verified_slack;
         let root = tempfile::tempdir()?;
         let audit = root.path().join("rpc-audit.jsonl");
         let started = root.path().join("prompt-started");
@@ -784,10 +805,18 @@ impl RunningReplay {
         let (shutdown, receiver) = watch::channel(false);
         let runtime_bridge = bridge.clone();
         let kind = case.kind;
+        let verified_slack = case.verified_slack;
         let platform = tokio::spawn(async move {
-            Platform::new(kind, &base, "wire-token", "", "")
-                .run(runtime_bridge, receiver)
-                .await
+            let platform = Platform::new(kind, &base, "wire-token", "", "");
+            if verified_slack {
+                platform
+                    .identify_gateway_slack()
+                    .await?
+                    .run_slack_with_app_token(runtime_bridge, receiver, "wire-app-token".into())
+                    .await
+            } else {
+                platform.run(runtime_bridge, receiver).await
+            }
         });
         let running = Self {
             fixture,
