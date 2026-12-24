@@ -98,6 +98,12 @@ After an authorized test start, check a reply in the source thread. Config
 validation does not prove authentication, channel membership, WebSocket
 delivery, harness login, or actual sender and channel admission.
 
+## Find commands in the original thread
+
+Send `!oc !help` (replace `!oc` with your configured trigger). The reply
+lists plain-text forms for status, backend setup, and model commands such as
+`!oc !model`. No Mattermost custom slash command or callback URL is needed.
+
 ## Send attachments to the agent
 
 Attach PNG, JPEG, or WebP images, or UTF-8 TXT and Markdown files, directly to a

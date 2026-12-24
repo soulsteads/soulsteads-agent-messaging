@@ -736,6 +736,32 @@ async fn matrix_standard_activity_updates_the_original_thread_notice() {
 }
 
 #[tokio::test]
+async fn matrix_text_help_replies_in_the_same_thread_over_real_sync() {
+    let state = matrix_runtime_case(
+        MatrixFixture {
+            body: "!oc !help".into(),
+            content: json!({"m.relates_to":{
+                "rel_type":"m.thread", "event_id":"$root", "is_falling_back":true,
+                "m.in_reply_to":{"event_id":"$previous"}
+            }}),
+            ..Default::default()
+        },
+        json!({"mode":"off"}),
+        json!({}),
+        Some("Matrix commands:"),
+    ).await;
+    let sent = state.sent.lock().await;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0]["msgtype"], "m.notice");
+    assert_eq!(sent[0]["m.relates_to"]["rel_type"], "m.thread");
+    assert_eq!(sent[0]["m.relates_to"]["event_id"], "$root");
+    // A plain help notice keeps the existing thread-root reply fallback.
+    assert_eq!(sent[0]["m.relates_to"]["m.in_reply_to"]["event_id"], "$root");
+    let help = sent[0]["body"].as_str().unwrap();
+    assert!(help.contains("!model") && help.contains("!bridge-config"), "{help}");
+}
+
+#[tokio::test]
 async fn matrix_standard_activity_respects_full_paths_without_showing_other_arguments() {
     assert_matrix_standard_activity_file_labels(true).await;
 }

@@ -2,6 +2,7 @@
 
 mod bridge_config;
 mod controls;
+pub(crate) use controls::append_text_command_menu;
 #[cfg(feature = "agent-network")]
 mod gateway_network;
 #[cfg(feature = "agent-network")]

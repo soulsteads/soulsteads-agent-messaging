@@ -488,6 +488,26 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn linked_self_chat_can_use_the_text_command_menu() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = crate::config::load(&json!({
+            "rateLimitSeconds":0,"sessionStorePath":dir.path().join("sessions.json"),
+            "acp":{"command":"not-a-real-fixture-backend","args":[]},
+            "whatsapp":{"allowedUsers":[FIXTURE_USER],"respondToOthers":false},
+        }).to_string(), &Default::default())?;
+        let bridge = crate::runtime::Bridge::new(config, Default::default(), dir.path().join("history"))?;
+        let transport = RecordingTransport::default();
+        let sink = WhatsAppSink::new(transport.clone());
+        let message = conversation("!help");
+        assert!(event_from_message(&message, &info(false, false, FIXTURE_USER, OTHER_FIXTURE_USER), false).is_none());
+        let event = event_from_message(&message, &info(true, false, FIXTURE_USER, FIXTURE_USER), false).unwrap();
+        bridge.handle(event, &sink).await?;
+        assert!(matches!(transport.0.lock().unwrap().as_slice(), [Delivery::Reply(text)]
+            if text.contains("Bridge commands:") && text.contains("!bridge-config") && text.contains("!model")));
+        Ok(())
+    }
+
     #[test]
     fn reply_text_maps_supported_outbound_event_types() {
         for kind in ["response", "error", "permission_denied", "activity"] {

@@ -48,6 +48,19 @@ impl DiscordGatewayPhase {
     }
 }
 
+fn invalidate_discord_session(
+    session_id: &mut String,
+    sequence: &mut Value,
+    native_help: Option<&mut super::discord_help::NativeHelp>,
+) {
+    session_id.clear();
+    *sequence = Value::Null;
+    if let Some(help) = native_help {
+        // Retain interaction claims independent of the Gateway session.
+        help.invalidate_session();
+    }
+}
+
 fn discord_gateway_address(discovered: &str) -> Result<String> {
     let mut url =
         url::Url::parse(discovered).map_err(|_| anyhow::anyhow!("Invalid Discord Gateway URL"))?;
@@ -709,6 +722,14 @@ impl Platform {
             let mut failures = 0u32;
             let mut session_id = String::new();
             let mut sequence = Value::Null;
+            let mut native_help = if self.kind == "discord" {
+                crate::config::discord_native_help(&bridge.config["discord"])
+                    .map_err(anyhow::Error::msg)?
+                    .map(super::discord_help::NativeHelp::new)
+                    .transpose()?
+            } else {
+                None
+            };
             loop {
                 if *shutdown.borrow() {
                     break;
@@ -723,6 +744,7 @@ impl Platform {
                         &mut session_id,
                         &mut sequence,
                         &mut discord_phase,
+                        native_help.as_mut(),
                     )
                     .await;
                 if *shutdown.borrow() {
@@ -765,6 +787,7 @@ impl Platform {
         session_id: &mut String,
         sequence: &mut Value,
         discord_phase: &mut DiscordGatewayPhase,
+        mut native_help: Option<&mut super::discord_help::NativeHelp>,
     ) -> Result<()> {
         let address = match self.kind.as_str() {
             "mattermost" => {
@@ -804,6 +827,7 @@ impl Platform {
         );
         let mut awaiting_ack = false;
         let mut hello_received = self.kind != "discord";
+        let mut native_ready = false;
         let (typing_tx, mut typing_rx) = mpsc::channel::<MattermostTyping>(64);
         let mut typing_seq = 2u64; // 1 is reserved for authentication.
         loop {
@@ -834,6 +858,10 @@ impl Platform {
                             let phase = discord_phase.label();
                             if let Some(frame) = frame {
                                 let code: u16 = frame.code.into();
+                                // Invalid sequence and timed-out session require IDENTIFY.
+                                if matches!(code, 4007 | 4009) {
+                                    invalidate_discord_session(session_id, sequence, native_help.as_deref_mut());
+                                }
                                 eprintln!("Discord Gateway: close code={code} at stage={phase}; reconnecting");
                             } else {
                                 eprintln!("Discord Gateway: close without code at stage={phase}; reconnecting");
@@ -855,30 +883,63 @@ impl Platform {
                                 eprintln!("Discord Gateway: HELLO received; sending {action}");
                                 let payload=if identify{json!({"op":2,"d":{"token":self.token,"intents":37377,"properties":{"os":"linux","browser":"soulsteads-messaging-rust","device":"soulsteads-messaging-rust"}}})}else{json!({"op":6,"d":{"token":self.token,"session_id":session_id,"seq":sequence}})};
                                 socket.send(payload.to_string().into()).await?;
+                                // Discord replays missed dispatches before RESUMED. Admit them
+                                // only after sending RESUME for a previously verified session.
+                                native_ready = !identify && native_help.as_deref()
+                                    .is_some_and(|help| help.session_verified(session_id));
                             },
                             11=>awaiting_ack=false,
                             1=>{socket.send(json!({"op":1,"d":sequence}).to_string().into()).await?;awaiting_ack=true;},
                             7=>{eprintln!("Discord Gateway: server requested reconnect");return Ok(());},
-                            9=>{eprintln!("Discord Gateway: invalid session; reconnecting");session_id.clear();return Ok(());},
+                            9=>{
+                                if value["d"] == true && !session_id.is_empty() && sequence.is_u64() {
+                                    eprintln!("Discord Gateway: session may resume; reconnecting");
+                                } else {
+                                    eprintln!("Discord Gateway: invalid session; reconnecting");
+                                    invalidate_discord_session(session_id, sequence, native_help.as_deref_mut());
+                                }
+                                return Ok(());
+                            },
                             _=>{}
                         }
                         if !value["s"].is_null(){*sequence=value["s"].clone();}
                         if value["t"]=="READY" {
                             *session_id = value["d"]["session_id"].as_str()
                                 .filter(|id| !id.is_empty()).context("Discord READY missing session ID")?.to_owned();
+                            if let Some(help) = native_help.as_deref_mut() {
+                                help.invalidate_session();
+                                if matches!(discord_phase, DiscordGatewayPhase::Identify) {
+                                    help.ready(&value, session_id, &self.bot);
+                                }
+                                native_ready = help.session_verified(session_id);
+                            }
                             *discord_phase = DiscordGatewayPhase::Ready;
                             eprintln!("Discord Gateway: READY; session established");
                         } else if value["t"]=="RESUMED" {
                             *discord_phase = DiscordGatewayPhase::Ready;
                             eprintln!("Discord Gateway: RESUMED; session established");
                         }
+                        if value["t"] == "INTERACTION_CREATE" {
+                            if native_ready && let Some(help) = native_help.as_deref_mut() {
+                                help.dispatch(&value, self, &bridge, tasks);
+                            }
+                            while tasks.try_join_next().is_some() {}
+                            continue;
+                        }
                     }
                     let event = self.prepare(&bridge, &value).await?;
                     if let Some(event)=event{
                         let mattermost = self.kind == "mattermost";
+                        let input = if mattermost {
+                            super::mattermost_attachment::posted_files(&value)
+                                .map_or(SocketInput::Chat, SocketInput::MattermostFiles)
+                        } else if discord_attachment_caption(&value) {
+                            SocketInput::DiscordCaption
+                        } else {
+                            SocketInput::Chat
+                        };
                         spawn_event(self.clone(),bridge.clone(),event,capacity,tasks,
-                            mattermost.then(|| typing_tx.clone()),
-                            mattermost.then(|| super::mattermost_attachment::posted_files(&value)).flatten())?;
+                            mattermost.then(|| typing_tx.clone()), input)?;
                     }
                     while tasks.try_join_next().is_some(){}
                 }
@@ -1547,6 +1608,21 @@ impl Sink for PlatformSink {
         Ok(())
     }
 }
+enum SocketInput {
+    Chat,
+    DiscordCaption,
+    MattermostFiles(Vec<Value>),
+}
+
+fn discord_attachment_caption(payload: &Value) -> bool {
+    payload["t"] == "MESSAGE_CREATE"
+        && match &payload["d"]["attachments"] {
+            Value::Null => false,
+            Value::Array(files) => !files.is_empty(),
+            _ => true,
+        }
+}
+
 fn spawn_event(
     platform: Platform,
     bridge: Arc<Bridge>,
@@ -1554,7 +1630,7 @@ fn spawn_event(
     capacity: &Arc<Semaphore>,
     tasks: &mut tokio::task::JoinSet<()>,
     mattermost_typing: Option<mpsc::Sender<MattermostTyping>>,
-    mattermost_files: Option<Vec<Value>>,
+    input: SocketInput,
 ) -> Result<()> {
     let permit = capacity
         .clone()
@@ -1566,13 +1642,15 @@ fn spawn_event(
             crate::config::boolean(&bridge.config[&event.platform], "threadIsolation"),
         );
         sink.mattermost_typing = mattermost_typing;
-        if let Some(ids) = mattermost_files {
-            let file_origin = event.clone();
-            let loader = Box::pin(super::mattermost_attachment::load(&platform, &file_origin, ids));
-            let _ = bridge.handle_mattermost_files(event, &sink, loader).await;
-        } else {
-            let _ = bridge.handle(event, &sink).await;
-        }
+        let _ = match input {
+            SocketInput::Chat => bridge.handle(event, &sink).await,
+            SocketInput::DiscordCaption => bridge.handle_discord_caption(event, &sink).await,
+            SocketInput::MattermostFiles(ids) => {
+                let file_origin = event.clone();
+                let loader = Box::pin(super::mattermost_attachment::load(&platform, &file_origin, ids));
+                bridge.handle_mattermost_files(event, &sink, loader).await
+            }
+        };
     });
     Ok(())
 }
