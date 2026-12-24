@@ -454,6 +454,51 @@
           }
         });
       }
+      if (current.id === 'telegram' && agent.telegramLiveApply) {
+        const connection = agent.telegramLiveApply;
+        const summary = node('p', connection.pending
+          ? 'A live Telegram change is still settling.'
+          : connection.pollingVerified
+            ? 'The running Telegram consumer has verified a polling response.'
+            : 'The running Telegram consumer has not verified a polling response yet.');
+        const help = node('p', 'Apply the token already saved on the host to this same bot. The running sender and room policy must be unchanged. Other configuration edits still require restart.');
+        help.className = 'connector-instructions';
+        const apply = node('button','Apply saved Telegram token');
+        apply.type = 'button';
+        apply.dataset.configurationNavigation = '';
+        const result = node('p');
+        result.setAttribute('role','status');
+        card.append(summary,help,apply,result);
+        updateCards.push(() => { apply.disabled = busy || stale || state.locked || connection.pending; });
+        apply.addEventListener('click',async () => {
+          if (busy || stale || state.locked || connection.pending) return;
+          busy = saving = true;
+          result.textContent = 'Verifying the saved token and waiting for an idle connector…';
+          sync();
+          try {
+            const response = await api(endpoint+'/apply-telegram','POST',{agent:agent.id,revision:model.revision},undefined,AbortSignal.timeout(90000));
+            if (state.locked || !result.isConnected) return;
+            Object.assign(connection,response.connection);
+            const messages = {
+              busy:'The connector has active work. Nothing was switched; try when idle.',
+              stale:'Saved configuration changed. Reload before retrying.',
+              unsupported:'Live apply is not supported for this connector mode.',
+              candidate_unverified:'The saved token could not be verified for the same bot and polling mode. The old connector was retained.',
+              deferred:'The old poll could not settle safely. No replacement was started.',
+              starting:'The saved token was selected for the next generation. Reload configuration to check its first verified poll.',
+              unavailable:'The running connector is unavailable. Check its service status.',
+            };
+            result.textContent=messages[response.outcome]||'Live apply outcome unavailable.';
+            if (response.outcome==='stale') stale=true;
+          } catch (error) {
+            if (state.locked || !result.isConnected) return;
+            if (error.httpStatus===409) { stale=true; result.textContent='Configuration changed. Reload before retrying.'; }
+            else if (error.httpStatus===422) { result.textContent='The saved connector policy differs from the running policy. Review the saved settings; no replacement was started.'; }
+            else if (error.httpStatus===404 || error.httpStatus===503) { result.textContent='Live apply is not available for this enrolled connector. Reload configuration and check the host setup.'; }
+            else { connection.pending=true; result.textContent='Could not confirm the operation. Reload configuration to check pending status; do not retry blindly.'; }
+          } finally { busy=saving=false; sync(); }
+        });
+      }
       if (current.setupGuidance) {
         const guidance = node('p', current.setupGuidance);
         guidance.className = 'connector-instructions';
