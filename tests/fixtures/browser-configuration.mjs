@@ -513,10 +513,11 @@ try {
   // command silently or send it to a provider. This agent has no chat choices.
   await mobile.page.getByLabel('Message',{exact:true}).fill('/back');
   await mobile.page.getByRole('group',{name:'Workspace commands'}).getByRole('button',{name:/\/backend/}).click();
-  await mobile.panel.getByLabel('Default backend',{exact:true}).waitFor();
+  const defaultBackend = mobile.panel.getByRole('combobox',{name:'Default backend',exact:true});
+  await defaultBackend.waitFor();
   await mobile.page.waitForFunction(() => document.activeElement?.id === 'configuration-default-backend');
   assert.equal(await mobile.panel.getByLabel('Agent',{exact:true}).inputValue(),'build');
-  assert.equal(await mobile.panel.getByLabel('Default backend',{exact:true}).inputValue(),'soulsteads');
+  assert.equal(await defaultBackend.inputValue(),'soulsteads');
   assert.equal(JSON.stringify(await persisted()),beforeSlash);
   await mobile.panel.getByRole('button',{name:'Back to chats'}).click();
   await mobile.page.getByLabel('Message',{exact:true}).fill('/mod');
