@@ -12,16 +12,15 @@
   <img src="https://img.shields.io/badge/status-early%20release-yellow" alt="Status: early release" />
 </p>
 
-**Bring your coding agent into the conversations where your team already works.**
+**Take your coding agent anywhere.**
 
-Use the agent you already run on your own machine. Messaging gives it a front
-door in Telegram, Slack, Discord, and other chat apps, or in a private browser
-workspace that needs no chat bot. Your agent still does the work; Messaging
-carries the conversation and shows the progress your agent reports.
+Self-hosted Messaging connects the agent already running on your machine to Telegram, Slack, Discord, other supported chat apps, or a private browser workspace. Ask it about a project, follow its reported tool activity, and download generated text files without sitting at its terminal. Keep your chosen runtime and host permissions; Messaging adds the chat interface.
 
-For a small engineering team, Messaging is a self-hosted front door for existing coding agents: ask from a supported team channel, follow reported progress, or use a private workspace for your own conversations. You choose the agent runtime; Messaging does not replace it or share a single conversation across every chat app.
+![Soulsteads Messaging showing the operations chat, a generated release-notes file, and a collapsed summary of two tool actions](assets/private-workspace-demo.png)
 
-*Part of [Soulsteads team agent infrastructure](https://github.com/soulsteads/soulsteads). Use it independently, or add Workboard when you need shared task ownership.*
+*Private Workspace showing a generated release-notes file and tool activity with demo data.*
+
+**[Start with Telegram](docs/TELEGRAM.md) · [Try web chat without a bot](docs/PRIVATE-WORKSPACE.md#quickstart-private-browser-no-chat-bot)**
 
 ## What you can do
 
@@ -98,9 +97,7 @@ Each agent has one ongoing direct chat;
 Messaging creates or resumes the backend session for you. Read Markdown replies,
 download generated text files, and follow tool activity. Type `/` for chat
 shortcuts, use **Stop** to request cancellation, or respond to supported one-time
-approvals when your host enables them. The screenshot shows the workspace with demo data.
-
-![Soulsteads Messaging showing the operations chat, a generated release-notes file, and a collapsed summary of two tool actions](assets/private-workspace-demo.png)
+approvals when your host enables them.
 
 ### Approve a tool action from chat
 
@@ -123,6 +120,8 @@ When your host enables approvals, the agent can pause and show the exact command
 | 🧵 **Sessions** | Chat sessions are separate from your terminal session; terminal history is not transferred. |
 
 ## More documentation
+
+Use Messaging on its own or pair it with a shared task board. Part of [Soulsteads team agent infrastructure](https://github.com/soulsteads/soulsteads).
 
 [Setup and deployment](docs/install-and-deploy.md) · [All guides](docs/guide.md)
 
