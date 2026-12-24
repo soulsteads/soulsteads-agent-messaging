@@ -88,10 +88,10 @@ jobs:
               base = f"http://127.0.0.1:{port}"
               trial = root / "workspace"
               opts = ["--directory", str(trial), "--port", str(port)]
-              url = os.environ["INSTALLER_URL"]
-              command = 'curl -fsSL "$1" | bash -s -- --prepare --directory "$2" --port "$3"'
-              subprocess.run(["bash", "-o", "pipefail", "-c", command, "_", url, str(trial), str(port)],
-                             env=env, check=True, timeout=270)
+              installer = root / "install.sh"
+              subprocess.run(["curl", "-fsSL", "-o", str(installer), os.environ["INSTALLER_URL"]],
+                             env=env, check=True, timeout=90)
+              subprocess.run(["bash", str(installer), "--prepare", *opts], env=env, check=True, timeout=270)
               binary, = (root / "data/soulsteads-agent-messaging").glob("v*/soulsteads-messaging")
               assert binary.is_file() and os.access(binary, os.X_OK)
               key_path = trial / "login-key"
