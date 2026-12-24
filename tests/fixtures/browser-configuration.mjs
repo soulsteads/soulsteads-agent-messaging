@@ -126,10 +126,10 @@ try {
     assert.equal(await view.panel.getByRole('button',{name:'Configure Slack'}).count(),1);
     assert.equal(await view.panel.getByRole('button',{name:'Configure Discord'}).count(),1);
     assert.equal(await view.panel.getByRole('button',{name:'Configure WhatsApp'}).count(),1);
-    const telegramCard = view.panel.locator('.connector-card').filter({has:view.panel.getByRole('heading',{name:'Telegram',exact:true})});
+    const telegramCard = view.panel.locator('.connector-card').filter({has:view.page.getByRole('heading',{name:'Telegram',exact:true})});
     assert.match(await telegramCard.innerText(), /Needs setup/);
     assert.match(await telegramCard.innerText(), /Saved: Off · Live: Not running/);
-    const webCard = view.panel.locator('.connector-card').filter({has:view.panel.getByRole('heading',{name:'Web chat',exact:true})});
+    const webCard = view.panel.locator('.connector-card').filter({has:view.page.getByRole('heading',{name:'Web chat',exact:true})});
     assert.match(await webCard.innerText(), /Saved: Built in · Live: Available/);
 
     assert.equal(await view.panel.getByLabel('Agent',{exact:true}).inputValue(),'research');
