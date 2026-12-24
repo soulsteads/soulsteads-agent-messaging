@@ -794,15 +794,19 @@ fn whatsapp_gateway_derives_a_private_store_without_creating_it_during_checks() 
 
 #[tokio::test]
 async fn enrolled_telegram_live_apply_uses_owner_api_and_preserves_workspace() {
-    test_enrolled_telegram_live_apply(false).await;
+    test_enrolled_telegram_live_apply(false, false).await;
 }
 
 #[tokio::test]
 async fn enrolled_telegram_polling_exhaustion_preserves_other_connectors() {
-    test_enrolled_telegram_live_apply(true).await;
+    test_enrolled_telegram_live_apply(true, false).await;
 }
 
-async fn test_enrolled_telegram_live_apply(reject_polling: bool) {
+#[tokio::test]
+async fn enrolled_write_only_telegram_rotation_preserves_other_connectors() {
+    test_enrolled_telegram_live_apply(false, true).await;
+}
+async fn test_enrolled_telegram_live_apply(reject_polling: bool, rotate_entry: bool) {
     const NEW: &str = "123:fixture-telegram-new";
     let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = provider.local_addr().unwrap();
@@ -872,7 +876,7 @@ async fn test_enrolled_telegram_live_apply(reject_polling: bool) {
     let workspace_origin = format!("http://{}", reserve.local_addr().unwrap());
     drop(reserve);
     let mut raw = json!({"stateDir":root.join("agents"),"privateWorkspace":{
-    "directory":root.join("workspace"),"origin":workspace_origin,"owner":"fixture-owner","browserLogin":true,"agents":["build"],"telegramLiveApply":true},
+    "directory":root.join("workspace"),"origin":workspace_origin,"owner":"fixture-owner","browserLogin":true,"agents":["build"],"telegramLiveApply":true,"telegramCredentialWrite":rotate_entry},
     "agents":[{"id":"build","config":{
         "rateLimitSeconds":0,
         "telegram":{"enabled":true,"token":TELEGRAM_BOT,"allowedUsers":["901"]},
@@ -1023,8 +1027,78 @@ async fn test_enrolled_telegram_live_apply(reject_polling: bool) {
             .status(),
         StatusCode::FORBIDDEN
     );
-    raw["agents"][0]["config"]["telegram"]["token"] = NEW.into();
-    std::fs::write(&manifest, raw.to_string()).unwrap();
+    let rotate_route = format!("{config_url}/rotate-telegram");
+    if rotate_entry {
+        assert_eq!(before["agents"][0]["telegramCredentialWriteAllowed"], true);
+        let before_bytes = std::fs::read(&manifest).unwrap();
+        let proposed =
+            json!({"agent":"build","revision":old_revision,"token":"123:invalid-fixture"});
+        assert_eq!(
+            client
+                .post(&rotate_route)
+                .header("origin", &workspace_origin)
+                .json(&proposed)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .post(&rotate_route)
+                .header("origin", "https://other.invalid")
+                .header("cookie", &cookie)
+                .json(&proposed)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let rejected: Value = client
+            .post(&rotate_route)
+            .header("origin", &workspace_origin)
+            .header("cookie", &cookie)
+            .json(&proposed)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(rejected["outcome"], "candidate_unverified");
+        assert_eq!(std::fs::read(&manifest).unwrap(), before_bytes);
+        let invalid = json!({"agent":"build","revision":old_revision,"token":"invalid"});
+        assert_eq!(
+            client
+                .post(&rotate_route)
+                .header("origin", &workspace_origin)
+                .header("cookie", &cookie)
+                .json(&invalid)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        std::fs::write(&manifest, format!("{}\n", raw)).unwrap();
+        assert_eq!(
+            client
+                .post(&rotate_route)
+                .header("origin", &workspace_origin)
+                .header("cookie", &cookie)
+                .json(&proposed)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+    } else {
+        raw["agents"][0]["config"]["telegram"]["token"] = NEW.into();
+        std::fs::write(&manifest, raw.to_string()).unwrap();
+    }
     assert_eq!(
         client
             .post(&route)
@@ -1051,14 +1125,25 @@ async fn test_enrolled_telegram_live_apply(reject_polling: bool) {
         let mut cli = tokio::process::Command::new(&binary)
             .current_dir(&root)
             .env_clear()
-            .args([
-                "workspace",
-                "apply-telegram",
-                "--agent",
-                "build",
-                "--access-key-stdin",
-                "--config",
-            ])
+            .args(if rotate_entry {
+                [
+                    "workspace",
+                    "rotate-telegram",
+                    "--agent",
+                    "build",
+                    "--credentials-stdin",
+                    "--config",
+                ]
+            } else {
+                [
+                    "workspace",
+                    "apply-telegram",
+                    "--agent",
+                    "build",
+                    "--access-key-stdin",
+                    "--config",
+                ]
+            })
             .arg(&manifest)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -1066,20 +1151,54 @@ async fn test_enrolled_telegram_live_apply(reject_polling: bool) {
             .spawn()
             .unwrap();
         let mut input = cli.stdin.take().unwrap();
-        input.write_all(key.as_bytes()).await.unwrap();
-        input.write_all(b"\n").await.unwrap();
+        if rotate_entry {
+            input
+                .write_all(json!({"accessKey":key,"token":NEW}).to_string().as_bytes())
+                .await
+                .unwrap();
+        } else {
+            input.write_all(key.as_bytes()).await.unwrap();
+            input.write_all(b"\n").await.unwrap();
+        }
         drop(input);
         cli.wait_with_output().await.unwrap()
     };
-    let output = invoke_cli().await;
-    assert!(
-        output.status.success(),
-        "CLI failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let outcome: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(outcome["outcome"], "starting");
-    assert!(!outcome.to_string().contains(NEW));
+    if rotate_entry && std::env::var_os("SOULSTEADS_ROTATION_BROWSER").is_some() {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/browser-telegram-rotation.mjs");
+        let mut browser = tokio::process::Command::new("node")
+            .arg(script)
+            .arg(&workspace_origin)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let mut stdin = browser.stdin.take().unwrap();
+        stdin
+            .write_all(json!({"accessKey":key,"token":NEW}).to_string().as_bytes())
+            .await
+            .unwrap();
+        drop(stdin);
+        let result = tokio::time::timeout(Duration::from_secs(90), browser.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            result.success(),
+            "Synthetic real-browser credential rotation failed"
+        );
+    } else {
+        let output = invoke_cli().await;
+        assert!(
+            output.status.success(),
+            "CLI failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let outcome: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(outcome["outcome"], "starting");
+        assert!(!outcome.to_string().contains(NEW));
+    }
 
     if reject_polling {
         // The replacement passed identity and webhook preflight, but the
@@ -1251,7 +1370,15 @@ async fn test_enrolled_telegram_live_apply(reject_polling: bool) {
         .await
         .unwrap();
     }
-    assert_eq!(std::fs::read(&manifest).unwrap(), saved);
+    if rotate_entry {
+        let mut expected: Value = serde_json::from_slice(&saved).unwrap();
+        expected["agents"][0]["config"]["telegram"]["token"] = NEW.into();
+        let persisted: Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        assert_eq!(persisted, expected);
+        assert!(!get().await.to_string().contains(NEW));
+    } else {
+        assert_eq!(std::fs::read(&manifest).unwrap(), saved);
+    }
     let requests = fixture.requests.lock().await;
     if reject_polling {
         let attempts: Vec<_> = requests

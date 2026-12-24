@@ -18,6 +18,7 @@ fn fixture() -> (tempfile::TempDir, Workspace) {
         manager_login_origin: None,
         configuration_editor: None,
         telegram_live_apply: false,
+        telegram_credential_write: false,
         network: Default::default(),
         goal_status: None,
     };
@@ -370,6 +371,7 @@ async fn journal_recovers_abandoned_turns_after_write_failures() {
             manager_login_origin: None,
             configuration_editor: None,
             telegram_live_apply: false,
+            telegram_credential_write: false,
             network: Default::default(),
             goal_status: None,
         };

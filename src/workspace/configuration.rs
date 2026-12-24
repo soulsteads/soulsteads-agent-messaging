@@ -27,6 +27,7 @@ pub struct ConfigurationEditor {
     owner: String,
     origin: String,
     telegram_live_apply: bool,
+    telegram_credential_write: bool,
     agents: Vec<String>,
     directory_choices: directory_choices::Catalog,
     harness_provider_scopes: BTreeMap<String, Value>,
@@ -315,6 +316,28 @@ impl ConfigurationEditor {
         agent: &str,
         access_key: &str,
     ) -> Result<Value> {
+        Self::telegram_cli_operation(path, environment, agent, access_key, None).await
+    }
+    pub async fn rotate_telegram_cli(
+        path: &Path,
+        environment: BTreeMap<String, String>,
+        agent: &str,
+        access_key: &str,
+        token: &str,
+    ) -> Result<Value> {
+        ensure!(
+            crate::connectors::http::valid_telegram_token(token),
+            "Invalid replacement Telegram token"
+        );
+        Self::telegram_cli_operation(path, environment, agent, access_key, Some(token)).await
+    }
+    async fn telegram_cli_operation(
+        path: &Path,
+        environment: BTreeMap<String, String>,
+        agent: &str,
+        access_key: &str,
+        replacement: Option<&str>,
+    ) -> Result<Value> {
         Self::validate_manifest_path(path)?;
         let parent = path.parent().context("Missing manifest directory")?;
         let name = path
@@ -335,6 +358,10 @@ impl ConfigurationEditor {
         ensure!(
             workspace.telegram_live_apply_enabled()? && workspace.includes(agent),
             "Live Telegram apply is not enrolled for this agent"
+        );
+        ensure!(
+            replacement.is_none() || workspace.telegram_credential_write_enabled()?,
+            "Telegram credential rotation is not enrolled for this Workspace"
         );
         ensure!(
             !access_key.trim().is_empty() && access_key.len() <= 4096,
@@ -386,17 +413,23 @@ impl ConfigurationEditor {
                     .into_iter()
                     .flatten()
                     .any(|row| row["id"].as_str() == Some(agent)
-                        && row.get("telegramLiveApply").is_some()),
+                        && row.get("telegramLiveApply").is_some()
+                        && (replacement.is_none() || row["telegramCredentialWriteAllowed"] == true)),
                 "No running Telegram live apply binding for this agent"
             );
             let revision = state["revision"]
                 .as_str()
                 .context("Invalid configuration revision")?;
+            let (route,body)=if let Some(token)=replacement {
+                ("rotate-telegram",json!({"agent":agent,"revision":revision,"token":token}))
+            } else {
+                ("apply-telegram",json!({"agent":agent,"revision":revision}))
+            };
             let response = client
-                .post(format!("{origin}/api/configuration/apply-telegram"))
+                .post(format!("{origin}/api/configuration/{route}"))
                 .header("cookie", &cookie)
                 .header("origin", origin)
-                .json(&json!({"agent":agent,"revision":revision}))
+                .json(&body)
                 .send()
                 .await
                 .map_err(|_| {
@@ -423,6 +456,8 @@ impl ConfigurationEditor {
                         "candidate_unverified",
                         "deferred",
                         "starting",
+                        "persistence_failed",
+                        "persistence_uncertain",
                         "unavailable",
                     ]
                     .contains(value)
@@ -432,7 +467,8 @@ impl ConfigurationEditor {
                 "pending":value["connection"]["pending"].as_bool().unwrap_or(true),
                 "retiring":value["connection"]["retiring"].as_bool().unwrap_or(false),
                 "pollingVerified":value["connection"]["pollingVerified"].as_bool().unwrap_or(false),
-                "degraded":value["connection"]["degraded"].as_bool().unwrap_or(false)
+                "degraded":value["connection"]["degraded"].as_bool().unwrap_or(false),
+                "credentialWriteUncertain":value["connection"]["credentialWriteUncertain"].as_bool().unwrap_or(false)
             }}))
         }
         .await;
@@ -467,10 +503,20 @@ impl ConfigurationEditor {
         if revision(self.nonce, &bytes) != expected {
             return Err(Failure::Changed);
         }
+        self.checked_telegram_policy(&raw, agent, runtime_policy)
+    }
+
+    fn checked_telegram_policy(
+        &self,
+        raw: &Value,
+        agent: &str,
+        runtime_policy: &Value,
+    ) -> std::result::Result<String, Failure> {
         if !self.agents.iter().any(|id| id == agent) {
             return Err(Failure::UnknownAgent);
         }
-        let gateway = Gateway::load(raw, &self.environment).map_err(|_| Failure::InvalidGateway)?;
+        let gateway =
+            Gateway::load(raw.clone(), &self.environment).map_err(|_| Failure::InvalidGateway)?;
         let agent = gateway
             .agents
             .iter()
@@ -494,6 +540,114 @@ impl ConfigurationEditor {
             return Err(Failure::InvalidField);
         }
         Ok(crate::config::string(saved, "token").to_owned())
+    }
+
+    fn credential_write_allowed(&self, raw: &Value, agent: &str) -> bool {
+        if !self.telegram_credential_write
+            || !self.telegram_live_apply
+            || raw["privateWorkspace"]["telegramCredentialWrite"] != true
+            || raw["privateWorkspace"]["telegramLiveApply"] != true
+            || !self.agents.iter().any(|id| id == agent)
+            || self
+                .environment
+                .get("TELEGRAM_BOT_TOKEN")
+                .is_some_and(|token| !token.is_empty())
+        {
+            return false;
+        }
+        // Never replace a host-managed environment reference or a missing token.
+        // Only a previously enrolled inline credential is writable in this slice.
+        raw["agents"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|row| row["id"].as_str() == Some(agent))
+            .is_some_and(|row| {
+                row["config"]["telegram"]["enabled"] == true
+                    && row["config"]["telegram"]["token"]
+                        .as_str()
+                        .is_some_and(crate::connectors::http::valid_telegram_token)
+            })
+    }
+
+    fn rotation_plan(
+        &self,
+        disk: &Disk,
+        agent: &str,
+        expected: &str,
+        runtime_policy: &Value,
+        token: &str,
+    ) -> std::result::Result<(Vec<u8>, Vec<u8>), Failure> {
+        let (bytes, mut raw) = self.read(disk)?;
+        if !self.credential_write_allowed(&raw, agent) {
+            return Err(Failure::Unavailable);
+        }
+        if revision(self.nonce, &bytes) != expected {
+            return Err(Failure::Changed);
+        }
+        if !crate::connectors::http::valid_telegram_token(token) {
+            return Err(Failure::InvalidField);
+        }
+        self.checked_telegram_policy(&raw, agent, runtime_policy)?;
+        let row = raw["agents"]
+            .as_array_mut()
+            .ok_or(Failure::InvalidGateway)?
+            .iter_mut()
+            .find(|row| row["id"].as_str() == Some(agent))
+            .ok_or(Failure::UnknownAgent)?;
+        row["config"]["telegram"]["token"] = json!(token);
+        if self.checked_telegram_policy(&raw, agent, runtime_policy)? != token {
+            return Err(Failure::InvalidField);
+        }
+        let mut candidate = serde_json::to_vec_pretty(&raw).map_err(|_| Failure::InvalidField)?;
+        candidate.push(b'\n');
+        if candidate.len() > LIMIT {
+            return Err(Failure::InvalidField);
+        }
+        Ok((bytes, candidate))
+    }
+
+    pub(super) fn validate_telegram_rotation(
+        &self,
+        agent: &str,
+        expected: &str,
+        policy: &Value,
+        token: &str,
+    ) -> std::result::Result<(), Failure> {
+        let disk = self.disk.lock().map_err(|_| Failure::Unavailable)?;
+        self.rotation_plan(&disk, agent, expected, policy, token)
+            .map(|_| ())
+    }
+
+    /// Called only by the verified idle handoff. Do not overwrite a host
+    /// edit or assume a failed fsync means rename did not happen.
+    pub(super) fn publish_telegram_rotation(
+        &self,
+        agent: &str,
+        expected: &str,
+        policy: &Value,
+        token: &str,
+    ) -> crate::connectors::http::CredentialPublication {
+        use crate::connectors::http::CredentialPublication::*;
+        let Ok(disk) = self.disk.lock() else {
+            return Unchanged;
+        };
+        let Ok((before, candidate)) = self.rotation_plan(&disk, agent, expected, policy, token)
+        else {
+            return Unchanged;
+        };
+        if disk.read().ok().flatten().as_deref() != Some(before.as_slice()) {
+            return Unchanged;
+        }
+        let _ = disk.write(&candidate, false);
+        if disk.confirm_pending_publication().is_err() {
+            return Uncertain;
+        }
+        match disk.read() {
+            Ok(Some(actual)) if actual == candidate => Committed,
+            Ok(Some(actual)) if actual == before => Unchanged,
+            _ => Uncertain,
+        }
     }
 
     pub fn open(
@@ -538,6 +692,7 @@ impl ConfigurationEditor {
             owner: workspace.owner.clone(),
             origin: workspace.origin.clone(),
             telegram_live_apply: workspace.telegram_live_apply_enabled()?,
+            telegram_credential_write: workspace.telegram_credential_write_enabled()?,
             agents: workspace.agents.clone(),
             directory_choices: workspace.directory_choices.clone(),
             harness_provider_scopes,
@@ -658,6 +813,7 @@ impl ConfigurationEditor {
                 if let Some(directory) = self.directory_view(raw, &agent) {
                     view["directory"] = directory;
                 }
+                    view["telegramCredentialWriteAllowed"] = json!(self.credential_write_allowed(raw, &agent.id));
                 Some(view)
             }).collect();
         json!({"pendingRestart": revision != self.started, "revision":revision, "agents":agents,
@@ -1097,6 +1253,120 @@ mod tests {
         })).unwrap();
         assert!(matches!(editor.save(change), Err(Failure::InvalidField)));
         assert_eq!(fs::read(&manifest).unwrap(), original);
+    }
+
+    #[test]
+    fn rotation_publication_requires_enrollment_and_confirms_durable_readback() {
+        use crate::connectors::http::CredentialPublication::*;
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for name in ["agents", "agents/build", "workspace"] {
+            let path = root.join(name);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut raw = json!({"stateDir":root.join("agents"),"agents":[{"id":"build","config":{
+            "telegram":{"enabled":true,"token":"123:old-fixture","allowedUsers":["7"]},"acp":{"command":"/bin/true"}
+        }}],"privateWorkspace":{"directory":root.join("workspace"),"owner":"fixture-owner","origin":"http://127.0.0.1:8787","browserLogin":true,"agents":["build"],"telegramLiveApply":true}});
+        let manifest = root.join("gateway.json");
+        let write =
+            |raw: &Value| std::fs::write(&manifest, serde_json::to_vec(raw).unwrap()).unwrap();
+        write(&raw);
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let env = BTreeMap::new();
+        let initial = Gateway::load(raw.clone(), &env).unwrap();
+        let policy = initial.agents[0].config["telegram"].clone();
+        let editor = ConfigurationEditor::open(
+            &manifest,
+            initial.workspace.as_ref().unwrap(),
+            env.clone(),
+            &raw,
+        )
+        .unwrap();
+        let revision = editor.get().unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            editor
+                .validate_telegram_rotation("build", &revision, &policy, "123:new-fixture")
+                .is_err()
+        );
+        raw["privateWorkspace"]["telegramCredentialWrite"] = true.into();
+        write(&raw);
+        let revision = editor.get().unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            editor
+                .validate_telegram_rotation("build", &revision, &policy, "123:new-fixture")
+                .is_err(),
+            "new grant must require startup enrollment"
+        );
+        drop(editor);
+        let enabled = Gateway::load(raw.clone(), &env).unwrap();
+        let editor =
+            ConfigurationEditor::open(&manifest, enabled.workspace.as_ref().unwrap(), env, &raw)
+                .unwrap();
+        let revision = editor.get().unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let old = std::fs::read(&manifest).unwrap();
+        assert!(
+            editor
+                .validate_telegram_rotation("build", &revision, &policy, "123:new-fixture")
+                .is_ok()
+        );
+        assert!(
+            editor
+                .validate_telegram_rotation("build", &revision, &policy, "invalid")
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&manifest).unwrap(), old);
+        assert_eq!(
+            editor.publish_telegram_rotation("build", "stale", &policy, "123:new-fixture"),
+            Unchanged
+        );
+        assert_eq!(std::fs::read(&manifest).unwrap(), old);
+        editor.disk.lock().unwrap().fail_next_directory_sync();
+        // Rename may already have occurred when directory sync fails. A
+        // subsequent confirmed fsync and exact readback is required for success.
+        assert_eq!(
+            editor.publish_telegram_rotation("build", &revision, &policy, "123:new-fixture"),
+            Committed
+        );
+        let new: Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        raw["agents"][0]["config"]["telegram"]["token"] = "123:new-fixture".into();
+        assert_eq!(new, raw);
+        assert!(
+            !editor
+                .get()
+                .unwrap()
+                .to_string()
+                .contains("123:new-fixture")
+        );
+        assert_eq!(
+            std::fs::metadata(&manifest).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let revision = editor.get().unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        raw["agents"][0]["config"]["telegram"]["token"] = "{env:PRIVATE_BOT}".into();
+        write(&raw);
+        assert_eq!(
+            editor.publish_telegram_rotation("build", &revision, &policy, "123:third-fixture"),
+            Unchanged
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&std::fs::read(&manifest).unwrap()).unwrap(),
+            raw
+        );
     }
 
     #[test]

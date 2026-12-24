@@ -272,7 +272,32 @@ Supply the Workspace access key through trusted private **non-terminal standard
 input** (for example, a password manager's secret input), never as a shell
 argument. The CLI opens and closes only its own login session. It never edits
 the manifest or emits the token. Other configuration changes remain staged;
-key entry, safe persistence and other chat connectors remain under #274.
+other chat connector credential entry and live setup remain under #274.
+
+For an existing enrolled, already-enabled **inline-token Telegram** connector,
+the host may also explicitly enroll `privateWorkspace.telegramCredentialWrite:
+true` before service startup along with `telegramLiveApply: true`. This is not
+enabled on older hosts and does not override environment-managed credentials.
+An authenticated owner sees a write-only **Replacement Telegram bot token**
+field. The service verifies the candidate for the same admitted bot and polling
+origin, waits for an idle handoff, joins the old generation, and only then
+atomically saves the token and starts the replacement at the exact settled
+cursor. Busy, invalid, stale or unauthorized requests do not write. If durable
+publication cannot be confirmed, the affected connector stops for safe operator
+recovery; no blind rollback or replay is attempted. A token that later stops
+authenticating may still leave Telegram degraded.
+
+The CLI uses the same owner-authenticated operation:
+
+```sh
+soulsteads-messaging workspace rotate-telegram --agent research --config /absolute/private/gateway.json --credentials-stdin
+```
+
+Provide the access key and replacement token as a private JSON input object with
+keys `accessKey` and `token` through non-terminal stdin. Never place them in
+shell arguments, shell history or chat. Credentials are never returned by the
+configuration API or CLI. This is same-identity rotation, not new bot enrollment.
+Provider destinations and other platform credentials remain host-managed.
 
 ### Inspect and validate settings locally
 
