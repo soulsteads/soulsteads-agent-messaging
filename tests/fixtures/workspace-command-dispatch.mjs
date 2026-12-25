@@ -8,7 +8,7 @@ const source = readFileSync(new URL('../../assets/workspace.js', import.meta.url
 const start = source.indexOf('const workspaceCommands = [');
 const end = source.indexOf("$('message').addEventListener('input'", start);
 assert.ok(start >= 0 && end > start);
-function fixture({choices, editor = true, backend = 'opencode', homeLink, stale = false} = {}) {
+function fixture({choices, editor = true, backend = 'opencode', homeLink, stale = false, busy = false, readOnly = false} = {}) {
   const events = [], notices = [], dialogs = [];
   function element() {
     return {value:'', children:[], dataset:{}, hidden:false, disabled:false, listeners:{},
@@ -20,9 +20,9 @@ function fixture({choices, editor = true, backend = 'opencode', homeLink, stale 
   const ids = new Map(['message','command-launcher','workspace-commands','command-options','turn-state'].map(id => [id, element()]));
   if (editor) ids.set('open-configuration', element());
   const state = {selected:{agent:'local',executionContext:{backend,homeLink},backendChoices:choices},
-    chatReadFailure:stale, draftFiles:[], commandsDismissed:false};
+    chatReadFailure:stale, draftFiles:[], commandsDismissed:false, busy, locked:false};
   const context = vm.createContext({state, $: id=>ids.get(id), node:element,
-    draftAgent:()=>state.selected.agent, syncDraftWarning(){}, syncSend(){},
+    draftAgent:()=>readOnly ? undefined : state.selected.agent, syncDraftWarning(){}, syncSend(){},
     status: notice=>notices.push(notice), backendChatAllowed:()=>true,
     openBackendChat: value=>dialogs.push(value),
     CustomEvent: class {constructor(type, options){this.type=type;this.detail=options.detail;}},
@@ -84,4 +84,13 @@ const expected = (backend,option) => ({type:'workspace-configuration-request',de
   const f=fixture({backend:'codex'}); f.click('/model');
   assert.deepEqual(f.events,[expected('codex','model')]);
 }
-console.log('Production command palette handlers: 7 cases passed; no network or configuration writes.');
+{
+  // A command that cannot run must say why instead of appearing broken.
+  const busyFixture=fixture({busy:true}); busyFixture.submit('/model');
+  assert.match(busyFixture.notices[0],/Wait for the current request/);
+  assert.deepEqual(busyFixture.events,[]);
+  const readOnlyFixture=fixture({readOnly:true}); readOnlyFixture.submit('/model');
+  assert.match(readOnlyFixture.notices[0],/read-only or archived chat/);
+  assert.deepEqual(readOnlyFixture.events,[]);
+}
+console.log('Production command palette handlers: 8 cases passed; no network or configuration writes.');

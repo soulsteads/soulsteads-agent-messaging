@@ -2124,6 +2124,13 @@ const unsupportedWorkspaceCommands = new Map([
   ...['/approve', '/deny'].map(name => [name, 'Use the approval controls on the active Workspace turn. Slash commands cannot confirm a decision here.']),
 ]);
 
+// Command feedback must be visible even when the composer is scrolled far
+// below the status line; a silent command looks like a broken one.
+function commandStatus(text) {
+  status(text);
+  $('status')?.scrollIntoView?.({block: 'nearest', inline: 'nearest'});
+}
+
 function workspaceCommand(text) {
   const value = text.trim().toLowerCase();
   const tokens = value.split(/\s+/);
@@ -2210,7 +2217,7 @@ function updateCommandInput() {
 function openCommandConfiguration({backend, option, unavailable}) {
   const entry = $('open-configuration');
   if (!entry || entry.hidden) {
-    status(unavailable);
+    commandStatus(unavailable);
     $('message').focus();
     return;
   }
@@ -2222,38 +2229,46 @@ function openCommandConfiguration({backend, option, unavailable}) {
 }
 
 function runWorkspaceCommand(command) {
-  if (state.busy || state.locked || !draftAgent()) return;
+  if (state.locked) return;
+  if (state.busy) {
+    commandStatus('Wait for the current request to finish, then run the command again.');
+    return;
+  }
+  if (!draftAgent()) {
+    commandStatus('Commands are unavailable in a read-only or archived chat. Open an active chat first.');
+    return;
+  }
   const input = $('message');
 
   if (command.name === '/file' && !command.invalid) { useStarter($('file-starter'), true); return; }
   input.value = command.name === '/help' && !command.invalid ? '/' : '';
   updateCommandInput();
   if (command.unsupported) {
-    status(command.unsupported);
+    commandStatus(command.unsupported);
     input.focus();
     return;
   }
   if (command.name === '/backend') {
     if (command.invalid) {
-      status('Usage: /backend [status|list|name]. Use /backend list to see the host-approved choices.');
+      commandStatus('Usage: /backend [status|list|name]. Use /backend list to see the host-approved choices.');
       input.focus();
       return;
     }
     const context = state.selected?.executionContext;
     const current = context?.backend ?? 'not established';
     if (state.chatReadFailure || state.directChanged || state.writeUnconfirmed) {
-      status('The current chat could not be confirmed. Refresh it before selecting or checking a backend.');
+      commandStatus('The current chat could not be confirmed. Refresh it before selecting or checking a backend.');
     } else if (command.backend === 'status') {
-      status(`Backend: ${current}. ${context?.backendChoiceUnavailable ? 'The selected backend is unavailable.' : 'Workspace does not verify account or model readiness.'} ${state.selected?.backendChoices?.length ? 'Use /backend list to see host-approved choices.' : 'No host-approved backend choices for this chat.'}`);
+      commandStatus(`Backend: ${current}. ${context?.backendChoiceUnavailable ? 'The selected backend is unavailable.' : 'Workspace does not verify account or model readiness.'} ${state.selected?.backendChoices?.length ? 'Use /backend list to see host-approved choices.' : 'No host-approved backend choices for this chat.'}`);
     } else if (!state.selected?.backendChoices?.length) {
       if (!command.backend || command.backend === 'list') {
         openCommandConfiguration({option: 'backend',
           unavailable: `Backend: ${current}. No host-approved backend choices for this chat. Configuration editing is disabled by the host; ask the Messaging operator to configure choices.`});
         return;
       }
-      status(`Backend: ${current}. No host-approved backend choices for this chat. Use /backend to configure the default for new sessions, or ask the Messaging operator to enroll choices.`);
+      commandStatus(`Backend: ${current}. No host-approved backend choices for this chat. Use /backend to configure the default for new sessions, or ask the Messaging operator to enroll choices.`);
     } else if (!backendChatAllowed()) {
-      status('Wait for the current turn or refresh this chat before starting a new backend chat.');
+      commandStatus('Wait for the current turn or refresh this chat before starting a new backend chat.');
     } else {
       openBackendChat(command.backend === 'list' ? undefined : command.backend);
       return;
@@ -2265,22 +2280,22 @@ function runWorkspaceCommand(command) {
     const context = state.selected?.executionContext;
     const backend = context?.backend;
     if (command.invalid) {
-      status('Changing or listing a live session’s model is not supported in Workspace chat. Use /model to configure the default for new sessions.');
+      commandStatus('Changing or listing a live session’s model is not supported in Workspace chat. Use /model to configure the default for new sessions.');
       input.focus();
       return;
     }
     if (state.chatReadFailure || state.directChanged || state.writeUnconfirmed || !backend || context?.backendChoiceUnavailable) {
-      status('The current backend could not be confirmed. Refresh this chat or restore its host configuration before configuring the model.');
+      commandStatus('The current backend could not be confirmed. Refresh this chat or restore its host configuration before configuring the model.');
       input.focus();
       return;
     }
     if (context.homeLink) {
-      status('The model for this chat is managed by its Home profile, not the direct backend defaults. Review the Home profile or ask the Messaging operator to update it.');
+      commandStatus('The model for this chat is managed by its Home profile, not the direct backend defaults. Review the Home profile or ask the Messaging operator to update it.');
       input.focus();
       return;
     }
     if (command.modelStatus) {
-      status('Workspace does not verify the active session’s model. Use /model to inspect or configure defaults for new sessions.');
+      commandStatus('Workspace does not verify the active session’s model. Use /model to inspect or configure defaults for new sessions.');
       input.focus();
       return;
     }
@@ -2290,13 +2305,13 @@ function runWorkspaceCommand(command) {
   }
   if (command.name === '/bridge-config') {
     if (command.invalid) {
-      status('Usage: /bridge-config [backend]. Do not enter credentials in chat.');
+      commandStatus('Usage: /bridge-config [backend]. Do not enter credentials in chat.');
       input.focus();
       return;
     }
     if (command.option === 'auth' || command.option === 'launcher' ||
       (command.option === 'endpoint' && command.backend !== 'soulsteads')) {
-      status('Provider sign-in, endpoints and launchers are managed by the host for this backend. Ask the Messaging operator; do not enter credentials or launcher commands in chat.');
+      commandStatus('Provider sign-in, endpoints and launchers are managed by the host for this backend. Ask the Messaging operator; do not enter credentials or launcher commands in chat.');
       input.focus();
       return;
     }
@@ -2304,13 +2319,13 @@ function runWorkspaceCommand(command) {
       const backend = command.backend;
       const choice = state.selected?.backendChoices?.find(choice => choice.id === backend);
       if (state.chatReadFailure || state.directChanged || state.writeUnconfirmed) {
-        status('The current chat could not be confirmed. Refresh it before checking a backend.');
+        commandStatus('The current chat could not be confirmed. Refresh it before checking a backend.');
       } else if (!choice) {
-        status(`${backend}: launcher status is not available among this chat’s host-approved backend choices.`);
+        commandStatus(`${backend}: launcher status is not available among this chat’s host-approved backend choices.`);
       } else if (!choice.launcherStatus) {
-        status(`${backend}: launcher status is unknown. Refresh the chat or ask the Messaging operator.`);
+        commandStatus(`${backend}: launcher status is unknown. Refresh the chat or ask the Messaging operator.`);
       } else {
-        status(`${backend}: ${choice.launcherStatus}. Launcher status does not verify an account or model.`);
+        commandStatus(`${backend}: ${choice.launcherStatus}. Launcher status does not verify an account or model.`);
       }
       input.focus();
       return;
@@ -2320,7 +2335,7 @@ function runWorkspaceCommand(command) {
     return;
   }
   if (command.invalid) {
-    status(command.name === '/help'
+    commandStatus(command.name === '/help'
       ? 'Use /help without arguments for Workspace commands. Browsing backend-native commands is not supported here.'
       : `Use ${command.name} without arguments.`);
     input.focus();
@@ -2332,7 +2347,7 @@ function runWorkspaceCommand(command) {
   }
   input.focus();
   if (command.name === '/stop') stopTurn();
-  if (command.name === '/status') status($('turn-state').textContent || 'No turns in this chat yet.');
+  if (command.name === '/status') commandStatus($('turn-state').textContent || 'No turns in this chat yet.');
 }
 
 for (const command of workspaceCommands) {
@@ -2511,7 +2526,13 @@ function refreshChat() {
 
 $('prompt').addEventListener('submit', event => {
   event.preventDefault();
-  if (state.busy || state.locked || !draftAgent()) return;
+  if (state.locked) return;
+  if (state.busy || !draftAgent()) {
+    // A command typed while sending or in a read-only chat gets an explanation.
+    const attempted = workspaceCommand($('message').value);
+    if (attempted) runWorkspaceCommand(attempted);
+    return;
+  }
   const text = $('message').value;
   const command = workspaceCommand(text);
   if (command || text.trim() === '/') {
