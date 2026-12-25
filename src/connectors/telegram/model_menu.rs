@@ -84,12 +84,27 @@ pub(in crate::connectors) async fn send(
     if !accepted || private_scope(&receipt, &platform.bot) != Some((chat, topic)) {
         bail!("Telegram model-menu receipt did not match the chat");
     }
-    if receipt["text"] != text || receipt["reply_markup"] != markup {
-        bail!("Telegram model-menu receipt did not match the sent picker");
-    }
     let message = positive(&receipt["message_id"])
         .filter(|id| *id != incoming)
         .context("Invalid Telegram menu receipt")?;
+    if receipt["text"] != text || receipt["reply_markup"] != markup {
+        // The picker is already visible but will never be armed. Replace it so
+        // the user does not tap buttons that can only do nothing.
+        let _ = tokio::time::timeout(
+            CALLBACK_WAIT,
+            platform.api(
+                "POST",
+                "editMessageText",
+                json!({
+                    "chat_id":chat,"message_id":message,
+                    "text":"Model choices are unavailable. Send /model to try again.",
+                    "reply_markup":{"inline_keyboard":[]}
+                }),
+            ),
+        )
+        .await;
+        bail!("Telegram model-menu receipt did not match the sent picker");
+    }
     Ok(Some(ModelMenuReceipt {
         installation: platform.bot.clone(),
         message: message.to_string(),
