@@ -229,6 +229,11 @@ impl Login {
         if current.as_ref() != Some(&pending) {
             return Err(AttemptError::Invalid);
         }
+        // Expiry during the slow password derivation or the disk-lock wait is a
+        // plain rejection; only a failed publication fails closed below.
+        if !owner::enrollment_active(&pending) {
+            return Err(AttemptError::Invalid);
+        }
         if owner::commit_account(disk, &pending, &account).is_err() {
             // Fail closed after ambiguous publication; restart will validate
             // the durable private state rather than reopen enrollment.

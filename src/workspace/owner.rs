@@ -227,6 +227,16 @@ pub(super) fn verify(record: Option<&Record>, username: &str, password: &str) ->
     valid && username == expected
 }
 
+/// An enrollment that expired while the password was being derived is an
+/// ordinary rejected attempt, not an ambiguous publication.
+pub(super) fn enrollment_active(record: &Record) -> bool {
+    matches!(
+        record,
+        Record::Enrollment { issued_at, expires_at, .. }
+            if now().is_ok_and(|at| at >= *issued_at && at < *expires_at)
+    )
+}
+
 pub(super) fn commit_account(disk: &Disk, pending: &Record, account: &Record) -> Result<()> {
     let Record::Enrollment {
         issued_at,
@@ -248,6 +258,18 @@ pub(super) fn commit_account(disk: &Disk, pending: &Record, account: &Record) ->
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::PermissionsExt};
+    #[test]
+    fn expired_enrollment_is_inactive() {
+        let at = now().unwrap();
+        let record = |issued_at| Record::Enrollment {
+            verifier: [0; 32],
+            issued_at,
+            expires_at: issued_at + TTL,
+        };
+        assert!(enrollment_active(&record(at)));
+        assert!(!enrollment_active(&record(at - TTL - 1)));
+        assert!(!enrollment_active(&record(at + 60)));
+    }
     #[test]
     fn enrollment_is_private_expiring_replaceable_and_create_once() {
         let dir = tempfile::tempdir().unwrap();
