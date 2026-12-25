@@ -12,13 +12,18 @@ use std::{
     fs, io,
     os::unix::fs::MetadataExt,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 const COOKIE: &str = "__Host-messaging-workspace";
 const LIFETIME: Duration = Duration::from_secs(8 * 60 * 60);
 const MAX_SESSIONS: usize = 32;
+const OWNER_QUEUE: usize = 8;
+const OWNER_WAIT: Duration = Duration::from_secs(5);
 const ACCESS_KEY_PREFIX: &str = "swk_";
 pub(super) const VERIFIER_FILE: &str = "workspace-access-key.sha256";
 const VERIFIER_CONTEXT: &[u8] = b"soulsteads-messaging/workspace-access-key/v1";
@@ -93,7 +98,7 @@ pub(super) struct Login {
     tickets: Mutex<BTreeMap<TokenDigest, Instant>>,
     owner: Mutex<Result<Option<Record>, ()>>,
     owner_work: Arc<tokio::sync::Semaphore>,
-    owner_last_attempt: Mutex<Option<Instant>>,
+    owner_waiting: AtomicUsize,
 }
 
 pub(super) enum AttemptError {
@@ -109,7 +114,7 @@ impl Login {
             tickets: Mutex::default(),
             owner: Mutex::new(Ok(owner::read(disk)?)),
             owner_work: Arc::new(tokio::sync::Semaphore::new(1)),
-            owner_last_attempt: Mutex::default(),
+            owner_waiting: AtomicUsize::new(0),
         })
     }
 
@@ -186,14 +191,18 @@ impl Login {
     }
 
     // Password hashing is intentionally bounded and moved off async workers.
-    pub(super) fn owner_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        let permit = self.owner_work.clone().try_acquire_owned().ok()?;
-        let mut last = self.owner_last_attempt.lock().ok()?;
-        if last.is_some_and(|at| at.elapsed() < Duration::from_millis(500)) {
+    // Callers queue briefly for the single hashing slot instead of being
+    // rejected by a global cooldown, so a flood of bad attempts delays the
+    // owner but cannot lock them out; only a full queue is turned away.
+    pub(super) async fn owner_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        if self.owner_waiting.fetch_add(1, Ordering::AcqRel) >= OWNER_QUEUE {
+            self.owner_waiting.fetch_sub(1, Ordering::AcqRel);
             return None;
         }
-        *last = Some(Instant::now());
-        Some(permit)
+        let permit =
+            tokio::time::timeout(OWNER_WAIT, self.owner_work.clone().acquire_owned()).await;
+        self.owner_waiting.fetch_sub(1, Ordering::AcqRel);
+        permit.ok()?.ok()
     }
 
     pub(super) fn prepare_owner(
@@ -353,6 +362,33 @@ fn cookie(value: &str, max_age: u64) -> HeaderValue {
 mod manager_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn owner_attempts_queue_instead_of_being_locked_out() {
+        let login = Arc::new(Login {
+            verifier: [0; 32],
+            owner: Mutex::new(Ok(None)),
+            owner_work: Arc::new(tokio::sync::Semaphore::new(1)),
+            owner_waiting: AtomicUsize::new(0),
+            sessions: Mutex::default(),
+            tickets: Mutex::default(),
+        });
+        let held = login.owner_slot().await.unwrap();
+        let waiters: Vec<_> = (0..OWNER_QUEUE)
+            .map(|_| {
+                let login = login.clone();
+                tokio::spawn(async move { login.owner_slot().await.is_some() })
+            })
+            .collect();
+        tokio::task::yield_now().await;
+        // The queue is full: an extra caller is turned away immediately.
+        assert!(login.owner_slot().await.is_none());
+        drop(held);
+        for waiter in waiters {
+            assert!(waiter.await.unwrap());
+        }
+        assert!(login.owner_slot().await.is_some());
+    }
+
     #[test]
     fn manager_ticket_is_expiring_single_use_and_native_session() {
         let bytes = [7_u8; 32];
@@ -365,7 +401,7 @@ mod manager_tests {
             verifier,
             owner: Mutex::new(Ok(None)),
             owner_work: Arc::new(tokio::sync::Semaphore::new(1)),
-            owner_last_attempt: Mutex::default(),
+            owner_waiting: AtomicUsize::new(0),
             sessions: Mutex::default(),
             tickets: Mutex::default(),
         };
