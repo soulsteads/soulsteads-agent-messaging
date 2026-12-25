@@ -372,12 +372,17 @@ pub(super) fn redact_credential_preview(line: &str) -> Cow<'_, str> {
     static AUTH_HEADER: OnceLock<regex::Regex> = OnceLock::new();
     static USERINFO: OnceLock<regex::Regex> = OnceLock::new();
     static BASIC_AUTH_FLAG: OnceLock<regex::Regex> = OnceLock::new();
+    static JSON_FIELD: OnceLock<regex::Regex> = OnceLock::new();
+    let json_field = JSON_FIELD.get_or_init(|| {
+        regex::Regex::new(r#"(?i)["'](?:[a-z0-9]+[_-])*(?:api[_-]?key|access[_-]?key(?:[_-]?id)?|secret[_-]?key|api[_-]?token|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd|token|secret|credential|key)["']\s*:\s*"#)
+            .expect("valid JSON credential field pattern")
+    });
     let assignment_or_flag = ASSIGNMENT_OR_FLAG.get_or_init(|| {
-        regex::Regex::new(r#"(?ix)(?:^|[\s;'"|&()?])\s*(?:(?:[a-z0-9]+[_-])*(?:api[_-]?key|access[_-]?key(?:[_-]?id)?|secret[_-]?key|api[_-]?token|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd|token|secret|credential)\s*=\s*|--(?:api[_-]?key|access[_-]?key(?:[_-]?id)?|secret[_-]?key|api[_-]?token|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd|token|secret|credential|authorization)(?:\s*=\s*|\s+))"#).expect("valid credential marker pattern")
+        regex::Regex::new(r#"(?ix)(?:^|[\s;'"|&()?])\s*(?:(?:[a-z0-9]+[_-])*(?:api[_-]?key|access[_-]?key(?:[_-]?id)?|secret[_-]?key|api[_-]?token|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd|token|secret|credential)\s*=\s*|(?:[a-z0-9]+[_-])+key\s*=\s*|--(?:api[_-]?key|access[_-]?key(?:[_-]?id)?|secret[_-]?key|api[_-]?token|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd|token|secret|credential|authorization)(?:\s*=\s*|\s+))"#).expect("valid credential marker pattern")
     });
     let auth_header = AUTH_HEADER.get_or_init(|| {
         regex::Regex::new(
-            r"(?i)\b(?:(?:proxy-)?authorization|(?:x-)?(?:api-key|auth-token|access-token))\s*:\s*",
+            r"(?i)\b(?:(?:proxy-)?authorization|(?:x-)?(?:api-key|auth-token|access-token)|(?:set-)?cookie)\s*:\s*",
         )
         .expect("valid authorization marker pattern")
     });
@@ -398,6 +403,7 @@ pub(super) fn redact_credential_preview(line: &str) -> Cow<'_, str> {
             .and_then(|matched| matched.name("value"))
             .map(|found| found.start()),
         auth_header.find(line).map(|found| found.end()),
+        json_field.find(line).map(|found| found.end()),
         userinfo
             .captures(line)
             .and_then(|matched| matched.name("userinfo"))
@@ -987,6 +993,18 @@ mod tests {
                 "OPENAI_API_KEY=[redacted]",
             ),
             (
+                r#"MY_SERVICE_KEY=fixture-value custom-tool"#,
+                "MY_SERVICE_KEY=[redacted]",
+            ),
+            (
+                r#"custom-tool -d '{"password":"fixture-value"}' https://example.invalid"#,
+                r#"custom-tool -d '{"password":[redacted]"#,
+            ),
+            (
+                r#"custom-tool -H 'Cookie: session=fixture-value'"#,
+                "custom-tool -H 'Cookie: [redacted]",
+            ),
+            (
                 r#"custom-tool 'https://example.invalid/path?access_token=fixture-value'"#,
                 "custom-tool 'https://example.invalid/path?access_token=[redacted]",
             ),
@@ -998,6 +1016,8 @@ mod tests {
             "MONKEY=blue custom-tool",
             "custom-tool https://example.invalid/path@user",
             "printf '%s' 'tokenizer'",
+            r#"custom-tool -d '{"tokenizer":"fixture"}'"#,
+            "custom-tool --keyboard=us KEYBOARD=us",
         ] {
             assert_eq!(literal_command_preview(harmless).as_deref(), Some(harmless));
         }
