@@ -6,9 +6,10 @@
         <p>While Messaging is stopped, run <code>soulsteads-messaging workspace issue-enrollment --directory &lt;private Workspace directory&gt;</code> on the host. Open this page again after starting the service. The code is valid for 30 minutes and is not an integration key.</p>
       </details>
       <label for="username">Username</label>
-      <input id="username" name="username" type="text" autocomplete="username" autocapitalize="none" maxlength="48" required>
+      <input id="username" name="username" type="text" autocomplete="username" autocapitalize="none" maxlength="48" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,47}" title="Letters, digits, dot, underscore or hyphen; start with a letter or digit" required>
+      <p>Use letters, digits, dots, underscores or hyphens, starting with a letter or digit.</p>
       <label for="password">Password</label>
-      <input id="password" name="password" type="password" autocomplete="new-password" minlength="15" maxlength="512" required>
-      <p>Use a password of at least 15 characters.</p>
+      <input id="password" name="password" type="password" autocomplete="new-password" minlength="15" maxlength="170" required>
+      <p>Use a password of at least 15 characters and no more than 170.</p>
       <button type="submit">Create account</button>
     </form>

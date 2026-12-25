@@ -89,8 +89,9 @@ jobs:
               trial = root / "workspace"
               opts = ["--directory", str(trial), "--port", str(port)]
               installer = root / "install.sh"
-              subprocess.run(["curl", "-fsSL", "-o", str(installer), os.environ["INSTALLER_URL"]],
-                             env=env, check=True, timeout=90)
+              subprocess.run(["curl", "-fsSL", "--retry", "3", "--retry-delay", "2", "--retry-all-errors",
+                              "-o", str(installer), os.environ["INSTALLER_URL"]],
+                             env=env, check=True, timeout=150)
               subprocess.run(["bash", str(installer), "--prepare", *opts], env=env, check=True, timeout=270)
               binary, = (root / "data/soulsteads-agent-messaging").glob("v*/soulsteads-messaging")
               assert binary.is_file() and os.access(binary, os.X_OK)
