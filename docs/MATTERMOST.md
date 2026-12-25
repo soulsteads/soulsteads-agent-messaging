@@ -111,6 +111,15 @@ and the team's command registrations are separate: autocomplete appears only
 after the commands exist in that team. An enabled `mattermost` connector alone
 does not enable native controls.
 
+Before registering either command, verify that **Enable Custom Slash Commands**
+(`ServiceSettings.EnableCommands`) is on in **System Console > Integrations >
+Integration Management**. If it is off, Mattermost rejects both registration and
+execution. If you cannot see the Integrations menu or Mattermost reports that
+commands are disabled, ask a Mattermost system administrator to check the setting
+and your registration permissions. If server policy leaves custom commands
+disabled, use the plain-text commands instead. See the
+[Mattermost custom slash command guide](https://docs.mattermost.com/developers/integrate/slash-commands/custom).
+
 The [Nginx example](examples/mattermost-native-callback.nginx) is a complete
 virtual host for a dedicated callback, separate from the Mattermost application
 and Workspace. Configure it as follows:
@@ -130,8 +139,10 @@ and Workspace. Configure it as follows:
 4. If Mattermost blocks private outbound URLs, a server operator can add only
    the dedicated callback hostname to `ServiceSettings.AllowedUntrustedInternalConnections`.
    Preserve existing entries; do not allow a subnet or the Mattermost application
-   hostname. Register the commands with an operator who has **Manage Slash Commands**
-   in the team; do not change the bot's permissions for registration.
+   hostname.
+5. Register the commands as an operator with the team's `manage_own_slash_commands`
+   permission. This is separate from the server setting above; do not change the
+   bot's permissions for registration.
 
 After setup, list the team's commands and confirm both triggers appear once with
 POST and the exact callback URL. From the allowed channel, invoke
