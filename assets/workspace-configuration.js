@@ -15,7 +15,7 @@
   const request = (method = 'GET', body) => api(endpoint, method, body);
   let model, busy = false, saving = false, stale = false, attempted = false;
   let forms = [], updateCards = [], selectedAgent, selectedConnector, selectedProfile;
-  let requiredTarget, activeLoad, liveRead;
+  let requiredTarget, activeLoad, liveRead, liveFailures = 0;
   let liveReceivedAt = performance.now();
   function retireLoad() {
     if (!activeLoad) return;
@@ -173,9 +173,13 @@
         }
       }
       liveReceivedAt = performance.now();
+      liveFailures = 0;
       sync();
     } catch {
       if (liveRead!==read || captured!==model || panel.hidden || state.locked || busy) return;
+      // One missed poll (a network blip or a restart) must not disable the
+      // controls while an owner is typing; the last observation expires on its own.
+      if (++liveFailures < 2) return;
       for (const agent of model.agents) {
         for (const connector of agent.connectors)
           connector.liveStatus={state:'unknown',connectionVerified:false};
