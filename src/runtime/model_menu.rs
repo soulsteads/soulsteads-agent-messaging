@@ -330,14 +330,22 @@ impl Bridge {
             ));
         }
         let options = client.config_options().await;
+        // The menu is already consumed, so a vanished option must be reported
+        // instead of leaving the user's click without any response.
+        let gone = || {
+            ModelSelection::Finished(format!(
+                "That model is no longer available. Open {} again.",
+                reopen(actor)
+            ))
+        };
         let Some(model) = model_option(&options).filter(|o| o["id"] == option) else {
-            return ModelSelection::Ignored;
+            return gone();
         };
         if !config_choices(&model["options"])
             .iter()
             .any(|choice| choice["value"] == value)
         {
-            return ModelSelection::Ignored;
+            return gone();
         }
         if model["currentValue"] == value {
             return ModelSelection::Finished(format!("Current model: {name}."));

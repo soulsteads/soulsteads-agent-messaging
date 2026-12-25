@@ -141,11 +141,18 @@ pub(super) async fn model_ephemeral(
     }
     // Only the configured Slack Web API. No redirects, no retries, and no use
     // of the response_url supplied in the action payload.
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .timeout(Duration::from_secs(3))
-        .build()?;
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let client = match CLIENT.get() {
+        Some(client) => client,
+        None => {
+            let built = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .timeout(Duration::from_secs(3))
+                .build()?;
+            CLIENT.get_or_init(|| built)
+        }
+    };
     let endpoint = "chat.postEphemeral";
     let response = platform
         .authorize(client.post(platform.url(endpoint)?).json(&body))

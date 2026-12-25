@@ -102,7 +102,11 @@ impl NativeInteractions {
         };
         let now = Instant::now();
         self.seen.retain(|_, expires| now < *expires);
-        if self.seen.contains_key(&call.id) || self.seen.len() >= REPLAY_CAPACITY {
+        if self.seen.contains_key(&call.id) {
+            return;
+        }
+        if self.seen.len() >= REPLAY_CAPACITY {
+            eprintln!("Discord native interaction dropped: replay table full");
             return;
         }
         let capacity = if matches!(action, Action::Help) {
@@ -111,6 +115,7 @@ impl NativeInteractions {
             &self.pending_model
         };
         let Ok(permit) = capacity.clone().try_acquire_owned() else {
+            eprintln!("Discord native interaction dropped: too many in progress");
             return;
         };
         let Ok(url) = platform.url(&format!("interactions/{}/{}/callback", call.id, call.token))
