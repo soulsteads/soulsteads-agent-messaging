@@ -187,6 +187,11 @@ single-agent service, not in a multi-agent gateway manifest. To opt in:
    forward the header from a browser, or log headers or bodies. If Mattermost
    restricts integration requests to internal hosts, have its administrator
    approve this exact host; do not open the server's general egress policy.
+   The `/action` route has no Mattermost token. It is protected by the proxy
+   key and a one-use menu nonce, and your proxy adds the key to every request
+   it forwards, so the source rule is what keeps others out. Allow the address
+   your proxy actually sees for Mattermost requests, which differs from the
+   server's own address behind NAT, a load balancer or another proxy hop.
 3. In the configured team, create two **Custom Slash Commands** with triggers
    `messaging_help` and `messaging_model`. Choose **POST** and use your private
    HTTPS origin followed by `/mattermost/native/slash` as the Request URL for

@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- `telegram.nativeCommands` now defaults to `true`. After upgrade, a Telegram
+  bot that does not set it syncs the scoped command menu for authorized
+  private chats, receives `callback_query` updates and shows model-picker
+  buttons. Set `telegram.nativeCommands` to `false` and restart to opt out. See
+  [Telegram](docs/TELEGRAM.md).
+- Add opt-in one-time owner enrollment for the private Workspace. The existing
+  Workspace access key keeps working for browser sign-in after an owner is
+  enrolled; rotate it if it may have leaked. See
+  [Private Workspace](docs/PRIVATE-WORKSPACE.md#optional-one-time-owner-enrollment).
+- Add owner-enrolled, write-only Telegram credential replacement with live
+  apply, non-consuming readiness checks, and a safe stop when credential
+  publication cannot be confirmed. See
+  [Telegram](docs/TELEGRAM.md#recover-from-an-unconfirmed-credential-write).
+- Add private native model pickers and help for Slack, Discord and Mattermost,
+  and an optional Mattermost native-command callback receiver. See
+  [Mattermost](docs/MATTERMOST.md).
+- Separate connector setup completeness from observed live health in the
+  Workspace configuration view.
 - Grouped chat command previews require explicit opt-in with
   `toolMessages.showCommandPreview: true`. Existing explicit opt-outs and the
   Telegram OpenCode-only opt-in are respected. The display-only preview masks

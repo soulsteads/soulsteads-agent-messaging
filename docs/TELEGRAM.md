@@ -186,6 +186,19 @@ If a menu sync, model selection, or chat turn is still running, wait for it to
 finish before retrying rotation. Rotation does not enable credential writes for
 unenrolled agents or change the bot's menu settings.
 
+### Recover from an unconfirmed credential write
+
+If replacing the token from Workspace reports that publication could not be
+confirmed, Telegram stops polling for safety while other connectors keep
+running, and the Workspace asks you not to retry. The gateway manifest may now
+hold either the old or the new token. On the host:
+
+1. Check that the owner-only gateway manifest is still valid JSON with
+   owner-only permissions. Do not paste the token into chat, logs or tickets.
+2. Restart Messaging. Telegram resumes with whichever token the manifest holds.
+3. Reload Workspace configuration. If the old token is still saved, repeat the
+   replacement once.
+
 ### Choose a model in a private chat
 
 Select `/model` from the native command menu or send it without arguments.

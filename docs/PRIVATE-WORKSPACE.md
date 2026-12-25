@@ -495,8 +495,10 @@ Existing key-only and trusted-proxy installations remain unchanged unless
 the host explicitly opts in. The existing Workspace access key remains
 valid for its established trusted integration/CLI path; the enrollment code
 cannot be used as that key. Normal browser sign-in uses username/password
-after enrollment. This does not configure an agent, chat-app credential or
-external account. The setup installer still prepares the existing access
+after enrollment, but the sign-in page still accepts the access key, so a leaked
+key still gives a full browser session without the password. If the key may
+have leaked, stop the gateway and rotate it with `issue-key --rotate`. This
+does not configure an agent, chat-app credential or external account. The setup installer still prepares the existing access
 key; owner enrollment is an explicit separate step in this increment.
 
 ### Existing Workspace access key
