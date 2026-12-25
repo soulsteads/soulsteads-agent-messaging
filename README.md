@@ -90,20 +90,17 @@ tool activity, and approve supported tool actions from chat.
 > Read [Know before you connect](docs/OVERVIEW.md#know-before-you-connect)
 > before connecting a chat app.
 
-## Check a gateway before starting
-
-On the published v0.7.0 release, run `soulsteads-messaging --check-config --config /path/to/gateway.json`. This checks configuration, not live startup readiness. It does not replace a startup or first-reply test.
-
-For builds that list `--check-startup` in `soulsteads-messaging --help` (including current source builds), run `soulsteads-messaging --check-startup --config /path/to/gateway.json` as the same user and in the same image or environment used for `--serve`. It checks local prerequisites, including the gateway state lock, bridge session store, Workspace login verifier, connector settings, and default ACP executable. It does not spawn adapters, contact chat services, bind listeners, or check provider login or Matrix SDK database migrations. For a gateway that is already running on that state directory, use `--check-config` instead; that mode does not acquire the gateway state lock.
-
-Builds with startup diagnostics report fixed phase and category labels, with a platform label for connector failures. For example, `phase=state category=gateway-in-use` means another process holds the state lock. Stop that process before retrying a cutover.
-
 ## More documentation
 
-[Overview and details](docs/OVERVIEW.md) · [Setup and deployment](docs/install-and-deploy.md) · [Operate, upgrade, and remove](docs/MANUAL-SERVICE.md#operate-upgrade-and-remove) · [All guides](docs/guide.md)
-
 <a name="release-downloads"></a><a name="the-easy-way-ask-your-agent"></a>
-[Release downloads](docs/RELEASES.md) · [Ask your agent to help set it up](docs/install-and-deploy.md#the-easy-way-ask-your-agent)
+
+| Guide | What it covers |
+|---|---|
+| [Overview and details](docs/OVERVIEW.md) | Platform limits, Private Workspace behavior, safety notes, gateway checks |
+| [Setup and deployment](docs/install-and-deploy.md) | Install paths, including [asking your agent to help](docs/install-and-deploy.md#the-easy-way-ask-your-agent) |
+| [Operate, upgrade, and remove](docs/MANUAL-SERVICE.md#operate-upgrade-and-remove) | Running Messaging as a service |
+| [Release downloads](docs/RELEASES.md) | Published binaries |
+| [All guides](docs/guide.md) | Every connector and topic guide |
 
 ## License
 
