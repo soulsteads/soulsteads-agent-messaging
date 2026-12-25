@@ -1105,7 +1105,7 @@ async fn enroll_owner(State(app): State<App>, Form(input): Form<OwnerEnrollment>
     if login.owner_mode() != Mode::Enrollment {
         return login_view(StatusCode::CONFLICT, r#"<p role="alert">First-owner enrollment is not available. Check the local host setup or sign in.</p>"#, login.owner_mode());
     }
-    let Some(slot) = login.owner_slot() else {
+    let Some(slot) = login.owner_slot().await else {
         return login_view(StatusCode::TOO_MANY_REQUESTS, BUSY_AUTH, login.owner_mode());
     };
     let core = app.core.clone();
@@ -1145,7 +1145,7 @@ async fn sign_in_owner(State(app): State<App>, headers: HeaderMap, Form(input): 
     if login.owner_mode() != Mode::Account {
         return login_view(StatusCode::CONFLICT, r#"<p role="alert">Owner sign-in is not configured.</p>"#, login.owner_mode());
     }
-    let Some(slot) = login.owner_slot() else {
+    let Some(slot) = login.owner_slot().await else {
         return login_view(StatusCode::TOO_MANY_REQUESTS, BUSY_AUTH, login.owner_mode());
     };
     let core = app.core.clone();
