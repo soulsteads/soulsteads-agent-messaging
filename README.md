@@ -2,7 +2,7 @@
 
 ![Agent Messaging — Take your agent into chat.](assets/masthead.svg)
 
-**[Get started](#get-started) · [Before you start](#before-you-start) · [Private Workspace](docs/PRIVATE-WORKSPACE.md) · [All guides](docs/guide.md)**
+**[Before you start](#before-you-start) · [Get started](#get-started) · [Private Workspace](docs/PRIVATE-WORKSPACE.md) · [All guides](docs/guide.md)**
 
 <p>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License: Apache 2.0" /></a>
@@ -20,7 +20,7 @@ Self-hosted Messaging connects the agent already running on your machine to Tele
 
 *Private Workspace showing a generated release-notes file and tool activity with demo data.*
 
-**[Start with Telegram](docs/TELEGRAM.md) · [Try web chat without a bot](docs/PRIVATE-WORKSPACE.md#quickstart-private-browser-no-chat-bot)**
+Watch the [Telegram-to-done demo](https://github.com/user-attachments/assets/e30302ce-2081-4378-b44b-42ccc40e52e7) to see the chat flow before installing.
 
 ## What you can do
 
@@ -48,11 +48,30 @@ other chat apps.
 
 ### Before you start
 
-- **Bring an agent:** install and sign in to a [supported agent](#what-works-with-it) first. Messaging does not run the model.
-- **Choose your platform:** the one-command web workspace below needs x86-64 Linux (glibc 2.39+) and a systemd user session. On macOS or ARM64 Linux, use [Homebrew and the setup guide](docs/install-and-deploy.md#homebrew-macos-and-linux). No Windows package is published.
-- **Start privately:** use a test chat or channel, restrict allowed users and channels, and keep bot tokens out of chat and Git.
+- **Bring an agent.** Install and sign in to Claude Code, Codex, OpenCode, Pi,
+  GitHub Copilot CLI, or a compatible ACP server first. Messaging is the front
+  door, not the model runtime.
+- **Pick the path that matches your machine.** The one-command private browser
+  workspace below is for x86-64 Linux (glibc 2.39+) with a systemd user
+  session. On macOS or ARM64 Linux, install the CLI with Homebrew and follow
+  the setup guide; Telegram has a guided setup for Claude Code or Codex on
+  Linux or macOS. No Windows package is published.
+- **Use a private test first.** Start in a private chat or test channel, allow
+  only intended users and channels, and keep tokens in a private environment
+  file—not in chat or Git.
+- **Prefer help from your agent?** Use
+  [ask your agent to set it up](docs/install-and-deploy.md#the-easy-way-ask-your-agent)
+  and approve each step before it starts services or changes files outside the
+  checkout.
 
-[Download and inspect the installer](https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh) before running it with Bash, or use the Linux quickstart:
+**First success (released v0.7.0):** the installer prints a local Workspace address and
+names the access-key file; you open the address, sign in, choose your agent,
+send a harmless prompt, and get a reply. For a chat app, success is that same
+harmless prompt answered in your private test chat or channel.
+
+On x86-64 Linux (glibc 2.39+) with a systemd user session, install and sign in
+to your agent first. [Download and inspect the installer](https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh)
+before running it with Bash, or use this quickstart:
 
 ```bash
 (set -o pipefail; curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh | bash)
@@ -60,8 +79,6 @@ other chat apps.
 
 If the installer prints an `export PATH` command, run it before using
 Messaging by name. It also prints the exact CLI path for future sessions.
-
-**First success (released v0.7.0):** open the printed local Workspace address, sign in using the access-key file it names, choose your agent, send a harmless question and receive a reply. For a chat connector, verify a reply in your private test chat instead.
 
 ## What works with it?
 
@@ -127,8 +144,6 @@ Builds with startup diagnostics report fixed phase and category labels, with a p
 
 ## More documentation
 
-Use Messaging on its own or pair it with a shared task board. Part of [Soulsteads team agent infrastructure](https://github.com/soulsteads/soulsteads).
-
 [Setup and deployment](docs/install-and-deploy.md) · [Operate, upgrade, and remove](docs/MANUAL-SERVICE.md#operate-upgrade-and-remove) · [All guides](docs/guide.md)
 
 <a name="release-downloads"></a><a name="the-easy-way-ask-your-agent"></a>
@@ -137,3 +152,5 @@ Use Messaging on its own or pair it with a shared task board. Part of [Soulstead
 ## License
 
 Licensed under the [Apache License 2.0](LICENSE).
+
+Part of [Soulsteads](https://github.com/soulsteads), team agent infrastructure — see the [full lineup](https://github.com/soulsteads/soulsteads#what-you-can-do).
