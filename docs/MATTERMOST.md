@@ -111,14 +111,27 @@ and the team's command registrations are separate: autocomplete appears only
 after the commands exist in that team. An enabled `mattermost` connector alone
 does not enable native controls.
 
-Use the [Nginx example](examples/mattermost-native-callback.nginx) on a dedicated
-private HTTPS origin to expose only the two native POST routes. Replace the
-example source address with the Mattermost server's actual proxy-facing source
-and keep the proxy key in a separate, protected Nginx include. If Mattermost
-blocks requests to private addresses, a server operator should allow only the
-dedicated callback hostname in its outbound integration settings, not a subnet
-or the Mattermost application hostname. Do not change the bot's role just to
-register commands: use an operator with **Manage Slash Commands** in the team.
+The [Nginx example](examples/mattermost-native-callback.nginx) is a complete
+virtual host for a dedicated callback, separate from the Mattermost application
+and Workspace. Configure it as follows:
+
+1. Give the callback its own private DNS name and listener address. From the
+   Mattermost server, verify that the name resolves to the private listener and
+   that the certificate for that name chains to a CA Mattermost trusts. Do not
+   publish a public HTTP listener for the callback.
+2. Set `mattermost.nativeControls.callbackBase` to the callback's HTTPS origin
+   (no path). Register both commands with that origin plus
+   `/mattermost/native/slash`. The model dropdown uses the same origin plus
+   `/mattermost/native/action`; it does not need a separate command registration.
+3. Substitute the exact source address Mattermost uses to reach Nginx, not a
+   subnet. Put the key in the protected Nginx include, and use the same value
+   for `MATTERMOST_NATIVE_PROXY_KEY` in the Messaging service's secret store.
+   Point `proxy_pass` to the loopback receiver or a loopback tunnel to it.
+4. If Mattermost blocks private outbound URLs, a server operator can add only
+   the dedicated callback hostname to `ServiceSettings.AllowedUntrustedInternalConnections`.
+   Preserve existing entries; do not allow a subnet or the Mattermost application
+   hostname. Register the commands with an operator who has **Manage Slash Commands**
+   in the team; do not change the bot's permissions for registration.
 
 After setup, list the team's commands and confirm both triggers appear once with
 POST and the exact callback URL. From the allowed channel, invoke
