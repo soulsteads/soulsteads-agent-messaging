@@ -1556,17 +1556,17 @@ try {
     if (route.request().method() === 'GET') await heldRead?.promise;
     await route.continue();
   });
-  async function verifyBlockedUntilRead(action, url, respond, check) {
+  async function verifyBlockedUntilRead(action, url, respond, check, retireOlderRead) {
     await mobile.route(url, async route => {
       heldRead = Promise.withResolvers();
       await respond(route);
     }, {times: 1});
     try {
-      await Promise.all([
-        mobile.waitForRequest(request => Boolean(heldRead) && request.method() === 'GET' && request.url() === approvalDetail),
-        action.click(),
-      ]);
+      const freshRead = mobile.waitForRequest(request => Boolean(heldRead) && request.method() === 'GET' && request.url() === approvalDetail);
+      await action.click();
       await says(mobile, '#status', 'Decision could not be confirmed.');
+      if (retireOlderRead) await retireOlderRead();
+      await freshRead;
       check(await getApprovalDetail());
       assert.equal(await approve.isDisabled(), true, 'No retry before an authoritative read');
       assert.equal(await deny.isDisabled(), true, 'No alternative decision before an authoritative read');
@@ -1575,9 +1575,42 @@ try {
       heldRead = undefined;
     }
   }
-  // Never send the first attempt to the gateway.
-  await verifyBlockedUntilRead(approve, firstApproval, route => route.fulfill({status: 503}),
-    detail => assert.equal(approvalUrl(detail), firstApproval));
+  // Hold the manual refresh's earlier real gateway snapshot, then attempt an
+  // approval through the urgent lane. It stays locked after the failed POST
+  // even when this old snapshot is released; only a newer GET may recover it.
+  const staleCaptured = Promise.withResolvers(), releaseStale = Promise.withResolvers();
+  let capturedStale = false;
+  const staleRoute = async route => {
+    if (!capturedStale && route.request().method() === 'GET'
+      && !route.request().headers()['if-none-match']) {
+      capturedStale = true;
+      staleCaptured.resolve();
+      await releaseStale.promise;
+      await route.fulfill({status: 200, json: approvalSnapshot});
+    } else await route.fallback();
+  };
+  await mobile.route(approvalDetail, staleRoute);
+  try {
+    await mobile.locator('summary[aria-label="Chat options"]').click();
+    await mobile.getByRole('button', {name: 'Refresh chat', exact: true}).click();
+    await Promise.race([staleCaptured.promise, new Promise((_, reject) =>
+      setTimeout(() => reject(new Error('Manual refresh was not intercepted')), 7500))]);
+    assert.equal(await mobile.locator('#reload').isDisabled(), true, 'Manual refresh owns the ordinary busy lock');
+    assert.equal(await approve.isEnabled(), true, 'Approval remains available while refresh is waiting');
+    assert.equal(await deny.isEnabled(), true);
+    // Never send the first attempt to the fixture gateway.
+    await verifyBlockedUntilRead(approve, firstApproval, route => route.fulfill({status: 503}),
+      detail => assert.equal(approvalUrl(detail), firstApproval), async () => {
+        releaseStale.resolve();
+        await mobile.waitForFunction(() => !document.querySelector('#reload').disabled);
+        await says(mobile, '#status', 'Decision could not be confirmed.');
+        assert.equal(await approve.isDisabled(), true, 'Older manual refresh cannot reopen an unconfirmed approval');
+        assert.equal(await deny.isDisabled(), true);
+      });
+  } finally {
+    releaseStale.resolve();
+    await mobile.unroute(approvalDetail, staleRoute);
+  }
   await mobile.waitForFunction(() => [...document.querySelectorAll('#approval-items button')].filter(button => !button.disabled).length === 2,
     undefined, {timeout: 7500}).catch(error => assert.fail(`Both controls must recover for the same pending approval: ${error.message}`));
   await says(mobile, '#status', 'Approval is still pending. You can choose again.');
