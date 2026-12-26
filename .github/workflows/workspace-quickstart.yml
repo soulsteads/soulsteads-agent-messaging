@@ -86,15 +86,21 @@ jobs:
                   sock.bind(("127.0.0.1", 0))
                   port = sock.getsockname()[1]
               base = f"http://127.0.0.1:{port}"
-              trial = root / "workspace"
+              trial = root / ".soulsteads/messaging/workspace"
               opts = ["--directory", str(trial), "--port", str(port)]
               installer = root / "install.sh"
               subprocess.run(["curl", "-fsSL", "--retry", "3", "--retry-delay", "2", "--retry-all-errors",
                               "-o", str(installer), os.environ["INSTALLER_URL"]],
                              env=env, check=True, timeout=150)
-              subprocess.run(["bash", str(installer), "--prepare", *opts], env=env, check=True, timeout=270)
-              binary, = (root / "data/soulsteads-agent-messaging").glob("v*/soulsteads-messaging")
-              assert binary.is_file() and os.access(binary, os.X_OK)
+              subprocess.run(["bash", str(installer), "--prepare", "--port", str(port)], env=env, check=True, timeout=270)
+              binary = root / ".soulsteads/bin/soulsteads-messaging"
+              assert binary.is_file() and not binary.is_symlink() and os.access(binary, os.X_OK)
+              assert binary.parent.stat().st_mode & 0o777 == 0o700
+              assert trial.parent.stat().st_mode & 0o777 == 0o700
+              assert trial.stat().st_mode & 0o777 == 0o700
+              assert not (root / "data/soulsteads-agent-messaging").exists()
+              assert not (root / ".soulsteads-messaging-local").exists()
+              version = subprocess.check_output([binary, "--version"], env=env, text=True).strip()
               key_path = trial / "login-key"
               key = key_path.read_text().strip()
               assert key and key_path.stat().st_mode & 0o777 == 0o600
@@ -135,5 +141,5 @@ jobs:
                           process.kill()
                           process.wait()
               assert manifest.read_bytes() == frozen and key_path.read_text().strip() == key
-              print(f"Published {binary.parent.name}: release install, foreground sign-in and restart passed.")
+              print(f"Published {version}: release install, foreground sign-in and restart passed.")
           PY

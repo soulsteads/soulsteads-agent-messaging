@@ -36,6 +36,31 @@ def absolute_path(value: str, label: str) -> Path:
     return Path(value).expanduser().absolute()
 
 
+def default_root(*, create_parents: bool) -> Path:
+    """Use the shared private suite/product parents, not another setup root."""
+    home = Path.home()
+    uid = os.geteuid()
+    if not home.is_absolute() or home.resolve(strict=True) != home or home.stat().st_uid != uid:
+        raise SetupError("HOME must be an owned physical directory")
+    for directory in (home, *home.parents):
+        info = directory.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in (uid, 0)
+                or (info.st_mode & 0o022 and not (info.st_uid == 0 and info.st_mode & stat.S_ISVTX))):
+            raise SetupError("untrusted default setup directory ancestry")
+    suite = home / ".soulsteads"
+    product = suite / "messaging"
+    for directory in (suite, product):
+        if create_parents:
+            try:
+                directory.mkdir(mode=0o700)
+            except FileExistsError:
+                pass
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o700:
+            raise SetupError("shared Soulsteads setup directory must be owned and mode 0700")
+    return product / "telegram-gateway"
+
+
 def systemd_safe_path(path: Path, label: str) -> None:
     text = str(path)
     if not SAFE_SYSTEMD_PATH.fullmatch(text):
@@ -212,7 +237,8 @@ def check_config(binary: Path, root: Path, harness: Path | None, backend: str) -
 def prepare(arguments: argparse.Namespace) -> None:
     if not USER_ID.fullmatch(arguments.telegram_user):
         raise SetupError("telegram user must be a non-empty numeric ID")
-    root = absolute_path(arguments.root, "root")
+    root = (absolute_path(arguments.root, "root") if arguments.root is not None
+            else Path.home() / ".soulsteads" / "messaging" / "telegram-gateway")
     if sys.platform != "darwin":
         systemd_safe_path(root, "root")
     if os.path.lexists(root):
@@ -223,6 +249,8 @@ def prepare(arguments: argparse.Namespace) -> None:
         raise SetupError("selected harness was not found; provide --harness-binary")
     harness = require_executable(harness_value, "harness binary")
     token = read_token(arguments.env_file)
+    if arguments.root is None:
+        root = default_root(create_parents=True)
 
     root.mkdir(mode=0o700, parents=True)
     private_mode(root, 0o700)
@@ -265,7 +293,8 @@ def systemctl(command: list[str]) -> subprocess.CompletedProcess[bytes]:
 
 
 def install_service(arguments: argparse.Namespace) -> None:
-    root = absolute_path(arguments.root, "root")
+    root = (absolute_path(arguments.root, "root") if arguments.root is not None
+            else default_root(create_parents=False))
     if sys.platform != "darwin":
         systemd_safe_path(root, "root")
     unit_dir, name = service_location(root)
@@ -344,9 +373,9 @@ def parser() -> argparse.ArgumentParser:
     prepare_parser.add_argument("--env-file", required=True, help="private caller .env containing TELEGRAM_BOT_TOKEN")
     prepare_parser.add_argument("--binary", required=True, help="absolute or relative soulsteads-messaging executable")
     prepare_parser.add_argument("--harness-binary", help="optional executable for the selected Claude or Codex backend")
-    prepare_parser.add_argument("--root", default=os.path.join(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share")), "soulsteads-agent-messaging"))
+    prepare_parser.add_argument("--root", help="setup root (default ~/.soulsteads/messaging/telegram-gateway)")
     install_parser = commands.add_parser("install-service", help="install the staged service on Linux; on macOS, requires --start to install")
-    install_parser.add_argument("--root", default=os.path.join(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share")), "soulsteads-agent-messaging"))
+    install_parser.add_argument("--root", help="setup root (default ~/.soulsteads/messaging/telegram-gateway)")
     install_parser.add_argument("--start", action="store_true", help="enable and start on Linux, or install and load the LaunchAgent on macOS")
     return result
 

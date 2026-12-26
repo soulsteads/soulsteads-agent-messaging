@@ -5,6 +5,53 @@ umask 077
 
 fail() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
 
+# Create shared directories privately without following symlinks.
+private_directory() {
+  local path=$1 mode
+  [[ ! -L $path ]] || fail "Unsafe private directory: $path"
+  if [[ ! -e $path ]]; then
+    mkdir -m 700 -- "$path" || fail "Could not create $path"
+  fi
+  [[ -d $path && -O $path && $(cd -- "$path" && pwd -P) == "$path" ]] ||
+    fail "Unsafe private directory: $path"
+  mode=$(stat -c '%a' "$path" 2>/dev/null || stat -f '%Lp' "$path")
+  [[ $mode == 700 ]] || fail "$path must have mode 0700."
+}
+
+suite_directory() {
+  [[ ${HOME:-} == /* && -O $HOME && $(cd -- "$HOME" && pwd -P) == "$HOME" ]] ||
+    fail 'HOME must be an owned physical directory.'
+  local parent="$HOME" metadata owner mode
+  while :; do
+    metadata=$(stat -c '%u %a' "$parent" 2>/dev/null || stat -f '%u %Lp' "$parent")
+    read -r owner mode <<< "$metadata"
+    [[ $mode =~ ^[0-7]+$ && ( $owner == "$EUID" || $owner == 0 ) ]] ||
+      fail "Untrusted install ancestor: $parent"
+    if (( (8#$mode & 0022) != 0 )); then
+      (( owner == 0 && (8#$mode & 01000) != 0 )) ||
+        fail "Untrusted writable install ancestor: $parent"
+    fi
+    [[ $parent != / ]] || break
+    parent=${parent%/*}
+    [[ -n $parent ]] || parent=/
+  done
+  private_directory "$HOME/.soulsteads"
+}
+
+# Select the new location explicitly even when running a published binary.
+workspace_setup() {
+  local binary=$1 arg
+  shift
+  for arg in "$@"; do
+    case "$arg" in
+      --directory|--directory=*|--help|-h) exec "$binary" workspace setup "$@" ;;
+    esac
+  done
+  suite_directory
+  private_directory "$HOME/.soulsteads/messaging"
+  exec "$binary" workspace setup --directory "$HOME/.soulsteads/messaging/workspace" "$@"
+}
+
 # A truncated download must not run setup.
 main() {
   (( EUID != 0 )) || fail 'Run as your normal user, not sudo.'
@@ -12,7 +59,7 @@ main() {
     "$binary" workspace setup --help >/dev/null 2>&1 ||
       fail 'The installed binary does not support workspace setup. Upgrade Messaging first.'
     printf 'Messaging CLI: %q\n' "$binary"
-    exec "$binary" workspace setup "$@"
+    workspace_setup "$binary" "$@"
   fi
   [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] ||
     fail 'Automatic install supports Linux x86-64. Put a compatible Messaging release on PATH.'
@@ -47,11 +94,9 @@ main() {
   "$tmp/soulsteads-messaging" workspace setup --help >/dev/null 2>&1 ||
     fail "Release $tag does not support workspace setup yet. No software or service was installed."
 
-  directory="${XDG_DATA_HOME:-$HOME/.local/share}/soulsteads-agent-messaging/$tag"
-  [[ $directory == /* ]] || fail 'XDG_DATA_HOME must be absolute.'
-  mkdir -p -m 700 -- "$directory"
-  [[ ! -L $directory && -O $directory && $(cd -- "$directory" && pwd -P) == "$directory" ]] ||
-    fail 'Choose a private absolute install directory without symlinks.'
+  suite_directory
+  directory="$HOME/.soulsteads/bin"
+  private_directory "$directory"
   binary="$directory/soulsteads-messaging"
   if [[ ! -e $binary && ! -L $binary ]]; then
     staged=$(mktemp "$directory/.messaging.XXXXXXXX")
@@ -65,14 +110,14 @@ main() {
   [[ -z $staged ]] || rm -f -- "$staged"
   rm -rf -- "$tmp"
   trap - EXIT
-  # The verified executable stays at its versioned path. Never edit shell
+  # The verified executable stays in the shared private bin. Never edit shell
   # startup files or replace a different launcher just to change PATH.
   printf 'Messaging CLI: %q\n' "$binary"
   case ":$PATH:" in
     *":$directory:"*) ;;
     *) printf 'To use Messaging by name in this shell: export PATH=%q:$PATH\n' "$directory" ;;
   esac
-  exec "$binary" workspace setup "$@"
+  workspace_setup "$binary" "$@"
 }
 
 # Parse the complete final invocation block before starting setup.

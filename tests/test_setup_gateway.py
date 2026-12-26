@@ -108,17 +108,34 @@ class GatewaySetupTests(unittest.TestCase):
         for path in (self.root, self.root / "config", runtime, runtime / "sessions", runtime / ".env", self.root / "run-gateway"):
             self.assertEqual(stat.S_IMODE(path.stat().st_mode) & 0o077, 0, path)
 
-    def test_prepare_creates_missing_xdg_data_parent(self) -> None:
-        self.root = self.work / "new-xdg" / "data" / "soulsteads-agent-messaging"
+    def test_prepare_creates_missing_soulsteads_parent(self) -> None:
+        self.root = self.work / ".soulsteads" / "messaging" / "telegram-gateway"
         result = self.run_helper(
             "prepare", "--backend", "claude", "--telegram-user", "12345",
             "--env-file", str(self.source_env), "--binary", str(self.binary),
             "--harness-binary", str(self.binary),
-            environment={"XDG_DATA_HOME": str(self.root.parent)},
+            environment={"HOME": str(self.work)},
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.root / "config" / "soulsteads-messaging.json").is_file())
-        self.assertEqual(stat.S_IMODE(self.root.stat().st_mode), 0o700)
+        for directory in (self.root, self.root.parent, self.root.parent.parent):
+            self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
+
+    def test_default_prepare_refuses_unsafe_shared_parent_without_modification(self) -> None:
+        suite = self.work / ".soulsteads"
+        suite.mkdir(mode=0o755)
+        marker = suite / "keep.txt"
+        marker.write_text("unrelated")
+        result = self.run_helper(
+            "prepare", "--backend", "claude", "--telegram-user", "12345",
+            "--env-file", str(self.source_env), "--binary", str(self.binary),
+            "--harness-binary", str(self.binary),
+            environment={"HOME": str(self.work)},
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(stat.S_IMODE(suite.stat().st_mode), 0o755)
+        self.assertEqual(marker.read_text(), "unrelated")
+        self.assertFalse((suite / "messaging").exists())
 
     def test_prepare_resolves_default_harness_for_the_service_environment(self) -> None:
         tools = self.work / "tools"
