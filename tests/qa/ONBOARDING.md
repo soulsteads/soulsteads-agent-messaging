@@ -1,6 +1,10 @@
 # Run an on-demand Messaging QA journey
 
-Use a pinned Messaging executable, disposable browser setup and approved local test model. The runner drives the installed application in an isolated workspace and writes one private evidence directory per attempt. [Runner setup](README.md)
+This developer walkthrough starts with one shipped QA plan, verifies the
+observed outcome, then replays it before writing a new journey.
+Use a pinned Messaging executable, disposable browser setup and approved local
+test model. The runner drives the installed application in an isolated workspace
+and writes one private evidence directory per attempt. [Runner setup](README.md)
 
 ## Start with a shipped plan
 
@@ -14,7 +18,12 @@ flock -x "$QA_ROUTER_LOCK" node tests/qa/run.mjs "$plan" valid "$qa_evidence/liv
 node tests/qa/run.mjs "$plan" valid "$qa_evidence/replay" --replay "$qa_evidence/live/report.json"
 ```
 
-The live report records the returned model alias, the visible observations and actions, interaction errors and the independent outcome. Replay consumes the original Markdown bytes and the recorded action observations with zero model calls. It creates a fresh synthetic workspace. Exit 0 means the plan passed, 1 needs investigation, and 2 identifies a verified product defect. Keep unsuccessful attempts alongside passes. [Evidence format and replay rules](README.md)
+Review the two evidence directories separately:
+
+- **Live run:** returned model alias, visible observations and actions, interaction errors and independent outcome.
+- **Replay:** a fresh synthetic workspace using the original Markdown bytes and recorded action observations, with zero model calls.
+
+Exit 0 means the plan passed, 1 needs investigation, and 2 identifies a verified product defect. Keep unsuccessful attempts alongside passes. [Evidence format and replay rules](README.md)
 
 ## Write a new journey
 

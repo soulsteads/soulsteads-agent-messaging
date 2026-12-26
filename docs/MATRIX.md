@@ -7,6 +7,14 @@ bot**, using an unencrypted room. It works alongside the
 [shared installation and service guide](MANUAL-SERVICE.md). The Telegram setup
 helper does not configure Matrix.
 
+Follow this path for one unencrypted room and one dedicated Matrix account:
+[prepare the account](#prepare-the-account-and-room),
+[create the private configuration](#create-private-configuration),
+[build and start](#build-install-and-start), then
+[verify a real conversation](#verify-a-real-conversation). Review
+[access, storage and approvals](#access-session-storage-and-approvals) before adding
+other rooms or changing permissions.
+
 ## Prepare the account and room
 
 1. Create a dedicated bot account on your chosen homeserver using its supported

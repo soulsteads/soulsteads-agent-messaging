@@ -4,6 +4,13 @@
 
 Follow [shared setup](SETUP.md#before-you-start) to install Soulsteads Messaging and configure an agent backend.
 
+Start with a dedicated bot in a test server/channel you control. Your first
+successful setup is one permitted message and an actual reply:
+[create the bot](#create-and-invite-the-bot-in-discord),
+[configure Messaging](#configure-soulsteads), and [verify a first reply](#verify-a-first-reply).
+Only then consider native commands or the model picker. If the bot stays silent,
+see [diagnostics](#diagnose-a-bot-that-stays-offline).
+
 ## Create and invite the bot in Discord
 
 1. In the [Discord Developer Portal](https://discord.com/developers/applications),

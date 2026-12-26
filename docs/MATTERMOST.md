@@ -8,6 +8,13 @@ The connector uses the Mattermost API and WebSocket connection; it does not need
 a separate TypeScript/Bun process or a public inbound bridge endpoint. The
 Telegram setup helper does not configure Mattermost.
 
+Your first successful setup is a reply in one permitted channel or thread.
+[Prepare the bot](#prepare-the-bot-and-channel),
+[create private configuration](#create-private-configuration), and
+[build and start the service](#build-install-and-start). Verify the
+[real conversation](#verify-a-real-conversation) before adding optional native
+slash commands or attachment handling.
+
 ## Prepare the bot and channel
 
 1. Use your server's supported bot-account management flow to create a dedicated

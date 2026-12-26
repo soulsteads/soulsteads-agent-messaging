@@ -1,8 +1,35 @@
 # Private Messaging workspace
 
-New user setup uses `~/.soulsteads/messaging/workspace/` for private Workspace configuration and state; the Telegram gateway helper uses the separate `~/.soulsteads/messaging/telegram-gateway/` root. Both live below the shared private product directory `~/.soulsteads/messaging/`. Downloaded commands go in `~/.soulsteads/bin/`. Pass `--directory` to select another private setup root. Earlier directories are left untouched.
-
 **[Agent Messaging](../README.md)**  /  [All guides](guide.md)
+
+Private Workspace is the browser chat for one owner and their configured agents.
+Start with a real reply from one agent, then add chat apps or other agents once
+that connection works.
+
+| Your next step | Where to go |
+|---|---|
+| Start fresh with no chat bot | [Quickstart](#quickstart-private-browser-no-chat-bot) |
+| Set up before installing a backend | [Setup-only mode (source builds)](#prepare-the-private-web-setup-before-installing-an-agent-source-builds) |
+| Configure a native Harness model | [Guided Harness setup (source builds)](#guided-soulsteads-agent-harness-setup-source-builds) |
+| Sign in or set up private HTTPS access | [Browser sign-in](#browser-sign-in) · [Private HTTPS ingress](#configure-a-private-https-ingress) |
+| Save chat app settings and agent choices | [Configuration](#configure-the-gateway-from-workspace) |
+| Move or recover existing conversations | [Data and recovery](#data-and-recovery) |
+
+> [!NOTE]
+> This page describes the current source tree. If you installed v0.7.0, use
+> [its tagged Workspace guide](https://github.com/soulsteads/soulsteads-agent-messaging/blob/v0.7.0/docs/PRIVATE-WORKSPACE.md).
+> Features marked **source builds** require a compatible newer executable.
+
+New user setup in the current source uses the following private paths:
+
+| What is stored | Default location |
+|---|---|
+| Workspace configuration and state | `~/.soulsteads/messaging/workspace/` |
+| Separate Telegram gateway helper state | `~/.soulsteads/messaging/telegram-gateway/` |
+| Downloaded commands | `~/.soulsteads/bin/` |
+
+Both setup roots live below `~/.soulsteads/messaging/`. Pass `--directory` to
+select another private setup root. Earlier directories are left untouched.
 
 **Using the published v0.5.0 binary?** To resume an agent conversation after
 restoring the Workspace, separately back up and restore the backend's native
@@ -11,7 +38,14 @@ do not preserve that history. Follow the
 [v0.5.0 Workspace guide](https://github.com/soulsteads/soulsteads-agent-messaging/blob/v0.5.0/docs/PRIVATE-WORKSPACE.md)
 for its JSON store. The rest of this guide describes the SQLite-backed Workspace.
 
-The private workspace is an opt-in browser app for one owner. Choose an agent in the sidebar and start typing. Each enabled agent has one direct chat, shared across your authorized devices. Messaging opens or resumes the backend session for you. Opening an unused chat does not start a session; sending the first message does. Bookmark a saved chat to reopen the exact conversation after signing in. Browser Back can restore an unsent draft in the same tab. Your default agent and live-progress preference are saved on the server.
+**How a chat works.** Choose an agent in the sidebar and start typing. Each
+enabled agent has one direct chat, shared across your authorized devices.
+Messaging opens or resumes the backend session for you.
+
+- Opening an unused chat does not start a session; sending the first message does.
+- Bookmark a saved chat to reopen the exact conversation after signing in.
+- Browser Back can restore an unsent draft in the same tab.
+- Your default agent and live-progress preference are saved on the server.
 
 On upgrade, each agent's newest-created, unarchived conversation becomes its direct chat and keeps its original session binding. Other saved conversations remain available under **Earlier chats** as read-only transcripts. Nothing is merged, deleted, or imported from Matrix, Mattermost, or other connectors.
 
@@ -29,7 +63,23 @@ Opening the chooser, switching its preview or reading terminal instructions leav
 
 ### Tool activity
 
-The workspace uses the same tool-notice pipeline and per-agent `toolMessages` settings as the chat connectors. Open **Tool activity** below the reply to see calls and their reported status, including skill loads and console commands when the agent reports them. The compact summary flags failures and incomplete activity without opening the log. Command text is hidden by default, and the command row explains this setting. The host operator can explicitly opt in with `toolMessages.showArguments: true` in that agent's configuration and restart the service. Commands and other arguments can contain sensitive data; do not enable this merely to check whether a tool completed. When a backend supplies a command and the host permits arguments, **Show command** reveals the literal preview. If no command was reported, the row says so instead. `showOutputFor` selects which tool outputs appear; open **Show output** to read a literal excerpt. Call visibility and output selection are independent. For example, for a trusted disposable test agent:
+Open **Tool activity** below the reply to see calls and their reported status,
+including skill loads and console commands when the agent reports them. The
+compact summary flags failures and incomplete activity without opening the log.
+Workspace uses the same tool-notice pipeline and per-agent `toolMessages`
+settings as chat connectors.
+
+| What you want to inspect | How to see it |
+|---|---|
+| Whether a tool completed | Open Tool activity; the summary and row show reported status. |
+| A reported command | Command text is hidden by default and the row explains this setting. A host operator can explicitly enable `toolMessages.showArguments: true` for that agent and restart the service. Then **Show command** reveals the literal preview if the backend supplies one; otherwise the row says no command was reported. |
+| A selected tool's output | Set `showOutputFor` and open **Show output** to read the literal excerpt. Call visibility and output selection are independent. |
+
+> [!IMPORTANT]
+> Commands and other arguments can contain sensitive data. Do not enable argument
+> visibility merely to check whether a tool completed.
+
+For example, for a trusted disposable test agent:
 
 ```json
 {"toolMessages":{"mode":"events","showArguments":true,"showOutputFor":["bash","exec_command"]}}
@@ -49,7 +99,19 @@ select them, because they can contain the workers' private tasks and
 artifacts. Other tool settings still apply. Team activity follows the same
 cache and visibility settings as tool activity.
 
-Agent Home profiles, connector credentials, backend configuration, and tool-approval policy remain host-managed. With `privateWorkspace.toolApprovals` set to `true`, supported ACP agents can ask the signed-in workspace owner to **Approve once** or **Deny** a tool request in chat. The setting defaults to `false`. Review the request before approving it: the workspace is not a sandbox, and tools that the harness already permits can run without asking. Decisions are specific to the pending request; there is no “always allow” control. Interactive agent questions are not supported.
+Agent Home profiles, backend configuration, connector credentials and
+approval policy remain host-controlled. The Configuration editor can change
+only specifically enrolled settings and [write-only initial chat-app credentials](#enter-chat-app-credentials-from-the-private-workspace-source-builds),
+not arbitrary host-managed references.
+
+With `privateWorkspace.toolApprovals` set to `true` (default `false`), supported
+ACP agents can ask the signed-in Workspace owner to **Approve once** or **Deny**
+a tool request in chat. Decisions apply only to the pending request; there is
+no “always allow” control. Interactive agent questions are not supported.
+
+> [!IMPORTANT]
+> Review the request before approving it. Workspace is not a sandbox, and tools
+> that the harness already permits can run without asking.
 
 **Needs attention** lists direct chats with live tool approvals. Select a chat to inspect the request and decide there. If the sidebar reports **Approval status unavailable**, reopen the chat to check the current request when the connection returns.
 
@@ -745,15 +807,21 @@ for Slack/Discord token references and host-side WhatsApp pairing.
 
 ### Enter chat-app credentials from the private Workspace (source builds)
 
-In a new local Workspace, sign in with your **owner username and password**;
-an integration access key or Manager launch session cannot grant access to
-initial credential enrollment. Open a chat-app card. Start with allowed
-users/channels, enter the write-only app credentials, save, and choose
-**Check saved authentication**. A successful check applies to the exact saved
-revision. Green **Authenticated** means the identity response was accepted,
-not that a consumer has started or that a message was delivered. Failed,
-expired, incomplete or stale checks do not enable a connector. Restart after
-saving the enabled configuration.
+In a new local Workspace:
+
+1. Sign in with your **owner username and password**. An integration access key
+   or Manager launch session cannot grant access to initial credential enrollment.
+2. Open a chat-app card. Keep the connector disabled while you choose allowed
+   users/channels and enter its write-only app credentials.
+3. Save and choose **Check saved authentication**. A successful check applies
+   to the exact saved revision. Failed, expired, incomplete or stale checks do
+   not enable a connector.
+4. After verifying a Workspace model reply, save the enabled connector configuration
+   when ready, restart, and test delivery in the intended app.
+
+**Read the status correctly.** Green **Authenticated** means the identity
+response was accepted, not that a consumer has started or that a message was
+delivered.
 
 - **Telegram:** a dedicated bot token; identity and polling-readiness checks
   do not delete existing webhooks or read messages.
@@ -931,7 +999,18 @@ agent tool setups keep their behavior.
 
 ### Upgrade, back up, and restore
 
-On first start after upgrading, Messaging validates the old JSON journal, saves an exact copy as `workspace-v1.json` (mode `0600`), and atomically replaces the active file with the database. Conversation IDs, ordering, settings, and existing session bindings are preserved. If migration cannot be confirmed, the workspace reports a startup error; it does not fall back to an empty history. Keep the database, any rollback-journal companion, and the JSON backup private. Do not delete a rollback journal after a crash: SQLite may need it to recover the last transaction.
+**What the JSON-to-SQLite upgrade does on first start:**
+
+1. Validates the old JSON journal and saves an exact private copy as
+   `workspace-v1.json` (mode `0600`).
+2. Atomically replaces the active file with the database, preserving conversation
+   IDs, ordering, settings and existing session bindings.
+3. Reports a startup error if migration cannot be confirmed. It does not fall
+   back to an empty history.
+
+Keep the database, any rollback-journal companion, and the JSON backup private.
+Do not delete a rollback journal after a crash: SQLite may need it to recover
+the last transaction.
 
 Back up the workspace state and each agent's `sessions.json` while Messaging is stopped. Restore a consistent set with Messaging stopped and its original service-user permissions. These files serve different purposes:
 

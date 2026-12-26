@@ -2,9 +2,25 @@
 
 **[Agent Messaging](../README.md)**  /  [All guides](guide.md)
 
-Install and sign in to the agent you want to use, then choose a connector below.
-Telegram has a guided installer. Configure other connectors from the private Workspace, the headless CLI, or a manual manifest.
-For your first reply, use a private chat or test channel, allow only intended
+Get one useful reply before adding other chat apps. Install and sign in to the
+agent you want to use, then choose a setup path. Telegram has a guided
+installer; compatible current source builds also let you configure connectors
+from the private Workspace or headless CLI instead of editing a manifest.
+
+| I want to… | Start here |
+|---|---|
+| Set up private browser chat, then connect apps | [Private Workspace](PRIVATE-WORKSPACE.md#quickstart-private-browser-no-chat-bot) |
+| Configure from a terminal without the browser | [Headless setup](#set-up-without-the-browser) |
+| Connect a particular chat app | [Find your platform](#find-your-platform) |
+| Prepare an existing backend and edit its config | [Manual configuration](#how-manual-configuration-works) |
+| Diagnose a connection | [Troubleshooting](#something-went-wrong) |
+
+> [!NOTE]
+> These instructions describe the current source tree. For a published
+> v0.7.0 installation, use [its tagged setup guide](https://github.com/soulsteads/soulsteads-agent-messaging/blob/v0.7.0/docs/SETUP.md).
+> Newer source-only controls are not proof that a released binary has them.
+
+For the first reply, use a private chat or test channel, allow only intended
 users, and keep tokens out of version control.
 
 **Prefer help from your agent?** Start with the
@@ -47,15 +63,20 @@ directory if you rely on a local `.env` file. Edits validate and save the
 configuration atomically; they do not start clients, authenticate against a
 provider, or change a running conversation.
 
-**Guided terminal setup.** The optional `wizard` opens a menu for choosing an
-installed backend and its new-session model/reasoning-effort IDs, selecting or
-enrolling a reviewed native Harness endpoint preset, choosing an approved agent
-working directory, and staging a chat connector with hidden credential input.
+**Guided terminal setup.** The optional `wizard` walks through these choices:
+
+1. Choose an installed backend and its new-session model/reasoning-effort IDs.
+2. Select or enroll a reviewed native Harness endpoint preset.
+3. Choose an approved agent working directory.
+4. Stage a chat connector with hidden credential input.
+
 Each stage is separately confirmed and saved. Skip a stage or use `:cancel`
 to exit without saving the current stage; earlier confirmed stages remain.
-The summary reports how many stages were confirmed. The wizard does not
-discover remote models, test credentials, start services, or change an existing
-conversation. Start or restart Messaging separately after review.
+The summary reports how many stages were confirmed.
+
+**What saved means:** the wizard does not discover remote models, test credentials,
+start services, or change an existing conversation. Start or restart Messaging
+separately after review, then verify a real reply.
 
 If you prepared an empty Workspace with `workspace setup --prepare --setup-only`,
 issue its first-owner enrollment code as shown by the setup command, install
@@ -889,9 +910,13 @@ outside `PATH`, pass its full path with `--harness-binary`.
 
 ### Setup says the install directory already exists
 
-The helper is for a new installation, not an updater. It refuses to overwrite
-existing files. Inspect the directory before doing anything else; do not delete
-it blindly or start a second bridge using the same bot.
+The Telegram gateway helper is for a new installation, not an updater. It refuses
+to overwrite existing files. Inspect the directory before doing anything else;
+do not delete it blindly or start a second bridge using the same bot.
+
+If you already have a private browser Workspace, use the saved configuration
+and the [Workspace guide](PRIVATE-WORKSPACE.md) rather than creating another
+instance. Recovery and upgrade procedures depend on the installed version.
 
 ### Setup failed partway through
 

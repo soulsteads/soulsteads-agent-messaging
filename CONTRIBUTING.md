@@ -26,12 +26,15 @@ use the [setup guide](docs/SETUP.md#find-your-platform).
 
 ## Development checks
 
-Run `cargo build --locked` and `cargo test --locked` for the self-contained Rust
-build and test suite used by public CI. Tests that execute the historical
-TypeScript implementation require a separately supplied reference and Bun;
-see [reference conformance tests](tests/reference/README.md) for the explicit
-`reference-conformance` opt-in. No private reference checkout is needed for the
-default tests.
+Use the checks that correspond to your change:
+
+| Command or guide | What it checks |
+|---|---|
+| `cargo build --locked` | Compile the native executable with locked dependencies. |
+| `cargo test --locked` | Run the self-contained Rust test suite used by public CI. |
+| [Reference conformance tests](tests/reference/README.md) | Optional comparison with the historical TypeScript implementation, requiring a separately supplied reference and Bun (`reference-conformance`). |
+
+No private reference checkout is needed for the default tests.
 
 For the optional in-process agent-request API and its test coverage and
 limitations, see [API qualification](docs/API-QUALIFICATION.md).

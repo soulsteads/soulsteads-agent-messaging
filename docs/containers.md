@@ -9,8 +9,19 @@ No registry account or host language toolchain is required; the build pulls
 public base images. The direct CLI examples support both engines; the Compose
 recipe specifically uses Docker Compose v2.
 
-Choose the private web Workspace for guided browser setup, or skip to the
-minimal-image recipe for a headless connector-only deployment.
+Choose the image by the way you want to use Messaging. These are source-build
+recipes, not instructions to download an already published image.
+
+| Goal | Recipe |
+|---|---|
+| First private browser reply on a native Linux host | [Private Workspace first run](#start-with-the-private-web-workspace-native-linux) |
+| A headless bridge with no browser | [Minimal connector-only image](#build-the-minimal-image-for-connector-only-use) |
+| Include a native backend in the image | [OpenCode, Pi and Codex](#optional-opencode-pi-and-codex-image) or [released Harness](#optional-image-with-released-soulsteads-agent-harness) |
+| Preserve existing service state | [Move an existing bridge](#move-an-existing-native-bridge-into-a-container) · [Retain state](#retain-state) |
+
+**First-run checkpoint:** the container is running, the owner can sign in, and
+a real backend reply succeeds. Image build, a saved backend, and container
+health alone do not establish that connection.
 
 ## Start with the private web Workspace (native Linux)
 
@@ -93,17 +104,18 @@ docker compose -p "$name" up -d --no-build
    `docker compose -p "$name" logs messaging`. Send a short message only after your
    chosen backend is configured; a real reply is the readiness check.
 
-This recipe intentionally runs the container with the Linux host network:
-the authenticated Workspace listens on **127.0.0.1 only**. Do not add `ports:`,
-a public listener or a TCP relay, and do not expose this HTTP origin to a
-LAN or tailnet. Host networking shares the host's network namespace; run only
-on a trusted host and use the connector-only bridge-network recipe below when
-no browser is needed. Docker Desktop and virtual-machine engines do not
-necessarily share the browser host's loopback and are not qualified by this
-recipe. Do not disable Enhanced Container Isolation or publish a port to
-work around this limitation. Use the [private HTTPS ingress guide](PRIVATE-WORKSPACE.md#configure-a-private-https-ingress)
-for a separate reviewed deployment from other devices; the Configuration
-editor is currently direct-loopback only.
+> [!IMPORTANT]
+> This recipe uses the Linux host network; authenticated Workspace listens on
+> **127.0.0.1 only**. Do not add `ports:`, a public listener or a TCP relay, and
+> do not expose this HTTP origin to a LAN or tailnet.
+
+- Host networking shares the host's network namespace. Run only on a trusted
+  host; use the connector-only bridge-network recipe below if you do not need a browser.
+- Docker Desktop and virtual-machine engines do not necessarily share the
+  browser host's loopback and are not qualified by this recipe. Do not disable
+  Enhanced Container Isolation or publish a port as a workaround.
+- For other devices, use the [private HTTPS ingress guide](PRIVATE-WORKSPACE.md#configure-a-private-https-ingress)
+  for a separate reviewed deployment. The Configuration editor remains direct-loopback only.
 
 If the port is already occupied, choose a different `--port` during first
 preparation and open the exact URL printed by the CLI. The service uses the

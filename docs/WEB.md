@@ -4,7 +4,12 @@
 
 [Private Workspace](PRIVATE-WORKSPACE.md#quickstart-private-browser-no-chat-bot) is the built-in, authenticated web chat for Agent Messaging. If you already use Private Workspace, keep using your configured Workspace URL. This retirement does not change its URL or sign-in method.
 
-Only the old web listener and its standalone `/chat` page, embedded widget, and raw WebSocket endpoint have been removed. If you used that listener, before upgrading:
+This is a migration guide for people who used legacy web chat, not a new
+installation walkthrough. Only the old web listener and its standalone `/chat`
+page, embedded widget, and raw WebSocket endpoint have been removed. The new
+private Workspace does not import old chat history.
+
+**Before upgrading an existing web listener:**
 
 1. Save any legacy browser transcript you need using the current version. Workspace conversations are separate; the upgrade does not read, import, or delete the old browser transcripts or relay histories.
 2. Disable or remove `web.enabled` in every agent configuration. Keep any `web.attachments`, `web.allowedUsers`, or `web.ignoreUsers` settings used by Workspace. The old `WEB_HOST`, `WEB_PORT`, `WEB_PUBLIC_URL`, and `WEB_ALLOWED_ORIGINS` overrides no longer configure a listener.

@@ -2,6 +2,10 @@
 
 **[Agent Messaging](../README.md)**  /  [All guides](guide.md)
 
+Use this reference when reviewing what the Messaging API can do and which
+checks demonstrate each behavior. It separates an admitted human chat, an
+explicit owner-issued agent request, and deterministic qualification evidence.
+
 The execution owner remains `Bridge` and its conversation slots. Human connector
 admission and owner-issued agent capabilities are different sources of authority;
 an agent request must not be converted into a human event to obtain commands or
@@ -28,15 +32,18 @@ scope and evidence, including project/revision details when relevant. The existi
 64 KiB request-text limit is unchanged; JSON escaping can expand the content, but
 maximum-size envelopes stay below the ACP prompt budget. Human prompts are unchanged.
 
-The direct-request core is an in-process API, not a remote networking endpoint.
-The optional [local agent tools](AGENT-TOOLS.md) integration adds a session-scoped,
-authenticated loopback MCP endpoint for `list_agents` and `ask_agent`. It requires
-an additional explicit runtime opt-in; ordinary direct API use starts no listener.
-The roster exposes only permitted identities and current attached/unavailable
-bindings, not task details or a promise of idle capacity. There is no durable
-queue, replay or delayed reply. Durable delivery through `LocalClient::send` and
-`reply` remains unavailable. Caller disconnection does not prove execution
-stopped; requests with an uncertain outcome must not be blindly retried.
+**How to interpret the direct-request contract**
+
+- **Local by default:** the core is an in-process API, not a remote networking endpoint.
+- **Optional MCP:** [local agent tools](AGENT-TOOLS.md) adds a session-scoped,
+  authenticated loopback MCP endpoint for `list_agents` and `ask_agent` only with
+  a separate explicit runtime opt-in. Ordinary direct API use starts no listener.
+- **Roster:** exposes only permitted identities and current attached/unavailable
+  bindings, not task details or a promise of idle capacity.
+- **No durable delivery:** there is no durable queue, replay or delayed reply.
+  Durable delivery through `LocalClient::send` and `reply` remains unavailable.
+- **Uncertain outcome:** caller disconnection does not prove execution stopped.
+  Do not blindly retry unconfirmed requests.
 
 ## Repeatable, credential-free checks
 

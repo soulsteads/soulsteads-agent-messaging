@@ -4,6 +4,12 @@
 
 Follow [shared setup](SETUP.md#before-you-start) to install Soulsteads Messaging and configure an agent backend.
 
+Choose the path that matches your installation: [configure an existing bridge](#configure-an-existing-bridge)
+or use the [guided installation](#guided-installation) for a new instance.
+Start with a dedicated bot and a permitted direct chat. A saved token is not
+proof of polling or delivery; confirm the [first message](#4-send-a-message)
+before enabling more chat traffic.
+
 ## Create the bot in Telegram
 
 1. Open the official [@BotFather](https://t.me/BotFather) account. Send `/newbot`, then

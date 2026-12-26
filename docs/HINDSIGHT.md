@@ -12,6 +12,11 @@ require it. You install it into the agent itself. Hindsight is a third-party
 project, so check its [documentation](https://hindsight.vectorize.io/sdks/integrations/coding-agents)
 if a command here has changed.
 
+Choose a deployment (cloud, your own server, or local daemon) in [Install](#install),
+review [what changes](#what-gets-changed) in the agent configuration, and run
+[the memory check](#check-that-it-works). You can [remove the integration](#remove-it)
+separately from Messaging.
+
 > [!NOTE]
 > Chat sessions are separate from your terminal session. After setup, check that
 > memory also works for messages that arrive through your chat app. See

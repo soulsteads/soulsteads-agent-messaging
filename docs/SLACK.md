@@ -6,6 +6,12 @@ Follow [shared setup](SETUP.md#before-you-start) to install Soulsteads Messaging
 
 Slack uses [Socket Mode](https://docs.slack.dev/apis/events-api/using-socket-mode/). No public endpoint is needed. Use a separate Slack app for each bridge account.
 
+Two tokens have different jobs: the app-level token connects Socket Mode and
+the bot token allows admitted replies. Keep both private. Complete
+[app setup](#create-and-install-the-app-in-slack), then
+[configure Messaging](#configure-soulsteads) and [verify a real reply](#verify-a-first-reply).
+Follow [Troubleshoot Slack](#troubleshoot-slack) before enabling optional traffic.
+
 ## Create and install the app in Slack
 
 Use the steps below to see which permissions each feature needs. If you want
