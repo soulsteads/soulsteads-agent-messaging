@@ -556,7 +556,7 @@ struct Conversation {
 #[derive(Default)]
 struct ConversationSlot {
     state: Mutex<Conversation>,
-    handoff_gate: Mutex<()>,
+    handoff_gate: tokio::sync::RwLock<()>,
     handoff_control: context_handoff::Control,
     matrix_admission: std::sync::Mutex<MatrixAdmission>,
     expiry_cleanup: Mutex<Option<Client>>,

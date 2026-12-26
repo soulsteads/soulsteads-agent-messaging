@@ -94,6 +94,7 @@ pub(super) struct Control(Mutex<State>);
 struct State {
     queued: Option<String>,
     active: Option<Active>,
+    settling: bool,
 }
 
 struct Active {
@@ -108,6 +109,43 @@ pub(super) struct Attempt<'a> {
     prompt: PromptControl,
 }
 
+/// Requests without a handoff retain the existing independent admission path;
+/// the shared guard merely fences them against an exclusive handoff. Neither
+/// requests nor their payloads are queued by this gate.
+pub(super) enum WorkGuard<'a> {
+    Ordinary {
+        _guard: tokio::sync::RwLockReadGuard<'a, ()>,
+    },
+    Exclusive {
+        _guard: tokio::sync::RwLockWriteGuard<'a, ()>,
+    },
+}
+
+impl ConversationSlot {
+    pub(super) fn try_handoff_work(&self, explicit: bool) -> Option<WorkGuard<'_>> {
+        if explicit || self.handoff_control.exclusive() {
+            return self
+                .handoff_gate
+                .try_write()
+                .ok()
+                .map(|guard| WorkGuard::Exclusive { _guard: guard });
+        }
+        let reader = self.handoff_gate.try_read().ok()?;
+        // A queue could have been published between the first scope check and
+        // acquiring the read lock. Recheck under the gate: a new queue cannot
+        // be added by another request while this read guard is retained.
+        if self.handoff_control.exclusive() {
+            drop(reader);
+            self.handoff_gate
+                .try_write()
+                .ok()
+                .map(|guard| WorkGuard::Exclusive { _guard: guard })
+        } else {
+            Some(WorkGuard::Ordinary { _guard: reader })
+        }
+    }
+}
+
 impl Control {
     pub(super) fn enqueue(&self, target: String) {
         self.0.lock().unwrap().queued = Some(target);
@@ -118,9 +156,11 @@ impl Control {
     pub(super) fn clear(&self) {
         self.0.lock().unwrap().queued.take();
     }
-    pub(super) fn cancellable(&self) -> bool {
+    /// A completed target is no longer cancellable, but its binding and reply
+    /// must settle before another ordinary Matrix input can dispatch.
+    pub(super) fn exclusive(&self) -> bool {
         let state = self.0.lock().unwrap();
-        state.queued.is_some() || state.active.is_some()
+        state.queued.is_some() || state.active.is_some() || state.settling
     }
 
     // Called under the thread's exclusive human-work gate, before awaiting its session lock.
@@ -145,6 +185,11 @@ impl Control {
         let mut state = self.0.lock().unwrap();
         if state.queued.take().is_some() {
             return Some("Queued context handoff cancelled.");
+        }
+        if state.settling {
+            return Some(
+                "Context handoff is settling and is no longer cancellable. Wait for its final outcome.",
+            );
         }
         let active = state.active.as_ref()?;
         active.cancel.send_replace(true);
@@ -178,13 +223,16 @@ impl Attempt<'_> {
         let mut state = self.owner.0.lock().unwrap();
         let cancelled = self.cancelled();
         state.active.take();
+        state.settling = true;
         !cancelled
     }
 }
 
 impl Drop for Attempt<'_> {
     fn drop(&mut self) {
-        self.owner.0.lock().unwrap().active.take();
+        let mut state = self.owner.0.lock().unwrap();
+        state.active.take();
+        state.settling = false;
     }
 }
 
@@ -227,7 +275,7 @@ impl Bridge {
             .lock()
             .await
             .get(&key)
-            .filter(|slot| slot.handoff_control.cancellable())
+            .filter(|slot| slot.handoff_control.exclusive())
             .cloned()
     }
 

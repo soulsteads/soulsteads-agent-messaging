@@ -768,3 +768,93 @@ async fn default_handoff_requires_explicit_carry_and_existing_private_scope() ->
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn ordinary_mattermost_overlap_keeps_existing_admission_with_default_handoff()
+-> anyhow::Result<()> {
+    use std::time::Duration;
+    let mut pending = Vec::new();
+    for config_override in [json!({"backendContextHandoff":false}), json!({})] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let started = root.join("started");
+        let release = root.join("release");
+        let enabled = config_override.get("backendContextHandoff").is_none();
+        let bridge = setup_mode(root, "pi", 0.0, config_override, |backends| {
+            let env = backends.get_mut("pi").unwrap()["env"]
+                .as_object_mut()
+                .unwrap();
+            env.insert("ACP_FIXTURE_INIT_STARTED_FILE".into(), json!(started));
+            env.insert("ACP_FIXTURE_INIT_RELEASE_FILE".into(), json!(release));
+        });
+        let sink = Capture::default();
+        let mut first = Box::pin(send(
+            &bridge,
+            &sink,
+            "seed",
+            "",
+            "!agent First ordinary input",
+        ));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                _ = async { while !started.exists(){tokio::time::sleep(Duration::from_millis(5)).await;} } => {},
+                result = &mut first => panic!("ordinary initialization did not hold: {result:?}"),
+            }
+        }).await?;
+        if enabled {
+            // An explicit writer cannot acquire the handoff while the normal
+            // request is admitted. It must be visibly refused, not armed.
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                send(
+                    &bridge,
+                    &sink,
+                    "racing-carry",
+                    "seed",
+                    "!agent /backend codex --carry",
+                ),
+            )
+            .await??;
+            let events = sink.0.lock().await;
+            assert!(events.iter().any(|row| {
+                row["text"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("Your message did not run; please retry"))
+            }));
+            assert!(!events.iter().any(|row| {
+                row["text"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("Context handoff to codex queued"))
+            }));
+        }
+        let mut second = Box::pin(send(
+            &bridge,
+            &sink,
+            "second",
+            "seed",
+            "!agent Second ordinary input",
+        ));
+        let result = tokio::time::timeout(Duration::from_millis(100), &mut second).await;
+        pending.push(result.is_err());
+        std::fs::write(&release, "")?;
+        if let Ok(settled) = result {
+            settled?;
+            first.await?;
+        } else {
+            let (a, b) = tokio::join!(first, second);
+            a?;
+            b?;
+        }
+        assert!(
+            audit(root, "codex").is_empty(),
+            "refused queue request must not arm the next message"
+        );
+        bridge.shutdown().await?;
+    }
+    assert_eq!(
+        pending,
+        vec![true, true],
+        "default availability changed ordinary no-handoff admission while initialization held"
+    );
+    Ok(())
+}

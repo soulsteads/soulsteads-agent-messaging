@@ -328,6 +328,8 @@ impl Bridge {
             .to_ascii_lowercase();
         let out_of_band = matches!(command.as_str(), "/cancel" | "/status")
             || (event.platform == "mattermost" && command == "/recover");
+        let explicit_handoff = command == "/backend"
+            && matches!(input.command_text(&event.text).split_whitespace().skip(1).collect::<Vec<_>>().as_slice(), [_, "--carry"]);
         let non_matrix_gate = event.platform != "matrix"
             && self.handoff_enabled(&event)
             && !out_of_band
@@ -345,11 +347,11 @@ impl Bridge {
                 .emit(json!({"type":"notice","text":"An agent request is already running. Please wait."}))
                 .await;
         }
-        // Acquire the exclusive gate before charging cooldown or loading media.
-        // A still-pending handoff acknowledgement refuses ordinary work visibly;
+        // Admit ordinary work concurrently, but fence actual handoffs before
+        // charging cooldown or loading media. A pending acknowledgement refuses work visibly;
         // that refusal must not consume the next retry's rate budget.
         let _non_matrix_handoff_gate = if non_matrix_gate {
-            let Ok(guard) = conversation.handoff_gate.try_lock() else {
+            let Some(guard) = conversation.try_handoff_work(explicit_handoff) else {
                 return sink.emit(json!({"type":"response","text":"A request is already running in this conversation. Your message did not run; please retry."})).await;
             };
             if !self.take_rate(&event, sink).await? {
@@ -512,15 +514,14 @@ impl Bridge {
         }
         // An active prompt can be waiting for a broker decision. Only gate
         // work which made it past the existing approval and question paths.
-        // Ordinary Matrix turns have their own collector and follow-up admission.
-        // Only an actual queued/active handoff or a session control needs the
-        // exclusive handoff gate; opting in must not block ordinary forwarding.
+        // Ordinary Matrix turns retain their collector and follow-up admission
+        // through shared guards. A real handoff holds the exclusive guard until
+        // target selection and response settlement finish.
         let _handoff_gate = if event.platform == "matrix"
             && self.handoff_enabled(&event)
             && !out_of_band
-            && (!matrix_query(&command) || conversation.handoff_control.cancellable())
         {
-            let Ok(guard) = conversation.handoff_gate.try_lock() else {
+            let Some(guard) = conversation.try_handoff_work(explicit_handoff) else {
                 return sink.emit(json!({"type":"response","text":"A request is already running in this conversation. Your message did not run; please retry."})).await;
             };
             Some(guard)
