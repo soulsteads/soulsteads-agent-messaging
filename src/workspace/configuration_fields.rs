@@ -127,11 +127,25 @@ fn endpoint_configured(value: &Value) -> bool {
                     && url.host().is_some()
                     && url.username().is_empty()
                     && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none()
             })
         })
 }
 
-fn setup_requirements(id: &str, effective: &Value) -> Vec<Value> {
+/// A credential destination must be explicitly declared by the host, not
+/// inferred from an effective default (notably Matrix's matrix.org default).
+pub(super) fn explicitly_configured_server(raw: &Value, effective: &Value, id: &str) -> bool {
+    let key = match id {
+        "matrix" => "homeserver",
+        "mattermost" => "url",
+        _ => return false,
+    };
+    raw[id][key].as_str().is_some_and(|value| !value.trim().is_empty())
+        && endpoint_configured(&effective[id][key])
+}
+
+fn setup_requirements(id: &str, raw: &Value, effective: &Value) -> Vec<Value> {
     if id == "web" {
         return Vec::new();
     }
@@ -143,8 +157,8 @@ fn setup_requirements(id: &str, effective: &Value) -> Vec<Value> {
         "hostManaged": connector["allowAllUsers"] == true
     })];
     match id {
-        "matrix" => requirements.push(json!({"key":"homeserver","label":"Homeserver URL","configured":endpoint_configured(&connector["homeserver"]),"hostManaged":true})),
-        "mattermost" => requirements.push(json!({"key":"url","label":"Mattermost server URL","configured":endpoint_configured(&connector["url"]),"hostManaged":true})),
+        "matrix" => requirements.push(json!({"key":"homeserver","label":"Homeserver URL","configured":explicitly_configured_server(raw, effective, id),"hostManaged":true})),
+        "mattermost" => requirements.push(json!({"key":"url","label":"Mattermost server URL","configured":explicitly_configured_server(raw, effective, id),"hostManaged":true})),
         _ => {}
     }
     requirements
@@ -193,6 +207,94 @@ fn at<'a>(obj: &'a Value, key: &str) -> Option<&'a Value> {
 
 fn safe_text(s: &str) -> bool {
     s.len() <= 1024 && !s.chars().any(char::is_control) && !s.contains("{env:")
+}
+
+/// Fixed diagnostic: never include host-controlled field names or values.
+#[derive(Debug)]
+pub(super) struct AttachmentRangeError(pub &'static str);
+impl std::fmt::Display for AttachmentRangeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+impl std::error::Error for AttachmentRangeError {}
+
+struct AttachmentRange {
+    max: u64,
+    error: &'static str,
+    help: &'static str,
+}
+
+fn attachment_range(connector: &str, key: &str) -> Option<AttachmentRange> {
+    use crate::media::{
+        TELEGRAM_MAX_ATTACHMENT_BYTES, TELEGRAM_MAX_ATTACHMENT_FILES,
+        WORKSPACE_MAX_ATTACHMENT_BYTES, WORKSPACE_MAX_ATTACHMENT_FILES,
+    };
+    Some(match (connector, key) {
+        ("web", "attachments.maxFileBytes") => AttachmentRange {
+            max: WORKSPACE_MAX_ATTACHMENT_BYTES as u64,
+            error: "Workspace image size must be a whole number from 1 to 5242880 bytes (5 MiB).",
+            help: "Configured per-image ceiling: 1 to 5242880 bytes (5 MiB). The selected backend can impose lower per-image and combined-byte limits; the composer shows its current limits.",
+        },
+        ("web", "attachments.maxFilesPerMessage") => AttachmentRange {
+            max: WORKSPACE_MAX_ATTACHMENT_FILES as u64,
+            error: "Workspace images per message must be a whole number from 1 to 4.",
+            help: "Configured ceiling: 1 to 4 images per message. The selected backend's combined-byte budget also applies.",
+        },
+        ("telegram", "attachments.maxFileBytes") => AttachmentRange {
+            max: TELEGRAM_MAX_ATTACHMENT_BYTES,
+            error: "Telegram attachment size must be a whole number from 1 to 20971520 bytes (20 MiB).",
+            help: "Configured per-file ceiling: 1 to 20971520 bytes (20 MiB). The connector or provider may reject individual attachments.",
+        },
+        ("telegram", "attachments.maxFilesPerMessage") => AttachmentRange {
+            max: TELEGRAM_MAX_ATTACHMENT_FILES,
+            error: "Telegram attachments per message must be a whole number from 1 to 16.",
+            help: "Configured ceiling: 1 to 16 attachments per message; Telegram and the backend may impose additional limits.",
+        },
+        _ => return None,
+    })
+}
+
+const COOLDOWN_HELP: &str = "Wait between admitted messages for this agent. Default: 5 seconds. Enter 0 to disable only this local interval; active-turn, access, capacity, and service/provider limits still apply. Restart Messaging to apply.";
+const COOLDOWN_RANGE_ERROR: &str = "Message cooldown must be a whole number from 0 to 600 seconds.";
+const COOLDOWN_HOST_ERROR: &str = "Message cooldown is managed on the host; the editor does not replace nonnumeric settings or references.";
+
+fn cooldown_host_managed(raw: &Value) -> bool {
+    raw.get("rateLimitSeconds").is_some_and(|value| !value.is_number())
+}
+
+pub(super) fn cooldown_view(raw: &Value, effective: &Value) -> Value {
+    let mut field = json!({
+        "key":"seconds","label":"Message cooldown (seconds)","kind":"number",
+        "min":0,"max":crate::config::MAX_MESSAGE_COOLDOWN_SECONDS,
+        "help":COOLDOWN_HELP,
+    });
+    if cooldown_host_managed(raw) || !effective["rateLimitSeconds"].is_number() {
+        field["hostManaged"] = true.into();
+        field["help"] = COOLDOWN_HOST_ERROR.into();
+        return field;
+    }
+    let value = &effective["rateLimitSeconds"];
+    field["value"] = value.clone();
+    if value.as_u64().is_none_or(|n| n > crate::config::MAX_MESSAGE_COOLDOWN_SECONDS) {
+        field["savedOutsideRange"] = true.into();
+        field["help"] = format!("{COOLDOWN_HELP} Existing saved value is outside the whole-second editor range; it is retained until explicitly changed. The Workspace interval is bounded to 0–600 seconds.").into();
+    }
+    field
+}
+
+/// The stopped CLI and active loopback editor share one bounded field.
+/// Non-numeric legacy settings and host references are not overwritten.
+pub(super) fn update_cooldown(raw: &mut Value, seconds: Value) -> std::result::Result<(), &'static str> {
+    if cooldown_host_managed(raw) {
+        return Err(COOLDOWN_HOST_ERROR);
+    }
+    if !seconds.as_u64().is_some_and(|n| n <= crate::config::MAX_MESSAGE_COOLDOWN_SECONDS) {
+        return Err(COOLDOWN_RANGE_ERROR);
+    }
+    let config = raw.as_object_mut().ok_or(COOLDOWN_HOST_ERROR)?;
+    config.insert("rateLimitSeconds".into(), seconds);
+    Ok(())
 }
 
 fn valid(kind: &str, value: &Value) -> bool {
@@ -245,7 +347,7 @@ pub(super) fn connector_cards(raw: &Value, effective: &Value) -> Value {
         let settings: Vec<_> = fields
             .iter()
             .map(|&(key, label, kind)| {
-                if host_managed_list(&raw[id], key, kind) {
+                if host_managed_list(&raw[id], key, kind) || key == "allowedUsers" && effective[id]["allowAllUsers"] == true {
                     return json!({"key":key,"label":label,"kind":kind,"hostManaged":true});
                 }
                 let value = at(&raw[id], key)
@@ -259,7 +361,23 @@ pub(super) fn connector_cards(raw: &Value, effective: &Value) -> Value {
                         "text" => json!(""),
                         _ => Value::Null,
                     });
-                json!({"key":key,"label":label,"kind":kind,"value":value})
+                let mut field = json!({"key":key,"label":label,"kind":kind,"value":value});
+                if let Some(range) = attachment_range(id, key) {
+                    field["min"] = json!(1);
+                    field["max"] = json!(range.max);
+                    let mut help = range.help.to_owned();
+                    // Do not silently rewrite a legacy or host-authored value.
+                    // Preserve its previous safe readback, and describe the
+                    // actual runtime clamp separately from saved configuration.
+                    if at(&raw[id], key).and_then(Value::as_u64)
+                        .is_some_and(|saved| saved > range.max || saved == 0)
+                    {
+                        help.push_str(" Existing saved values outside this range are retained until edited. Runtime limits still apply.");
+                        field["savedOutsideRange"] = json!(true);
+                    }
+                    field["help"] = json!(help);
+                }
+                field
             })
             .collect();
         let mut card = json!({"id":id,"fields":settings,"setupGuidance":setup_guidance(id),
@@ -279,12 +397,15 @@ pub(super) fn connector_cards(raw: &Value, effective: &Value) -> Value {
                 json!(requirements.iter().all(|item| item["configured"] == true));
             card["credentialRequirements"] = json!(requirements);
         }
-        let requirements = setup_requirements(id, effective);
+        let requirements = setup_requirements(id, raw, effective);
         let prerequisites = requirements.iter().all(|row| row["configured"] == true);
         card["setupRequirements"] = json!(requirements);
         card["setupConfigured"] =
             json!(prerequisites && card["credentialConfigured"].as_bool().unwrap_or(true));
         card["usesPairing"] = json!(id == "whatsapp");
+        if id == "matrix" && !cfg!(feature = "platform-sdks") {
+            card["unavailable"] = json!("This build does not include Matrix support.");
+        }
         // Inspecting a manifest alone must never claim a live connection.
         card["liveStatus"] = json!({"state":"not_checked","connectionVerified":false});
         result.push(card);
@@ -301,6 +422,10 @@ pub(super) fn update_connector(
         bail!("Unsupported Workspace connector");
     };
     ensure!(!values.is_empty(), "No connector settings supplied");
+    ensure!(
+        !values.contains_key("allowedUsers") || raw[connector]["allowAllUsers"] != true,
+        "The host explicitly admits all users; change that host policy before setting a restricted list"
+    );
     for (key, value) in &values {
         let Some((_, label, kind)) = fields.iter().find(|(field, _, _)| *field == key.as_str())
         else {
@@ -310,6 +435,11 @@ pub(super) fn update_connector(
             !host_managed_list(&raw[connector], key, kind),
             "Unknown or host-managed setting"
         );
+        if let Some(range) = attachment_range(connector, key)
+            && !value.as_u64().is_some_and(|value| (1..=range.max).contains(&value))
+        {
+            return Err(AttachmentRangeError(range.error).into());
+        }
         ensure!(valid(kind, value), "Invalid value for {label}");
     }
     let root = raw
@@ -394,6 +524,36 @@ pub(super) fn update_host_connector(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn message_cooldown_bounds_and_host_references_are_shared() {
+        let defaults = crate::config::defaults();
+        let mut raw = json!({"acp":{"defaultBackend":"codex"}});
+        let initial = raw.clone();
+        let metadata = cooldown_view(&raw, &defaults);
+        assert_eq!(metadata["value"], crate::config::DEFAULT_MESSAGE_COOLDOWN_SECONDS);
+        assert_eq!(metadata["max"], crate::config::MAX_MESSAGE_COOLDOWN_SECONDS);
+        for invalid in [json!(-1), json!(601), json!(1.5), json!("10"), json!(null)] {
+            assert!(update_cooldown(&mut raw, invalid).is_err());
+            assert_eq!(raw, initial);
+        }
+        update_cooldown(&mut raw, json!(0)).unwrap();
+        update_cooldown(&mut raw, json!(600)).unwrap();
+        assert_eq!(raw["rateLimitSeconds"], 600);
+        assert_eq!(raw["acp"], initial["acp"]);
+        let mut legacy = json!({"rateLimitSeconds":900});
+        let metadata = cooldown_view(&legacy, &legacy);
+        assert_eq!(metadata["savedOutsideRange"], true);
+        assert_eq!(metadata["value"], 900);
+        update_cooldown(&mut legacy, json!(10)).unwrap();
+        let mut managed = json!({"rateLimitSeconds":"{env:PRIVATE_RATE}"});
+        let unchanged = managed.clone();
+        let metadata = cooldown_view(&managed, &managed);
+        assert_eq!(metadata["hostManaged"], true);
+        assert!(!metadata.to_string().contains("PRIVATE_RATE"));
+        assert!(update_cooldown(&mut managed, json!(10)).is_err());
+        assert_eq!(managed, unchanged);
+    }
 
     fn changes(value: Value) -> Map<String, Value> {
         value.as_object().unwrap().clone()
@@ -560,6 +720,51 @@ mod tests {
         );
         update_connector(&mut raw, "telegram", changes(json!({"enabled":true}))).unwrap();
         assert_eq!(raw["telegram"]["allowedUsers"], initial);
+    }
+
+    #[test]
+    fn attachment_ranges_preserve_existing_values_and_reject_new_oversized_edits() {
+        let mut raw = json!({
+            "web": {"attachments":{"enabled":true,"maxFilesPerMessage":5,"maxFileBytes":6291456}},
+            "telegram": {"attachments":{"enabled":true,"maxFilesPerMessage":17,"maxFileBytes":22020096}}
+        });
+        let before = raw.clone();
+        let effective = crate::config::normalize(raw.clone(), &Default::default()).unwrap();
+        let cards = connector_cards(&raw, &effective);
+        let limits = |id: &str, key: &str| {
+            cards.as_array().unwrap().iter().find(|card| card["id"] == id).unwrap()["fields"]
+                .as_array().unwrap().iter().find(|field| field["key"] == key).unwrap()
+        };
+        for (id, key, saved, cap) in [
+            ("web", "attachments.maxFilesPerMessage", 5, 4),
+            ("web", "attachments.maxFileBytes", 6291456, 5242880),
+            ("telegram", "attachments.maxFilesPerMessage", 17, 16),
+            ("telegram", "attachments.maxFileBytes", 22020096, 20971520),
+        ] {
+            let field = limits(id, key);
+            assert_eq!(field["value"], saved);
+            assert_eq!(field["min"], 1);
+            assert_eq!(field["max"], cap);
+            assert_eq!(field["savedOutsideRange"], true);
+            for invalid in [json!(0), json!(cap + 1), json!(1.5)] {
+                let error = update_connector(
+                    &mut raw, id, Map::from_iter([(key.into(), invalid)]),
+                ).unwrap_err();
+                assert!(error.downcast_ref::<AttachmentRangeError>().is_some());
+                assert_eq!(raw, before);
+            }
+        }
+        // Unrelated edits may not rewrite a grandfathered numeric value.
+        update_connector(&mut raw, "web", changes(json!({"attachments.enabled":false}))).unwrap();
+        assert_eq!(raw["web"]["attachments"]["maxFilesPerMessage"], 5);
+        assert_eq!(raw["web"]["attachments"]["maxFileBytes"], 6291456);
+        update_connector(&mut raw, "web",
+            changes(json!({"attachments.maxFilesPerMessage":4,"attachments.maxFileBytes":5242880}))).unwrap();
+        assert_eq!(raw["web"]["attachments"]["maxFilesPerMessage"], 4);
+        assert_eq!(raw["web"]["attachments"]["maxFileBytes"], 5242880);
+        assert_eq!(raw["telegram"], before["telegram"]);
+        update_connector(&mut raw, "telegram",
+            changes(json!({"attachments.maxFilesPerMessage":16,"attachments.maxFileBytes":20971520}))).unwrap();
     }
 
     #[test]

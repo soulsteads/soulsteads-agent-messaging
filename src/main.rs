@@ -15,6 +15,8 @@ use std::{
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 mod cli_images;
+#[cfg(unix)]
+mod cli_setup;
 mod connector_lifecycle;
 use connector_lifecycle::{ConnectorStops, PreparedTask, TaskOutcome};
 mod startup_diagnostic;
@@ -87,7 +89,7 @@ enum WorkspaceCommand {
         /// Absolute Workspace state root (not a project); choose a nonexistent path for first setup or reuse an existing complete setup.
         #[arg(long)]
         directory: Option<PathBuf>,
-        /// Agent backend to configure (codex, claude, opencode, pi, or soulsteads).
+        /// Agent backend to configure (omit to reuse the saved backend on an existing setup).
         #[arg(long, value_enum)]
         backend: Option<soulsteads_messaging::workspace::setup::Backend>,
         /// Existing owner-reviewed Harness TOML (for --backend soulsteads).
@@ -96,15 +98,27 @@ enum WorkspaceCommand {
         /// Existing private Harness state directory (for --backend soulsteads).
         #[arg(long)]
         harness_home: Option<PathBuf>,
-        /// Loopback port for the Workspace web chat.
-        #[arg(long, default_value_t = 8787)]
-        port: u16,
+        /// Loopback port for the Workspace (default 8787 on fresh setup; otherwise reuse saved port).
+        #[arg(long)]
+        port: Option<u16>,
+        /// Offer an existing owned, reviewed working directory in web setup (non-Harness backends).
+        #[arg(long, conflicts_with = "setup_only")]
+        agent_directory: Option<PathBuf>,
+        /// Prepare an authenticated empty Workspace without requiring an installed backend.
+        #[arg(long, requires = "prepare", conflicts_with_all = ["backend", "complete", "harness_config", "harness_home"])]
+        setup_only: bool,
+        /// Complete an existing setup-only Workspace after installing and reviewing a backend.
+        #[arg(long, requires_all = ["prepare", "backend"], conflicts_with = "setup_only")]
+        complete: bool,
         /// Create the Workspace without starting a listener or service.
         #[arg(long, conflicts_with = "foreground")]
         prepare: bool,
         /// Run the Workspace in this terminal instead of a user service.
         #[arg(long, conflicts_with = "prepare")]
         foreground: bool,
+        /// Never open a desktop browser; print the Workspace URL for manual use.
+        #[arg(long)]
+        no_browser: bool,
     },
     /// Inspect saved connector requirements without exposing tokens or starting clients.
     Connectors {
@@ -162,8 +176,49 @@ enum WorkspaceCommand {
 #[cfg(unix)]
 #[derive(Subcommand)]
 enum SetupEdit {
+    /// Guided local terminal for reviewed backend, endpoint, directory and chat setup.
+    Wizard,
+    /// Complete empty Workspace setup with a dedicated native Harness profile.
+    /// Set the reviewed HARNESS_BASE_URL in the host environment; optional key
+    /// is an explicit HARNESS_API_KEY reference, never a command argument.
+    NativeHarness {
+        #[arg(long, value_parser = ["openai-compat", "openai-responses"])]
+        protocol: String,
+        #[arg(long)]
+        model: String,
+        #[arg(long)]
+        use_host_key: bool,
+        /// Omit to keep the saved port; an explicit mismatch is refused.
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    /// Correct a dedicated generated Harness model while stopped; same host-approved endpoint,
+    /// new private profile and new chat. Never supply a raw key.
+    Model {
+        /// Provider protocol supported by the existing host-approved model endpoint.
+        #[arg(long, value_parser = ["openai-compat", "openai-responses"])]
+        protocol: String,
+        /// Exact model ID; the provider is not contacted during setup.
+        #[arg(long)]
+        model: String,
+        /// Explicitly use the privately supplied host HARNESS_API_KEY reference.
+        #[arg(long, conflicts_with = "no_key")]
+        host_key: bool,
+        /// Explicitly use no model API key (Chat Completions only).
+        #[arg(long)]
+        no_key: bool,
+        /// Confirm replacing the private profile and starting a new chat after restart.
+        #[arg(long)]
+        confirm: bool,
+    },
     /// Show saved readiness, backend launcher and endpoint-preset choices (no live connection check).
     Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Explicitly test the saved, disabled connector credential's identity (no consumer or delivery).
+    Test {
+        connector: String,
         #[arg(long)]
         json: bool,
     },
@@ -183,6 +238,9 @@ enum SetupEdit {
         /// Read advanced typed fields and host credentials/URLs as one private JSON object from stdin.
         #[arg(long)]
         details_stdin: bool,
+        /// Guided local terminal prompts (credentials are not echoed).
+        #[arg(long, conflicts_with_all = ["enable", "disable", "allow_user", "details_stdin"])]
+        interactive: bool,
     },
     /// Select an installed backend, optionally setting defaults for new sessions.
     Backend {
@@ -191,6 +249,26 @@ enum SetupEdit {
         model: Option<String>,
         #[arg(long)]
         reasoning_effort: Option<String>,
+    },
+    /// Set the local message interval for this agent (0 disables only the interval).
+    Cooldown {
+        /// Whole seconds, 0 through 600. Restart Messaging to apply.
+        #[arg(long)]
+        seconds: u64,
+    },
+    /// Select a reviewed agent working directory or enroll a local host-approved choice.
+    Directory {
+        /// An existing choice label, a new label with --path, or @default.
+        choice: String,
+        /// Enroll an existing canonical directory owned by the service user or root.
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Separate reviewed working directory for an enrolled agent profile.
+        #[arg(long, requires = "path")]
+        working_directory: Option<PathBuf>,
+        /// Confirm use of a directory whose type cannot be identified.
+        #[arg(long)]
+        confirm: bool,
     },
     /// Select an enrolled native Harness endpoint/model preset; no provider call is made.
     Endpoint {
@@ -339,6 +417,18 @@ impl std::fmt::Display for OneShotRejected {
 
 impl std::error::Error for OneShotRejected {}
 
+/// Workspace configuration has already printed a specific safe diagnostic.
+#[derive(Debug)]
+struct WorkspaceConfigurationFailed;
+
+impl std::fmt::Display for WorkspaceConfigurationFailed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Workspace configuration not saved")
+    }
+}
+
+impl std::error::Error for WorkspaceConfigurationFailed {}
+
 #[tokio::main]
 async fn run_bridge() {
     if let Err(error) = start().await {
@@ -350,7 +440,10 @@ async fn run_bridge() {
             eprintln!("{failure}");
         } else if let Some(diagnostic) = error.downcast_ref::<config::Diagnostic>() {
             eprintln!("{diagnostic}");
-        } else if !error.is::<OneShotRejected>() && !error.is::<SavedSessionAuditFailed>() {
+        } else if !error.is::<OneShotRejected>()
+            && !error.is::<SavedSessionAuditFailed>()
+            && !error.is::<WorkspaceConfigurationFailed>()
+        {
             eprintln!("Chat bridge failed; verify local configuration and connector availability.");
         }
         std::process::exit(1);
@@ -715,6 +808,20 @@ async fn start_gateway(
     } else {
         Some(lock_gateway_state(&gateway.state)?)
     };
+    // A stopped-host setup edit can win the gateway-state lock after this
+    // startup read its manifest. Confirm the explicit Workspace snapshot
+    // under the same lock before any editor, state or connector work.
+    #[cfg(unix)]
+    if !check_only
+        && let (Some(initial), Some(path)) = (initial.as_ref(), manifest_path)
+    {
+        let cwd = std::env::current_dir().startup(Phase::Configuration, "manifest-changed")?;
+        let current = config::load_for_check(&cwd, Some(path), environment)
+            .startup(Phase::Configuration, "manifest-changed")?;
+        if &current != initial {
+            return Err(Failure::new(Phase::Configuration, "manifest-changed").into());
+        }
+    }
     #[cfg(unix)]
     if let Some(workspace) = &gateway.workspace {
         if check_only {
@@ -1344,6 +1451,8 @@ async fn serve_agents_until(
                     .inspect_err(|error| {
                         // Retain existing operator hints without printing a backend error.
                         let hint = match error.to_string().as_str() {
+                            "Issue a one-time owner enrollment code while the setup-only Workspace is stopped" =>
+                                "Issue a one-time owner enrollment code while the setup-only Workspace is stopped",
                             "Missing workspace access key; run workspace issue-key --directory <privateWorkspace.directory> while stopped" =>
                                 "Missing workspace access key; run workspace issue-key --directory <privateWorkspace.directory> while stopped",
                             "Invalid workspace access-key verifier" => "Invalid workspace access-key verifier",
@@ -1459,13 +1568,115 @@ fn setup_details() -> Result<serde_json::Map<String, serde_json::Value>> {
 }
 
 #[cfg(unix)]
-fn configure_workspace_cli(agent: &str, command: SetupEdit, config: Option<PathBuf>) -> Result<()> {
+async fn configure_workspace_cli(
+    agent: &str,
+    command: SetupEdit,
+    config: Option<PathBuf>,
+) -> Result<()> {
     use serde_json::{Map, json};
     use soulsteads_messaging::workspace::{OfflineChange, configure_offline};
     let path = match config {
         Some(path) => std::env::current_dir()?.join(path),
         None => default_workspace_manifest()?,
     };
+    if let SetupEdit::Wizard = command {
+        return cli_setup::wizard(&path, agent).await;
+    }
+    if let SetupEdit::NativeHarness { protocol, model, use_host_key, port } = &command {
+        cli_setup::complete_native_profile(&path, agent, protocol, model, *use_host_key, *port)?;
+        println!("Saved dedicated native Harness profile. Owner state retained. Start Messaging separately; no provider was contacted.");
+        return Ok(());
+    }
+    if let SetupEdit::Model { protocol, model, host_key, no_key, confirm } = &command {
+        use soulsteads_messaging::workspace::ConfigurationEditor;
+        anyhow::ensure!(*confirm, "Nothing saved. Review the existing generated profile, stop Messaging, then rerun with --confirm to replace it and start a new chat after restart.");
+        anyhow::ensure!(*host_key ^ *no_key, "Choose exactly one of --host-key or --no-key. Raw model keys are never command arguments.");
+        anyhow::ensure!(agent == "local", "Model correction is only available for the dedicated local generated Harness profile.");
+        let (status, reviewed) = ConfigurationEditor::inspect_setup_revision(&path, std::env::vars().collect())
+            .map_err(|_| anyhow::anyhow!("Check the saved owner-only Workspace manifest and environment"))?;
+        if status["generatedModelReplacementSupported"] != true {
+            let selected = status["agents"].as_array().into_iter().flatten().find(|row| row["id"].as_str() == Some(agent));
+            if selected.is_some_and(|row| {
+                let readiness=cli_setup::readiness(row);
+                readiness["generatedModelConfigured"] == true && readiness["externalConnectorsEnabled"] == true
+            }) { bail!("{}", cli_setup::HOST_MANAGED_MODEL_GUIDANCE); }
+            bail!("Only a dedicated local generated Harness profile can be corrected through this command. Reviewed host profiles and presets stay host managed.");
+        }
+        cli_setup::replace_native_model(&path, agent, protocol, model, *host_key, reviewed)?;
+        println!("{}", cli_setup::MODEL_REPLACEMENT_SAVED);
+        return Ok(());
+    }
+    if let SetupEdit::Test { connector, json } = &command {
+        use soulsteads_messaging::workspace::ConfigurationEditor;
+        let setup = ConfigurationEditor::inspect_setup(&path, std::env::vars().collect())
+            .map_err(|_| anyhow::anyhow!("Check the saved owner-only Workspace manifest"))?;
+        let connector_setup = setup["agents"].as_array().into_iter().flatten()
+            .find(|row| row["id"].as_str() == Some(agent))
+            .and_then(|row| row["connectors"].as_array())
+            .into_iter().flatten()
+            .find(|row| row["id"].as_str() == Some(connector.as_str()))
+            .context("Complete backend setup and choose a saved Workspace agent and connector first")?;
+        anyhow::ensure!(connector_setup.get("unavailable").is_none(),
+            "This connector is unavailable in the installed build.");
+        anyhow::ensure!(connector != "web", "Private Workspace owner login is separate from chat connector credentials.");
+        let result = if connector == "whatsapp" {
+            serde_json::json!({"source":"saved_manifest","status":"pairing_required","readyToEnable":false,"consumerStarted":false})
+        } else {
+            ConfigurationEditor::test_saved_connector(&path, std::env::vars().collect(), agent, connector).await
+                .map_err(|_| anyhow::anyhow!("Identity test unavailable or saved setup changed. Stage a disabled connector with its explicitly reviewed HTTPS or loopback server, then inspect current setup before retrying."))?
+        };
+        let status = result["status"]
+            .as_str()
+            .context("Unknown saved connector identity state")?;
+        let (message, ready) = match status {
+            "authenticated" => (
+                "Saved credential authenticated. No consumer or message delivery was tested.",
+                true,
+            ),
+            "bot_authenticated_app_pending" => (
+                "Slack bot credential authenticated; app-level Socket Mode token remains pending live startup verification. No consumer or message delivery was tested.",
+                true,
+            ),
+            "authenticated_webhook_conflict" => (
+                "Telegram credential authenticated, but an existing webhook blocks polling. No webhook was changed.",
+                false,
+            ),
+            "missing" => (
+                "Saved credential is missing or its private reference is unresolved.",
+                false,
+            ),
+            "not_verified" => (
+                "Saved credential has not been verified for this setup.",
+                false,
+            ),
+            "invalid_or_unreachable" => (
+                "Saved credential could not authenticate or its reviewed identity endpoint was unreachable.",
+                false,
+            ),
+            "pairing_required" => (
+                "WhatsApp uses linked-device pairing, not a bot token. Complete host pairing after starting the connector.",
+                false,
+            ),
+            _ => bail!("Unknown saved connector identity state"),
+        };
+        anyhow::ensure!(
+            result["readyToEnable"].as_bool() == Some(ready) && result["consumerStarted"] == false,
+            "Unknown saved connector identity state"
+        );
+        if *json {
+            println!(
+                "{}",
+                serde_json::json!({"source":"saved_manifest","status":status,"readyToEnable":ready,"consumerStarted":false})
+            );
+        } else {
+            println!("{message}");
+        }
+        anyhow::ensure!(
+            ready,
+            "Credential verification did not establish readiness to enable. No consumer was started."
+        );
+        return Ok(());
+    }
     if let SetupEdit::Status { json } = command {
         let status = soulsteads_messaging::workspace::ConfigurationEditor::inspect_setup(
             &path,
@@ -1474,17 +1685,35 @@ fn configure_workspace_cli(agent: &str, command: SetupEdit, config: Option<PathB
         .map_err(|_| {
             anyhow::anyhow!("Check the saved owner-only Workspace manifest and environment")
         })?;
+        if status["setupOnly"] == true {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"source":"saved_manifest","setupOnly":true,"connectionVerified":false,"agent":null})
+                );
+            } else {
+                println!(
+                    "Workspace prepared for owner setup; no backend or chat connector is configured."
+                );
+                println!(
+                    "Stop Messaging, then run workspace setup --prepare --complete --backend with the same directory and port."
+                );
+            }
+            return Ok(());
+        }
         let selected = status["agents"]
             .as_array()
             .into_iter()
             .flatten()
             .find(|row| row["id"].as_str() == Some(agent))
             .context("Choose a saved Workspace agent with --agent")?;
+        let replacement_supported = agent == "local" && status["generatedModelReplacementSupported"] == true;
         if json {
-            println!(
-                "{}",
-                serde_json::json!({"source":"saved_manifest","connectionVerified":false,"agent":selected})
-            );
+            let mut view = serde_json::json!({"source":"saved_manifest","setupOnly":false,"connectionVerified":false,"agent":selected,"readiness":cli_setup::readiness(selected)});
+            if replacement_supported {
+                view["generatedModelReplacementSupported"] = true.into();
+            }
+            println!("{}", view);
         } else {
             println!(
                 "Saved setup only; no running service, runtime sign-in, or provider connection checked."
@@ -1496,6 +1725,19 @@ fn configure_workspace_cli(agent: &str, command: SetupEdit, config: Option<PathB
                     .as_str()
                     .unwrap_or("unconfigured")
             );
+            for line in cli_setup::first_reply_summary(selected) { println!("{line}"); }
+            if replacement_supported {
+                println!("Generated native model supports owner-confirmed correction while stopped: workspace configure model --help. New profile, same reviewed endpoint, old chat retained.");
+            }
+            if let Some(cooldown) = selected.get("messageCooldown") {
+                if cooldown["hostManaged"] == true {
+                    println!("Message cooldown: host managed");
+                } else {
+                    println!("Message cooldown: saved {} seconds (supported range 0–600; 0 disables only the local interval){}",
+                        cooldown["value"],
+                        if cooldown["savedOutsideRange"] == true { " (legacy setting retained)" } else { "" });
+                }
+            }
             for backend in selected["backends"].as_array().into_iter().flatten() {
                 println!(
                     "  {}: {}",
@@ -1506,6 +1748,12 @@ fn configure_workspace_cli(agent: &str, command: SetupEdit, config: Option<PathB
                         "launcher unavailable"
                     }
                 );
+                if let Some(profile) = backend.get("generatedNativeProfile") {
+                    println!("    Generated native model: {} · {}; reviewed endpoint pinned (not shown); credential {}.",
+                        profile["model"].as_str().unwrap_or("unavailable"),
+                        profile["kind"].as_str().unwrap_or("unavailable"),
+                        if profile["credentialConfigured"] == true {"configured, not shown"} else {"none"});
+                }
                 if let Some(catalog) = backend.get("endpointPresets") {
                     for preset in catalog["presets"].as_array().into_iter().flatten() {
                         let id = preset["id"].as_str().unwrap_or_default();
@@ -1520,6 +1768,28 @@ fn configure_workspace_cli(agent: &str, command: SetupEdit, config: Option<PathB
                     }
                 }
             }
+            if let Some(directory) = selected.get("directory") {
+                println!(
+                    "Agent directory: {}",
+                    directory["selected"].as_str().unwrap_or("host managed")
+                );
+                for choice in directory["choices"].as_array().into_iter().flatten() {
+                    println!(
+                        "  {}: {} ({})",
+                        choice["id"].as_str().unwrap_or_default(),
+                        choice["type"].as_str().unwrap_or_default(),
+                        if choice["available"] == true {
+                            "available"
+                        } else {
+                            "unavailable"
+                        }
+                    );
+                }
+            } else {
+                println!(
+                    "Agent directory: host managed; enroll an approved choice with workspace configure directory."
+                );
+            }
             for connector in selected["connectors"].as_array().into_iter().flatten() {
                 let state = if connector.get("unavailable").is_some() {
                     "unavailable in this build"
@@ -1531,29 +1801,90 @@ fn configure_workspace_cli(agent: &str, command: SetupEdit, config: Option<PathB
                     "disabled in saved config"
                 };
                 println!(
-                    "  {}: {state}; setup {}",
+                    "  {}: {state}; setup {}; {}",
                     connector["id"].as_str().unwrap_or_default(),
                     if connector["setupConfigured"] == true {
                         "configured"
                     } else {
                         "incomplete or unavailable"
-                    }
+                    },
+                    cli_setup::credential_summary(connector)
                 );
+                for limit in connector["attachmentLimits"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                {
+                    println!(
+                        "    {}: saved {}; supported maximum {}{}",
+                        limit["label"].as_str().unwrap_or("Attachment limit"),
+                        limit["value"]
+                            .as_u64()
+                            .map(|value| value.to_string())
+                            .unwrap_or_else(|| "unavailable".into()),
+                        limit["max"].as_u64().unwrap_or(0),
+                        if limit["savedOutsideRange"] == true {
+                            " (saved value retained; runtime limits apply)"
+                        } else {
+                            ""
+                        }
+                    );
+                }
             }
         }
         return Ok(());
     }
     let edit = match command {
-        SetupEdit::Status { .. } => unreachable!("handled above"),
+        SetupEdit::Wizard | SetupEdit::NativeHarness { .. } | SetupEdit::Model { .. } | SetupEdit::Status { .. } | SetupEdit::Test { .. } => unreachable!("handled above"),
         SetupEdit::Connector {
             connector,
             enable,
             disable,
             allow_user,
             details_stdin,
+            interactive,
         } => {
-            let mut values = Map::new();
-            let mut details = Map::new();
+            let (mut values, mut details) = if interactive {
+                let status = soulsteads_messaging::workspace::ConfigurationEditor::inspect_setup(
+                    &path,
+                    std::env::vars().collect(),
+                )
+                .map_err(|_| {
+                    anyhow::anyhow!("Check the saved owner-only Workspace manifest and environment")
+                })?;
+                anyhow::ensure!(
+                    status["setupOnly"] != true,
+                    "Complete the setup-only Workspace first: stop Messaging, then run workspace setup --prepare --complete --backend with the same directory and port."
+                );
+                let agent_setup = status["agents"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|row| row["id"].as_str() == Some(agent))
+                    .context("Choose a saved Workspace agent with --agent")?;
+                let connector_setup = agent_setup["connectors"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|row| row["id"].as_str() == Some(connector.as_str()))
+                    .context("Choose a supported connector")?;
+                anyhow::ensure!(
+                    connector_setup.get("unavailable").is_none(),
+                    "This connector is unavailable in the installed build."
+                );
+                anyhow::ensure!(
+                    !connector_setup["setupRequirements"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|requirement| requirement["key"] == "allowedUsers"
+                            && requirement["hostManaged"] == true),
+                    "This connector has an explicit host allow-all policy. Change that policy on the host before setting a restricted user list."
+                );
+                cli_setup::interactive_connector(&connector)?
+            } else {
+                (Map::new(), Map::new())
+            };
             if enable || disable {
                 values.insert("enabled".into(), json!(enable));
             }
@@ -1580,6 +1911,7 @@ fn configure_workspace_cli(agent: &str, command: SetupEdit, config: Option<PathB
                 !values.is_empty() || !details.is_empty(),
                 "Choose --enable, --disable, --allow-user, or --details-stdin"
             );
+            if values.get("enabled").and_then(serde_json::Value::as_bool) == Some(true) { println!("{}", cli_setup::FIRST_REPLY_GUIDANCE); }
             OfflineChange::Connector {
                 connector,
                 values,
@@ -1599,6 +1931,18 @@ fn configure_workspace_cli(agent: &str, command: SetupEdit, config: Option<PathB
             }
             OfflineChange::Backend { backend, values }
         }
+        SetupEdit::Cooldown { seconds } => OfflineChange::Cooldown { seconds },
+        SetupEdit::Directory {
+            choice,
+            path,
+            working_directory,
+            confirm,
+        } => OfflineChange::Directory {
+            choice,
+            path,
+            working_directory,
+            confirmed: confirm,
+        },
         SetupEdit::Endpoint {
             preset,
             enroll_stdin: true,
@@ -1623,9 +1967,9 @@ async fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
         #[cfg(unix)]
         Command::Workspace {
             command: WorkspaceCommand::Configure { agent, command },
-        } => configure_workspace_cli(&agent, command, config).map_err(|error| {
+        } => configure_workspace_cli(&agent, command, config).await.map_err(|error| {
             eprintln!("Workspace configuration: {error}");
-            error
+            WorkspaceConfigurationFailed.into()
         }),
         #[cfg(unix)]
         Command::Workspace {
@@ -1636,8 +1980,12 @@ async fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
                     harness_config,
                     harness_home,
                     port,
+                    agent_directory,
+                    setup_only,
+                    complete,
                     prepare,
                     foreground,
+                    no_browser,
                 },
         } => {
             use soulsteads_messaging::workspace::setup::{self, Mode, Request};
@@ -1658,7 +2006,11 @@ async fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
                 harness_config,
                 harness_home,
                 port,
+                agent_directory,
+                setup_only,
+                complete,
                 mode,
+                no_browser,
             })
             .await
             .map_err(|error| {
@@ -1693,6 +2045,8 @@ async fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
             })?;
             if json {
                 println!("{status}");
+            } else if status["setupOnly"] == true {
+                println!("Workspace prepared for owner setup; no chat connectors configured. Complete local backend setup first.");
             } else {
                 println!(
                     "{}",
@@ -2120,3 +2474,73 @@ mod service_socket_tests;
 #[cfg(all(test, unix, feature = "agent-network"))]
 #[path = "workspace_network_tests.rs"]
 mod workspace_network_tests;
+
+#[cfg(all(test, unix))]
+mod stopped_setup_snapshot_tests {
+    use super::*;
+    use serde_json::json;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[tokio::test]
+    async fn startup_refuses_an_explicit_workspace_changed_after_its_initial_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        for path in [
+            root.join("state"),
+            root.join("state/local"),
+            root.join("workspace"),
+        ] {
+            fs::create_dir(&path).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let launcher = root.join("fixture");
+        fs::write(&launcher, "#!/bin/sh\nexit 91\n").unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        let manifest = root.join("workspace.json");
+        let initial = json!({
+            "stateDir": root.join("state"),
+            "agents": [{"id":"local","config":{"acp":{"defaultBackend":"codex",
+                "backends":{"codex":{"command":launcher,"args":[]}}}}}],
+            "privateWorkspace":{"directory":root.join("workspace"),"owner":"local-owner",
+                "origin":"http://127.0.0.1:18787","browserLogin":true,"agents":["local"]}
+        });
+        soulsteads_messaging::workspace::issue_access_key(&root.join("workspace"), false).unwrap();
+        let write = |value: &serde_json::Value| {
+            fs::write(&manifest, serde_json::to_vec(value).unwrap()).unwrap();
+            fs::set_permissions(&manifest, fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        let environment = BTreeMap::from([("HOME".into(), root.to_string_lossy().into_owned())]);
+        write(&initial);
+        // Positive control reaches the actual offline startup path without
+        // starting a provider, connector or listener.
+        start_gateway(initial.clone(), &environment, false, true, Some(&manifest))
+            .await
+            .unwrap();
+        let mut edited = initial.clone();
+        edited["agents"][0]["config"]["botName"] = json!("edited-fixture");
+        write(&edited);
+        // Deterministic simulation of a stopped-host edit winning the state
+        // lock after the startup reader loaded its initial snapshot.
+        for startup_only in [false, true] {
+            let error = start_gateway(
+                initial.clone(),
+                &environment,
+                false,
+                startup_only,
+                Some(&manifest),
+            )
+            .await
+            .expect_err("Startup admitted stale saved setup");
+            assert!(error.to_string().contains("manifest-changed"));
+        }
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&manifest).unwrap()).unwrap(),
+            edited
+        );
+        // Fresh snapshot works, proving the edited manifest itself is valid.
+        start_gateway(edited, &environment, false, true, Some(&manifest))
+            .await
+            .unwrap();
+    }
+}

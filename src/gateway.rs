@@ -54,7 +54,10 @@ impl Gateway {
         let Manifest { state_dir, agents, private_workspace } = serde_json::from_value(value).map_err(|_| {
             anyhow::anyhow!("Expected stateDir, an agents list of {{id, config, homeLink?}} entries, and optional privateWorkspace")
         })?;
-        ensure!(!agents.is_empty(), "agents must not be empty");
+        ensure!(
+            !agents.is_empty() || private_workspace.as_ref().is_some_and(|workspace| workspace.setup_only()),
+            "agents must not be empty"
+        );
         if private_workspace.is_some() {
             crate::workspace::validate_private_directory(&state_dir)?;
         } else {
@@ -216,6 +219,15 @@ impl Gateway {
         // a dedicated enrolled agent must not acquire chat connector or Agent
         // Network access while retaining its Workspace-only provider choices.
         for agent in &result {
+            if agent.config["acp"]["backends"]["soulsteads"].get(crate::backend::harness_generated::FIELD).is_some() {
+                let workspace = private_workspace.as_ref().filter(|workspace| workspace.includes(&agent.id))
+                    .context("Generated native Harness requires a dedicated Workspace agent")?;
+                let network = workspace.agent_network();
+                ensure!(agent.home_link.is_none()
+                    && agent.config["agentMessaging"]["tools"]["enabled"] != true
+                    && !(network.enabled && network.peers.iter().any(|peer| peer.agent == agent.id)),
+                    "Generated native Harness does not grant linked profiles or agent collaboration tools");
+            }
             if agent.config["acp"]["backends"]["soulsteads"]
                 .get("workspaceHarnessProvider")
                 .is_some()

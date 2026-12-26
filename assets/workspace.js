@@ -2,7 +2,7 @@
 
 const $ = id => document.getElementById(id);
 const state = {
-  rows: [], selected: null, settings: null, agents: [], agentOptions: {},
+  rows: [], selected: null, settings: null, agents: [], agentOptions: {}, setupOnly: false,
   busy: false, locked: false, chatPoll: null, follow: false, chatReadFailure: null,
   accessNotice: '',
   selection: 0, writeUnconfirmed: false, draftAtCapacity: false,
@@ -114,6 +114,7 @@ function clearWorkspace({clearRoute = true} = {}) {
   state.rows = [];
   state.agents = [];
   state.agentOptions = {};
+  state.setupOnly = false;
   state.settings = null;
   state.homePending.clear();
   state.backendChatPreview = null;
@@ -232,6 +233,10 @@ function drawAttention(terms = searchTerms()) {
     : '';
   if ($('configuration-attention-text').textContent !== bannerText) {
     $('configuration-attention-text').textContent = bannerText;
+  }
+  const reviewLabel = count ? 'Review ' + count + (count === 1 ? ' approval' : ' approvals') : 'Review approvals';
+  if ($('configuration-attention-back').textContent !== reviewLabel) {
+    $('configuration-attention-back').textContent = reviewLabel;
   }
   $('attention').hidden = !rows.length;
   const rendered = JSON.stringify([rows, state.selected?.id]);
@@ -1303,7 +1308,19 @@ function drawExecutionDetails(reset = false) {
   const context = row?.executionContext;
   $('new-backend-chat').hidden = !row || Boolean(row.readOnly) || !row.backendChoices?.length;
   const unavailable = $('backend-choice-notice');
-  unavailable.hidden = !row || Boolean(row.readOnly) || !context?.backendChoiceUnavailable;
+  const modelInterrupted=Boolean(row?.generatedModelProfile && row.turns?.at(-1)?.state==='interrupted');
+  unavailable.hidden = !row || Boolean(row.readOnly) || (!context?.backendChoiceUnavailable&&!modelInterrupted);
+  unavailable.textContent = context?.modelProfilePending
+    ? 'Model profile saved. Restart Messaging or cancel the replacement from Configuration before sending.'
+    : context?.modelProfileRequiresNewChat
+    ? 'This chat belongs to an earlier model profile. Start a new approved chat; its existing history is retained.'
+    : context?.backendChoiceUnavailable
+    ? "This chat's backend is unavailable. Restore the approved configuration or start a new approved chat; history is retained."
+    : 'Model reply interrupted. Open Configuration → Model and endpoint → Correct model or API key to review your saved settings.';
+  const reviewModel=$('review-model-failure'), startModel=$('start-corrected-model-chat');
+  reviewModel.hidden=!row||Boolean(row.readOnly)||!modelInterrupted||Boolean(context?.backendChoiceUnavailable);
+  startModel.hidden=!row||Boolean(row.readOnly)||!context?.modelProfileRequiresNewChat||Boolean(context?.modelProfilePending)||!row.backendChoices?.some(choice=>choice.id==='soulsteads'&&choice.available);
+  $('model-recovery-actions').hidden=reviewModel.hidden&&startModel.hidden;
   $('launch-choices').hidden = !row || Boolean(row.readOnly);
   if ($('launch-preview').open) drawLaunchChoice();
   const binding = {
@@ -1316,7 +1333,7 @@ function drawExecutionDetails(reset = false) {
   const fields = {
     backend: context?.backend,
     transport: context?.transport,
-    binding: context?.backendChoiceUnavailable ? 'Selected backend unavailable; restore configuration or start a new approved chat' : context?.nativeHistoryUnavailable ? 'Saved Codex thread could not be reopened' : binding[context?.binding],
+    binding: context?.modelProfilePending ? 'Model profile saved; restart or cancel' : context?.modelProfileRequiresNewChat ? 'Previous model profile; start a new chat' : context?.backendChoiceUnavailable ? 'Selected backend unavailable; restore configuration or start a new approved chat' : context?.nativeHistoryUnavailable ? 'Saved Codex thread could not be reopened' : binding[context?.binding],
     workspace: context?.workspaceKind === 'conversation' ? 'Conversation workspace' : context?.workspace,
     repository: context?.repository,
     branch: context?.detached ? 'Unavailable (detached HEAD)' : context?.branch,
@@ -1330,6 +1347,7 @@ function drawExecutionDetails(reset = false) {
   const hint = row
     ? row.readOnly ? `${row.agent}${row.selectedBackend ? ` · ${row.selectedBackend}` : ''} · Read-only history` : home ? 'Home profile chat' : row.selectedBackend ? `Direct chat · ${row.selectedBackend}` : 'Direct chat'
     : state.agents.length ? 'Choose an agent to start.'
+    : state.setupOnly ? 'Continue setup to choose your first backend.'
     : 'No agents are available yet. Ask the host operator to enroll an agent, then reload this page.';
   if ($('detail-hint').textContent !== hint) $('detail-hint').textContent = hint;
   $('execution-native-label').hidden = $('execution-native').hidden = !context?.nativeExecution;
@@ -1794,10 +1812,26 @@ function backendChatScopeCurrent() {
 
 function backendChatAllowed() {
   return !state.busy && !state.locked && !state.selected?.readOnly && Boolean(state.selected?.backendChoices?.length)
-    && !activeTurn() && !state.writeUnconfirmed && !state.chatReadFailure && !state.directChanged;
+    && !state.selected?.executionContext?.modelProfilePending && !activeTurn() && !state.writeUnconfirmed && !state.chatReadFailure && !state.directChanged;
 }
 
-function openBackendChat(requested) {
+// Return keyboard ownership only to the same still-accessible chat. A
+// hidden command option cannot be the browser's native return-focus target.
+function composerFocusScope() {
+  return {agent:draftAgent(), id:state.selected?.id};
+}
+
+function restoreComposerFocus(scope) {
+  const input = $('message');
+  if (!scope?.agent || state.locked || state.busy || navigation.pending || navigation.returning
+    || state.chatReadFailure || state.directChanged || state.writeUnconfirmed
+    || draftAgent() !== scope.agent || state.selected?.id !== scope.id
+    || input.disabled || input.readOnly || input.closest('[hidden], [inert]') || !input.getClientRects().length) return false;
+  input.focus({preventScroll:true});
+  return document.activeElement === input;
+}
+
+function openBackendChat(requested, fromComposer = false) {
   if (!backendChatAllowed()) return;
   if (hasPromptDraft()) {
     $('thread-options').open = false;
@@ -1811,7 +1845,8 @@ function openBackendChat(requested) {
     $('message').focus();
     return;
   }
-  state.backendChatPreview = {agent:row.agent,id:row.id,revision:row.revision};
+  const preview = {agent:row.agent,id:row.id,revision:row.revision,returnComposer:fromComposer};
+  state.backendChatPreview = preview;
   const choices = $('backend-chat-choice');
   choices.replaceChildren(...row.backendChoices.map(choice => {
     const option = new Option(`${choice.id} · ${choice.available ? 'configured, not verified' : 'unavailable'}`, choice.id);
@@ -1827,9 +1862,18 @@ function openBackendChat(requested) {
     : 'Start your first conversation using one of the host-approved backends.';
   $('thread-options').open = false;
   $('backend-chat-start').disabled = !choices.value;
-  $('backend-chat-preview').showModal();
+  const dialog = $('backend-chat-preview');
+  dialog.showModal();
+  // Native/manual dialog focus restoration remains separate. A command
+  // option is hidden when selected, so only a composer-issued cancellation
+  // needs this extra return to the still-accessible source chat.
+  if (fromComposer) dialog.addEventListener('close', () => {
+    if (!dialog.open && preview.returnComposer) restoreComposerFocus(preview);
+  }, {once:true});
 }
 $('new-backend-chat').addEventListener('click', () => openBackendChat());
+$('start-corrected-model-chat').addEventListener('click',()=>openBackendChat('soulsteads'));
+$('review-model-failure').addEventListener('click',()=>openCommandConfiguration({backend:'soulsteads',option:'model',unavailable:'Configuration editing is unavailable. Ask the host to review the model profile.'}));
 $('backend-chat-choice').addEventListener('change', () => syncControls());
 $('backend-chat-preview').addEventListener('close', () => {
   if (!$('backend-chat-preview').open) state.backendChatPreview = null;
@@ -1855,6 +1899,8 @@ $('backend-chat-start').addEventListener('click', () => {
   const {backendChoices} = state.selected;
   const backend = $('backend-chat-choice').value;
   if (!backendChoices.some(choice => choice.id === backend && choice.available)) return;
+  // A confirmed switch owns its own focus/navigation; cancellation alone returns.
+  state.backendChatPreview.returnComposer = false;
   $('backend-chat-preview').close();
   void perform(async () => {
     try {
@@ -1987,6 +2033,8 @@ function syncControls() {
   $('launch-close').disabled = false;
   $('backend-chat-close').disabled = false;
   $('new-backend-chat').disabled = !backendChatAllowed();
+  $('start-corrected-model-chat').disabled=!backendChatAllowed();
+  $('review-model-failure').disabled=state.busy||state.locked||active||!state.selected;
   $('backend-chat-start').disabled = !backendChatAllowed() || !backendChatScopeCurrent() || !$('backend-chat-choice').value;
   if ($('backend-chat-preview').open && !backendChatScopeCurrent()) {
     $('backend-chat-explanation').textContent = 'The chat changed. Close this dialog and review the latest chat before choosing a backend.';
@@ -2434,7 +2482,7 @@ function openCommandConfiguration({backend, option, unavailable}) {
   // Only navigate to the authenticated revision-checked editor. No config
   // edit, credential, prompt or new conversation is submitted by this action.
   document.dispatchEvent(new CustomEvent('workspace-configuration-request', {
-    detail: {agent: draftAgent(), backend, option}
+    detail: {agent: draftAgent(), backend, option, invoker:'composer'}
   }));
 }
 
@@ -2480,7 +2528,7 @@ function runWorkspaceCommand(command) {
     } else if (!backendChatAllowed()) {
       commandStatus('Wait for the current turn or refresh this chat before starting a new backend chat.');
     } else {
-      openBackendChat(command.backend === 'list' ? undefined : command.backend);
+      openBackendChat(command.backend === 'list' ? undefined : command.backend, true);
       return;
     }
     input.focus();
@@ -3012,6 +3060,7 @@ async function loadWorkspace() {
       const config = await api('/api/workspace');
       state.agents = config.agents;
       state.agentOptions = config.agentOptions;
+      state.setupOnly = config.setupOnly === true;
       $('default-agent').replaceChildren(new Option('No preference', ''));
       for (const agent of state.agents) {
         $('default-agent').add(new Option(agent, agent));
@@ -3027,6 +3076,8 @@ async function loadWorkspace() {
         storeRoute(row, {entry: route.entry ?? 0});
         if (state.agents.length) {
           status('Connected to your private workspace.', {quiet: true});
+        } else if (state.setupOnly) {
+          status('Your private workspace is ready for setup.', {quiet: true});
         } else {
           status('No agents are available in this workspace yet. Ask the host operator to enroll an agent, then reload this page.');
         }

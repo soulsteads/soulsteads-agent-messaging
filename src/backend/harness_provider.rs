@@ -31,7 +31,7 @@ fn identifier(value: &str) -> bool {
         value.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
 }
 
-fn valid_endpoint(value: &str) -> bool {
+pub(crate) fn valid_endpoint(value: &str) -> bool {
     if value.len() > 512 || value.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '{' | '}')) {
         return false;
     }

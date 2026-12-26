@@ -209,12 +209,12 @@ pub(crate) async fn prepare(
     let attachments = crate::core::attachments(body);
     let maximum = config["attachments"]["maxFileBytes"]
         .as_u64()
-        .unwrap_or(20 * 1024 * 1024)
-        .clamp(1, 20 * 1024 * 1024);
+        .unwrap_or(crate::media::TELEGRAM_MAX_ATTACHMENT_BYTES)
+        .clamp(1, crate::media::TELEGRAM_MAX_ATTACHMENT_BYTES);
     let limit = config["attachments"]["maxFilesPerMessage"]
         .as_u64()
         .unwrap_or(4)
-        .clamp(1, 16) as usize;
+        .clamp(1, crate::media::TELEGRAM_MAX_ATTACHMENT_FILES) as usize;
     let mut headers = Vec::new();
     for attachment in attachments.as_array().into_iter().flatten().take(limit) {
         if attachment["size"]

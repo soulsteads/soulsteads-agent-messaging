@@ -35,7 +35,7 @@ configure it from the local terminal.
 
 ```sh
 soulsteads-messaging workspace setup --prepare --backend codex
-soulsteads-messaging workspace configure --help
+soulsteads-messaging workspace configure wizard
 soulsteads-messaging workspace configure status
 ```
 
@@ -47,13 +47,103 @@ directory if you rely on a local `.env` file. Edits validate and save the
 configuration atomically; they do not start clients, authenticate against a
 provider, or change a running conversation.
 
-**Connect a chat app.** For Telegram, prepare a private mode-0600 input JSON
+**Guided terminal setup.** The optional `wizard` opens a menu for choosing an
+installed backend and its new-session model/reasoning-effort IDs, selecting or
+enrolling a reviewed native Harness endpoint preset, choosing an approved agent
+working directory, and staging a chat connector with hidden credential input.
+Each stage is separately confirmed and saved. Skip a stage or use `:cancel`
+to exit without saving the current stage; earlier confirmed stages remain.
+The summary reports how many stages were confirmed. The wizard does not
+discover remote models, test credentials, start services, or change an existing
+conversation. Start or restart Messaging separately after review.
+
+If you prepared an empty Workspace with `workspace setup --prepare --setup-only`,
+issue its first-owner enrollment code as shown by the setup command, install
+your chosen backend, and run `workspace configure wizard` while stopped. Its
+first stage completes the existing Workspace with that reviewed backend and
+optional directory (native Harness can use existing reviewed config and home
+or generate a new dedicated profile as described below). Owner state is retained. No browser is needed for these local edits;
+browser owner enrollment is still required to use the browser UI.
+
+For non-interactive automation, use `workspace configure --help` and the
+individual scriptable commands below, not the wizard.
+
+**First native Harness profile without a browser.** In a prepared setup-only
+Workspace with its owner code already issued, the wizard can either use an
+existing reviewed native config/home or generate a new dedicated no-tools
+profile. The host must explicitly set the reviewed `HARNESS_BASE_URL` and
+install native Harness. For example, with your intended host environment
+already set, run:
+
+```sh
+soulsteads-messaging workspace configure native-harness --protocol openai-compat --model your-model-id
+```
+
+For a provider using the Responses API, select `openai-responses` and pass
+`--use-host-key` with the host's privately supplied `HARNESS_API_KEY` variable
+available to the Messaging service. The same flag is optional for Chat
+Completions providers requiring a key. Never put the key in arguments,
+command history, or chat. The saved profile retains only the host key reference;
+the destination and model are pinned, no provider request occurs, and setup
+reuses the existing saved port. The dedicated profile does not gain tools or
+change prior reviewed profiles. Start Messaging separately and send a first
+message to verify model access. Status shows the saved model and protocol,
+not private endpoint URLs or key values.
+
+**Correct a generated native Harness model (keep previous history).** If
+the first reply fails due to an incorrect model or key, the owner web guide
+offers **Correct model or API key** for a dedicated generated native profile.
+Review and save or cancel, then restart and start a new chat; the existing
+host-approved endpoint and previous chat/profile remain intact. For a
+headless Workspace, stop Messaging, inspect saved status and explicitly
+choose the credential mode and confirm:
+
+```sh
+soulsteads-messaging workspace configure model --protocol openai-compat --model your-model-id --no-key --confirm
+```
+
+Use `--host-key` instead of `--no-key` if the privately supplied host
+`HARNESS_API_KEY` reference is needed. Responses API requires the host key.
+The existing host-approved `HARNESS_BASE_URL` must match the saved endpoint.
+No raw key or replacement URL is accepted as a command argument. The local
+wizard also offers the correction stage for eligible generated profiles,
+with an explicit save prompt. Cancellation leaves that stage unchanged.
+The previous key is never silently copied, no model is contacted or service
+started, and old chat/profile data are retained; restart and start a new chat
+to test actual model access. Reviewed existing host Harness profiles and
+endpoint presets keep their existing host-managed workflow.
+
+**Connect a chat app after your first Workspace reply.** Save the optional
+connector credentials and explicit allowed users with the connector disabled.
+Start Messaging and get an actual reply in Private Workspace first; a saved
+model and an available launcher do not prove the provider works. If using a
+bot-token connector, stop Messaging and explicitly run its supported
+`workspace configure test` identity check before enabling it. Authentication
+success does not prove delivery, and the offline `workspace configure status`
+reports saved credentials, configuration and unchecked model replies, not
+live verification. Whether using the web guide or the terminal, enable and
+restart separately after that first reply, then test delivery in each enabled
+chat app. A generated native profile cannot be corrected with the dedicated correction
+command while an external connector is enabled; review the model, approved
+endpoint and connector configuration on the host. Existing settings are not
+silently changed.
+
+For an interactive terminal, choose a connector and follow the prompts.
+Credentials are not echoed, and cancelling or declining
+confirmation leaves the saved manifest unchanged. This is only staged setup,
+not a provider sign-in or connection test.
+
+```sh
+soulsteads-messaging workspace configure connector telegram --interactive
+```
+
+For scripts, prepare a private mode-0600 input JSON
 file with `{"token":"{env:TELEGRAM_BOT_TOKEN}"}`, and supply the named token in
 the service environment (never in command arguments or a checked-in file).
 Replace the sample user ID below with the user you intend to admit.
 
 ```sh
-soulsteads-messaging workspace configure connector telegram     --enable --allow-user 123456789 --details-stdin < private-telegram.json
+soulsteads-messaging workspace configure connector telegram --disable --allow-user 123456789 --details-stdin < private-telegram.json
 soulsteads-messaging workspace connectors
 ```
 
@@ -64,7 +154,37 @@ credentials in this file. See the relevant platform guide above for creating
 the bot and obtaining user IDs. The same JSON input may also contain typed
 advanced connector settings, for example `{"threadIsolation":true}` or
 `{"attachments.maxFilesPerMessage":2}` where supported. Use `--disable` to
-turn a connector off. Saved settings are not proof of a live connection.
+turn a connector off. To explicitly verify the saved credential's identity
+without starting a consumer, first leave the connector disabled. After a
+successful Workspace reply, stop Messaging and run:
+
+```sh
+soulsteads-messaging workspace configure test telegram
+soulsteads-messaging workspace configure connector telegram --enable
+```
+
+Run the test only when you intend to contact that credential's reviewed
+provider identity endpoint. For a Matrix or Mattermost identity check use an
+explicitly reviewed HTTPS or literal loopback HTTP URL. The test result
+applies to the current saved credential/destination snapshot, including
+resolved private environment references; changing it requires another check.
+Slack bot authentication alone does not verify the app-level Socket Mode
+token, and WhatsApp requires pairing. A successful identity check does not
+prove delivery or an active consumer.
+
+Specify your Matrix homeserver or Mattermost server
+explicitly, even if a default is displayed elsewhere; a credential must not
+implicitly be sent to an unreviewed destination. If a host has deliberately
+enabled an allow-all policy, the CLI refuses a restricted-list edit until that
+policy is corrected by the host. Saved settings are not proof of a live connection.
+
+Attachment limits are whole numbers. Private Workspace accepts a configured
+ceiling of at most 4 images and 5 MiB per image; the selected backend can impose
+smaller per-image and total-byte budgets (shown by the composer). Telegram
+accepts at most 16 attachments and 20 MiB per file. These are ceilings, not
+guarantees of delivery. Run `workspace configure status --json` to inspect the
+saved attachment values, supported ceilings, and guidance. An existing saved
+value outside a ceiling is retained until edited; runtime limits still apply.
 
 **Choose a backend and defaults.** Install and configure the backend first;
 Messaging selects its launcher and stages options for future sessions, not
@@ -96,11 +216,40 @@ soulsteads-messaging workspace configure endpoint another
 
 Run `workspace configure status` to list saved endpoint-preset IDs and see the selected choice without showing URLs.
 The first baseline must match the resolved existing Harness endpoint and
-current session-default model if set. The same existing Workspace-only,
-non-linked agent restriction and endpoint identity checks apply. TLS URLs and
+current session-default model if set. Endpoint presets currently require a dedicated Workspace-only, non-linked
+agent with no external connector or active Agent Network binding. For a native
+Harness agent that also handles Telegram, Slack or another external connector,
+configure the reviewed provider endpoint directly in its private Harness TOML
+before setup and preserve its session destination. Use a separate dedicated
+Workspace agent when you want preset selection. Endpoint identity checks still
+apply. TLS URLs and
 literal loopback HTTP URLs are supported; URLs with embedded credentials,
 queries, or fragments are refused. Endpoint changes do not silently resume
 old sessions at a different destination.
+
+**Choose the agent's working directory.** The host can enroll an existing
+reviewed path and select it in one stopped-gateway edit, or select a previously
+enrolled label. The path must be absolute, without symlinks or unsafe write
+access, and controlled by the service user or root. Messaging retains the
+previous working directory as a restorable choice; it does not import, move
+or copy agent profile files.
+
+```sh
+soulsteads-messaging workspace configure directory project --path "$HOME/project"
+soulsteads-messaging workspace configure status
+soulsteads-messaging workspace configure directory previous
+```
+
+A Hermes or OpenClaw profile directory requires an explicitly reviewed
+separate `--working-directory PATH`; it is not eligible as a launch directory
+itself. When the type is unconfirmed, select with `--confirm` only after
+reviewing it. `@default` requests the normal Messaging session directory.
+The status lists choice labels, detected type and availability, not private
+paths. Changes only affect the agent's default cwd; a backend-specific
+working directory still takes precedence (native Harness uses its reviewed
+workspace grant). Existing conversation bindings are not moved to a changed
+cwd; restore the previous directory to resume or deliberately create a new
+chat through an already approved backend choice.
 
 **Check and start.** Validate your edited manifest and run in the foreground:
 

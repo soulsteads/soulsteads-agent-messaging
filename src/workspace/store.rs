@@ -199,6 +199,46 @@ impl Store {
         Ok(store)
     }
 
+    /// Read exactly the settled current SQLite journal while retaining its
+    /// private directory lock. Never initialize, migrate or recover a journal
+    /// from this offline configuration operation.
+    pub(super) fn with_stopped_snapshot<T>(
+        disk: Disk,
+        directory: &Path,
+        owner: &str,
+        f: impl FnOnce(Option<&Document>) -> Result<T>,
+    ) -> Result<T> {
+        disk.rebind()?;
+        check_companions(directory)?;
+        ensure!(identity(&directory.join("workspace.json-journal"))?.is_none(),
+            "Settle the Workspace rollback journal before replacing the model");
+        let path = directory.join(JOURNAL);
+        let Some(expected) = identity(&path)? else {
+            ensure!(identity(&directory.join(BACKUP))?.is_none(), "Missing Workspace database");
+            // Retain the directory lock even when no chat has yet been created.
+            let result = f(None);
+            disk.rebind()?;
+            return result;
+        };
+        ensure!(disk.read_prefix(SQLITE_HEADER.len())?.as_deref() == Some(SQLITE_HEADER),
+            "Start and stop Messaging to migrate the Workspace journal first");
+        let db = Connection::open_with_flags(&path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+        db.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_ROW)?;
+        db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; PRAGMA query_only=ON;")?;
+        ensure!(db.pragma_query_value(None, "application_id", |r| r.get::<_, i32>(0))? == APPLICATION_ID
+            && db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == VERSION
+            && db.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))? == "delete",
+            "Invalid private Workspace journal");
+        let store = Self { db, disk, directory: directory.into(), identity: expected };
+        let tx = store.begin()?;
+        let doc = tx.load(owner)?;
+        ensure!(tx.running()?.is_empty(), "Settle interrupted Workspace turns first");
+        let result = f(Some(&doc));
+        store.rebind()?;
+        result
+    }
+
     fn rebind(&self) -> Result<()> {
         self.disk.rebind()?;
         ensure!(
@@ -379,6 +419,59 @@ impl Transaction<'_> {
 mod tests {
     use super::*;
     use crate::workspace::server::Settings;
+
+    #[test]
+    fn stopped_model_snapshot_never_initializes_or_rewrites_history() {
+        use crate::workspace::server::Conversation;
+        let directory = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700)).tempdir().unwrap();
+        let path = directory.path().canonicalize().unwrap();
+        let disk = || Disk::open(&path, JOURNAL, MAX_JOURNAL).unwrap();
+        Store::with_stopped_snapshot(disk(), &path, "fixture-owner", |doc| {
+            assert!(doc.is_none());
+            assert!(Disk::open(&path, JOURNAL, MAX_JOURNAL).is_err());
+            Ok(())
+        }).unwrap();
+        assert!(!path.join(JOURNAL).exists());
+        let chat = Uuid::new_v4();
+        let initial = Document {
+            version: 1, owner: "fixture-owner".into(),
+            settings: Settings { revision: 1, default_agent: None, show_live_progress: true },
+            conversations: vec![Conversation { id: chat, agent: "local".into(),
+                title: "Previous model conversation".into(), archived: false, revision: 1,
+                creation: None, home_link: None, backend: None }],
+            turns: vec![],
+        };
+        let store = Store::open(disk(), &path, initial).unwrap();
+        let turn = Turn { id: Uuid::new_v4(), conversation: chat, state: TurnState::Running,
+            text: "fixture question".into(), attachments: 0, reply: String::new(), reply_truncated: false };
+        let tx = store.begin().unwrap();
+        tx.insert(&turn).unwrap();
+        tx.commit().unwrap();
+        drop(store);
+        let original = fs::read(path.join(JOURNAL)).unwrap();
+        assert!(Store::with_stopped_snapshot(disk(), &path, "fixture-owner", |_| -> Result<()> {
+            panic!("running journal must refuse replacement")
+        }).is_err());
+        assert_eq!(fs::read(path.join(JOURNAL)).unwrap(), original);
+        // Normal startup settles the interrupted turn; snapshot itself never does.
+        let reopened = Store::open(disk(), &path, Document {
+            version: 1, owner: "fixture-owner".into(),
+            settings: Settings { revision: 1, default_agent: None, show_live_progress: true },
+            conversations: vec![], turns: vec![],
+        }).unwrap();
+        drop(reopened);
+        let settled = fs::read(path.join(JOURNAL)).unwrap();
+        Store::with_stopped_snapshot(disk(), &path, "fixture-owner", |doc| {
+            assert_eq!(doc.unwrap().conversations[0].id, chat);
+            assert!(Disk::open(&path, JOURNAL, MAX_JOURNAL).is_err());
+            Ok(())
+        }).unwrap();
+        assert_eq!(fs::read(path.join(JOURNAL)).unwrap(), settled);
+        assert!(Store::with_stopped_snapshot(disk(), &path, "different-owner", |_| -> Result<()> {
+            panic!("owner mismatch must refuse replacement")
+        }).is_err());
+    }
 
     #[test]
     fn lost_backup_publication_ack_retries_without_changing_legacy_bytes() {

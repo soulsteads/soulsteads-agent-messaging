@@ -57,8 +57,8 @@ const MAX_SESSIONS: usize = 128;
 const LEGACY_MAX_TURNS: usize = 128;
 const MAX_PROMPT: usize = 24 * 1024;
 const MAX_TURN_BODY: usize = 8 * 1024 * 1024;
-const MAX_IMAGE_FILE_BYTES: usize = 5 * 1024 * 1024;
-const MAX_IMAGES: usize = 4;
+const MAX_IMAGE_FILE_BYTES: usize = crate::media::WORKSPACE_MAX_ATTACHMENT_BYTES;
+const MAX_IMAGES: usize = crate::media::WORKSPACE_MAX_ATTACHMENT_FILES;
 // Keep room for escaped prompt text (at most twice MAX_PROMPT), session ID,
 // fields, and framing. The ACP sender still enforces the serialized frame cap.
 const IMAGE_WIRE_HEADROOM: usize = 128 * 1024;
@@ -82,6 +82,8 @@ const STORAGE: Error = (
     "Workspace state is unavailable",
 );
 const STOPPING: Error = (StatusCode::SERVICE_UNAVAILABLE, "Workspace is stopping");
+const MODEL_PROFILE_PENDING: Error=(StatusCode::CONFLICT,"Model profile saved. Restart Messaging or cancel the saved replacement before sending a message.");
+const MODEL_PROFILE_NEW_CHAT: Error=(StatusCode::FAILED_DEPENDENCY,"This conversation belongs to an earlier model profile. Start a new approved chat; its existing history is retained.");
 const BACKEND_UNAVAILABLE: Error = (
     StatusCode::FAILED_DEPENDENCY,
     "Message not sent. The configured backend executable is unavailable. Check the agent configuration and try again.",
@@ -359,7 +361,12 @@ struct Core {
     disk: Arc<Mutex<Store>>,
     turns: Arc<RegistryLock<Workers>>,
     recovery_probe: tokio::sync::Semaphore,
+    model_replies: RegistryLock<BTreeSet<String>>,
     stopping: AtomicBool,
+    // Only Rust tests can inject their disposable loopback provider. No
+    // manifest, CLI, environment or HTTP field can change production probes.
+    #[cfg(test)]
+    credential_fixture_origin: Option<String>,
     #[cfg(test)]
     write_fault: Arc<std::sync::atomic::AtomicU8>,
 }
@@ -372,6 +379,20 @@ impl std::ops::Deref for App {
 }
 
 impl Core {
+    fn model_replacement_pending(&self,agent:&str)->bool{
+        agent=="local" && self.editor.as_ref().is_some_and(|editor|editor.model_replacement_pending())
+    }
+    fn decorate_model_reply(&self,value:&mut Value){
+        let Ok(observed)=self.model_replies.lock() else{return;};
+        for agent in value["agents"].as_array_mut().into_iter().flatten(){
+            for backend in agent["backends"].as_array_mut().into_iter().flatten(){
+                if let Some(fields)=backend.as_object_mut(){
+                    let verified=fields.remove("harnessProfileIdentity").and_then(|identity|identity.as_str().map(|id|observed.contains(id))).unwrap_or(false);
+                    if fields.contains_key("harnessGenerated"){fields.insert("modelReplyVerifiedThisRun".into(),verified.into());}
+                }
+            }
+        }
+    }
     // Conversation metadata and turn rows share one transactional store.
     async fn journal<T: Send + 'static>(
         &self,
@@ -653,6 +674,12 @@ impl Workspace {
             .browser_login
             .then(|| Login::load(&disk))
             .transpose()?;
+        if config.setup_only() {
+            ensure!(
+                login.as_ref().is_some_and(|login| matches!(login.owner_mode(), Mode::Enrollment | Mode::Account)),
+                "Issue a one-time owner enrollment code while the setup-only Workspace is stopped"
+            );
+        }
         // Acquire the listener before initializing or recovering the journal.
         // A failed bind must not change conversation state. The guard removes
         // our socket if the journal cannot be admitted.
@@ -723,7 +750,10 @@ impl Workspace {
                 disk: Arc::new(Mutex::new(disk)),
                 turns: Arc::default(),
                 recovery_probe: tokio::sync::Semaphore::new(1),
+                model_replies: RegistryLock::default(),
                 stopping: AtomicBool::new(false),
+                #[cfg(test)]
+                credential_fixture_origin: None,
                 #[cfg(test)]
                 write_fault: Arc::default(),
             }),
@@ -781,6 +811,21 @@ impl Workspace {
                 get(gateway_live_connector_status),
             )
             .route(
+                "/api/configuration/complete-setup",
+                post(complete_web_setup).layer(DefaultBodyLimit::max(8 * 1024)),
+            )
+            .route("/api/configuration/discard-setup",post(discard_web_setup).layer(DefaultBodyLimit::max(1024)))
+            .route("/api/configuration/model-replacement",post(stage_model_replacement).layer(DefaultBodyLimit::max(8*1024)))
+            .route("/api/configuration/cancel-model-replacement",post(cancel_model_replacement).layer(DefaultBodyLimit::max(1024)))
+            .route(
+                "/api/configuration/stage-credentials",
+                post(stage_connector_credentials).layer(DefaultBodyLimit::max(16 * 1024)),
+            )
+            .route(
+                "/api/configuration/test-credentials",
+                post(test_connector_credentials).layer(DefaultBodyLimit::max(4096)),
+            )
+            .route(
                 "/api/configuration/test-telegram",
                 post(test_telegram_configuration).layer(DefaultBodyLimit::max(4096)),
             )
@@ -830,6 +875,13 @@ impl Workspace {
         let manager_app = app.clone();
         let manager_stop = stop.clone();
         let shutdown = wait_for_stop(stop.clone());
+        let browser = match &self.listener {
+            Listener::Local(listener) => listener
+                .local_addr()
+                .ok()
+                .and_then(super::browser_launch::foreground_after_ready),
+            Listener::Unix(_) => None,
+        };
         let http = async move {
             match self.listener {
                 Listener::Local(listener) => {
@@ -857,6 +909,9 @@ impl Workspace {
             result = &mut server => Some(result),
             () = wait_for_stop(stop) => None,
         };
+        if let Some(browser) = browser {
+            browser.abort();
+        }
         app.stopping.store(true, Ordering::Release);
         // A slow HTTP client must not keep turn settlement from running. The
         // gateway awaits both phases and cannot call this a clean stop after
@@ -1007,6 +1062,12 @@ async fn page(State(app): State<App>) -> Html<String> {
         include_str!("../../assets/workspace.html")
             .replace("<!-- workspace-sign-out -->", sign_out)
             .replace(
+                "<!-- workspace-setup-only -->",
+                if app.config.setup_only() {
+                    r#"<section class="setup-only-welcome" aria-labelledby="setup-only-heading"><h3 id="setup-only-heading">Welcome to Agent Messaging</h3><p>Your private Workspace is ready. Complete host backend setup to start chatting; no agent or external connector is running yet.</p><button id="open-setup-only" type="button" class="primary">Continue setup</button></section>"#
+                } else { "" },
+            )
+            .replace(
                 "<!-- workspace-configuration-entry -->",
                 if app.editor.is_some() {
                     r#"<button id="open-configuration" class="configuration-entry" type="button" aria-controls="workspace-configuration">Configuration</button>"#
@@ -1069,6 +1130,11 @@ async fn sign_in(
     let Some(login) = &app.login else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    // A fresh setup-only environment has no integration clients yet. Only
+    // first-owner enrollment and ordinary owner sign-in are admitted here.
+    if app.config.setup_only() {
+        return login_view(StatusCode::UNAUTHORIZED, INVALID_LOGIN, login.owner_mode());
+    }
     match login.attempt(&input.access_key, &headers) {
         Ok(cookie) => ([("set-cookie", cookie)], Redirect::to("/")).into_response(),
         Err(AttemptError::Invalid) => login_view(StatusCode::UNAUTHORIZED, INVALID_LOGIN, login.owner_mode()),
@@ -1264,7 +1330,7 @@ async fn workspace(State(app): State<App>) -> Json<Value> {
         })
         .collect();
     Json(
-        json!({"agents": app.agents.keys().collect::<Vec<_>>(), "agentOptions": agent_options, "scope":"private workspace"}),
+        json!({"agents": app.agents.keys().collect::<Vec<_>>(), "agentOptions": agent_options, "scope":"private workspace", "setupOnly": app.config.setup_only()}),
     )
 }
 
@@ -1287,6 +1353,7 @@ fn configuration_failure(error: super::configuration::Failure) -> Error {
             StatusCode::UNPROCESSABLE_ENTITY,
             "One or more configuration fields are invalid or managed on the host.",
         ),
+        AttachmentRange(message) | CooldownField(message) => (StatusCode::UNPROCESSABLE_ENTITY, message),
         InvalidGateway => (
             StatusCode::UNPROCESSABLE_ENTITY,
             "Gateway validation failed. Check connector credentials, allowed users and listener settings on the host.",
@@ -1384,7 +1451,16 @@ fn decorate_telegram_controls(app: &App, value: &mut Value) {
     }
 }
 
-async fn gateway_configuration(State(app): State<App>) -> Api<Json<Value>> {
+fn credential_owner(app: &App, headers: &HeaderMap) -> bool {
+    app.login.as_ref().is_some_and(|login| login.owner_admitted(headers))
+}
+
+fn decorate_credential_owner(app: &App, headers: &HeaderMap, value: &mut Value) {
+    value["credentialOwnerSession"] = credential_owner(app,headers).into();
+    app.decorate_model_reply(value);
+}
+
+async fn gateway_configuration(State(app): State<App>, headers: HeaderMap) -> Api<Json<Value>> {
     let editor = app.editor.clone().ok_or(EDITOR_DISABLED)?;
     let mut value = tokio::task::spawn_blocking(move || editor.get())
         .await
@@ -1393,6 +1469,7 @@ async fn gateway_configuration(State(app): State<App>) -> Api<Json<Value>> {
     network_candidates(&app, &mut value).await?;
     decorate_connector_health(&app, &mut value);
     decorate_telegram_controls(&app, &mut value);
+    decorate_credential_owner(&app,&headers,&mut value);
     Ok(Json(value))
 }
 
@@ -1425,6 +1502,155 @@ async fn gateway_live_connector_status(State(app): State<App>) -> Api<Json<Value
         })
         .collect();
     Ok(Json(json!({"revision":value["revision"],"agents":agents})))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebSetupCompletion {
+    revision:String,
+    backend:String,
+    selection:String,
+    harness:Option<super::setup_web::HarnessInput>,
+}
+
+async fn complete_web_setup(
+    State(app):State<App>, headers:HeaderMap, input:std::result::Result<Json<WebSetupCompletion>,axum::extract::rejection::JsonRejection>,
+)->Api<Json<Value>>{
+    if !credential_owner(&app,&headers){
+        return Err((StatusCode::FORBIDDEN,"Sign in with the enrolled owner account to complete setup."));
+    }
+    if app.stopping.load(Ordering::SeqCst) { return Err(STOPPING); }
+    if !app.config.setup_only() || !app.agents.is_empty() {
+        return Err((StatusCode::UNPROCESSABLE_ENTITY,"This Workspace is already configured."));
+    }
+    let Json(input)=input.map_err(|_|(StatusCode::UNPROCESSABLE_ENTITY,"Invalid backend setup settings."))?;
+    let editor=app.editor.clone().ok_or(EDITOR_DISABLED)?;
+    let mut value=tokio::task::spawn_blocking(move ||
+        editor.complete_web_setup(&input.revision,&input.backend,&input.selection,input.harness))
+        .await.map_err(|_|STORAGE)?.map_err(configuration_failure)?;
+    // The response remains the setup-only view. No active Bridge is added.
+    decorate_credential_owner(&app,&headers,&mut value);
+    Ok(Json(value))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebSetupDiscard {revision:String}
+async fn discard_web_setup(State(app):State<App>, headers:HeaderMap, Json(input):Json<WebSetupDiscard>)->Api<Json<Value>> {
+    if !credential_owner(&app,&headers){return Err((StatusCode::FORBIDDEN,"Sign in with the enrolled owner account to discard setup."));}
+    if app.stopping.load(Ordering::SeqCst){return Err(STOPPING);}
+    if !app.config.setup_only() || !app.agents.is_empty(){return Err((StatusCode::UNPROCESSABLE_ENTITY,"This Workspace is already configured."));}
+    let editor=app.editor.clone().ok_or(EDITOR_DISABLED)?;
+    let mut value=tokio::task::spawn_blocking(move||editor.discard_web_setup(&input.revision)).await.map_err(|_|STORAGE)?.map_err(configuration_failure)?;
+    decorate_credential_owner(&app,&headers,&mut value);Ok(Json(value))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelReplacementInput{agent:String,revision:String,selection:String,harness:super::setup_web::HarnessInput,confirmed:bool}
+async fn stage_model_replacement(State(app):State<App>,headers:HeaderMap,input:std::result::Result<Json<ModelReplacementInput>,axum::extract::rejection::JsonRejection>)->Api<Json<Value>>{
+    if !credential_owner(&app,&headers){return Err((StatusCode::FORBIDDEN,"Sign in with the enrolled owner account to replace the model profile."));}
+    let Json(input)=input.map_err(|_|(StatusCode::UNPROCESSABLE_ENTITY,"Invalid model replacement settings."))?;
+    if !input.confirmed || input.agent!="local" || app.config.setup_only(){return Err((StatusCode::UNPROCESSABLE_ENTITY,"Confirm a new dedicated model profile for this Workspace agent."));}
+    let editor=app.editor.clone().ok_or(EDITOR_DISABLED)?;
+    let admission=app.cooldowns.get(&input.agent).ok_or(NOT_FOUND)?.clone();
+    let owned=app.clone();
+    // The owned operation retains send admission across the journal snapshot
+    // and durable publication, even if the browser request disconnects.
+    let mut value=tokio::spawn(async move{
+        let _admission=admission.lock().await;
+        if owned.stopping.load(Ordering::SeqCst){return Err(STOPPING);}
+        if owned.model_replacement_pending(&input.agent){return Err(MODEL_PROFILE_PENDING);}
+        let agent=input.agent.clone();
+        let previous=owned.journal_with(move|doc,tx|{
+            if !tx.running().map_err(storage)?.is_empty(){return Err(CONFLICT);}
+            Ok((direct_chat(doc,&agent).map(|row|row.id),false))
+        }).await?;
+        tokio::task::spawn_blocking(move||editor.stage_model_replacement(&input.agent,&input.revision,&input.selection,input.harness,previous)).await.map_err(|_|STORAGE)?.map_err(configuration_failure)
+    }).await.map_err(|_|STORAGE)??;
+    decorate_credential_owner(&app,&headers,&mut value);Ok(Json(value))
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelReplacementCancel{revision:String}
+async fn cancel_model_replacement(State(app):State<App>,headers:HeaderMap,Json(input):Json<ModelReplacementCancel>)->Api<Json<Value>>{
+    if !credential_owner(&app,&headers){return Err((StatusCode::FORBIDDEN,"Sign in with the enrolled owner account to cancel the saved model profile."));}
+    let editor=app.editor.clone().ok_or(EDITOR_DISABLED)?;
+    let admission=app.cooldowns.get("local").ok_or(NOT_FOUND)?.clone();
+    let owned=app.clone();
+    let mut value=tokio::spawn(async move{
+        let _admission=admission.lock().await;
+        if owned.stopping.load(Ordering::SeqCst){return Err(STOPPING);}
+        tokio::task::spawn_blocking(move||editor.cancel_model_replacement(&input.revision)).await.map_err(|_|STORAGE)?.map_err(configuration_failure)
+    }).await.map_err(|_|STORAGE)??;
+    decorate_credential_owner(&app,&headers,&mut value);Ok(Json(value))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConnectorCredentialStage {
+    agent: String,
+    connector: String,
+    revision: String,
+    values: serde_json::Map<String,Value>,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConnectorCredentialTest {
+    agent: String,
+    connector: String,
+    revision: String,
+}
+
+const CREDENTIAL_OWNER_REQUIRED: Error = (
+    StatusCode::FORBIDDEN,
+    "Sign in with the enrolled owner account to set up connector credentials.",
+);
+
+async fn stage_connector_credentials(
+    State(app): State<App>, headers: HeaderMap,
+    input: std::result::Result<Json<ConnectorCredentialStage>, axum::extract::rejection::JsonRejection>,
+) -> Api<Json<Value>> {
+    if !credential_owner(&app,&headers) { return Err(CREDENTIAL_OWNER_REQUIRED); }
+    if app.stopping.load(Ordering::SeqCst) { return Err(STOPPING); }
+    let Json(input) = input.map_err(|_| (StatusCode::UNPROCESSABLE_ENTITY,"Invalid connector credential request"))?;
+    let editor = app.editor.clone().ok_or(EDITOR_DISABLED)?;
+    let mut value = tokio::task::spawn_blocking(move || editor.stage_connector_credentials(
+        &input.agent,&input.connector,&input.revision,input.values
+    )).await.map_err(|_| STORAGE)?.map_err(configuration_failure)?;
+    network_candidates(&app,&mut value).await?;
+    decorate_connector_health(&app,&mut value);
+    decorate_telegram_controls(&app,&mut value);
+    decorate_credential_owner(&app,&headers,&mut value);
+    Ok(Json(value))
+}
+
+async fn test_connector_credentials(
+    State(app): State<App>, headers: HeaderMap,
+    Json(input): Json<ConnectorCredentialTest>,
+) -> Api<Json<Value>> {
+    if !credential_owner(&app,&headers) { return Err(CREDENTIAL_OWNER_REQUIRED); }
+    if app.stopping.load(Ordering::SeqCst) { return Err(STOPPING); }
+    let editor=app.editor.clone().ok_or(EDITOR_DISABLED)?;
+    let _slot=editor.credential_slot().ok_or((StatusCode::TOO_MANY_REQUESTS,"Another credential check is running. Retry shortly."))?;
+    let snapshot=editor.clone();
+    let agent=input.agent.clone();
+    let connector=input.connector.clone();
+    let revision=input.revision.clone();
+    let probe=tokio::task::spawn_blocking(move || snapshot.connector_probe(&agent,&connector,&revision))
+        .await.map_err(|_| STORAGE)?.map_err(configuration_failure)?;
+    #[cfg(test)]
+    let result=if let Some(origin)=app.credential_fixture_origin.as_deref() {
+        probe.verify_fixture(origin).await
+    } else { probe.verify().await };
+    #[cfg(not(test))]
+    let result=probe.verify().await;
+    if app.stopping.load(Ordering::SeqCst) { return Err(STOPPING); }
+    if !credential_owner(&app,&headers) { return Err(CREDENTIAL_OWNER_REQUIRED); }
+    let record=editor.clone();
+    tokio::task::spawn_blocking(move || record.record_connector_authentication(&input.agent,&input.connector,&input.revision,result))
+        .await.map_err(|_| STORAGE)?.map_err(configuration_failure)?;
+    Ok(Json(json!({"status":result,"source":"saved_manifest","consumerStarted":false,"readyToEnable":result.can_enable()})))
 }
 
 #[derive(serde::Deserialize)]
@@ -1574,12 +1800,20 @@ async fn rotate_telegram_configuration(
 
 async fn save_gateway_configuration(
     State(app): State<App>,
+    headers: HeaderMap,
     Json(input): Json<super::configuration::Change>,
 ) -> Api<Json<Value>> {
     if app.stopping.load(Ordering::SeqCst) {
         return Err(STOPPING);
     }
     let editor = app.editor.clone().ok_or(EDITOR_DISABLED)?;
+    if let super::configuration::Change::Connector { agent, connector, values, .. } = &input {
+        if values.get("enabled") == Some(&Value::Bool(true)) && editor.credential_enrolled(agent,connector)
+            && !credential_owner(&app,&headers) {
+            return Err(CREDENTIAL_OWNER_REQUIRED);
+        }
+    }
+
     if let super::configuration::Change::AgentNetwork { network, .. } = &input
         && network.enabled
     {
@@ -1611,6 +1845,7 @@ async fn save_gateway_configuration(
     network_candidates(&app, &mut value).await?;
     decorate_connector_health(&app, &mut value);
     decorate_telegram_controls(&app, &mut value);
+    decorate_credential_owner(&app,&headers,&mut value);
     Ok(Json(value))
 }
 
@@ -1760,6 +1995,20 @@ fn direct_chat<'a>(doc: &'a Document, agent: &str) -> Option<&'a Conversation> {
         .find(|row| row.agent == agent && !row.archived)
 }
 
+/// Stopped-host model replacement shares the direct-chat selection and
+/// private journal admission with the browser. No history is written.
+pub(super) fn with_stopped_model_conversation<T>(
+    config: &Config,
+    f: impl FnOnce(Option<Uuid>) -> Result<T>,
+) -> Result<T> {
+    let disk = Disk::open(config.directory(), JOURNAL, MAX_JOURNAL)?;
+    super::login::check_verifier_metadata(config.directory())?;
+    ensure!(super::owner::read(&disk)?.is_some(), "First-owner enrollment required");
+    Store::with_stopped_snapshot(disk, config.directory(), &config.owner, |doc| {
+        f(doc.and_then(|doc| direct_chat(doc, "local")).map(|row| row.id))
+    })
+}
+
 async fn chat(
     State(app): State<App>,
     Path(agent): Path<String>,
@@ -1768,6 +2017,7 @@ async fn chat(
     let catalog_bridge = app.agents.get(&agent).ok_or(NOT_FOUND)?;
     let bridge = catalog_bridge.clone();
     let config = app.config.clone();
+    let replacement_pending=app.model_replacement_pending(&agent);
     let Json(mut row) = detail(&app, move |doc, tx| {
         let existing = direct_chat(doc, &agent);
         let (mut value, latest) = if let Some(row) = existing {
@@ -1791,7 +2041,13 @@ async fn chat(
                 }).collect::<Vec<_>>());
             }
         }
-        if let Some(backend) = backend
+        let generated=&bridge.config["acp"]["backends"]["soulsteads"];
+        let prior_model=crate::backend::harness_generated::Generated::replacement_blocks(generated,id).unwrap_or(false);
+        if replacement_pending || prior_model {
+            value["imageLimits"]=Value::Null;
+            value["executionContext"]=json!({"backend":"soulsteads","binding":"unverified","backendChoiceUnavailable":true,
+                "modelProfilePending":replacement_pending,"modelProfileRequiresNewChat":prior_model});
+        } else if let Some(backend) = backend
             && (!config.approves_backend(&agent, backend)
                 || !bridge.workspace_backend_choice_available(backend)
                 || !bridge
@@ -1810,6 +2066,7 @@ async fn chat(
             value["imageLimits"] = image_options(&bridge, id, home, backend);
             value["executionContext"] = execution::view(&bridge, id, home, backend);
         }
+        if generated.get(crate::backend::harness_generated::FIELD).is_some() && value["executionContext"]["backend"]=="soulsteads" {value["generatedModelProfile"]=true.into();}
         Ok((value, latest))
     })
     .await?;
@@ -1877,6 +2134,7 @@ async fn new_backend_chat(
 ) -> Api<Json<Value>> {
     let bridge = app.agents.get(&agent).ok_or(NOT_FOUND)?.clone();
     let config = app.config.clone();
+    if app.model_replacement_pending(&agent){return Err(MODEL_PROFILE_PENDING);}
     if !config.approves_backend(&agent, &input.backend) {
         return Err(BACKEND_CHOICE_DENIED);
     }
@@ -1888,6 +2146,7 @@ async fn new_backend_chat(
     let cooldown = app.cooldowns.get(&agent).ok_or(NOT_FOUND)?.clone();
     tokio::spawn(async move {
         let _admission = cooldown.lock().await;
+        if app.model_replacement_pending(&agent){return Err(MODEL_PROFILE_PENDING);}
         let previous_id = input.conversation;
         let previous_agent = agent.clone();
         let checked_bridge = bridge.clone();
@@ -2715,8 +2974,8 @@ fn remaining_send_cooldown(last: Option<Instant>, config: &Value) -> Option<u64>
     // Preserve the existing limit's default and bound its effective window.
     let seconds = config["rateLimitSeconds"]
         .as_f64()
-        .unwrap_or(5.0)
-        .clamp(0.0, 600.0);
+        .unwrap_or(crate::config::DEFAULT_MESSAGE_COOLDOWN_SECONDS as f64)
+        .clamp(0.0, crate::config::MAX_MESSAGE_COOLDOWN_SECONDS as f64);
     last.and_then(|last| {
         let remaining = seconds - last.elapsed().as_secs_f64();
         (remaining > 0.0).then(|| remaining.ceil() as u64)
@@ -2729,6 +2988,7 @@ async fn send(
     Json(input): Json<NewTurn>,
 ) -> Result<(StatusCode, Json<Turn>), SendError> {
     let bridge = app.agents.get(&agent).ok_or(NOT_FOUND)?.clone();
+    if app.model_replacement_pending(&agent){return Err(MODEL_PROFILE_PENDING.into());}
     if workspace_control_prompt(&input.text) {
         return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -2760,6 +3020,7 @@ async fn send(
     // The owned worker, not a cancellable HTTP future, handles admission and dispatch.
     workers.spawn(async move {
         let mut last = cooldown.lock().await;
+        if core.model_replacement_pending(&agent){let _=ack.send(Err(MODEL_PROFILE_PENDING.into()));return;}
         if let Some(seconds) = remaining_send_cooldown(*last, &bridge.config) {
             let _ = ack.send(Err(SendError::Cooldown(seconds)));
             return;
@@ -2790,6 +3051,7 @@ async fn send(
             turn_id,
             input,
             move |conversation, selection, approved_backend| {
+                if crate::backend::harness_generated::Generated::replacement_blocks(&check_backend.config["acp"]["backends"]["soulsteads"],conversation).unwrap_or(true){return Err(MODEL_PROFILE_NEW_CHAT);}
                 if approved_backend.is_some_and(|backend| {
                     !check_backend.workspace_backend_choice_available(backend)
                         || !check_backend
@@ -2967,6 +3229,12 @@ async fn run_turn(
 ) {
     let turns = worker.core.turns.clone();
     let id = worker.id;
+    let generated=&bridge.config["acp"]["backends"]["soulsteads"];
+    let model_identity=if generated.get(crate::backend::harness_generated::FIELD).is_some(){
+        bridge.workspace_admit_backend(&worker.core.config.owner,Some(turn.conversation),selection.as_ref(),backend.as_deref()).ok()
+            .filter(|backend|backend=="soulsteads")
+            .and_then(|_|crate::backend::harness_generated::Generated::binding_key(generated).ok().flatten())
+    }else{None};
     let collected = Arc::new(move |text: &str, stop: Option<&str>| {
         let mut reply = String::new();
         let reply_truncated = append_limited(&mut reply, text, MAX_REPLY);
@@ -3056,6 +3324,7 @@ async fn run_turn(
                 goal_absent,
             });
     }
+    let model_result_ok=result.is_ok();
     if let Err(error) = result {
         worker.record(TerminalResult {
             state: if error.is::<crate::backend::PromptNotDispatched>() {
@@ -3071,7 +3340,16 @@ async fn run_turn(
     // Keep the durable turn running until this worker releases its transport
     // fence. Shutdown also releases it, but only after disabling admission.
     drop(worker);
-    if core.journal(|_| Ok(((), false))).await.is_err() {
+    if let Some(identity)=model_identity{
+        let confirmed=core.journal_with(move|_,tx|{
+            let settled=tx.get(id).map_err(storage)?.is_some_and(|row|row.state==TurnState::Completed&&!row.reply.trim().is_empty());
+            Ok((settled,false))
+        }).await;
+        if confirmed.is_err(){eprintln!("Could not confirm private workspace turn completion");}
+        if let Ok(mut observed)=core.model_replies.lock(){
+            if model_result_ok && confirmed==Ok(true){observed.insert(identity);}else{observed.remove(&identity);}
+        }
+    } else if core.journal(|_|Ok(((),false))).await.is_err(){
         eprintln!("Could not confirm private workspace turn completion");
     }
 }
@@ -3183,3 +3461,6 @@ async fn cancel(
 #[cfg(test)]
 #[path = "server/durability_tests.rs"]
 mod durability_tests;
+
+#[cfg(test)]
+mod credential_setup_tests;

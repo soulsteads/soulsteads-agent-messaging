@@ -323,7 +323,7 @@ impl Bridge {
     pub(super) fn backend_identity(&self, backend: &str) -> Result<String> {
         let config = self.backend_config(backend)?;
         let provider_identity = if backend == "soulsteads" {
-            crate::backend::harness_provider::Catalog::identity_suffix(config)?
+            format!("{}{}", crate::backend::harness_provider::Catalog::identity_suffix(config)?, crate::backend::harness_generated::Generated::identity_suffix(config)?)
         } else {
             String::new()
         };

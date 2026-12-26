@@ -34,6 +34,8 @@ pub struct Config {
     owner: String,
     origin: String,
     agents: Vec<String>,
+    #[serde(default, rename = "setupOnly")]
+    setup_only: bool,
     #[serde(default, rename = "backendChoices")]
     backend_choices: BTreeMap<String, Vec<String>>,
     #[cfg(unix)]
@@ -51,6 +53,9 @@ pub struct Config {
         deserialize_with = "optional_configuration_editor"
     )]
     configuration_editor: Option<bool>,
+    #[cfg(unix)]
+    #[serde(default, rename = "connectorCredentialSetup")]
+    connector_credential_setup: connector_enrollment::Enrollment,
     #[serde(default, rename = "telegramLiveApply")]
     telegram_live_apply: bool,
     #[serde(default, rename = "telegramCredentialWrite")]
@@ -176,6 +181,10 @@ impl Config {
         std::os::unix::net::SocketAddr::from_pathname(self.manager_login_socket())
             .map_err(|_| anyhow::anyhow!("Workspace Manager login socket path is too long"))?;
         Ok(())
+    }
+
+    pub fn setup_only(&self) -> bool {
+        self.setup_only
     }
 
     pub fn configuration_editor_required(&self) -> bool {
@@ -368,6 +377,26 @@ impl Config {
             "privateWorkspace.owner must be an exact, nonempty username"
         );
 
+        // A setup-only listener is explicit and has no Bridge or connector
+        // bindings. Normal manifests still require at least one agent.
+        if self.setup_only {
+            ensure!(
+                self.agents.is_empty() && agents.is_empty()
+                    && self.browser_login && http_port.is_some()
+                    && self.configuration_editor == Some(true)
+                    && !self.tool_approvals && self.manager_login_origin.is_none()
+                    && !self.telegram_live_apply && !self.telegram_credential_write
+                    && !self.network.enabled && self.network.peers.is_empty()
+                    && self.backend_choices.is_empty() && self.goal_status.is_none(),
+                "setupOnly requires an authenticated direct-loopback Workspace with no agents, connectors or integration grants"
+            );
+            #[cfg(unix)]
+            ensure!(self.directory_choices.is_empty(), "setupOnly cannot enroll agent directories");
+            #[cfg(unix)]
+            ensure!(self.connector_credential_setup.is_empty(), "setupOnly cannot enroll connector credentials");
+
+            return Ok(http_port);
+        }
         ensure!(
             !self.agents.is_empty()
                 && self.agents.len() <= 32
@@ -379,6 +408,23 @@ impl Config {
                         && agents.iter().any(|agent| &agent.id == id)),
             "privateWorkspace.agents must list distinct configured gateway agents"
         );
+        #[cfg(unix)]
+        if !self.connector_credential_setup.is_empty() {
+            ensure!(
+                self.configuration_editor_enabled()? && self.browser_login && http_port.is_some(),
+                "Connector credential setup requires the authenticated direct-loopback configuration editor"
+            );
+            for (id, connectors) in &self.connector_credential_setup {
+                ensure!(
+                    self.includes(id) && agents.iter().any(|agent| &agent.id == id && agent.home_link.is_none())
+                        && !self.network.peers.iter().any(|peer| &peer.agent == id)
+                        && !connectors.is_empty()
+                        && connectors.iter().enumerate().all(|(index, connector)|
+                            connector_enrollment::supported(connector) && !connectors[..index].contains(connector)),
+                    "Connector credential setup requires distinct supported connector IDs for a direct Workspace agent"
+                );
+            }
+        }
         for agent in agents.iter().filter(|agent| self.includes(&agent.id)) {
             let allowed = crate::config::strings(&agent.config["web"], "allowedUsers");
             let denied = crate::config::strings(&agent.config["web"], "ignoreUsers");
@@ -479,7 +525,13 @@ impl Config {
     pub fn check_startup_login_readiness(&self) -> Result<()> {
         if self.browser_login {
             let disk = Disk::open(&self.directory, login::VERIFIER_FILE, login::VERIFIER_LIMIT)?;
-            let _ = login::Login::load(&disk)?;
+            let login = login::Login::load(&disk)?;
+            if self.setup_only {
+                ensure!(
+                    matches!(login.owner_mode(), owner::Mode::Enrollment | owner::Mode::Account),
+                    "Issue a one-time owner enrollment code while the setup-only Workspace is stopped"
+                );
+            }
         }
         Ok(())
     }
@@ -498,7 +550,7 @@ pub(crate) fn validate_private_directory(path: &Path) -> Result<()> {
     validate_private_ancestry(path)
 }
 
-fn validate_private_ancestry(path: &Path) -> Result<()> {
+pub(crate) fn validate_private_ancestry(path: &Path) -> Result<()> {
     #[cfg(not(unix))]
     let _ = path;
     #[cfg(unix)]
@@ -523,13 +575,19 @@ fn validate_private_ancestry(path: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
+mod browser_launch;
+#[cfg(unix)]
 mod configuration;
 #[cfg(unix)]
 mod configuration_fields;
 #[cfg(unix)]
+mod connector_enrollment;
+#[cfg(unix)]
+mod setup_web;
+#[cfg(unix)]
 pub(crate) mod directory_choices;
 #[cfg(unix)]
-pub use configuration::{ConfigurationEditor, OfflineChange, configure_offline, parse_setup_details};
+pub use configuration::{ConfigurationEditor, OfflineChange, configure_offline, configure_offline_reviewed, parse_setup_details, replace_generated_model_offline_reviewed};
 #[cfg(unix)]
 mod login;
 #[cfg(unix)]

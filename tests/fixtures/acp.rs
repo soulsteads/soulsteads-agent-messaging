@@ -106,6 +106,14 @@ fn echo_prompt() {
     }
 }
 fn main() {
+    if let Some(path) = std::env::var_os("ACP_FIXTURE_CWD_AUDIT") {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        writeln!(file, "{}", std::env::current_dir().unwrap().display()).unwrap();
+    }
     if let Some(path) = std::env::var_os("ACP_FIXTURE_PID_AUDIT") {
         std::fs::write(path, std::process::id().to_string()).unwrap();
     }

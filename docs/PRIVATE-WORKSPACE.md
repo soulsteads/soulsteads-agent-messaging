@@ -191,11 +191,11 @@ pre-upgrade backup.
 
 ## Quickstart: private browser, no chat bot
 
-On Linux x86-64 (glibc 2.39+), install and sign in to the agent you want
-to chat with. Run the installer in Bash as your normal user. No chat bot
+On Linux x86-64 or ARM64 (glibc 2.39+) or Intel/Apple Silicon macOS, install and
+sign in to the agent you want to chat with. Run the installer in Bash as your normal user. No chat bot
 account or token is needed.
 
-**Install and run in the background** (requires a systemd user session):
+**Install and run** (Linux systemd user service; macOS foreground):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh | bash
@@ -208,9 +208,18 @@ curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messagi
 ```
 
 Both modes use the installed Messaging binary or download and verify the
-latest stable release, create a private localhost Workspace, and use your
-installed agent. The foreground mode uses the same persistent Workspace;
-leave the terminal open while you use it.
+latest stable release for your OS and CPU, create a private localhost Workspace,
+and use your installed agent. On macOS both commands run in the foreground;
+Messaging does not install a macOS background service. The foreground mode uses
+the same persistent Workspace; leave the terminal open while you use it. The
+installer accepts `--no-browser` after `bash -s --` to preserve a headless workflow.
+Builds supporting the new browser handoff automatically open the exact local
+Workspace URL once ready on a first interactive graphical setup (Linux
+`xdg-open`, macOS `open`). Existing installations, SSH/headless sessions,
+`--prepare`, and explicit opt-out never launch a browser. If the desktop opener
+is missing or fails, use the same printed URL manually. No key or enrollment code
+is placed in the URL, and published binaries without this feature still require
+manual opening.
 
 1. Open the printed **Workspace** URL, usually `http://127.0.0.1:8787/`,
    in a browser on the same machine.
@@ -241,7 +250,7 @@ late transfer error, even with `pipefail`. For automation, choose one of the
 Bash blocks below. Each waits for the download to succeed before invoking
 Bash and returns a nonzero status if the download or setup fails.
 
-**Background** (requires a systemd user session):
+**Default** (Linux systemd user session; macOS foreground):
 
 ```bash
 (
@@ -277,7 +286,154 @@ it intact and choose another nonexistent destination. The generated `files/`
 subdirectory is the ordinary agent's project (a native Harness instead uses
 its separately configured workspace).
 
+## Prepare the private web setup before installing an agent (source builds)
+
+When your build supports automatic empty-install onboarding, a fresh installer
+with no installed backend and no explicit backend selection creates the same
+setup-only Workspace. In an interactive private terminal, it issues a one-time
+owner enrollment code only to that terminal, starts the requested local service
+or foreground mode, and opens the browser after actual readiness on a graphical
+local desktop. SSH and `--no-browser` do not open a desktop browser. Without a
+private controlling terminal, or with `--prepare`, it prepares state and prints
+the next host steps without issuing a code or starting a listener. A standalone
+Harness executable without explicitly reviewed configuration and state paths
+is not an implicit launch choice; setup does not guess those paths or read
+provider credentials. Re-running
+an existing setup-only installation never automatically replaces its owner code
+or account.
+
+You can also explicitly prepare a new empty Workspace before installing any
+backend (`--setup-only` in `workspace setup --help`). This is a setup-only
+mode, not an agent with invalid configuration. There is no agent dispatch,
+connector consumer, Agent Network, approval grant, public registration, or
+integration key sign-in in this mode.
+
+```bash
+soulsteads-messaging workspace setup --setup-only --prepare
+soulsteads-messaging workspace issue-enrollment --directory ~/.soulsteads/messaging/workspace/workspace
+soulsteads-messaging --serve --config ~/.soulsteads/messaging/workspace/workspace.json
+```
+
+Open the printed loopback URL, create your owner account with the one-time
+code, and choose **Continue setup**. The browser can detect fixed, supported
+Codex, Claude Code, OpenCode, and Pi launchers on the service's trusted host
+PATH without running them. Choose a detected backend and the generated private
+agent files directory, then **Save backend and continue**. No agent is launched until
+you explicitly restart the Workspace. Your owner account and private verifier
+are retained; follow the setup guide after restart. Detection confirms a local
+launcher, not provider authentication or model readiness. Changes to the
+launcher invalidate the selection; refresh detected backends and choose again.
+
+If no supported launcher is available, install and sign in to your chosen
+backend on the host and refresh. The browser neither installs software nor runs
+arbitrary commands. If the launcher is not visible on the service PATH, restart
+the service or use the stopped CLI completion below. Native Soulsteads Agent Harness supports a dedicated first-run profile if
+`HARNESS_BASE_URL` is explicitly set in the service environment. Existing
+reviewed Harness profiles still use their host-managed configuration and home.
+
+For a completely headless setup, stop the setup-only service and complete the
+same Workspace through the CLI (for example, Codex):
+
+```bash
+soulsteads-messaging workspace setup --complete --prepare --backend codex
+soulsteads-messaging --serve --config ~/.soulsteads/messaging/workspace/workspace.json
+```
+
+Use the same `--directory` and `--port` in both setup commands if you chose
+custom values. A stopped completion changes only the original, unchanged
+setup-only manifest, keeps the existing owner account and private verifier,
+validates the new backend, and starts nothing. It refuses a running Workspace
+or one that is already fully configured. Sign in with your existing owner
+account and follow the setup guide to your first message.
+
+For a newly prepared non-Harness backend, add `--agent-directory /absolute/project`
+to `workspace setup --prepare` (or to the stopped `--complete --prepare` step)
+to explicitly enroll an existing owner-controlled canonical project directory.
+The default is the generated private `files/` directory. In the web guide,
+choose **Review directory → project**, save, and restart to use the reviewed
+directory for new sessions. The chosen path cannot overlap Messaging state,
+be a symlink, be group/world writable, or be an unreviewed linked agent
+profile. Browser setup never browses the host filesystem. Native Harness
+continues to use the workspace from its reviewed configuration.
+
+Published releases may not include these source-build commands yet.
+
 ## Guided Soulsteads Agent Harness setup (source builds)
+
+### Start a new ordinary-chat Harness profile from the web
+
+An empty setup-only Workspace can detect a separately installed release of
+Soulsteads Agent Harness and use a destination that the host has explicitly
+approved. It does not automatically install anything or discover arbitrary
+network endpoints. Set `HARNESS_BASE_URL` to your exact HTTPS or literal HTTP
+loopback model base URL in the **Messaging service environment**. For example,
+for a foreground setup using a local model server (replace the URL with your
+actual approved server):
+
+```bash
+HARNESS_BASE_URL=http://127.0.0.1:8000/v1 soulsteads-messaging --serve --config ~/.soulsteads/messaging/workspace/workspace.json
+```
+
+For a user service or container, supply the same variable in its host-managed
+launch environment and restart the setup-only process. If already installed,
+Harness must be visible on its trusted service PATH. Sign in as the enrolled
+owner, select **Soulsteads Agent Harness**, review the displayed destination,
+choose the provider protocol and enter the exact model ID. Use no key, the
+explicit `HARNESS_API_KEY` host environment credential, or enter a dedicated
+API key in the write-only field. The Responses protocol requires a key.
+A browser-entered key is stored only in the private mode-0600 Messaging
+manifest and is never shown again; the generated TOML names the credential
+environment variable, not its value. Back up this private configuration as
+sensitive data. Use a dedicated key for this exact approved destination.
+
+Choose **Save backend and continue**, then restart Messaging from the host. Before restart,
+**Discard saved setup** removes the staged backend and credential from the
+manifest and requires a freshly reviewed selection. Unused generated TOML
+contains no key and remains private. This action never affects a running
+agent. The generated native profile and session home are separate private directories; they grant no
+tools, commands, MCP servers, linked profiles or peer delegation, and use the
+private files directory as the working directory. Save confirms the exact
+configuration, **not** provider authentication, model availability or a
+successful reply. Send your first ordinary chat message after restart to
+verify it with your chosen provider. Changes to the ambient endpoint cannot
+redirect a saved profile, and edits to the generated TOML or model binding
+are rejected. For another endpoint or model, prepare a separate reviewed
+profile; existing chats are not silently rebound. To withdraw the pending
+host endpoint approval before saving, remove `HARNESS_BASE_URL` from the
+service environment and restart the setup-only process. No browser-provided
+URL or key is used to probe a server during setup.
+
+### Correct a saved model or API key without rebinding your chat
+
+If your first native Harness reply is interrupted, select **Review model
+settings**, or open **Configuration → Model and endpoint → Correct model or
+API key**. This option applies to the
+dedicated generated local Workspace profile, with external chat-app consumers,
+linked profiles and peer tools disabled. Your original host-approved
+`HARNESS_BASE_URL` and trusted native launcher must still be admitted in the
+service environment. It cannot change destinations from the browser.
+
+Choose the model/protocol and explicitly select no key, the host credential
+reference, or enter a **new** model server key. The old key is never copied to
+the new profile. Confirm that the replacement requires a restart and new chat.
+Saving creates a fresh private native configuration and session home without
+contacting the provider or starting an agent. Existing conversation messages,
+native sessions and generated configuration are retained. While the replacement
+is pending, Messaging refuses new messages until you cancel the replacement or
+restart. **Cancel saved replacement** restores the exact previous saved profile
+and credential before restart, not after it has been activated.
+
+Restart Messaging on the host, then explicitly select **Start new model
+chat → Soulsteads Harness → Start new chat**. An older
+conversation cannot send with the replacement, even if its initial failed turn
+had no confirmed native session; it will be archived as read-only history when
+you choose the new chat. Send a new message to verify the corrected model and
+credential. **Model replied successfully this run** is shown only after a
+completed actual reply was observed and its transcript settled for the exact
+active profile. It is not a provider health guarantee, and resets on restart or
+replacement. No test request is sent merely by opening configuration.
+
+### Use an existing reviewed Harness profile
 
 If your Messaging build lists `soulsteads` in `workspace setup --help`,
 you can select a separately installed native Harness. The published v0.7.0
@@ -552,22 +708,80 @@ To turn the panel and its API off, set `"configurationEditor": false` inside
 `privateWorkspace` and restart the service. An explicit `true` is optional and
 makes startup fail if the editor cannot initialize instead of continuing without it.
 
-Open **Configuration** in the Workspace header and select an agent. Open a
-connector card to edit Telegram, Matrix, Mattermost, Slack, Discord, WhatsApp, or
-Workspace chat attachment settings. Use **Agent backend** to choose a
-host-provisioned default for new sessions. **Backend session defaults** can
+Open **Set up this agent** in a new, empty chat or **Configuration** in the
+Workspace header. The setup guide leads through a host-provisioned backend,
+model and endpoint settings, an approved working directory, optional chat
+apps, and your first message. The browser is available without an external
+chat app. A saved backend or connector setting is not proof of authentication,
+a running connection, or message delivery.
+
+Choose **Review backend** to select the default for new sessions, then
+**Review model and endpoint**. For native Harness, only the host-enrolled
+provider presets may be selected here. Other provider endpoints and accounts
+remain managed by their respective native clients. Use **Review directory**
+to check the current directory or select a host-approved choice.
+Open a connector card to edit Telegram, Matrix, Mattermost, Slack, Discord,
+WhatsApp, or Workspace chat attachment settings. **Backend session defaults** can
 also select a model or reasoning effort by ID. Find the IDs with `/model` or
 `/effort` in a chat. The harness must advertise the setting when a new
 session opens; unsupported values fail before a prompt is sent. Leave a field
 blank to use the harness default. Existing chats keep their backend and settings.
 
+**Message cooldown** controls the local interval between admitted messages for
+this agent (default 5 seconds). Use whole seconds from 0 to 600; 0 disables
+only the interval, not active-turn, access, capacity or external-provider
+limits. Other agents are unaffected. The headless equivalent is
+`soulsteads-messaging workspace configure --agent local cooldown --seconds 10`
+while Messaging is stopped; `workspace configure --agent local status` shows
+the saved value. A host-managed reference is not replaced by either editor.
+
 The editor validates and saves changes without starting connectors or
 restarting the service. Use the normal host restart when ready. Reload and
 review your edits if the manifest changed on the host.
 
-Credentials, executable paths, unrestricted access policies, and listener
-addresses stay on the host. See [gateway bindings](SETUP.md#run-multiple-agents-in-one-gateway)
+Executable paths, unrestricted access policies, listener addresses, and
+unenrolled credential settings stay on the host. See [gateway bindings](SETUP.md#run-multiple-agents-in-one-gateway)
 for Slack/Discord token references and host-side WhatsApp pairing.
+
+### Enter chat-app credentials from the private Workspace (source builds)
+
+In a new local Workspace, sign in with your **owner username and password**;
+an integration access key or Manager launch session cannot grant access to
+initial credential enrollment. Open a chat-app card. Start with allowed
+users/channels, enter the write-only app credentials, save, and choose
+**Check saved authentication**. A successful check applies to the exact saved
+revision. Green **Authenticated** means the identity response was accepted,
+not that a consumer has started or that a message was delivered. Failed,
+expired, incomplete or stale checks do not enable a connector. Restart after
+saving the enabled configuration.
+
+- **Telegram:** a dedicated bot token; identity and polling-readiness checks
+  do not delete existing webhooks or read messages.
+- **Discord:** the dedicated bot token; verifies the current bot identity.
+- **Slack:** both bot and app-level tokens. The bot token identity can be
+  verified independently; the app-level token is checked by Socket Mode
+  startup. The interim label is explicitly partial, not fully connected.
+- **Matrix and Mattermost:** the host must explicitly enroll a reviewed
+  HTTPS server (literal loopback HTTP is also accepted for local testing) using
+  local configuration, then restart. Credential entry uses that exact
+  admitted destination; it never implicitly sends a token to matrix.org or
+  accepts a browser-entered URL. Verify the account identity only.
+- **WhatsApp:** uses host-side linked-device pairing, not a token field.
+
+This is staged initial setup for disabled connectors. It does not rotate a
+running account or bind new credentials to an existing live consumer. Disable
+and restart before staging another credential, or use the dedicated live
+Telegram rotation flow when appropriate. Secrets are written only to the
+private owner-controlled manifest, never returned by credential status or
+filled back into browser fields. Existing environment-managed credential
+references remain on the host; credential entry cannot overwrite them.
+Existing deployments can opt in explicitly by adding
+`"connectorCredentialSetup":{"local":["telegram","slack","discord","matrix","mattermost"]}`
+inside the reviewed `privateWorkspace` manifest for the relevant agent, after
+reviewing server destinations. New native local setup enrolls those connector
+types but Matrix/Mattermost still require explicit server configuration.
+The opt-in requires a direct-loopback owner configuration editor, not a public
+or proxied Workspace. It is separate from Telegram live rotation.
 
 ### Agent directory (host enrollment)
 

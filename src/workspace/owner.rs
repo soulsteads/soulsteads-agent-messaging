@@ -123,6 +123,16 @@ fn publish(disk: &Disk, previous: Option<&Record>, next: &Record) -> Result<()> 
 /// A host-local stopped-workspace operation; no HTTP code issuance exists.
 /// The established directory lock excludes running gateways and issuers.
 pub fn issue_enrollment(directory: &Path) -> Result<String> {
+    issue_enrollment_with(directory, true)
+}
+
+/// Only the exclusive first-run setup may call this. Unlike the explicit
+/// host command, automatic setup never replaces a pending enrollment.
+pub(super) fn issue_first_enrollment(directory: &Path) -> Result<String> {
+    issue_enrollment_with(directory, false)
+}
+
+fn issue_enrollment_with(directory: &Path, replace_pending: bool) -> Result<String> {
     super::validate_private_directory(directory)?;
     super::login::check_verifier_metadata(directory)?;
     let disk = Disk::open(directory, FILE, LIMIT)?;
@@ -130,6 +140,10 @@ pub fn issue_enrollment(directory: &Path) -> Result<String> {
     ensure!(
         !matches!(prior, Some(Record::Account { .. })),
         "Owner account already exists"
+    );
+    ensure!(
+        replace_pending || prior.is_none(),
+        "Owner enrollment already exists; use the saved setup or explicitly issue a replacement while stopped"
     );
     let code = format!("swe_{}", URL_SAFE_NO_PAD.encode(random::<32>()?));
     let issued_at = now()?;
@@ -270,6 +284,21 @@ mod tests {
         assert!(!enrollment_active(&record(at - TTL - 1)));
         assert!(!enrollment_active(&record(at + 60)));
     }
+    #[test]
+    fn automatic_first_enrollment_never_replaces_a_pending_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        super::super::issue_access_key(&root, false).unwrap();
+        let first = issue_first_enrollment(&root).unwrap();
+        let saved = fs::read(root.join(FILE)).unwrap();
+        assert!(issue_first_enrollment(&root).is_err());
+        assert_eq!(fs::read(root.join(FILE)).unwrap(), saved);
+        let replacement = issue_enrollment(&root).unwrap();
+        assert_ne!(first, replacement);
+        assert_ne!(fs::read(root.join(FILE)).unwrap(), saved);
+    }
+
     #[test]
     fn enrollment_is_private_expiring_replaceable_and_create_once() {
         let dir = tempfile::tempdir().unwrap();

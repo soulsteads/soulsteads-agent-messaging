@@ -621,10 +621,18 @@ pre, .message { white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0
 .configuration-kicker { margin: .85rem 0 .25rem; color: var(--brand-strong); font-size: .72rem; font-weight: 750; letter-spacing: .11em; }
 .configuration-intro, .configuration-toolbar p, .configuration-card p, .connector-card p { color: var(--muted); }
 .configuration-intro { margin-top: .4rem; }
+/* Keep the same Back and pending-approval action available while editing
+   deep settings, without pinning the full title or moving keyboard focus. */
+.configuration-navigation { position: sticky; inset-block-start: 0; z-index: 4; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .35rem .65rem; padding-block: .35rem; background: var(--canvas); border-bottom: 1px solid var(--line); }
+.configuration-navigation > button { max-width: 100%; }
+.configuration-view :is(input, select, textarea, summary, button, [tabindex]) { scroll-margin-block-start: calc(var(--control-size) + 1.5rem); }
 .configuration-back { min-height: var(--control-size); padding-inline: .3rem; background: transparent; border-color: transparent; color: var(--brand-strong); }
 .configuration-back:hover { background: var(--brand-soft); }
 .configuration-notice { margin-block: 1rem; padding: .65rem .8rem; border: 1px solid var(--line); border-radius: .6rem; color: var(--brand-strong); background: var(--brand-soft); }
-.configuration-attention { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem 1rem; margin-block: 1rem; padding: .65rem .8rem; border: 1px solid #d8b277; border-inline-start: 4px solid #a26216; border-radius: .6rem; background: #fff9ee; color: #593a1b; }
+.configuration-attention { min-width: 0; max-width: 100%; }
+.configuration-attention button { min-height: var(--control-size); max-width: 100%; white-space: normal; overflow-wrap: anywhere; border-color: #d8b277; border-inline-start: 4px solid #a26216; background: #fff9ee; color: #593a1b; }
+.configuration-attention button:hover:not(:disabled) { background: #fff1d9; }
+.configuration-attention button:focus-visible { outline-offset: .2rem; }
 .configuration-view [role=status]:empty { display: none; }
 .configuration-toolbar { display: flex; justify-content: space-between; align-items: end; gap: 1.25rem; margin-block: 1.25rem .85rem; }
 .configuration-toolbar h3, .configuration-card h3 { font-size: 1.2rem; }
@@ -648,12 +656,50 @@ pre, .message { white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0
 .connector-chip { border-radius: 1rem; background: #eef1f4; color: #485a6d; padding: .22rem .48rem; font-size: .72rem; font-weight: 700; white-space: nowrap; }
 .connector-chip[data-tone=ready] { background: var(--brand-soft); color: var(--brand-strong); }
 .connector-chip[data-tone=attention] { background: #fff2d9; color: #775000; }
+.configuration-actions[hidden] { display:none; }
+.setup-harness-fields { display:grid; gap:.5rem; padding:.65rem; border:1px solid var(--line); border-radius:.6rem; background:var(--tint); }
+.setup-harness-fields[hidden],.setup-harness-secret[hidden] { display:none; }
+.configuration-card .configuration-confirm { display:flex; align-items:flex-start; gap:.5rem; }
+.configuration-card .configuration-confirm input { width:auto; flex:none; margin-top:.2rem; }
+.setup-harness-fields code { overflow-wrap:anywhere; white-space:normal; }
+.setup-harness-fields .configuration-hint { font-size:.85rem; line-height:1.45; color:var(--muted); margin:0; }
+.setup-harness-secret { display:grid; gap:.5rem; }
+.setup-candidate-list { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,13rem),1fr)); gap:.6rem; padding:0; margin:.4rem 0; list-style:none; }
+.setup-candidate-list li { display:grid; gap:.3rem; padding:.7rem; border:1px solid var(--line); border-radius:.6rem; min-width:0; }
+.setup-candidate-list span,.setup-candidate-list a { font-size:.83rem; overflow-wrap:anywhere; }
+.setup-candidate-list a { color:var(--brand-strong); }
+@media (min-width:24rem) and (max-width:40rem) { .configuration-steps li:last-child:nth-child(odd) { grid-column:1 / -1; } }
+.setup-only-welcome { margin: clamp(.8rem,3vw,2rem); padding: clamp(1rem,4vw,2rem); border-radius: var(--radius); background: var(--tint); }
+.setup-only-welcome p { color: var(--muted); margin-block: .5rem 1rem; }
+.configuration-steps code { overflow-wrap: anywhere; white-space: normal; }
+.welcome-setup { margin-block-start: .85rem; color: var(--brand-strong); border-color: var(--line); }
+.configuration-guide { background: var(--surface); border-block-start: 3px solid var(--brand); }
+.configuration-steps { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%, 13rem),1fr)); gap: .65rem; list-style: none; padding: 0; margin-block: .95rem 0; counter-reset: setup; }
+.configuration-steps li { display: grid; grid-template-rows: auto 1fr auto; gap: .5rem; padding: .75rem; border: 1px solid var(--line); border-radius: .7rem; counter-increment: setup; min-width: 0; }
+.configuration-steps h4 { font-size: .95rem; line-height: 1.35; }
+.configuration-steps h4::before { content: counter(setup); display: inline-grid; place-items: center; width: 1.55rem; height: 1.55rem; margin-inline-end: .4rem; border-radius: 50%; background: var(--brand-soft); color: var(--brand-strong); font-size: .8rem; font-weight: 750; }
+.configuration-steps p { font-size: .83rem; margin: 0; }
+@media (min-width: 24rem) and (max-width: 40rem) {
+  .configuration-steps { grid-template-columns: repeat(2,minmax(0,1fr)); }
+}
+.configuration-steps button { justify-self: start; max-width: 100%; white-space: normal; }
+.configuration-connectors { margin-block-start: 1.4rem; }
+.configuration-connectors > h3 { font-size: 1.2rem; }
+.configuration-connectors > p { color: var(--muted); margin-block: .3rem .8rem; }
+.configuration-card h3:focus, .configuration-connectors h3:focus { outline-offset: .25rem; }
 .configuration-card { margin-block-start: 1rem; padding: clamp(.9rem, 3vw, 1.4rem); }
 .configuration-card > p { margin-top: .32rem; }
 .configuration-card form { margin-top: .8rem; }
 .configuration-card fieldset { display: grid; gap: .6rem; min-width: 0; margin: 0; padding: 0; border: 0; }
 .configuration-card label { display: grid; gap: .25rem; min-width: 0; }
 .configuration-field small { display: block; margin-top: .2rem; color: var(--muted); }
+.configuration-settings-group { min-width: 0; border: 1px solid var(--line); border-radius: .65rem; padding: .7rem .85rem; }
+.configuration-settings-group > h4 { margin: 0; font-weight: 650; }
+.configuration-settings-group > summary { min-height: var(--control-size); padding-block: .35rem; cursor: pointer; font-weight: 650; }
+.configuration-settings-group > summary:focus-visible { outline-offset: .2rem; }
+.configuration-group-fields { display: grid; gap: .6rem; min-width: 0; margin-top: .45rem; }
+.configuration-group-fields > p { font-size: .9rem; margin: 0; }
+.configuration-group-pending:not([hidden]) { display: inline-block; margin-inline-start: .5rem; font-size: .8rem; font-weight: 500; color: var(--muted); }
 .configuration-card textarea { resize: vertical; }
 .configuration-card select[multiple] { min-height: 5rem; }
 .configuration-card .configuration-check { display: flex; align-items: center; justify-content: space-between; min-height: var(--control-size); gap: .75rem; border-bottom: 1px solid var(--line); padding: .35rem .4rem .35rem 0; cursor: pointer; }
@@ -664,6 +710,44 @@ pre, .message { white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0
 .connector-detail .connector-instructions { margin-block: .85rem 1rem; border-radius: .5rem; padding: .55rem .7rem; background: var(--tint); }
 .configuration-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem 1rem; margin-top: .4rem; }
 .configuration-actions p { flex-basis: 100%; }
+/* First-run has its own refresh action. Keep the two essential actions in
+   the opening screen even when the system font wraps their labels. Retain
+   the generic reload control when no setup form is available (load failure)
+   or when completion is already staged. */
+.configuration-view:has(#setup-only-backend) .configuration-header {
+  padding-block-end: .6rem;
+}
+.configuration-view:has(#setup-only-backend) .configuration-intro,
+.configuration-view:has(#setup-only-backend) #configuration-refresh {
+  display: none;
+}
+.configuration-view:has(#setup-only-backend) .configuration-guide .configuration-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: stretch;
+  gap: .55rem;
+}
+.configuration-view:has(#setup-only-backend) .configuration-guide .configuration-actions button {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.configuration-view:has(#setup-only-backend) .configuration-guide .configuration-actions p {
+  grid-column: 1 / -1;
+}
+@media (min-width: 45rem) {
+  .configuration-view:has(#setup-only-backend) .configuration-guide .configuration-actions {
+    grid-template-columns: repeat(2, minmax(0, 15rem));
+  }
+}
+
+.connector-credential-setup { margin-block: 1rem; padding: .9rem; border: 1px solid var(--line); border-radius: .7rem; background: var(--tint); }
+.connector-credential-setup h4 { margin-block-end: .35rem; }
+.connector-credential-setup form { margin-block-start: .65rem; }
+.connector-authentication { font-weight: 650; }
+.connector-authentication[data-tone=ready] { color: var(--brand-strong); }
+.connector-authentication[data-tone=ready]::before { content: '✓ '; }
+
 @media (max-width: 40rem) {
   .configuration-header, .configuration-toolbar { align-items: stretch; flex-direction: column; gap: .65rem; }
   .configuration-header > button, .configuration-agent { width: fit-content; }

@@ -15,7 +15,70 @@
   const request = (method = 'GET', body) => api(endpoint, method, body);
   let model, busy = false, saving = false, stale = false, attempted = false;
   let forms = [], updateCards = [], selectedAgent, selectedConnector, selectedProfile;
+  const connectorDisclosure = new Map();
   let requiredTarget, activeLoad, liveRead, liveFailures = 0;
+  let returnComposer;
+  let visibleField, resizeFocusFrame = 0;
+  // Track the actually visible, focused editor control before a CSS viewport
+  // resize. A fold/unfold or window reflow can otherwise leave the still
+  // focused field above/below the viewport while its value is being edited.
+  function focusedFieldView() {
+    const field = document.activeElement;
+    if (panel.hidden || state.locked || !field?.matches('input:not([type=checkbox]), textarea, select')
+      || !container.contains(field) || field.matches(':disabled') || !field.getClientRects().length) return undefined;
+    const box = field.getBoundingClientRect();
+    const viewport = window.visualViewport;
+    const left = viewport?.offsetLeft ?? 0, top = viewport?.offsetTop ?? 0;
+    const nav = panel.querySelector('.configuration-navigation')?.getBoundingClientRect();
+    return {field, width:innerWidth, height:innerHeight,
+      visible:box.left >= left-1 && box.right <= left+(viewport?.width ?? innerWidth)+1
+        && box.top >= Math.max(top,nav?.bottom ?? top)-1
+        && box.bottom <= top+(viewport?.height ?? innerHeight)+1};
+  }
+  function rememberFocusedField() {
+    const current = focusedFieldView();
+    // A scroll event caused by the resize itself is not pre-resize evidence.
+    // Keep the older observation until the resize handler has settled.
+    if (visibleField?.field === current?.field && current
+      && (visibleField.width !== current.width || visibleField.height !== current.height)) return;
+    visibleField = current;
+  }
+  function cancelResizeFocus() {
+    if (resizeFocusFrame) cancelAnimationFrame(resizeFocusFrame);
+    resizeFocusFrame = 0;
+    visibleField = undefined;
+  }
+  function noteResizeInteraction() {
+    // A deliberate wheel, pointer, touch or key action wins over a queued
+    // resize correction. Merely observing a new approval never scrolls.
+    if (!resizeFocusFrame) return;
+    cancelResizeFocus();
+    visibleField = focusedFieldView();
+  }
+  function restoreFieldAfterResize() {
+    const previous = visibleField, current = focusedFieldView();
+    if (resizeFocusFrame) cancelAnimationFrame(resizeFocusFrame);
+    resizeFocusFrame = 0;
+    if (!previous?.visible || !current || previous.field !== current.field
+      || (previous.width === current.width && previous.height === current.height)) {
+      visibleField = current;
+      return;
+    }
+    const scrollAtResize = [scrollX,scrollY];
+    const field = current.field;
+    resizeFocusFrame = requestAnimationFrame(() => {
+      resizeFocusFrame = 0;
+      const next = focusedFieldView();
+      if (next?.field === field && !next.visible
+        && scrollX === scrollAtResize[0] && scrollY === scrollAtResize[1]) {
+        // Retain the existing focus/selection and only reveal the control.
+        // No scroll if it was already out of view, navigation/access changed,
+        // or the reader moved intentionally while the resize settled.
+        field.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});
+      }
+      visibleField = focusedFieldView();
+    });
+  }
   let liveReceivedAt = performance.now();
   function retireLoad() {
     if (!activeLoad) return;
@@ -29,18 +92,27 @@
   };
   const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   const statusText = (message) => { notice.textContent = message; };
-  const clearCredentialInput = () => { const input=container.querySelector('#telegram-replacement-token'); if (input) input.value=''; const submit=container.querySelector('#telegram-rotate-token'); if (submit) submit.disabled=true; };
+  const clearCredentialInput = () => {
+    const input=container.querySelector('#telegram-replacement-token');
+    if (input) input.value='';
+    const submit=container.querySelector('#telegram-rotate-token');
+    if (submit) submit.disabled=true;
+    for (const secret of container.querySelectorAll('[data-connector-secret]')) secret.value='';
+    for (const action of container.querySelectorAll('[data-credential-submit]')) action.disabled=true;
+  };
   function sync() {
     container.setAttribute('aria-busy', String(busy));
     refresh.disabled = busy || state.locked;
     // A configuration write owns its current form until it settles. Reads
     // can be retired when leaving the panel; writes must not be abandoned.
     back.disabled = saving || state.locked;
+    document.querySelector('#configuration-attention-back').disabled = back.disabled;
     for (const control of container.querySelectorAll('[data-configuration-navigation]')) control.disabled = busy || state.locked;
     for (const update of updateCards) update();
     for (const form of forms) {
       form.fieldset.disabled = busy || state.locked;
       const edits = form.changes();
+      form.updateDisclosure?.(edits);
       form.save.disabled = busy || stale || !form.canSave(edits) || !Object.keys(edits).length;
     }
   }
@@ -56,14 +128,45 @@
       if (field.kind === 'list') return input.value.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
       return input.value;
     };
+    let baselineValue = field.value, legacyRange = field.savedOutsideRange;
+    const applyBounds = () => {
+      if (field.kind !== 'number' || !Number.isSafeInteger(field.min) || !Number.isSafeInteger(field.max)) return;
+      // Existing above-cap values remain readable and unchanged; an unrelated
+      // valid edit must not be blocked by an untouched legacy number.
+      const sameLegacy = legacyRange && equal(read(), baselineValue);
+      if (sameLegacy) {
+        input.removeAttribute('min');
+        input.removeAttribute('max');
+      } else {
+        input.min = String(field.min);
+        input.max = String(field.max);
+      }
+    };
     const write = (value) => {
       if (field.kind === 'boolean') input.checked = !!value;
       else input.value = field.kind === 'list' ? (value ?? []).join('\n') : (value ?? '');
+      applyBounds();
     };
     write(field.value);
-    return {key: field.key, input, read, write};
+    input.addEventListener('input', applyBounds);
+    const markSaved = () => {
+      baselineValue = read();
+      if (Number.isSafeInteger(baselineValue) && baselineValue >= field.min && baselineValue <= field.max) legacyRange = false;
+      applyBounds();
+    };
+    return {key: field.key, input, read, write, help: field.help, markSaved};
   }
-  function addForm(parent, key, fields, makeBody, canSave = () => true, saveLabel = 'Save changes') {
+  // Access and service identity remain visible. Only known optional reply,
+  // routing and formatting controls go under Advanced; new fields default
+  // to Basic rather than silently hiding an unfamiliar configuration.
+  const advancedConnectorFields = new Set([
+    'nativeCommands','respondToMentions','respondToReplies','respondToImplicitTopicReplies',
+    'respondToThreadReplies','respondToAllMessages','threadIsolation','triggerPatterns',
+    'formatHtml',
+  ]);
+  const connectorFieldGroup = key => key.startsWith('attachments.') ? 'attachments'
+    : advancedConnectorFields.has(key) ? 'advanced' : 'basic';
+  function addForm(parent, key, fields, makeBody, canSave = () => true, saveLabel = 'Save changes', connectorGroups = false) {
     const element = node('form'), fieldset = node('fieldset');
     // Each form names what it saves; identical "Save changes" buttons are
     // indistinguishable in a screen-reader button list.
@@ -74,25 +177,78 @@
     const changes = () => Object.fromEntries(fields.filter(f => !equal(f.read(), baseline.get(f.key))).map(f => [f.key, f.read()]));
     const result = node('p'); result.setAttribute('role', 'status');
     const form = {key, fields, baseline, changes, fieldset, save, result, canSave};
-    for (const f of fields) {
+    const groups = new Map();
+    if (connectorGroups) {
+      const definitions = [
+        ['basic','Basic settings','Connection, access and security.'],
+        ['advanced','Advanced settings','Fine-tune replies, commands, threads and formatting.'],
+        ['attachments','Attachments','Control permitted uploads and limits. The backend or transport may impose lower limits.'],
+      ];
+      const present = definitions.filter(([id]) => fields.some(f => connectorFieldGroup(f.key) === id));
+      for (const [id,title,help] of present) {
+        const section = node(id === 'basic' || present.length === 1 ? 'section' : 'details');
+        section.className = 'configuration-settings-group';
+        section.dataset.settingsGroup = id;
+        const disclosure = section.tagName === 'DETAILS';
+        const titleRow = node(disclosure ? 'summary' : 'h4',title);
+        const pending = node('span');
+        pending.className = 'configuration-group-pending';
+        pending.hidden = true;
+        pending.setAttribute('role','status');
+        titleRow.append(pending);
+        const body = node('div');
+        body.className = 'configuration-group-fields';
+        body.append(node('p',help));
+        section.append(titleRow,body);
+        if (disclosure) {
+          section.open = connectorDisclosure.get(key)?.has(id) || false;
+          section.addEventListener('toggle', () => {
+            if (!section.isConnected) return;
+            const open = connectorDisclosure.get(key) || new Set();
+            if (section.open) open.add(id); else open.delete(id);
+            connectorDisclosure.set(key,open);
+          });
+          // Native constraint validation must be able to focus an invalid
+          // control even if an edited section was collapsed before Save.
+          section.addEventListener('invalid', () => { section.open = true; }, true);
+        }
+        groups.set(id,{body,pending});
+        fieldset.append(section);
+      }
+      form.updateDisclosure = edits => {
+        for (const [id,{pending}] of groups) {
+          const count = Object.keys(edits).filter(k => connectorFieldGroup(k) === id).length;
+          const text = count ? `${count} unsaved ${count === 1 ? 'edit' : 'edits'}` : '';
+          if (pending.textContent !== text) pending.textContent = text;
+          pending.hidden = !count;
+        }
+      };
+    }
+    for (const [index,f] of fields.entries()) {
+      const target = connectorGroups ? groups.get(connectorFieldGroup(f.key)).body : fieldset;
       const label = node('label');
       if (f.input.type === 'checkbox') label.className = 'configuration-check';
       label.append(node('span', f.label), f.input);
-      if (f.input.tagName === 'TEXTAREA') {
-        const help = node('small', 'One entry per line.');
-        help.id = `configuration-help-${forms.length}-${fieldset.childElementCount}`;
+      if (f.input.tagName === 'TEXTAREA' || f.help) {
+        const helpText = [f.input.tagName === 'TEXTAREA' ? 'One entry per line.' : '', f.help || ''].filter(Boolean).join(' ');
+        const help = node('small', helpText);
+        help.id = `configuration-help-${forms.length}-${index}`;
         f.input.setAttribute('aria-describedby', help.id);
         const field = node('div');
         field.className = 'configuration-field';
         field.append(label, help);
-        fieldset.append(field);
+        target.append(field);
       } else {
-        fieldset.append(label);
+        target.append(label);
       }
     }
     const actions = node('div');
     actions.className = 'configuration-actions';
     actions.append(save, result);
+    if (connectorGroups) {
+      const help = node('p','Save changes in all sections together. Saved settings take effect after a service restart.');
+      actions.prepend(help);
+    }
     fieldset.append(actions);
     element.append(fieldset);
     parent.append(element);
@@ -111,7 +267,7 @@
         if (state.locked) return;
         model = next;
         liveReceivedAt = performance.now();
-        for (const f of fields) baseline.set(f.key, f.read());
+        for (const f of fields) { baseline.set(f.key, f.read()); f.markSaved?.(); }
         retained.delete(key);
         result.textContent = 'Saved. Restart the service to apply.';
         statusText('Saved changes are waiting for a service restart.');
@@ -197,7 +353,9 @@
     if (connector.id === 'web') return ['Built in', 'ready'];
     if (!connector.setupConfigured) return ['Needs setup', 'attention'];
     if (connector.usesPairing && !observedLive(connector).connectionVerified) return ['Pairing check', 'muted'];
-    return ['Configured', 'ready'];
+    if (!stale && connector.credentialAuthentication === 'authenticated') return ['Authenticated', 'ready'];
+    if (observedLive(connector).connectionVerified) return ['Configured · running', 'muted'];
+    return ['Configured · unverified', 'muted'];
   }
   function connectionStatus(connector) {
     const live = observedLive(connector);
@@ -252,6 +410,140 @@
     note.append(link, '.');
     return note;
   }
+  function credentialAuthenticationLabel(status) {
+    return ({
+      missing:'Not configured',
+      not_verified:'Saved settings are unverified',
+      invalid_or_unreachable:'Authentication failed or service unreachable',
+      authenticated:'Authenticated · saved credential verified',
+      authenticated_webhook_conflict:'Credential authenticated, but a webhook prevents polling',
+      bot_authenticated_app_pending:'Bot token authenticated; app-level token checked on Socket Mode startup',
+    })[status] || 'Not configured';
+  }
+  function credentialCanEnable(status) {
+    return ['authenticated','bot_authenticated_app_pending'].includes(status);
+  }
+  const credentialHelp = {
+    telegram:'Create a dedicated bot with BotFather and obtain its bot token.',
+    slack:'Create a Slack app, install it in your workspace, enable Socket Mode, and obtain its bot token and app-level token with connections:write.',
+    discord:'Create a Discord application bot, enable Message Content intent, and invite the bot to the intended channel.',
+    matrix:'Use a dedicated Matrix account on the host-approved homeserver and obtain its access token.',
+    mattermost:'Create a bot account on the host-approved Mattermost server and obtain its token.',
+  };
+  function addCredentialSetup(agent, connector, card) {
+    if (!connector.credentialSetupEnrolled) return;
+    const section = node('section');
+    section.className = 'connector-credential-setup';
+    if (!connector.credentialSetupAllowed) {
+      const enabled=connector.fields?.some(field=>field.key==='enabled'&&field.value);
+      section.append(node('h4','Connect your account'),
+        node('p',enabled
+          ? 'The connector is enabled. Disable it and restart before staging a new credential. Use the dedicated live rotation flow where supported.'
+          : ['matrix','mattermost'].includes(connector.id)
+          ? 'The host must explicitly enroll a reviewed server URL before credential entry is available. Use local workspace configure, then restart. A default or unreviewed destination is not used.'
+          : 'The running host has not admitted credential entry for this connection, or its credentials are managed by the host. Use local workspace configure.'));
+      card.append(section);
+      return;
+    }
+    section.append(node('h4','Connect your account'),
+      node('p',credentialHelp[connector.id] || 'Use a dedicated account for this connection.'),
+      node('p','Keep the app disabled until you have a successful Workspace reply. Set the allowed users, enter the app credentials, and check authentication before enabling. Saved credentials are never displayed again. Authentication does not start the connection or prove message delivery.'));
+    const current = () => model.agents.find(a=>a.id===agent.id)?.connectors.find(c=>c.id===connector.id);
+    if (!model.credentialOwnerSession) {
+      section.append(node('p','Sign in using the normal owner username and password to enter app credentials. If no owner account exists, stop Messaging and have the host issue a one-time enrollment code before restarting. Integration access keys cannot write credentials.'));
+      card.append(section);
+      return;
+    }
+    const form = node('form');
+    const fieldset = node('fieldset');
+    const secrets = new Map();
+    for (const requirement of connector.credentialRequirements) {
+      const label = node('label');
+      const input = node('input');
+      input.type='password';
+      input.autocomplete='off';
+      input.maxLength=4096;
+      input.required=true;
+      input.dataset.connectorSecret='';
+      label.append(node('span',requirement.label),input);
+      secrets.set(requirement.key,input);
+      fieldset.append(label);
+    }
+    const actions = node('div');
+    actions.className='configuration-actions';
+    const save = node('button','Save credentials');
+    save.type='submit';
+    save.className='primary';
+    save.dataset.credentialSubmit='';
+    const test = node('button','Check saved authentication');
+    test.type='button';
+    test.dataset.configurationNavigation='';
+    const authentication = node('p');
+    authentication.setAttribute('role','status');
+    authentication.className='connector-authentication';
+    actions.append(save,test,authentication);
+    fieldset.append(actions);
+    form.append(fieldset);
+    section.append(form);
+    card.append(section);
+    let verifying=false;
+    function syncCredential() {
+      const item=current();
+      const blocked=busy||stale||state.locked||!model.credentialOwnerSession||!item?.credentialSetupAllowed;
+      fieldset.disabled=blocked;
+      save.disabled=blocked||[...secrets.values()].some(input=>!input.value);
+      test.disabled=blocked||!item?.credentialConfigured;
+      const status=stale?'not_verified':item?.credentialAuthentication;
+      const text=verifying?'Verifying saved credentials…':!item?.credentialConfigured?'Not configured':credentialAuthenticationLabel(status);
+      if(authentication.textContent!==text)authentication.textContent=text;
+      authentication.dataset.tone=!verifying&&!stale&&status==='authenticated'?'ready':'muted';
+    }
+    updateCards.push(syncCredential);
+    form.addEventListener('input',syncCredential);
+    form.addEventListener('submit',async event=>{
+      event.preventDefault();
+      if(save.disabled||!form.reportValidity())return;
+      const values=Object.fromEntries([...secrets].map(([key,input])=>[key,input.value]));
+      // Never keep credential values in retained settings drafts or retry them automatically.
+      for(const input of secrets.values())input.value='';
+      busy=saving=true;
+      statusText('Saving credential fields to the private host…');
+      sync();
+      try{
+        const next=await api(endpoint+'/stage-credentials','POST',{agent:agent.id,connector:connector.id,revision:model.revision,values});
+        if(state.locked)return;
+        const drafts=captureDrafts();
+        model=next;
+        liveReceivedAt=performance.now();
+        render(drafts);
+        statusText('Credentials saved. Check authentication while the app is off, then enable it after a successful Workspace reply.');
+      }catch(error){
+        if(state.locked)return;
+        if(error.httpStatus===409)stale=true;
+        statusText('Credential save was not confirmed. Reload configuration before entering credentials again.');
+      }finally{
+        busy=saving=false;
+        sync();
+      }
+    });
+    test.addEventListener('click',async()=>{
+      if(test.disabled)return;
+      busy=saving=verifying=true;
+      sync();
+      try{
+        const checked=await api(endpoint+'/test-credentials','POST',{agent:agent.id,connector:connector.id,revision:model.revision});
+        if(state.locked)return;
+        current().credentialAuthentication=checked.status;
+      }catch(error){
+        if(state.locked)return;
+        if(error.httpStatus===409)stale=true;
+        if(current())current().credentialAuthentication='invalid_or_unreachable';
+      }finally{
+        busy=saving=verifying=false;
+        sync();
+      }
+    });
+  }
   function addConnectorCards(agent, parent) {
     const cards = node('div');
     cards.className = 'connector-grid';
@@ -295,10 +587,17 @@
   }
   function addAgentDirectory(agent, parent) {
     const directory = agent.directory;
-    if (!directory) return;
     const section = node('section');
     section.className = 'panel configuration-card configuration-backend';
-    section.append(node('h3', 'Agent directory'), node('p', 'Choose a host-approved working directory. Changes apply after a service restart. Backend overrides still take precedence. Restore the previous directory if an existing chat cannot resume.'));
+    const title = node('h3','Agent directory');
+    title.id = 'setup-directory-title';
+    title.tabIndex = -1;
+    section.append(title,node('p','Choose a host-approved working directory. Changes apply after a service restart. Backend overrides still take precedence. Restore the previous directory if an existing chat cannot resume.'));
+    if (!directory) {
+      section.append(node('p','The current working directory is host-managed. Newly prepared local workspaces use a dedicated files directory unless the native backend has its own reviewed working directory. Ask the host to enroll additional directory choices; this page does not browse the host filesystem.'));
+      parent.append(section);
+      return;
+    }
     const kinds = new Map([
       ['soulsteads', 'Soulsteads Agent Home'], ['hermes', 'Hermes profile'],
       ['openclaw', 'OpenClaw'], ['custom', 'Custom'], ['unconfirmed', 'Unconfirmed'],
@@ -343,10 +642,104 @@
     });
     parent.append(section);
   }
+  // The first-run guide navigates the existing authenticated, revision-checked
+  // editor. It neither grants new host authority nor starts a backend.
+  function addSetupGuide(agent, parent) {
+    const section = node('section');
+    section.className = 'panel configuration-card configuration-guide';
+    section.setAttribute('aria-labelledby','setup-guide-title');
+    const title = node('h3','Set up this agent');
+    title.id = 'setup-guide-title';
+    section.append(title,node('p','Choose the backend, model and working directory. Get a successful reply in this Workspace, then enable optional chat apps. Browser chat is built in.'));
+    const steps = node('ol');
+    steps.className = 'configuration-steps';
+    const step = (label, action, activate) => {
+      const item = node('li');
+      const name = node('h4',label);
+      const detail = node('p');
+      const button = node('button',action);
+      button.type = 'button';
+      button.dataset.configurationNavigation = '';
+      button.addEventListener('click',activate);
+      item.append(name,detail,button);
+      steps.append(item);
+      return {detail,button};
+    };
+    const focusSection = id => {
+      const target = document.getElementById(id);
+      target?.focus();
+      target?.scrollIntoView({block:'start'});
+    };
+    const backend = step('Choose a backend','Review backend',() => focusSection('setup-backend-title'));
+    const profile = step('Review model and endpoint','Review model and endpoint',() => {
+      const current = model.agents.find(a => a.id === agent.id);
+      if (!current) return;
+      if (selectedProfile !== current.defaultBackend && current.backends.some(b => b.id === current.defaultBackend && b.available)) {
+        const drafts = captureDrafts();
+        selectedProfile = current.defaultBackend;
+        render(drafts);
+      }
+      focusSection('setup-profile-title');
+    });
+    const directory = step('Choose working directory','Review directory',() => focusSection('setup-directory-title'));
+    const finish = step('Get your first Workspace reply','Return to chat',() => back.click());
+    const connectors = step('Enable chat apps after your first reply (optional)','Choose chat apps',() => focusSection('setup-connectors-title'));
+    section.append(steps);
+    parent.append(section);
+    updateCards.push(() => {
+      const current = model.agents.find(a => a.id === agent.id);
+      if (!current) return;
+      const chosen = current.backends.find(b => b.id === current.defaultBackend);
+      const describe = (node, text) => { if (node.textContent !== text) node.textContent = text; };
+      describe(backend.detail, chosen?.available
+        ? chosen.harnessGenerated && !stale && chosen.modelReplyVerifiedThisRun
+          ? chosen.label + ' is configured. A Workspace reply succeeded this run.'
+          : chosen.label + ' is configured. Account and model availability are not verified.'
+        : 'No usable saved backend. Install and configure the backend on the Messaging host first.');
+      const provider = chosen?.harnessProvider;
+      const preset = provider?.presets.find(p => p.id === provider.selected);
+      if (!chosen?.available) {
+        describe(profile.detail,'Choose a usable backend first.');
+      } else if (preset) {
+        describe(profile.detail,'Saved preset: ' + preset.id + ' · ' + preset.model + '. The endpoint is not contacted here.');
+      } else if (chosen.harnessGenerated) {
+        describe(profile.detail,'Saved native model: ' + chosen.harnessGenerated.model + ' · ' + chosen.harnessGenerated.kind + (chosen.modelReplyVerifiedThisRun?'. Model replied successfully this run.':'. Provider access is not verified until your first reply.'));
+      } else if (chosen.id === 'soulsteads') {
+        describe(profile.detail,'Native Harness endpoint and model are host-managed until an approved preset is enrolled.');
+      } else {
+        describe(profile.detail,'Configure the optional model ID here. Provider sign-in and endpoint are managed by ' + chosen.label + ' on the host.');
+      }
+      profile.button.disabled = busy || state.locked || !current.backends.some(b => b.available);
+      const selected = current.directory?.selected;
+      describe(directory.detail, selected === '@default'
+        ? 'Messaging default session directory.'
+        : selected
+        ? 'Saved choice: ' + selected + '. Backend-specific directory settings still take precedence.'
+        : 'Current directory is host-managed. Review the default or ask the host to approve another directory.');
+      const apps = current.connectors.filter(c => c.id !== 'web' && c.fields?.some(f => f.key === 'enabled' && f.value));
+      const connected = apps.filter(c => observedLive(c).connectionVerified).length;
+      const authenticated=current.connectors.filter(c=>c.id!=='web'&&!stale&&c.credentialAuthentication==='authenticated').length;
+      describe(connectors.detail, apps.length
+        ? apps.length + ' enabled in saved settings; ' + connected + ' have a recent connection observation. ' + authenticated + ' have saved credential identity verified this run. Send a test message in each app to check delivery.'
+        : chosen?.harnessGenerated && !chosen.modelReplyVerifiedThisRun
+        ? 'Keep chat apps off until your Workspace model replies. You can save and check app credentials now without starting a connection. Skip this step if you only use browser chat.'
+        : 'No external apps enabled. After a successful Workspace reply, enable only the apps you need. Check credentials, connection and delivery separately. Skip this step if you only use browser chat.');
+      describe(finish.detail, stale
+        ? 'Saved settings changed. Reload configuration to confirm what needs to be applied.'
+        : model.pendingRestart
+        ? 'Saved configuration needs a restart. Restart Messaging or its container from the host, reopen this page, then send a message.'
+        : chosen?.harnessGenerated && chosen.modelReplyVerifiedThisRun
+        ? 'A Workspace model reply succeeded this run. This verifies the current model reply, not any chat app or its message delivery.'
+        : 'Send a short message and check that the model replies before enabling chat apps. A saved configuration does not prove that the backend can reply.');
+    });
+  }
   function addBackend(agent, parent) {
     const section = node('section');
     section.className = 'panel configuration-card configuration-backend';
-    section.append(node('h3', 'Agent backend'), node('p', 'The default for new sessions. Existing chats keep their selected backend.'));
+    const title = node('h3', 'Agent backend');
+    title.id = 'setup-backend-title';
+    title.tabIndex = -1;
+    section.append(title, node('p', 'Choose the default for new sessions. Host setup required means the backend is unavailable here. Existing chats keep their selected backend.'));
     const input = node('select');
     input.id = 'configuration-default-backend';
     for (const backend of agent.backends) {
@@ -363,6 +756,71 @@
     () => true, 'Save default backend for ' + agent.id);
     parent.append(section);
   }
+  function addModelReplacement(agent,current,section){
+    const offer=current.modelReplacement;
+    if(!offer)return;
+    const status=node('p',current.modelReplyVerifiedThisRun?'Model replied successfully this run':offer.pending?'Saved replacement · not verified':'Model reply not verified this run');
+    status.className='connector-authentication';status.setAttribute('role','status');
+    status.dataset.tone=current.modelReplyVerifiedThisRun?'ready':'neutral';
+    section.append(status);
+    if(!model.credentialOwnerSession){section.append(node('p','Sign in with your owner username and password to replace a model profile.'));return;}
+    if(offer.pending){
+      const card=node('div');card.className='setup-harness-fields';
+      card.append(node('h4','Replacement saved · restart required'),node('p','Messaging cannot send new messages with this pending replacement. Restart from the host, then explicitly start a new chat with Soulsteads Harness. Your previous chat history and native session are retained.'));
+      const cancel=node('button','Cancel saved replacement');cancel.type='button';
+      const help=node('p','Cancel restores the previous model profile and its previous credential before restart. The new saved key is removed from the active configuration.');help.className='configuration-hint';
+      const outcome=node('p');outcome.setAttribute('role','status');
+      card.append(help,cancel,outcome);section.append(card);
+      updateCards.push(()=>{cancel.disabled=busy||stale||state.locked||!model.credentialOwnerSession;});
+      cancel.addEventListener('click',async()=>{
+        if(cancel.disabled)return;busy=saving=true;sync();
+        try{const next=await api(endpoint+'/cancel-model-replacement','POST',{revision:model.revision});if(state.locked)return;model=next;render();statusText('Saved replacement canceled. Previous model profile restored.');document.getElementById('setup-profile-title')?.focus();}
+        catch(error){if(!state.locked){if(error.httpStatus===409)stale=true;outcome.textContent='Cancel could not be confirmed. Reload configuration before continuing.';}}
+        finally{busy=saving=false;sync();}
+      });return;
+    }
+    if(!offer.available){
+      section.append(node('p',offer.reason==='hostApprovalRequired'?'To replace this model profile, restore the same host-approved HARNESS_BASE_URL and trusted Harness launcher in the service environment, then restart.':'Model replacement is host-managed while external chat apps, Agent Network, linked profiles or peer tools are enabled. For a dedicated local profile, disable the chat apps and Agent Network in Configuration if your host allows it, restart Messaging, then review model correction again. Ask the host to review shared or linked profiles and peer tools.'));
+      return;
+    }
+    const open=node('button','Correct model or API key');open.type='button';open.dataset.configurationNavigation='';
+    const form=node('form');form.hidden=true;form.className='setup-harness-fields';
+    form.append(node('h4','New dedicated model profile'),node('p','Same reviewed endpoint: '+offer.providerEndpoint),node('p','Save a fresh profile; the current chat cannot send with its replacement. After restarting, start a new chat. This never copies the previous API key.'));
+    const kindLabel=node('label','New provider protocol');const kind=node('select');kind.id='replace-model-kind';kindLabel.htmlFor=kind.id;kind.append(new Option('OpenAI-compatible Chat Completions','openai-compat'),new Option('OpenAI Responses','openai-responses'));kind.value=current.harnessGenerated.kind;
+    const modelLabel=node('label','New model ID');const modelId=node('input');modelId.id='replace-model-id';modelId.type='text';modelId.maxLength=128;modelId.autocomplete='off';modelId.value=current.harnessGenerated.model;modelLabel.htmlFor=modelId.id;
+    const authLabel=node('label','New model API key');const auth=node('select');auth.id='replace-model-auth';authLabel.htmlFor=auth.id;
+    auth.append(new Option('Choose explicitly',''),new Option('No API key required','none'),new Option('Use host credential','host'),new Option('Enter a new API key','provided'));auth.querySelector('option[value="host"]').disabled=!offer.hostCredentialAvailable;
+    const secretHelp=node('p','Use your model server key, not a chat-app bot token. The previous key is never copied.');secretHelp.className='configuration-hint';
+    const secretWrap=node('div');secretWrap.className='setup-harness-secret';secretWrap.hidden=true;
+    const keyLabel=node('label','New API key');const key=node('input');key.type='password';key.autocomplete='new-password';key.maxLength=4096;key.id='replace-model-key';key.dataset.connectorSecret='';keyLabel.htmlFor=key.id;secretWrap.append(keyLabel,key);
+    const confirmLabel=node('label');confirmLabel.className='configuration-confirm';const confirm=node('input');confirm.type='checkbox';confirmLabel.append(confirm,node('span','I understand that I must restart and start a new chat. Existing history is retained.'));
+    const save=node('button','Save replacement profile');save.type='submit';save.className='primary';save.dataset.credentialSubmit='';
+    const close=node('button','Cancel editing');close.type='button';const result=node('p');result.setAttribute('role','status');
+    const actions=node('div');actions.className='configuration-actions';actions.append(save,close,result);
+    form.append(kindLabel,kind,modelLabel,modelId,authLabel,auth,secretHelp,secretWrap,confirmLabel,actions);
+    section.append(open,form);
+    function syncReplacement(){
+      const blocked=busy||stale||state.locked||!model.credentialOwnerSession;
+      open.disabled=blocked;
+      for(const control of [kind,modelId,auth,key,confirm,close])control.disabled=blocked;
+      secretWrap.hidden=auth.value!=='provided';
+      const validModel=/^[A-Za-z0-9._:/@+\-]{1,128}$/.test(modelId.value);
+      const validKey=key.value.length>0&&key.value.length<=4096&&!/[\s{}\p{Cc}]/u.test(key.value);
+      save.disabled=blocked||!confirm.checked||!validModel||!auth.value||(kind.value==='openai-responses'&&auth.value==='none')||(auth.value==='provided'&&!validKey)||(auth.value==='host'&&!offer.hostCredentialAvailable);
+    }
+    updateCards.push(syncReplacement);
+    open.addEventListener('click',()=>{form.hidden=false;open.hidden=true;modelId.focus();syncReplacement();});
+    close.addEventListener('click',()=>{key.value='';confirm.checked=false;auth.value='';form.hidden=true;open.hidden=false;open.focus();syncReplacement();});
+    auth.addEventListener('change',()=>{key.value='';syncReplacement();});kind.addEventListener('change',syncReplacement);modelId.addEventListener('input',syncReplacement);key.addEventListener('input',syncReplacement);confirm.addEventListener('change',syncReplacement);
+    form.addEventListener('submit',async event=>{
+      event.preventDefault();if(save.disabled)return;
+      const harness={kind:kind.value,model:modelId.value,authentication:auth.value};if(auth.value==='provided')harness.apiKey=key.value;
+      key.value='';busy=saving=true;sync();
+      try{const next=await api(endpoint+'/model-replacement','POST',{agent:agent.id,revision:model.revision,selection:offer.selection,harness,confirmed:true});if(state.locked)return;model=next;render();statusText('New model profile saved. Restart Messaging, then start a new chat.');document.getElementById('setup-profile-title')?.focus();}
+      catch(error){if(!state.locked){if(error.httpStatus===409)stale=true;result.textContent='Replacement could not be confirmed. Reload saved configuration and review before trying again.';}}
+      finally{busy=saving=false;sync();}
+    });
+  }
   function addBackendProfile(agent, parent) {
     const ready = agent.backends.filter(backend => backend.available);
     const current = ready.find(backend => backend.id === selectedProfile)
@@ -371,8 +829,11 @@
     selectedProfile = current.id;
     const section = node('section');
     section.className = 'panel configuration-card configuration-backend';
-    section.append(node('h3','Backend session defaults'),
-      node('p','Optional model and effort IDs for new sessions. Obtain the available IDs from the native client or a connector that supports /model and /effort. Existing sessions keep their settings.'));
+    const title = node('h3',current.harnessGenerated?'Model and endpoint':'Backend session defaults');
+    title.id = 'setup-profile-title';
+    title.tabIndex = -1;
+    section.append(title,
+      node('p',current.harnessGenerated?'Review this saved model profile. Existing chats stay bound to its reviewed endpoint and model.':'Optional model and effort IDs for new sessions. Obtain the available IDs from the native client or a connector that supports /model and /effort. Existing sessions keep their settings.'));
     const picker = node('div');
     picker.className = 'configuration-agent';
     const label = node('label','Backend profile');
@@ -396,6 +857,12 @@
     picker.append(label,selector);
     section.append(picker);
     if (current.id === 'soulsteads') {
+      const generated=current.harnessGenerated;
+      if(generated){
+        section.append(node('h4','Native Harness provider'),node('p','Endpoint: '+generated.endpoint),node('p','Model: '+generated.model+' · '+generated.kind),node('p','Model API key: '+(generated.credentialConfigured?'configured, not shown':'none')),node('p','This dedicated profile is pinned to its reviewed endpoint and model. Existing sessions remain bound to it. To change destinations, use a separate reviewed native profile.'));
+        addModelReplacement(agent,current,section);
+        parent.append(section);return;
+      }
       const provider = current.harnessProvider;
       if (provider) {
         section.append(node('h4','Native Harness provider'),
@@ -433,6 +900,23 @@
     addForm(section, JSON.stringify([agent.id, 'backend-profile', current.id]), fields,
       values => ({kind:'backendProfile',agent:agent.id,backend:current.id,values}),
       () => true, 'Save ' + current.label + ' session defaults for ' + agent.id);
+    parent.append(section);
+  }
+
+  function addAgentCooldown(agent, parent) {
+    const field = agent.messageCooldown;
+    if (!field) return;
+    const section = node('section');
+    section.className = 'panel configuration-card';
+    section.append(node('h3','Message cooldown'));
+    if (field.hostManaged) {
+      section.append(node('p',field.help));
+    } else {
+      section.append(node('p','Advanced agent setting. Applies to this agent, not other agents or provider limits.'));
+      addForm(section, JSON.stringify([agent.id,'message-cooldown']), [{...control(field),label:field.label}],
+        ({seconds}) => ({kind:'agentCooldown',agent:agent.id,seconds}),
+        () => true, 'Save message cooldown for ' + agent.id);
+    }
     parent.append(section);
   }
 
@@ -495,6 +979,166 @@
     for (const [key, edits] of collectDrafts()) retained.set(key, edits);
     return new Map(retained);
   }
+  function addSetupOnly(parent) {
+    const section = node('section');
+    section.className = 'panel configuration-card configuration-guide';
+    const title=node('h3',model.setupCompletionStaged?'Backend saved · restart required':'Connect your first backend');
+    title.tabIndex=-1;
+    section.append(title);
+    if(model.setupCompletionStaged){
+      const label=new Map([['codex','Codex'],['claude','Claude Code'],['opencode','OpenCode'],['pi','Pi'],['soulsteads','Soulsteads Agent Harness']]).get(model.setupCompletionBackend);
+      section.append(node('p',(label||'The reviewed backend')+' is saved with the dedicated private files directory. No agent or connector is running in this setup-only process.'),
+        node('p','Restart Messaging or its container from the host, then sign in with your existing owner account. Get a successful Workspace reply before enabling optional chat apps.'));
+      if(model.setupCompletionProvider) section.append(node('p','Model: '+model.setupCompletionProvider.model+' · '+model.setupCompletionProvider.kind),node('p','Model API key: '+(model.setupCompletionProvider.credentialConfigured?'configured, not verified':'none')));
+      const discard=node('button','Discard saved setup');discard.type='button';
+      const discardHelp=node('p','Made a mistake? Discard the saved backend and its setup credential before restarting. No agent has run yet.');
+      const discardResult=node('p');discardResult.setAttribute('role','status');
+      const confirmBox=node('div');confirmBox.className='configuration-actions';confirmBox.hidden=true;
+      const confirm=node('button','Confirm discard');confirm.type='button';
+      const keep=node('button','Keep saved setup');keep.type='button';
+      confirmBox.append(node('p','Remove the saved backend and any entered API key? Your owner account is kept.'),confirm,keep);
+      section.append(discardHelp,discard,confirmBox,discardResult);
+      updateCards.push(()=>{discard.disabled=confirm.disabled=keep.disabled=busy||stale||state.locked||!model.credentialOwnerSession;});
+      discard.addEventListener('click',()=>{confirmBox.hidden=false;confirm.focus();});
+      keep.addEventListener('click',()=>{confirmBox.hidden=true;discard.focus();});
+      confirm.addEventListener('click',async()=>{
+        if(confirm.disabled)return;
+        busy=saving=true;sync();
+        try{
+          const next=await api(endpoint+'/discard-setup','POST',{revision:model.revision});
+          if(state.locked)return;
+          model=next;render();statusText('Saved setup discarded. Choose a new backend.');container.querySelector('h3')?.focus();
+        }catch(error){if(!state.locked){if(error.httpStatus===409)stale=true;discardResult.textContent='Discard could not be confirmed. Reload configuration and review the saved state.';}}
+        finally{busy=saving=false;sync();}
+      });
+      parent.append(section);
+      return;
+    }
+    section.append(node('p','Your owner account is ready. Choose an installed, host-controlled backend. No backend will be launched by this step.'));
+    const options=model.setupCandidates||[];
+    const docs=new Map([
+      ['codex','https://github.com/openai/codex#quickstart'],
+      ['claude','https://code.claude.com/docs/en/setup'],
+      ['opencode','https://opencode.ai/docs'],
+      ['pi','https://github.com/earendil-works/pi#readme'],
+      ['soulsteads','https://github.com/soulsteads/soulsteads-agent-harness#readme'],
+    ]);
+    const form=node('form'),fieldset=node('fieldset');
+    const label=node('label','Backend for your first agent');
+    const input=node('select');
+    input.id='setup-only-backend';
+    label.htmlFor=input.id;
+    input.append(new Option('Choose an installed backend',''));
+    for(const candidate of options){
+      const option=new Option(candidate.label,candidate.id);
+      option.disabled=!candidate.available;
+      input.append(option);
+    }
+    fieldset.append(label,input);
+    const native=options.find(item=>item.id==='soulsteads');
+    const harnessFields=node('div');harnessFields.className='setup-harness-fields';harnessFields.hidden=true;
+    const endpointText=node('p','Host-approved model endpoint: ');
+    endpointText.append(node('code',native?.providerEndpoint||'Not configured'));
+    const endpointHelp=node('p','Read-only. Change HARNESS_BASE_URL on the host and restart setup to use another server.');
+    endpointHelp.className='configuration-hint';
+    const kindLabel=node('label','Provider protocol');const kind=node('select');kind.id='setup-harness-kind';kindLabel.htmlFor=kind.id;
+    kind.append(new Option('OpenAI-compatible Chat Completions','openai-compat'),new Option('OpenAI Responses','openai-responses'));
+    const protocolHelp=node('p','Most OpenAI-compatible servers use Chat Completions. Choose Responses only if supported.');
+    protocolHelp.id='setup-harness-protocol-help';protocolHelp.className='configuration-hint';kind.setAttribute('aria-describedby',protocolHelp.id);
+    const modelLabel=node('label','Model ID');const modelId=node('input');modelId.id='setup-harness-model';modelId.type='text';modelId.maxLength=128;modelId.autocomplete='off';modelId.placeholder='Exact model ID from your provider';modelLabel.htmlFor=modelId.id;
+    const authLabel=node('label','Model API key');const auth=node('select');auth.id='setup-harness-auth';authLabel.htmlFor=auth.id;
+    auth.append(new Option('No API key required','none'),new Option('Use host credential','host'),new Option('Enter API key','provided'));
+    auth.querySelector('option[value="host"]').disabled=!native?.hostCredentialAvailable;
+    const authHelp=node('p','Model server key, not a Slack or Discord bot token. Configure chat apps separately.');
+    authHelp.id='setup-harness-auth-help';authHelp.className='configuration-hint';auth.setAttribute('aria-describedby',authHelp.id);
+    const keyLabel=node('label','API key');const key=node('input');key.id='setup-harness-key';key.type='password';key.maxLength=4096;key.autocomplete='new-password';key.dataset.connectorSecret='';keyLabel.htmlFor=key.id;
+    const keyField=node('div');keyField.className='setup-harness-secret';keyField.append(keyLabel,key);keyField.hidden=true;
+    const help=node('p','This creates a private ordinary-chat profile without tools. Saving does not contact the model. Your API key is never shown again. Try your first message after restarting.');
+    help.className='configuration-hint';
+    harnessFields.append(endpointText,endpointHelp,kindLabel,kind,protocolHelp,modelLabel,modelId,authLabel,auth,authHelp,keyField,help);
+    fieldset.append(harnessFields);
+    const installed=node('ul');
+    installed.className='setup-candidate-list';
+    installed.setAttribute('aria-label','Detected backend launchers');
+    for(const candidate of options){
+      const item=node('li');
+      const nativeStatus=candidate.id==='soulsteads'&&candidate.launcherAvailable?'Installed launcher · host-approved HARNESS_BASE_URL required':'Not available in the service’s trusted PATH';
+      item.append(node('strong',candidate.label),node('span',candidate.available?'Launcher detected · runtime and account unverified':nativeStatus));
+      if(candidate.id==='soulsteads'&&!candidate.providerEndpoint) item.append(node('span','Set HARNESS_BASE_URL in the trusted Messaging service environment, then restart this setup-only process.'));
+      const url=docs.get(candidate.id);
+      if(url&&!candidate.available&&!candidate.launcherAvailable){
+        const link=node('a','Official installation guide');
+        link.href=url;link.target='_blank';link.rel='noopener noreferrer';
+        item.append(link);
+      }
+      installed.append(item);
+    }
+    const actions=node('div');
+    actions.className='configuration-actions';
+    const save=node('button','Save backend and continue');
+    save.type='submit';save.className='primary';
+    const recheck=node('button','Refresh detected backends');
+    recheck.type='button';recheck.dataset.configurationNavigation='';
+    const result=node('p');result.setAttribute('role','status');
+    actions.append(save,recheck,result);
+    fieldset.append(actions,installed,node('p','Existing native Harness profiles and other endpoint destinations remain managed on the host; the first-run option creates a new private profile only.'),
+      node('p','Working directory: the dedicated private files folder. To use another directory, enroll it on the host and select the approved choice after setup.'));
+    form.append(fieldset);
+    section.append(form,node('p','If a backend was just installed in a directory not present in the service PATH, restart this setup-only process from the trusted host before refreshing. Sign in to the native backend on that host.'));
+    parent.append(section);
+    const choice=()=>options.find(item=>item.id===input.value && item.available);
+    const harnessSelected=()=>choice()?.id==='soulsteads';
+    const modelValid=()=>/^[A-Za-z0-9._:/@+\-]{1,128}$/.test(modelId.value);
+    const keyValid=()=>key.value.length>0&&key.value.length<=4096&&!/[\s{}\p{Cc}]/u.test(key.value);
+    const harnessValid=()=>modelValid()&&(kind.value!=='openai-responses'||auth.value!=='none')&&(auth.value!=='provided'||keyValid())&&(auth.value!=='host'||native?.hostCredentialAvailable);
+    const syncSetup=()=>{
+      fieldset.disabled=busy||state.locked;
+      harnessFields.hidden=!harnessSelected();
+      keyField.hidden=!harnessSelected()||auth.value!=='provided';
+      save.disabled=busy||stale||state.locked||!model.credentialOwnerSession||!choice()||(harnessSelected()&&!harnessValid());
+    };
+    updateCards.push(syncSetup);
+    input.addEventListener('change',()=>{key.value='';sync();});
+    auth.addEventListener('change',()=>{key.value='';sync();});
+    kind.addEventListener('change',sync);
+    modelId.addEventListener('input',sync);
+    key.addEventListener('input',sync);
+    recheck.addEventListener('click',async()=>{
+      key.value='';
+      if(await load() && !panel.hidden && !state.locked) {
+        container.querySelector('#setup-only-backend')?.focus({preventScroll:true});
+      }
+    });
+    form.addEventListener('submit',async event=>{
+      event.preventDefault();
+      const selected=choice();
+      if(save.disabled||!selected)return;
+      busy=saving=true;
+      result.textContent='Saving the reviewed backend…';
+      sync();
+      try{
+        const body={backend:selected.id,selection:selected.selection,revision:model.revision};
+        if(harnessSelected()) {
+          body.harness={kind:kind.value,model:modelId.value,authentication:auth.value};
+          if(auth.value==='provided') body.harness.apiKey=key.value;
+        }
+        key.value='';
+        const next=await api(endpoint+'/complete-setup','POST',body);
+        if(state.locked)return;
+        model=next;
+        render();
+        statusText('Backend saved. Restart Messaging from the host to apply.');
+        container.querySelector('h3')?.focus();
+      }catch(error){
+        if(state.locked)return;
+        if(error.httpStatus===409)stale=true;
+        result.textContent='Setup save could not be confirmed. Reload detected backends and review the saved settings before retrying.';
+      }finally{
+        busy=saving=false;
+        sync();
+      }
+    });
+  }
   function render(drafts = new Map()) {
     for (const [key, edits] of drafts) retained.set(key, edits);
     forms = [];
@@ -518,7 +1162,12 @@
       if (requiredTarget.backend) selectedProfile = requiredTarget.backend;
     }
     const agent = model.agents.find(a => a.id === selectedAgent) || model.agents[0];
-    if (!agent) return false;
+    if (!agent) {
+      if (!model.setupOnly) return false;
+      addSetupOnly(container);
+      sync();
+      return true;
+    }
     selectedAgent = agent.id;
     const current = agent.connectors.find(c => c.id === selectedConnector && c.fields?.length && !c.unavailable);
     if (current) {
@@ -545,6 +1194,11 @@
       const live = node('p', liveDetail(current));
       live.className = 'connector-instructions connector-live-status';
       card.append(live);
+      if(current.id!=='web'){
+        const guidance=node('p','First get a successful reply in this Workspace. App credentials, a running connection, and message delivery are separate checks.');
+        guidance.className='connector-instructions';
+        card.append(guidance);
+      }
       updateCards.push(() => {
         const latest = model.agents.find(a=>a.id===agent.id)?.connectors.find(c=>c.id===current.id) || current;
         live.textContent = liveDetail(latest);
@@ -563,14 +1217,15 @@
         info.className = 'connector-instructions';
         card.append(info);
       }
-      if (typeof current.credentialConfigured === 'boolean') {
+      if (typeof current.credentialConfigured === 'boolean' && !current.credentialSetupAllowed) {
         const info = node('p', current.credentialConfigured
           ? (current.id === 'telegram' ? 'Credentials are configured on the host. Use the test below to verify the saved connection.' : 'Credentials are configured on the host. See the live connection status above.')
           : 'Add credentials on the host before enabling this connector.');
         info.className = 'connector-instructions';
         card.append(info);
       }
-      if (current.id === 'telegram') {
+      addCredentialSetup(agent,current,card);
+      if (current.id === 'telegram' && !current.credentialSetupAllowed) {
         const test = node('button', 'Test saved Telegram connection');
         test.type = 'button';
         test.dataset.configurationNavigation = '';
@@ -722,7 +1377,7 @@
           });
         }
       }
-      if (current.setupGuidance) {
+      if (current.setupGuidance && !current.credentialSetupAllowed) {
         const guidance = node('p', current.setupGuidance);
         guidance.className = 'connector-instructions';
         card.append(guidance);
@@ -743,16 +1398,20 @@
       addForm(card, JSON.stringify([agent.id, 'connector', current.id]),
         current.fields.filter(field => !field.hostManaged).map(field => ({...control(field), label: field.label})),
         values => ({kind: 'connector', agent: agent.id, connector: current.id, values}),
-        () => true, 'Save ' + (connectorLabels.get(current.id) || current.id) + ' changes for ' + agent.id);
+        edits => {
+          if (edits.enabled !== true || !current.credentialSetupAllowed) return true;
+          const latest=model.agents.find(a=>a.id===agent.id)?.connectors.find(c=>c.id===current.id);
+          return model.credentialOwnerSession && credentialCanEnable(latest?.credentialAuthentication);
+        }, 'Save ' + (connectorLabels.get(current.id) || current.id) + ' changes for ' + agent.id, true);
       container.append(card, connectorAttribution());
     } else {
       selectedConnector = undefined;
       const toolbar = node('div');
       toolbar.className = 'configuration-toolbar';
       const group = node('div');
-      const title = node('h3', 'Connectors');
+      const title = node('h3', 'Agent setup');
       title.tabIndex = -1;
-      group.append(title, node('p', 'Set up only the chat apps this agent needs.'));
+      group.append(title, node('p', 'Choose the agent you want to configure.'));
       const picker = node('div');
       picker.className = 'configuration-agent';
       const label = node('label', 'Agent');
@@ -777,10 +1436,19 @@
       picker.append(label, selector);
       toolbar.append(group, picker);
       container.append(toolbar);
-      addConnectorCards(agent, container);
-      addAgentDirectory(agent, container);
+      addSetupGuide(agent, container);
       addBackend(agent, container);
       addBackendProfile(agent, container);
+      addAgentDirectory(agent, container);
+      const connectors = node('section');
+      connectors.className = 'configuration-connectors';
+      const connectorsTitle = node('h3','Connectors');
+      connectorsTitle.id = 'setup-connectors-title';
+      connectorsTitle.tabIndex = -1;
+      connectors.append(connectorsTitle,node('p','Get a successful Workspace reply first, then enable only the chat apps this agent needs. You can save and check credentials while an app is off. A running connection and message delivery must be checked separately.'));
+      addConnectorCards(agent, connectors);
+      container.append(connectors);
+      addAgentCooldown(agent, container);
       addAgentNetwork(container);
     }
     for (const form of forms) {
@@ -815,7 +1483,7 @@
         if (!target && !model.agents.length) statusText('No agents are available to configure.');
         return false;
       }
-      statusText(!model.agents.length ? 'No agents are available to configure.' : drafts.size ? 'Configuration reloaded. Review your retained edits before saving.' : model.pendingRestart ? 'Saved configuration differs from service startup. Changes explicitly applied live do not require a restart; other saved changes still do.' : '');
+      statusText(model.setupOnly ? (model.setupCompletionStaged ? 'Backend saved. Restart Messaging from the host to apply.' : '') : !model.agents.length ? 'No agents are available to configure.' : drafts.size ? 'Configuration reloaded. Review your retained edits before saving.' : model.pendingRestart ? 'Saved configuration differs from service startup. Changes explicitly applied live do not require a restart; other saved changes still do.' : '');
       return true;
     } catch (error) {
       if (state.locked || activeLoad !== owner) return false;
@@ -833,7 +1501,18 @@
     }
   }
   if (entry) {
-    function openPanel() {
+    container.addEventListener('focusin', () => {
+      cancelResizeFocus();
+      visibleField = focusedFieldView();
+    });
+    container.addEventListener('focusout', cancelResizeFocus);
+    window.addEventListener('scroll', rememberFocusedField, {passive:true});
+    window.addEventListener('resize', restoreFieldAfterResize);
+    for (const event of ['wheel','pointerdown','touchmove','keydown']) {
+      window.addEventListener(event, noteResizeInteraction, {capture:true,passive:true});
+    }
+    function openPanel(composerScope) {
+      returnComposer = composerScope;
       panel.hidden = false;
       drawAttention();
       entry.setAttribute('aria-pressed', 'true');
@@ -841,14 +1520,27 @@
       heading.focus();
       window.scrollTo(0, 0);
     }
+    const setupButton = node('button','Set up this agent');
+    setupButton.type = 'button';
+    setupButton.className = 'welcome-setup';
+    const welcome = document.getElementById('welcome');
+    welcome.append(setupButton);
+    setupButton.addEventListener('click', () => {
+      if (state.locked || entry.hidden || !state.selected?.agent) return;
+      document.dispatchEvent(new CustomEvent('workspace-configuration-request',{detail:{agent:state.selected.agent,option:'setup'}}));
+    });
+    document.getElementById('open-setup-only')?.addEventListener('click',() => entry.click());
     entry.addEventListener('click', () => {
       if (state.locked) return;
       openPanel();
-      if (!attempted) void load();
+      // A generated profile's first-reply observation can change in chat
+      // without a manifest revision. Refresh the exact redacted model status
+      // on explicit re-entry; load() retains ordinary field drafts.
+      if (!attempted || model?.agents?.some(agent=>agent.backends?.some(backend=>backend.harnessGenerated))) void load();
       else void refreshConnectorHealth();
     });
     document.addEventListener('workspace-configuration-request', async event => {
-      const {agent, backend, option} = event.detail ?? {};
+      const {agent, backend, option, invoker} = event.detail ?? {};
       if (state.locked || entry.hidden || !state.agents.includes(agent)) return;
       // Capture unsaved edits before changing the scoped selection. The same
       // authenticated, revision-checked editor performs all writes separately.
@@ -866,12 +1558,13 @@
       selectedAgent = agent;
       selectedConnector = undefined;
       selectedProfile = backend;
-      openPanel();
+      openPanel(invoker === 'composer' && draftAgent() === agent ? composerFocusScope() : undefined);
       // Fetch a fresh revision before allowing configuration edits for the
       // selected chat agent, even if another agent's editor was already open.
       if (!(await load()) || state.locked || !model) return;
       // Only focus the enrolled preset selector if the owner requested the
       // model/endpoint shortcut and the reviewed target actually exposes it.
+      if (option === 'setup') { heading.focus(); return; }
       const target = option === 'backend' ? container.querySelector('#configuration-default-backend')
         : ['model', 'endpoint'].includes(option) && backend === 'soulsteads'
         ? container.querySelector('select[aria-label="Endpoint and model preset"]')
@@ -898,23 +1591,29 @@
       chats.inert = false;
       entry.setAttribute('aria-pressed', 'false');
       window.scrollTo(0, 0);
-      entry.focus();
+      const scope = returnComposer;
+      returnComposer = undefined;
+      if (!restoreComposerFocus(scope)) entry.focus();
     });
     refresh.addEventListener('click', () => { if (!panel.hidden) void load(); });
     setInterval(() => { if (!panel.hidden && !state.locked && !busy && model) for (const update of updateCards) update(); },1000);
     setInterval(() => { void refreshConnectorHealth(); },10000);
     document.addEventListener('workspace-access-cleared', () => {
+      cancelResizeFocus();
       clearCredentialInput();
       retireLoad();
       liveRead=undefined;
       model = undefined;
       requiredTarget = undefined;
+      returnComposer = undefined;
       selectedConnector = selectedAgent = selectedProfile = undefined;
       forms = [];
       updateCards = [];
       retained.clear();
+      connectorDisclosure.clear();
       chats.inert = false;
       entry.hidden = panel.hidden = true;
+      setupButton.hidden = true;
       drawAttention();
       container.replaceChildren();
       statusText('');

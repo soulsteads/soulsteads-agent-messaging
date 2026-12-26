@@ -1092,7 +1092,7 @@ impl Bridge {
         let rate = format!("{}\0{}", event.platform, event.user);
         let seconds = self.config["rateLimitSeconds"]
             .as_f64()
-            .unwrap_or(5.0)
+            .unwrap_or(crate::config::DEFAULT_MESSAGE_COOLDOWN_SECONDS as f64)
             .max(0.0);
         !self
             .rates
@@ -2247,11 +2247,11 @@ impl Bridge {
             return Ok(true);
         }
         let mut rates = self.rates.lock().await;
-        rates.retain(|_, time| time.elapsed() < Duration::from_secs(600));
+        rates.retain(|_, time| time.elapsed() < Duration::from_secs(crate::config::MAX_MESSAGE_COOLDOWN_SECONDS));
         let rate_key = format!("{}\0{}", event.platform, event.user);
         let seconds = self.config["rateLimitSeconds"]
             .as_f64()
-            .unwrap_or(5.0)
+            .unwrap_or(crate::config::DEFAULT_MESSAGE_COOLDOWN_SECONDS as f64)
             .max(0.0);
         if rates
             .get(&rate_key)

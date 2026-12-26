@@ -12,6 +12,9 @@ pub fn defaults() -> Value {
     serde_json::from_str(include_str!("defaults.json")).expect("embedded default configuration")
 }
 
+pub(crate) const DEFAULT_MESSAGE_COOLDOWN_SECONDS: u64 = 5;
+pub(crate) const MAX_MESSAGE_COOLDOWN_SECONDS: u64 = 600;
+
 const CONFIG_FILENAME: &str = "soulsteads-messaging.json";
 pub(crate) const AGENT_NETWORK_GUIDANCE: &str = "Enabled agentMessaging.tools requires the agent-network build feature. Use a feature-enabled build or set agentMessaging.tools.enabled to false.";
 
@@ -536,6 +539,10 @@ pub(crate) fn normalize(mut supplied: Value, env: &BTreeMap<String, String>) -> 
     if let Some(profiles) = value["acp"]["backends"].as_object() {
         for (id, profile) in profiles {
             crate::backend::session_defaults::SessionDefaults::read(profile)?;
+            if profile.get(crate::backend::harness_generated::FIELD).is_some() {
+                ensure!(id == "soulsteads", "Generated profiles are only supported for native Harness");
+                crate::backend::harness_generated::Generated::read(profile)?;
+            }
             if profile.get("workspaceHarnessProvider").is_some() {
                 ensure!(id == "soulsteads", "Provider presets are only supported for native Harness");
                 crate::backend::harness_provider::Catalog::read(profile)?;
