@@ -288,11 +288,25 @@ its separately configured workspace).
 
 ## Prepare the private web setup before installing an agent (source builds)
 
-When your build lists `--setup-only` in `workspace setup --help`, you can
-prepare a new, empty Workspace even if no backend is installed. This is an
-explicit setup-only mode, not an agent with invalid configuration. There is
-no agent dispatch, connector consumer, Agent Network, approval grant, public
-registration, or integration key sign-in in this mode.
+When your build supports automatic empty-install onboarding, a fresh installer
+with no installed backend and no explicit backend selection creates the same
+setup-only Workspace. In an interactive private terminal, it issues a one-time
+owner enrollment code only to that terminal, starts the requested local service
+or foreground mode, and opens the browser after actual readiness on a graphical
+local desktop. SSH and `--no-browser` do not open a desktop browser. Without a
+private controlling terminal, or with `--prepare`, it prepares state and prints
+the next host steps without issuing a code or starting a listener. A standalone
+Harness executable without explicitly reviewed configuration and state paths
+is not an implicit launch choice; setup does not guess those paths or read
+provider credentials. Re-running
+an existing setup-only installation never automatically replaces its owner code
+or account.
+
+You can also explicitly prepare a new empty Workspace before installing any
+backend (`--setup-only` in `workspace setup --help`). This is a setup-only
+mode, not an agent with invalid configuration. There is no agent dispatch,
+connector consumer, Agent Network, approval grant, public registration, or
+integration key sign-in in this mode.
 
 ```bash
 soulsteads-messaging workspace setup --setup-only --prepare

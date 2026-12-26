@@ -60,7 +60,8 @@ Homebrew installs the CLI only; it does not start the gateway. See the
 <a name="private-workspace-installer-linux"></a>
 **[Private Workspace quickstart (Linux and macOS)](docs/install-and-deploy.md#private-workspace-installer-linux):**
 On x86-64 or ARM64 Linux (glibc 2.39+) or Intel/Apple Silicon macOS, install and
-sign in to your agent first. [Download and inspect the installer](https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh)
+sign in to your agent first, or use a build supporting automatic empty-install
+onboarding to enroll your owner account before connecting a backend. [Download and inspect the installer](https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh)
 before running it with Bash, or use this quickstart:
 
 ```bash

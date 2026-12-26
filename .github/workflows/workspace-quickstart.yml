@@ -17,6 +17,7 @@ on:
       - 'tests/workspace-bootstrap.py'
       - 'tests/workspace-installer-platform.py'
       - 'tests/workspace-browser-launch.py'
+      - 'tests/workspace-auto-empty-onboarding.py'
       - 'tests/workspace-published-install.py'
       - 'tests/workspace-native-harness.py'
       - 'tests/fixtures/workspace-quickstart-codex.py'
@@ -54,6 +55,7 @@ jobs:
           python3 tests/workspace-native-harness.py
           python3 -B tests/workspace-bootstrap.py target/debug/soulsteads-messaging
           python3 tests/workspace-browser-launch.py
+          python3 -B tests/workspace-auto-empty-onboarding.py
 
   candidate-macos-browser-launch:
     name: Native setup and browser launch fixture (${{ matrix.runner }})
@@ -85,6 +87,7 @@ jobs:
           python3 -B tests/workspace-bootstrap.py target/debug/soulsteads-messaging
           export PATH="$PWD/target/debug:$PATH"
           python3 tests/workspace-browser-launch.py
+          python3 -B tests/workspace-auto-empty-onboarding.py
 
   published-linux:
     name: Published Linux release first run
