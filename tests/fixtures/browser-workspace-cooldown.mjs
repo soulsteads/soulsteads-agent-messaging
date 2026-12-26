@@ -87,7 +87,8 @@ try {
   const feedback = page.locator('#send-feedback');
   await feedback.getByText(/Not sent.*on cooldown/).waitFor();
   assert.equal(await draft.inputValue(), 'Keep this draft during cooldown');
-  assert.equal(await page.locator('#image-names').textContent(), 'pixel.png');
+  assert.equal(await page.locator('#image-names').textContent(), '1 image attached: pixel.png (70 bytes)');
+  assert.equal(await page.getByRole('button', {name:'Remove pixel.png (70 bytes)', exact:true}).isVisible(), true);
   assert.equal(await page.locator('#draft-conflict').isVisible(), false);
   const rejected = await chat();
   assert.equal(rejected.revision, 1);

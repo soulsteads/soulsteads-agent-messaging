@@ -13,6 +13,7 @@ const firstText = 'Fixture establishing an existing conversation.';
 const competingText = 'Competing device changed the existing conversation.';
 const imageName = 'recovery-pixel.png';
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aG5kAAAAASUVORK5CYII=';
+const imageSummary = `1 image attached: ${imageName} (${Buffer.from(png, 'base64').length} bytes)`;
 const digest = value => createHash('sha256').update(value).digest('hex');
 const originalLabel = 'Send message';
 const refreshLabel = 'Refresh chat before sending';
@@ -163,7 +164,7 @@ export async function staleSend({page, context, json, sanitize, gate, origin, ou
   await page.getByLabel('Attach images', {exact: true}).setInputFiles({
     name: imageName, mimeType: 'image/png', buffer: Buffer.from(png, 'base64'),
   });
-  await image.getByText(imageName, {exact: true}).waitFor();
+  await image.getByText(imageSummary, {exact: true}).waitFor();
 
   let stage = 'send';
   let competing;
@@ -209,7 +210,7 @@ export async function staleSend({page, context, json, sanitize, gate, origin, ou
 
   async function pressSend(control, revision, beforeForward) {
     assert.equal(await message.inputValue(), draft);
-    assert.equal(await image.innerText(), imageName);
+    assert.equal(await image.innerText(), imageSummary);
     gate.arm({page, origin, revision, beforeForward});
     try {
       const reply = browserReply(turnPath, 'POST');
@@ -242,7 +243,7 @@ export async function staleSend({page, context, json, sanitize, gate, origin, ou
       await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
       assert(await current());
       recovery = await recoveryView(page, sanitize);
-      recovery.draftRetained = await message.inputValue() === draft && await image.innerText() === imageName;
+      recovery.draftRetained = await message.inputValue() === draft && await image.innerText() === imageSummary;
       recovery.sendGuarded = await send.isDisabled();
       await page.screenshot({path: join(output, 'rejection.png'), timeout: 5000});
       const after = await chat(other);
@@ -270,7 +271,7 @@ export async function staleSend({page, context, json, sanitize, gate, origin, ou
       await page.waitForFunction(() => !document.querySelector('#send').disabled);
       assert(await current());
       assert.equal(await message.inputValue(), draft);
-      assert.equal(await image.innerText(), imageName);
+      assert.equal(await image.innerText(), imageSummary);
       await transcriptText(page, competing.turns.at(-1).id).getByText(competingText, {exact: true}).waitFor();
       refreshProof = {status: 200, revision: refreshed.revision, competingTurnVisible: true, writes: 0};
       stage = 'retry';
