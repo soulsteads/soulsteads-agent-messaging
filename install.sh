@@ -40,8 +40,23 @@ suite_directory() {
 
 # Select the new location explicitly even when running a published binary.
 workspace_setup() {
-  local binary=$1 arg
+  local binary=$1 arg mode_explicit=0
+  local -a setup_args=()
   shift
+  # The wrapper also accepts the opt-out with older published binaries,
+  # which have no browser-launch option and already require manual opening.
+  for arg in "$@"; do
+    case "$arg" in
+      --no-browser) export SOULSTEADS_NO_BROWSER=1 ;;
+      --foreground|--prepare|--help|-h) mode_explicit=1; setup_args+=("$arg") ;;
+      *) setup_args+=("$arg") ;;
+    esac
+  done
+  if [[ $(uname -s) == Darwin && $mode_explicit == 0 ]]; then
+    # Native macOS setup supports foreground/prepare, not systemd or launchd.
+    setup_args+=(--foreground)
+  fi
+  set -- "${setup_args[@]}"
   for arg in "$@"; do
     case "$arg" in
       --directory|--directory=*|--help|-h) exec "$binary" workspace setup "$@" ;;
@@ -61,13 +76,26 @@ main() {
     printf 'Messaging CLI: %q\n' "$binary"
     workspace_setup "$binary" "$@"
   fi
-  [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] ||
-    fail 'Automatic install supports Linux x86-64. Put a compatible Messaging release on PATH.'
-  glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null || :)
-  [[ $glibc =~ ^glibc[[:space:]]+([0-9]+)\.([0-9]+)$ ]] &&
-    (( BASH_REMATCH[1] > 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] >= 39) )) ||
-    fail 'The Linux release requires glibc 2.39 or newer.'
-  for command in curl tar sha256sum; do
+  local platform glibc digest
+  local -a hash
+  case "$(uname -s):$(uname -m)" in
+    Linux:x86_64) platform=linux-x86_64 ;;
+    Linux:aarch64) platform=linux-aarch64 ;;
+    Darwin:arm64) platform=macos-arm64 ;;
+    Darwin:x86_64) platform=macos-x86_64 ;;
+    *) fail 'Automatic install supports Linux x86-64/ARM64 and macOS Intel/Apple Silicon. Put a compatible Messaging release on PATH.' ;;
+  esac
+  if [[ $platform == linux-* ]]; then
+    glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null || :)
+    [[ $glibc =~ ^glibc[[:space:]]+([0-9]+)\.([0-9]+)$ ]] &&
+      (( BASH_REMATCH[1] > 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] >= 39) )) ||
+      fail 'The Linux release requires glibc 2.39 or newer.'
+    hash=(sha256sum)
+  else
+    # macOS ships shasum, not the GNU sha256sum utility.
+    hash=(shasum -a 256)
+  fi
+  for command in curl tar "${hash[0]}"; do
     type -P "$command" >/dev/null || fail "Install $command first."
   done
 
@@ -78,16 +106,17 @@ main() {
   [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'Could not identify the latest stable release.'
   [[ $tag != v0.6.0 ]] ||
     fail 'Release v0.6.0 does not include workspace setup. No software or service was installed.'
-  asset="soulsteads-agent-messaging-$tag-linux-x86_64.tar.gz"
-  member=soulsteads-agent-messaging-linux-x86_64/soulsteads-messaging
+  asset="soulsteads-agent-messaging-$tag-$platform.tar.gz"
+  member="soulsteads-agent-messaging-$platform/soulsteads-messaging"
   tmp=$(mktemp -d)
   staged=
   trap '[[ -z $staged ]] || rm -f -- "$staged"; rm -rf -- "$tmp"' EXIT
   "${fetch[@]}" -o "$tmp/SHA256SUMS" "$repo/releases/download/$tag/SHA256SUMS"
   checksum=$(awk -v file="$asset" '$2==file && length($1)==64 && $1 !~ /[^0-9a-f]/ { print $1 }' "$tmp/SHA256SUMS")
-  [[ $checksum =~ ^[0-9a-f]{64}$ ]] || fail "Release $tag has no unambiguous checksum for the Linux package."
+  [[ $checksum =~ ^[0-9a-f]{64}$ ]] || fail "Release $tag has no unambiguous checksum for the $platform package."
   "${fetch[@]}" -o "$tmp/$asset" "$repo/releases/download/$tag/$asset"
-  printf '%s  %s\n' "$checksum" "$tmp/$asset" | sha256sum --check --status ||
+  digest=$("${hash[@]}" "$tmp/$asset")
+  [[ ${digest%%[[:space:]]*} == "$checksum" ]] ||
     fail 'The downloaded archive failed checksum verification.'
   tar -xOzf "$tmp/$asset" "$member" > "$tmp/soulsteads-messaging"
   chmod 0700 "$tmp/soulsteads-messaging"

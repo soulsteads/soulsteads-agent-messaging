@@ -191,11 +191,11 @@ pre-upgrade backup.
 
 ## Quickstart: private browser, no chat bot
 
-On Linux x86-64 (glibc 2.39+), install and sign in to the agent you want
-to chat with. Run the installer in Bash as your normal user. No chat bot
+On Linux x86-64 or ARM64 (glibc 2.39+) or Intel/Apple Silicon macOS, install and
+sign in to the agent you want to chat with. Run the installer in Bash as your normal user. No chat bot
 account or token is needed.
 
-**Install and run in the background** (requires a systemd user session):
+**Install and run** (Linux systemd user service; macOS foreground):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh | bash
@@ -208,9 +208,12 @@ curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messagi
 ```
 
 Both modes use the installed Messaging binary or download and verify the
-latest stable release, create a private localhost Workspace, and use your
-installed agent. The foreground mode uses the same persistent Workspace;
-leave the terminal open while you use it.
+latest stable release for your OS and CPU, create a private localhost Workspace,
+and use your installed agent. On macOS both commands run in the foreground;
+Messaging does not install a macOS background service. The foreground mode uses
+the same persistent Workspace; leave the terminal open while you use it. The
+installer accepts `--no-browser` after `bash -s --` to preserve a headless workflow
+without launching a browser, including releases that only support manual opening.
 
 1. Open the printed **Workspace** URL, usually `http://127.0.0.1:8787/`,
    in a browser on the same machine.
@@ -241,7 +244,7 @@ late transfer error, even with `pipefail`. For automation, choose one of the
 Bash blocks below. Each waits for the download to succeed before invoking
 Bash and returns a nonzero status if the download or setup fails.
 
-**Background** (requires a systemd user session):
+**Default** (Linux systemd user session; macOS foreground):
 
 ```bash
 (
