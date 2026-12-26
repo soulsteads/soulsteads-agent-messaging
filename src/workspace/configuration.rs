@@ -164,6 +164,9 @@ impl ConfigurationEditor {
         let environment = crate::config::settings_environment(&cwd, environment)?;
         let gateway = Gateway::load(raw.clone(), &environment)
             .map_err(|_| anyhow::anyhow!("Invalid gateway manifest; run --check-config"))?;
+        let generated_model_replacement = setup && generated_model_replacement_scope(
+            &raw, &gateway, &raw["agents"][0]["config"]["acp"]["backends"]["soulsteads"],
+        ).is_some();
         let workspace = gateway
             .workspace
             .context("Private Workspace is not configured")?;
@@ -220,10 +223,11 @@ impl ConfigurationEditor {
                 }
                 Some(result)
             }).collect();
-        Ok((
-            json!({"source":"saved_manifest","setupOnly":workspace.setup_only(),"connectionVerified":false,"liveApplySupported":false,"agents":agents}),
-            setup_revision(&bytes, &environment),
-        ))
+        let mut result = json!({"source":"saved_manifest","setupOnly":workspace.setup_only(),"connectionVerified":false,"liveApplySupported":false,"agents":agents});
+        if setup {
+            result["generatedModelReplacementSupported"] = generated_model_replacement.into();
+        }
+        Ok((result, setup_revision(&bytes, &environment)))
     }
 
     /// The optional live CLI view uses the same enrolled owner API as
@@ -1116,21 +1120,10 @@ impl ConfigurationEditor {
 
     fn model_replacement_scope<'a>(&self, raw:&Value, checked:&'a Gateway, agent:&str)->Option<&'a Value>{
         let scope=self.generated_model_scope.as_ref()?;
-        if self.setup_only || agent!="local" || (self.agents.len()!=1 || self.agents[0]!="local") || checked.agents.len()!=1{return None;}
-        let current=checked.agents.first()?;
-        let row=raw["agents"].as_array()?.first()?;
-        let acp=&row["config"]["acp"];
-        let ws=&raw["privateWorkspace"];
-        let choices=ws.get("backendChoices");
-        if current.id!="local" || current.home_link.is_some() || row["id"]!="local" || acp["defaultBackend"]!="soulsteads"
-            || acp["backends"].as_object()?.len()!=1 || &acp["backends"]["soulsteads"]!=scope
-            || PLATFORMS.iter().any(|platform|current.config[*platform]["enabled"]==true)
-            || current.config["agentMessaging"]["enabled"]==true || current.config["agentMessaging"]["tools"]["enabled"]==true
-            || checked.workspace.as_ref()?.agent_network().enabled || !ws["goalStatus"].is_null()
-            || choices.is_some_and(|choices|choices!=&json!({"local":["soulsteads"]}) && choices!=&json!({})) {return None;}
-        let profile=&current.config["acp"]["backends"]["soulsteads"];
-        crate::backend::harness_generated::Generated::read(profile).ok()??;
-        Some(profile)
+        if self.setup_only || self.agents.as_slice() != ["local"] || agent != "local" {
+            return None;
+        }
+        generated_model_replacement_scope(raw, checked, scope)
     }
 
     fn model_replacement_view(&self,raw:&Value,profile:&Value,agent:&Agent)->Value{
@@ -1698,6 +1691,96 @@ pub fn configure_offline_reviewed(
     reviewed: [u8; 32],
 ) -> Result<()> {
     configure_offline_impl(path, ambient, agent, edit, Some(reviewed))
+}
+
+/// Shared single-agent generated profile scope. A host or browser cannot
+/// repurpose this operation for a linked profile, enabled transport, peer
+/// network, or other preexisting backend. Browser calls supply the exact
+/// startup profile; stopped-host calls supply the reviewed manifest profile.
+fn generated_model_replacement_scope<'a>(
+    raw: &Value,
+    checked: &'a Gateway,
+    scope: &Value,
+) -> Option<&'a Value> {
+    let workspace = checked.workspace.as_ref()?;
+    if workspace.setup_only() || workspace.agents.as_slice() != ["local"]
+        || checked.agents.len() != 1 { return None; }
+    let current = checked.agents.first()?;
+    let row = raw["agents"].as_array()?.first()?;
+    let acp = &row["config"]["acp"];
+    let ws = &raw["privateWorkspace"];
+    let choices = ws.get("backendChoices");
+    if current.id != "local" || current.home_link.is_some() || row["id"] != "local"
+        || acp["defaultBackend"] != "soulsteads" || acp["backends"].as_object()?.len() != 1
+        || &acp["backends"]["soulsteads"] != scope
+        || PLATFORMS.iter().any(|platform| current.config[*platform]["enabled"] == true)
+        || current.config["agentMessaging"]["enabled"] == true
+        || current.config["agentMessaging"]["tools"]["enabled"] == true
+        || workspace.agent_network().enabled || !ws["goalStatus"].is_null()
+        || choices.is_some_and(|choices| choices != &json!({"local":["soulsteads"]}) && choices != &json!({})) {
+        return None;
+    }
+    let profile = &current.config["acp"]["backends"]["soulsteads"];
+    crate::backend::harness_generated::Generated::read(profile).ok()??;
+    Some(profile)
+}
+
+/// Replace the exact profile reviewed locally while the gateway is stopped.
+/// The caller must present the in-memory inspect_setup_revision digest after
+/// explicit operator confirmation. No raw key, command or destination argument,
+/// no launch, and no journal mutation. The new model starts in a new chat.
+pub fn replace_generated_model_offline_reviewed(
+    path: &Path,
+    ambient: BTreeMap<String, String>,
+    protocol: &str,
+    model: &str,
+    use_host_key: bool,
+    reviewed: [u8; 32],
+) -> Result<()> {
+    let hint = std::cell::Cell::new("Check the owner-only Workspace manifest.");
+    let operation = || -> Result<()> {
+        ConfigurationEditor::validate_manifest_path(path)?;
+        let parent = path.parent().context("Missing manifest directory")?;
+        let name = path.file_name().and_then(|v| v.to_str()).context("Invalid manifest name")?;
+        let before = Disk::read_snapshot(parent, name, LIMIT)?.context("Missing manifest")?;
+        let environment = crate::config::settings_environment(&std::env::current_dir()?, ambient)?;
+        hint.set("Saved setup or environment changed while reviewed. Inspect and confirm again.");
+        ensure!(setup_revision(&before, &environment) == reviewed, "Reviewed setup changed");
+        let mut raw = crate::settings::parse_object(std::str::from_utf8(&before)?)?;
+        hint.set("Only a reviewed, local Workspace generated Harness profile can be replaced. Disable external transports and use the existing host-approved model endpoint.");
+        let initial = Gateway::load(raw.clone(), &environment)?;
+        let workspace = initial.workspace.as_ref().context("Missing private Workspace")?;
+        ensure!(workspace.configuration_editor_enabled()?, "Workspace owner editor not admitted");
+        let original = &raw["agents"][0]["config"]["acp"]["backends"]["soulsteads"];
+        let profile = generated_model_replacement_scope(&raw, &initial, original).context("Unsupported profile scope")?;
+        hint.set("Stop Messaging before editing saved model settings.");
+        let state = Disk::open(&initial.state, "sessions.json", LIMIT)?;
+        let disk = Disk::open(parent, name, LIMIT)?;
+        hint.set("Saved model settings changed. Inspect and confirm again.");
+        ensure!(disk.read()?.as_deref() == Some(before.as_slice()), "Manifest changed");
+        hint.set("The stopped Workspace owner journal could not be safely inspected. Start and stop Messaging normally to settle interrupted work, then retry.");
+        super::server::with_stopped_model_conversation(workspace, |previous| {
+            hint.set("Check the supported model protocol, model ID, host-approved destination and selected host credential.");
+            let prepared = super::setup_web::prepare_host_replacement(parent, profile, protocol, model, use_host_key, previous, &environment)?;
+            raw["agents"][0]["config"]["acp"]["backends"]["soulsteads"] = prepared.profile;
+            raw["privateWorkspace"]["backendChoices"] = json!({"local":["soulsteads"]});
+            Gateway::load(raw.clone(), &environment)?;
+            state.rebind()?;
+            hint.set("Saved model settings changed. Inspect and confirm again.");
+            ensure!(disk.read()?.as_deref() == Some(before.as_slice()), "Manifest changed");
+            let saved = serde_json::to_vec_pretty(&raw)?;
+            // Preserve the newly referenced private profile on uncertain publication.
+            let _ = prepared.directory.keep();
+            hint.set("Could not confirm saved model publication. Inspect saved settings before any further change.");
+            let write = disk.write(&saved, false);
+            disk.confirm_pending_publication()?;
+            if disk.read()?.as_deref() == Some(saved.as_slice()) { return Ok(()); }
+            write?;
+            anyhow::bail!("Model publication unconfirmed")
+        })
+    };
+    // Never disclose a dependency's raw config, key, path, or response text.
+    operation().map_err(|_| anyhow::anyhow!("{}", hint.get()))
 }
 
 fn setup_revision(bytes: &[u8], environment: &BTreeMap<String, String>) -> [u8; 32] {
@@ -2545,6 +2628,72 @@ mod tests {
 mod generated_replacement_scope_tests {
     use super::*;
     use std::os::unix::fs::{DirBuilderExt,PermissionsExt};
+
+    #[test]
+    fn stopped_generated_replacement_requires_exact_review_and_fresh_credential_choice() {
+        let temp = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for name in ["state","state/local","workspace","files","bin"] {
+            std::fs::DirBuilder::new().mode(0o700).create(root.join(name)).unwrap();
+        }
+        let exe = root.join("bin/soulsteads-harness");
+        std::fs::write(&exe, b"fixture only, never executed").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let search = root.join("bin").to_str().unwrap().to_owned();
+        let environment = BTreeMap::from([
+            ("PATH".into(), search.clone()),
+            ("HARNESS_BASE_URL".into(), "http://127.0.0.1:1234/v1".into()),
+            ("HARNESS_API_KEY".into(), "fixture-host-key-not-real".into()),
+        ]);
+        let prepared = crate::backend::harness_generated::prepare(
+            &root, &exe, &search, "http://127.0.0.1:1234/v1", "wrong-model",
+            crate::backend::harness_generated::ProviderKind::OpenAiCompat,
+            Some("fixture-old-key-never-copy"), None,
+        ).unwrap();
+        let prior_profile = prepared.profile.clone();
+        let acp = json!({"defaultBackend":"soulsteads","agentHome":root.join("files"),"backends":{"soulsteads":prepared.profile}});
+        let mut raw = super::super::setup::manifest(&root,Some(acp),8765,None).unwrap();
+        raw["privateWorkspace"]["configurationEditor"] = true.into();
+        let manifest = root.join("workspace.json");
+        std::fs::write(&manifest, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+        std::fs::set_permissions(&manifest,std::fs::Permissions::from_mode(0o600)).unwrap();
+        super::super::login::issue_access_key(&root.join("workspace"), false).unwrap();
+        super::super::owner::issue_enrollment(&root.join("workspace")).unwrap();
+        let initial = std::fs::read(&manifest).unwrap();
+        let owner_bytes = std::fs::read(root.join("workspace").join("workspace-owner.json")).unwrap();
+        let (view, review) = ConfigurationEditor::inspect_setup_revision(&manifest, environment.clone()).unwrap();
+        assert_eq!(view["generatedModelReplacementSupported"], true);
+        let state_lock = Disk::open(&root.join("state"),"sessions.json",LIMIT).unwrap();
+        assert!(replace_generated_model_offline_reviewed(&manifest,environment.clone(),"openai-compat","new-model",true,review).is_err());
+        drop(state_lock);
+        let mut altered = environment.clone();
+        altered.insert("HARNESS_BASE_URL".into(), "http://127.0.0.1:1235/v1".into());
+        assert!(replace_generated_model_offline_reviewed(&manifest,altered.clone(),"openai-compat","new-model",true,review).is_err());
+        let (_, altered_review) = ConfigurationEditor::inspect_setup_revision(&manifest, altered.clone()).unwrap();
+        assert!(replace_generated_model_offline_reviewed(&manifest,altered,"openai-compat","new-model",true,altered_review).is_err());
+        assert_eq!(std::fs::read(&manifest).unwrap(), initial);
+        replace_generated_model_offline_reviewed(&manifest,environment.clone(),"openai-compat","new-model",true,review).unwrap();
+        let saved = std::fs::read_to_string(&manifest).unwrap();
+        assert!(!saved.contains("fixture-old-key-never-copy"));
+        assert!(!saved.contains("fixture-host-key-not-real"));
+        let saved: Value = serde_json::from_str(&saved).unwrap();
+        let new_profile = &saved["agents"][0]["config"]["acp"]["backends"]["soulsteads"];
+        assert_ne!(new_profile["args"], prior_profile["args"]);
+        assert_eq!(new_profile["env"]["HARNESS_API_KEY"], "{env:HARNESS_API_KEY}");
+        assert_eq!(new_profile["sessionDefaults"]["model"], "new-model");
+        assert_eq!(std::fs::read(root.join("workspace").join("workspace-owner.json")).unwrap(), owner_bytes);
+        assert!(!root.join("workspace/workspace.json").exists());
+        assert!(replace_generated_model_offline_reviewed(&manifest,environment.clone(),"openai-compat","another-model",false,review).is_err());
+        let (_, next_review) = ConfigurationEditor::inspect_setup_revision(&manifest, environment.clone()).unwrap();
+        replace_generated_model_offline_reviewed(&manifest,environment,"openai-compat","another-model",false,next_review).unwrap();
+        let no_key: Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        let no_key = &no_key["agents"][0]["config"]["acp"]["backends"]["soulsteads"];
+        assert!(no_key["env"].get("HARNESS_API_KEY").is_none());
+        assert_eq!(no_key["sessionDefaults"]["model"], "another-model");
+        assert_ne!(no_key["args"], new_profile["args"]);
+        assert!(Path::new(new_profile["args"][1].as_str().unwrap()).is_file());
+        drop(prepared.directory);
+    }
 
     #[test]
     fn only_exact_workspace_only_generated_profile_can_be_replaced() {

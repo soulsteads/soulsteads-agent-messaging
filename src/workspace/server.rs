@@ -1995,6 +1995,20 @@ fn direct_chat<'a>(doc: &'a Document, agent: &str) -> Option<&'a Conversation> {
         .find(|row| row.agent == agent && !row.archived)
 }
 
+/// Stopped-host model replacement shares the direct-chat selection and
+/// private journal admission with the browser. No history is written.
+pub(super) fn with_stopped_model_conversation<T>(
+    config: &Config,
+    f: impl FnOnce(Option<Uuid>) -> Result<T>,
+) -> Result<T> {
+    let disk = Disk::open(config.directory(), JOURNAL, MAX_JOURNAL)?;
+    super::login::check_verifier_metadata(config.directory())?;
+    ensure!(super::owner::read(&disk)?.is_some(), "First-owner enrollment required");
+    Store::with_stopped_snapshot(disk, config.directory(), &config.owner, |doc| {
+        f(doc.and_then(|doc| direct_chat(doc, "local")).map(|row| row.id))
+    })
+}
+
 async fn chat(
     State(app): State<App>,
     Path(agent): Path<String>,

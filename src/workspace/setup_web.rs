@@ -282,6 +282,31 @@ pub(super) fn prepare_replacement(
     )
 }
 
+/// Stopped host replacement uses the same exact endpoint/launcher offer.
+pub(super) fn prepare_host_replacement(
+    root: &Path,
+    profile: &Value,
+    protocol: &str,
+    model: &str,
+    use_host_key: bool,
+    previous: Option<Uuid>,
+    environment: &BTreeMap<String, String>,
+) -> Result<harness_generated::Prepared> {
+    let kind = match protocol {
+        "openai-compat" => ProviderKind::OpenAiCompat,
+        "openai-responses" => ProviderKind::OpenAiResponses,
+        _ => anyhow::bail!("Unsupported provider protocol"),
+    };
+    let nonce = Uuid::new_v4();
+    let (launcher, endpoint, host) = replacement_launcher(profile, environment, nonce)?;
+    let selection = harness_selection(&launcher, &endpoint, host);
+    prepare_replacement(root, profile, &selection, HarnessInput {
+        kind, model: model.to_owned(),
+        authentication: if use_host_key { Authentication::Host } else { Authentication::None },
+        api_key: None,
+    }, previous, environment, nonce)
+}
+
 pub(super) struct Completion {
     pub(super) manifest: Value,
     pub(super) generated: Option<tempfile::TempDir>,
