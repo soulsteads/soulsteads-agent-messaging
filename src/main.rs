@@ -89,7 +89,7 @@ enum WorkspaceCommand {
         /// Absolute Workspace state root (not a project); choose a nonexistent path for first setup or reuse an existing complete setup.
         #[arg(long)]
         directory: Option<PathBuf>,
-        /// Agent backend to configure (codex, claude, opencode, pi, or soulsteads).
+        /// Agent backend to configure (omit to reuse the saved backend on an existing setup).
         #[arg(long, value_enum)]
         backend: Option<soulsteads_messaging::workspace::setup::Backend>,
         /// Existing owner-reviewed Harness TOML (for --backend soulsteads).
@@ -98,9 +98,9 @@ enum WorkspaceCommand {
         /// Existing private Harness state directory (for --backend soulsteads).
         #[arg(long)]
         harness_home: Option<PathBuf>,
-        /// Loopback port for the Workspace web chat.
-        #[arg(long, default_value_t = 8787)]
-        port: u16,
+        /// Loopback port for the Workspace (default 8787 on fresh setup; otherwise reuse saved port).
+        #[arg(long)]
+        port: Option<u16>,
         /// Offer an existing owned, reviewed working directory in web setup (non-Harness backends).
         #[arg(long, conflicts_with = "setup_only")]
         agent_directory: Option<PathBuf>,

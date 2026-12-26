@@ -26,11 +26,12 @@ const MANIFEST: &str = "workspace.json";
 const KEY_FILE: &str = "login-key";
 #[cfg(target_os = "linux")]
 const UNIT: &str = "soulsteads-messaging.service";
-const BACKENDS: [Backend; 5] = [
+const BACKENDS: [Backend; 6] = [
     Backend::Codex,
     Backend::Claude,
     Backend::Opencode,
     Backend::Pi,
+    Backend::Copilot,
     Backend::Soulsteads,
 ];
 
@@ -40,6 +41,7 @@ pub enum Backend {
     Claude,
     Opencode,
     Pi,
+    Copilot,
     Soulsteads,
 }
 
@@ -50,6 +52,7 @@ impl Backend {
             Self::Claude => "claude",
             Self::Opencode => "opencode",
             Self::Pi => "pi",
+            Self::Copilot => "copilot",
             Self::Soulsteads => "soulsteads-harness",
         }
     }
@@ -75,7 +78,7 @@ pub struct Request {
     pub backend: Option<Backend>,
     pub harness_config: Option<PathBuf>,
     pub harness_home: Option<PathBuf>,
-    pub port: u16,
+    pub port: Option<u16>,
     pub agent_directory: Option<PathBuf>,
     pub setup_only: bool,
     pub complete: bool,
@@ -114,7 +117,7 @@ fn select_backend(requested: Option<Backend>) -> Result<(Backend, PathBuf)> {
             });
     }
     match available.as_slice() {
-        [] => bail!("Install Codex, Claude Code, OpenCode, Pi or Soulsteads Agent Harness first."),
+        [] => bail!("Install Codex, Claude Code, OpenCode, Pi, Copilot or Soulsteads Agent Harness first."),
         [one] => return Ok(one.clone()),
         _ => {}
     }
@@ -166,6 +169,7 @@ fn harness_acp(
     home: Option<&Path>,
     executable: &Path,
     messaging_root: &Path,
+    require_environment: bool,
 ) -> Result<(Value, Vec<String>)> {
     let config = config.context(
         "For --backend soulsteads, supply --harness-config with your reviewed Harness TOML.",
@@ -265,10 +269,12 @@ fn harness_acp(
                     && bytes.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_'),
                 "Use an uppercase provider environment variable name (letters, digits, underscores)."
             );
-            ensure!(
-                env::var(name).is_ok_and(|value| !value.is_empty()),
-                "Set the named Harness provider variable {name} in this setup environment."
-            );
+            if require_environment {
+                ensure!(
+                    env::var(name).is_ok_and(|value| !value.is_empty()),
+                    "Set the named Harness provider variable {name} in this setup environment."
+                );
+            }
             // Store variable references only, never copy credential values.
             values.insert(name.to_owned(), json!(format!("{{env:{name}}}")));
             if !variables.iter().any(|variable| variable == name) {
@@ -612,13 +618,211 @@ async fn serve_unit(exe: &Path, root: &Path, manifest: &Path, port: u16) -> Resu
     bail!("Workspace did not become ready. Check systemctl --user status {UNIT}.");
 }
 
+struct ExistingSetup {
+    raw: Value,
+    port: u16,
+    backend: Option<Backend>,
+}
+
+/// Admit only a previously prepared standalone root. Do not infer or
+/// overwrite an arbitrary pre-existing directory or a custom multi-agent
+/// manifest. The saved configuration remains the source of truth on repeat.
+fn existing_setup(root: &Path) -> Result<Option<ExistingSetup>> {
+    match fs::symlink_metadata(root) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+        Ok(_) => {}
+    }
+    let state = root.join("state");
+    let workspace = root.join("workspace");
+    for path in [
+        root,
+        &state,
+        &state.join("local"),
+        &workspace,
+        &root.join("files"),
+    ] {
+        validate_private_directory(path).context(
+            "Existing Workspace setup is incomplete or unsafe; choose a new nonexistent --directory (Workspace state root, not a project directory). Existing state was not changed.",
+        )?;
+    }
+    let bytes = Disk::read_snapshot(root, MANIFEST, 1024 * 1024)?.context(
+        "Existing Workspace setup is incomplete or unsafe; choose a new nonexistent --directory. Existing state was not changed.",
+    )?;
+    let raw = crate::settings::parse_object(std::str::from_utf8(&bytes)?).map_err(|_| {
+        anyhow::anyhow!(
+            "Existing Workspace settings differ or are invalid; nothing was overwritten."
+        )
+    })?;
+    let ws = &raw["privateWorkspace"];
+    ensure!(
+        raw["stateDir"] == json!(state)
+            && ws["directory"] == json!(workspace)
+            && ws["owner"] == "local-owner"
+            && ws["browserLogin"] == true,
+        "Existing Workspace settings differ. Use a standalone setup root or start the reviewed manifest directly."
+    );
+    let origin = ws["origin"]
+        .as_str()
+        .context("Existing Workspace has no saved origin")?;
+    let port = origin
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|port| port.parse::<u16>().ok())
+        .filter(|port| *port >= 1024)
+        .context("Existing Workspace settings differ: expected a direct loopback port")?;
+    ensure!(
+        origin == format!("http://127.0.0.1:{port}"),
+        "Existing Workspace settings differ: expected a canonical loopback origin"
+    );
+    let backend = if ws["setupOnly"] == true {
+        ensure!(
+            raw["agents"] == json!([]) && ws["agents"] == json!([]),
+            "Existing Workspace settings differ: setup-only must have no agents"
+        );
+        None
+    } else {
+        let agents = raw["agents"].as_array().context("Missing saved agents")?;
+        ensure!(
+            agents.len() == 1 && agents[0]["id"] == "local" && ws["agents"] == json!(["local"]),
+            "Existing Workspace settings differ. Use a standalone setup root or start the reviewed manifest directly."
+        );
+        let selected = agents[0]["config"]["acp"]["defaultBackend"]
+            .as_str()
+            .context("Existing Workspace has no saved selected backend")?;
+        Some(
+            BACKENDS
+                .iter()
+                .copied()
+                .find(|backend| backend.name() == selected)
+                .context("Existing Workspace settings differ: unsupported saved backend")?,
+        )
+    };
+    super::login::check_verifier_metadata(&workspace)?;
+    Ok(Some(ExistingSetup { raw, port, backend }))
+}
+
+fn resume_acp(
+    saved: &ExistingSetup,
+    request: &Request,
+    backend: Backend,
+    executable: &Path,
+    root: &Path,
+) -> Result<(Value, Vec<String>)> {
+    ensure!(
+        request.backend.is_none_or(|requested| requested == backend),
+        "Existing Workspace settings differ. Use the saved backend or workspace configure backend before starting."
+    );
+    let config = &saved.raw["agents"][0]["config"];
+    let acp = config["acp"].clone();
+    if let Some(directory) = request.agent_directory.as_ref() {
+        ensure!(
+            saved.raw["privateWorkspace"]["directoryChoices"]["local"]
+                .as_object()
+                .is_some_and(|choices| choices
+                    .values()
+                    .any(|choice| choice["path"].as_str() == directory.to_str())),
+            "Existing Workspace settings differ. Use an enrolled directory or workspace configure directory."
+        );
+    }
+    if backend != Backend::Soulsteads {
+        ensure!(
+            request.harness_config.is_none() && request.harness_home.is_none(),
+            "Existing Workspace settings differ. Harness options require the saved native Harness backend."
+        );
+        return Ok((acp, Vec::new()));
+    }
+    ensure!(
+        request.agent_directory.is_none(),
+        "Native Harness uses the reviewed grants.workspace from its own configuration"
+    );
+    let profile = &acp["backends"]["soulsteads"];
+    let args = profile["args"]
+        .as_array()
+        .context("Existing Workspace settings differ: invalid native Harness launch")?;
+    ensure!(
+        profile["command"].as_str() == executable.to_str()
+            && args.len() == 5
+            && args[0] == "--config"
+            && args[2] == "--home"
+            && args[4] == "acp"
+            && args[1].as_str().is_some()
+            && args[3].as_str().is_some()
+            && request
+                .harness_config
+                .as_ref()
+                .is_none_or(|path| args[1].as_str() == path.to_str())
+            && request
+                .harness_home
+                .as_ref()
+                .is_none_or(|path| args[3].as_str() == path.to_str()),
+        "Existing Workspace settings differ. Use the saved reviewed Harness executable, config and home."
+    );
+    // Re-admit the actual reviewed config, state, executable and grants
+    // workspace with the same path checks as the fresh setup. Environment
+    // sources come from the retained profile, not reconstructed defaults.
+    let (validated, _) = harness_acp(
+        args[1].as_str().map(Path::new),
+        args[3].as_str().map(Path::new),
+        executable,
+        root,
+        false,
+    )?;
+    let approved = &validated["backends"]["soulsteads"];
+    ensure!(
+        profile["command"] == approved["command"]
+            && profile["args"] == approved["args"]
+            && profile["agentHome"] == approved["agentHome"],
+        "Existing Workspace settings differ. Restore the reviewed Harness working directory and launch."
+    );
+    for name in approved["env"]
+        .as_object()
+        .into_iter()
+        .flat_map(|object| object.keys())
+    {
+        ensure!(
+            profile["env"][name]
+                .as_str()
+                .is_some_and(|value| !value.is_empty()),
+            "Existing Workspace is missing an explicit reviewed Harness provider environment binding"
+        );
+    }
+    // Reuse exactly the saved launch environment, including literal enrolled
+    // preset endpoints. Only unresolved explicit references need the manager
+    // environment; do not reconstruct or overwrite the profile from defaults.
+    let mut variables = Vec::new();
+    for name in profile["env"]
+        .as_object()
+        .into_iter()
+        .flat_map(|object| object.values())
+        .filter_map(Value::as_str)
+        .filter_map(|value| value.strip_prefix("{env:")?.strip_suffix('}'))
+    {
+        let mut bytes = name.bytes();
+        ensure!(
+            name.len() <= 128
+                && bytes
+                    .next()
+                    .is_some_and(|c| c.is_ascii_uppercase() || c == b'_')
+                && bytes.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_'),
+            "Existing Workspace has an invalid saved Harness variable reference"
+        );
+        ensure!(
+            env::var(name).is_ok_and(|value| !value.is_empty()),
+            "Set the named saved Harness provider variable {name} in this setup environment."
+        );
+        if !variables.iter().any(|variable| variable == name) {
+            variables.push(name.to_owned());
+        }
+    }
+    Ok((acp, variables))
+}
+
 pub async fn run(request: Request) -> Result<()> {
     // SAFETY: geteuid has no preconditions and does not change process state.
     ensure!(
         unsafe { libc::geteuid() } != 0,
         "Run setup as your normal user, not root."
     );
-    ensure!(request.port >= 1024, "Choose a port from 1024 to 65535.");
     let mode = request.mode;
     let root = match request.directory {
         Some(path) => path,
@@ -636,15 +840,22 @@ pub async fn run(request: Request) -> Result<()> {
             product.join("workspace")
         }
     };
+    let existing = existing_setup(&root)?;
+    if let (Some(saved), Some(requested)) = (existing.as_ref(), request.port) {
+        ensure!(requested == saved.port,
+            "Existing Workspace settings differ. Use the saved loopback port or choose a new directory.");
+    }
+    let port = request.port.or_else(|| existing.as_ref().map(|saved| saved.port)).unwrap_or(8787);
+    ensure!(port >= 1024, "Choose a port from 1024 to 65535.");
     if request.setup_only {
         ensure!(
             mode == Mode::Prepare && !request.complete && request.backend.is_none()
                 && request.harness_config.is_none() && request.harness_home.is_none() && request.agent_directory.is_none(),
             "--setup-only requires --prepare and no backend options"
         );
-        prepare(&root, None, request.port, mode, None)?;
+        prepare(&root, None, port, mode, None)?;
         validate(&env::current_exe()?, &root, &root.join(MANIFEST))?;
-        println!("Prepared setup-only Workspace at http://127.0.0.1:{}/; no backend, connector or listener started.", request.port);
+        println!("Prepared setup-only Workspace at http://127.0.0.1:{}/; no backend, connector or listener started.", port);
         println!("Issue a one-time owner code with workspace issue-enrollment --directory {} before starting the service.", root.join("workspace").display());
         println!("Start with --serve --config {}.", root.join(MANIFEST).display());
         return Ok(());
@@ -654,14 +865,25 @@ pub async fn run(request: Request) -> Result<()> {
     if let Some(directory) = request.agent_directory.as_deref() {
         reviewed_choices(&root, directory)?;
     }
-    let (backend, executable) = select_backend(request.backend)?;
-    let (acp, variables) = if backend == Backend::Soulsteads {
+    let resumed = existing.as_ref().filter(|_| !request.complete);
+    let saved_backend = resumed.map(|saved| saved.backend.context(
+        "Existing Workspace is setup-only. Use --prepare --complete with an explicit backend.",
+    )).transpose()?;
+    if let (Some(saved), Some(requested)) = (saved_backend, request.backend) {
+        ensure!(saved == requested,
+            "Existing Workspace settings differ. Use the saved backend or workspace configure backend before starting.");
+    }
+    let (backend, executable) = select_backend(saved_backend.or(request.backend))?;
+    let (acp, variables) = if let Some(saved) = resumed {
+        resume_acp(saved, &request, backend, &executable, &root)?
+    } else if backend == Backend::Soulsteads {
         ensure!(request.agent_directory.is_none(), "Native Harness uses the reviewed grants.workspace from its own configuration");
         harness_acp(
             request.harness_config.as_deref(),
             request.harness_home.as_deref(),
             &executable,
             &root,
+            true,
         )?
     } else {
         ensure!(
@@ -679,16 +901,23 @@ pub async fn run(request: Request) -> Result<()> {
         bail!("Use --foreground or --prepare on this platform.");
     }
     if request.complete {
-        complete(&root, acp, request.port, request.agent_directory.as_deref())?;
+        complete(&root, acp, port, request.agent_directory.as_deref())?;
         validate(&env::current_exe()?, &root, &root.join(MANIFEST))?;
         println!("Saved the reviewed backend. Owner state retained. Start Messaging with --serve --config {}.", root.join(MANIFEST).display());
         return Ok(());
     }
-    let fresh = prepare(&root, Some(acp), request.port, mode, request.agent_directory.as_deref())?;
-    let open_browser = fresh && browser_launch::requested(request.no_browser);
     let exe = env::current_exe()?;
     let manifest = root.join(MANIFEST);
-    let url = format!("http://127.0.0.1:{}/", request.port);
+    let fresh = if resumed.is_some() {
+        // Preserve saved bytes and credentials; validate the actual manifest,
+        // not regenerated defaults, before any original start mode proceeds.
+        validate(&exe, &root, &manifest)?;
+        false
+    } else {
+        prepare(&root, Some(acp), port, mode, request.agent_directory.as_deref())?
+    };
+    let open_browser = fresh && browser_launch::requested(request.no_browser);
+    let url = format!("http://127.0.0.1:{}/", port);
     match mode {
         Mode::Prepare => {
             validate(&exe, &root, &manifest)?;
@@ -703,14 +932,14 @@ pub async fn run(request: Request) -> Result<()> {
             // foreground HTTP listener to open once ready.
             serve.env_remove(browser_launch::FOREGROUND_PORT);
             if open_browser {
-                serve.env(browser_launch::FOREGROUND_PORT, request.port.to_string());
+                serve.env(browser_launch::FOREGROUND_PORT, port.to_string());
             }
             return Err(serve.exec().into());
         }
         Mode::Service => {
             #[cfg(target_os = "linux")]
             {
-                serve_unit(&exe, &root, &manifest, request.port).await?;
+                serve_unit(&exe, &root, &manifest, port).await?;
                 println!("Workspace: {url}\nStop: systemctl --user stop {UNIT}");
                 if fresh && let Ok(mut tty) = terminal() {
                     if let Some(key) = Disk::read_snapshot(&root, KEY_FILE, 128)? {
@@ -720,7 +949,7 @@ pub async fn run(request: Request) -> Result<()> {
                     }
                 }
                 if open_browser {
-                    browser_launch::launch(request.port);
+                    browser_launch::launch(port);
                 }
             }
         }

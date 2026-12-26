@@ -188,6 +188,10 @@ fn configure_fresh_workspace_without_browser_or_starting_provider() {
         &["--config", path.to_str().unwrap(), "--check-config"],
         None,
     ));
+    let saved_after_edits = fs::read(&path).unwrap();
+    success(run(&root, &["workspace", "setup", "--prepare"], None));
+    assert_eq!(fs::read(&path).unwrap(), saved_after_edits);
+    assert_eq!(fs::read(&key_path).unwrap(), key);
 
     // Gateway lock is held throughout --serve. A stopped-host edit cannot
     // overwrite a running gateway or alter its owner setup.
@@ -318,6 +322,48 @@ fn native_endpoint_enrollment_retains_baseline_credentials_and_never_probes() {
     }
     success(configure_endpoint(&["baseline"], None));
     assert_eq!(native(read(&path))["env"]["HARNESS_BASE_URL"], baseline);
+    // Repeat setup after a chosen endpoint literal is retained. The original
+    // HARNESS_BASE_URL environment variable is no longer needed for this
+    // saved preset, but the reviewed config, home and credential ref remain.
+    let saved = fs::read(&path).unwrap();
+    let key = fs::read(path.parent().unwrap().join("login-key")).unwrap();
+    success(
+        command(&root)
+            .env("QA_KEY", "synthetic_private")
+            .args(["workspace", "setup", "--prepare"])
+            .output()
+            .unwrap(),
+    );
+    for key_flag in ["--harness-config", "--harness-home"] {
+        let mismatch = command(&root)
+            .env("QA_KEY", "synthetic_private")
+            .args([
+                "workspace",
+                "setup",
+                "--prepare",
+                "--backend",
+                "soulsteads",
+                key_flag,
+                root.join("wrong").to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(!mismatch.status.success());
+        assert!(
+            String::from_utf8_lossy(&mismatch.stderr)
+                .contains("Existing Workspace settings differ")
+        );
+        assert_eq!(fs::read(&path).unwrap(), saved);
+        assert_eq!(
+            fs::read(path.parent().unwrap().join("login-key")).unwrap(),
+            key
+        );
+    }
+    assert_eq!(fs::read(&path).unwrap(), saved);
+    assert_eq!(
+        fs::read(path.parent().unwrap().join("login-key")).unwrap(),
+        key
+    );
     assert!(fs::read_dir(home).unwrap().next().is_none());
 }
 

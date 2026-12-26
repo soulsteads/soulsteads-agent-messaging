@@ -98,10 +98,11 @@ def run(binary: Path):
             finally:
                 conn.close()
 
-        def start():
+        def start(resume=False):
             nonlocal child, cookie
             cookie = None
-            child = subprocess.Popen([binary, "--serve", "--config", manifest], cwd=directory,
+            invocation = [binary, "workspace", "setup", "--foreground", "--directory", directory, "--no-browser"] if resume else [binary, "--serve", "--config", manifest]
+            child = subprocess.Popen(invocation, cwd=directory,
                                      env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             for _ in range(100):
                 assert child.poll() is None, "Workspace stopped before ready"
@@ -190,6 +191,17 @@ def run(binary: Path):
             after = manifest.read_bytes()
             command([*completion, "--agent-directory", str(project)], success=False)
             assert manifest.read_bytes() == after
+            command([str(binary), "workspace", "configure", "connector", "telegram", "--disable", "--allow-user", "123", "--config", str(manifest)])
+            edited = manifest.read_bytes()
+            saved_key = (directory / "login-key").read_bytes()
+            command([*setup, "--backend", "codex", "--agent-directory", str(project)])
+            command([str(binary), "workspace", "setup", "--prepare", "--directory", str(directory)])
+            assert manifest.read_bytes() == edited and (directory / "login-key").read_bytes() == saved_key
+            different_port = str(1024 if port != 1024 else 1025)
+            for extra in [("--backend", "pi"), ("--port", different_port), ("--harness-config", str(project / "wrong.toml"))]:
+                mismatch = command([str(binary), "workspace", "setup", "--prepare", "--directory", str(directory), *extra], success=False)
+                assert b"Existing Workspace settings differ" in mismatch.stderr
+                assert manifest.read_bytes() == edited and (directory / "login-key").read_bytes() == saved_key
             start()
             login()
             config = get("/api/configuration")
@@ -201,7 +213,9 @@ def run(binary: Path):
             assert chosen["agents"][0]["directory"]["selected"] == "project"
             assert chosen["pendingRestart"] is True
             stop()
-            start()
+            edited = manifest.read_bytes()
+            start(resume=True)
+            assert manifest.read_bytes() == edited and (directory / "login-key").read_bytes() == saved_key
             login()
             config = get("/api/configuration")
             assert config["pendingRestart"] is False
