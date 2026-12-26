@@ -1,5 +1,7 @@
 # Private Messaging workspace
 
+New user setup uses `~/.soulsteads/messaging/workspace/` for private Workspace configuration and state; the Telegram gateway helper uses the separate `~/.soulsteads/messaging/telegram-gateway/` root. Both live below the shared private product directory `~/.soulsteads/messaging/`. Downloaded commands go in `~/.soulsteads/bin/`. Pass `--directory` to select another private setup root. Earlier directories are left untouched.
+
 **[Agent Messaging](../README.md)**  /  [All guides](guide.md)
 
 **Using the published v0.5.0 binary?** To resume an agent conversation after
@@ -213,7 +215,7 @@ leave the terminal open while you use it.
 1. Open the printed **Workspace** URL, usually `http://127.0.0.1:8787/`,
    in a browser on the same machine.
 2. The first run prints where your key is saved. By default it is
-   `~/.soulsteads-messaging-local/login-key`. Copy that key into
+   `~/.soulsteads/messaging/workspace/login-key`. Copy that key into
    **Workspace access key** and select **Sign in**. This is a Messaging
    key, not a model-provider password or chat bot token. Store it privately
    before deleting the file; running setup again does not issue a new key.

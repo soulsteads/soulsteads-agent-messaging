@@ -132,11 +132,11 @@ service alone does not confirm the bot or agent is connected.
 By default, setup stores configuration, sessions, and the launcher in:
 
 ```text
-~/.local/share/soulsteads-agent-messaging
+~/.soulsteads/messaging/telegram-gateway
 ```
 
-If you set `XDG_DATA_HOME`, setup uses `$XDG_DATA_HOME/soulsteads-agent-messaging`
-instead. Treat this directory as private: it contains configuration and may
+This setup has its own root alongside the private Workspace setup under
+`~/.soulsteads/messaging/`. Treat this directory as private: it contains configuration and may
 contain credentials and conversation data.
 
 Want a different location? Add `--root /absolute/path` to **both** setup commands.

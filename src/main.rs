@@ -154,7 +154,7 @@ enum WorkspaceCommand {
 #[derive(Subcommand)]
 enum ServiceCommand {
     #[command(
-        about = "Install or preview a service definition. --config PATH is required. --system requires --run-as USER.",
+        about = "Install or preview a service definition. --config PATH overrides the scope default. --system requires --run-as USER.",
         group(ArgGroup::new("scope").required(true).args(["user", "system"]))
     )]
     Install {
@@ -1671,8 +1671,15 @@ async fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
             let missing_argument = |message| {
                 clap::Error::raw(clap::error::ErrorKind::MissingRequiredArgument, message)
             };
-            let config =
-                config.ok_or_else(|| missing_argument("service install requires --config PATH"))?;
+            let config = match config {
+                Some(path) => path,
+                None if system => PathBuf::from("/etc/soulsteads/messaging/bridge.json"),
+                None => std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+                    .context("HOME must be absolute for the user service default")?
+                    .join(".soulsteads/messaging/workspace/workspace.json"),
+            };
             if system && run_as.is_none() {
                 return Err(missing_argument("--system requires --run-as USER").into());
             }

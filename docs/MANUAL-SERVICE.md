@@ -186,7 +186,7 @@ user or system scope at a time:
 INSTANCE=matrix
 # For Mattermost, use INSTANCE=mattermost instead.
 ROOT="$HOME/.local/share/soulsteads-agent-messaging/$INSTANCE"
-CONFIG_DIR="$HOME/.config/soulsteads-agent-messaging/$INSTANCE"
+CONFIG_DIR="$HOME/.soulsteads/messaging/$INSTANCE"
 UNIT="soulsteads-messaging.service"
 UNIT_PATH="$HOME/.config/systemd/user/$UNIT"
 if [ "$(uname -s)" = Darwin ]; then
@@ -326,13 +326,13 @@ systemctl --user cat "$UNIT"
 For a system unit, an administrator must make the installation decision and name
 the non-root account that will run the gateway. The installer always writes the
 fixed `/etc/systemd/system/soulsteads-messaging.service` target; it does not read
-the config as root. Ensure the selected account can read the private config and
+the config as root. The system scope default is `/etc/soulsteads/messaging/bridge.json`; an administrator prepares the private policy readable by the selected service identity and places mutable session and connector state outside `/etc`. Explicit `--config` overrides the default. Ensure the selected account can read the private config and
 working directory before manually reloading the system manager:
 
 ```sh
 (
   cd "$ROOT/work"
-  sudo "$ROOT/bin/soulsteads-messaging" --config "$CONFIG_DIR/bridge.json" \
+  sudo "$ROOT/bin/soulsteads-messaging" --config /etc/soulsteads/messaging/bridge.json \
     service install --system --run-as SERVICE_USER --dry-run
 )
 ```
