@@ -24,7 +24,7 @@ function fixture({choices, editor = true, backend = 'opencode', homeLink, stale 
   const context = vm.createContext({state, $: id=>ids.get(id), node:element,
     draftAgent:()=>readOnly ? undefined : state.selected.agent, syncDraftWarning(){}, syncSend(){},
     status: notice=>notices.push(notice), backendChatAllowed:()=>true,
-    openBackendChat: value=>dialogs.push(value),
+    openBackendChat: (value,fromComposer)=>dialogs.push({value,fromComposer}),
     CustomEvent: class {constructor(type, options){this.type=type;this.detail=options.detail;}},
     document:{dispatchEvent(event){events.push(JSON.parse(JSON.stringify(event)));}}});
   vm.runInContext(source.slice(start,end),context);
@@ -39,7 +39,7 @@ function fixture({choices, editor = true, backend = 'opencode', homeLink, stale 
   const submit = text=>{context.text=text;vm.runInContext('runWorkspaceCommand(workspaceCommand(text))',context);};
   return {click,submit,events,notices,dialogs};
 }
-const expected = (backend,option) => ({type:'workspace-configuration-request',detail:{agent:'local',...(backend ? {backend} : {}),option}});
+const expected = (backend,option) => ({type:'workspace-configuration-request',detail:{agent:'local',...(backend ? {backend} : {}),option,invoker:'composer'}});
 {
   const f=fixture(); f.click('/model'); assert.deepEqual(f.events,[expected('opencode','model')]);
   f.click('/backend'); assert.deepEqual(f.events,[expected('opencode','model'),expected(undefined,'backend')]);
@@ -47,8 +47,8 @@ const expected = (backend,option) => ({type:'workspace-configuration-request',de
 }
 {
   const f=fixture({choices:[{id:'codex',available:true}]}); f.click('/backend');
-  assert.deepEqual(f.dialogs,[undefined]); assert.deepEqual(f.events,[]);
-  f.submit('/backend codex'); assert.deepEqual(f.dialogs,[undefined,'codex']);
+  assert.deepEqual(f.dialogs,[{value:undefined,fromComposer:true}]); assert.deepEqual(f.events,[]);
+  f.submit('/backend codex'); assert.deepEqual(f.dialogs,[{value:undefined,fromComposer:true},{value:'codex',fromComposer:true}]);
 }
 {
   const f=fixture({editor:false}); f.click('/model'); f.click('/backend');

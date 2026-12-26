@@ -1714,7 +1714,23 @@ function backendChatAllowed() {
     && !activeTurn() && !state.writeUnconfirmed && !state.chatReadFailure && !state.directChanged;
 }
 
-function openBackendChat(requested) {
+// Return keyboard ownership only to the same still-accessible chat. A
+// hidden command option cannot be the browser's native return-focus target.
+function composerFocusScope() {
+  return {agent:draftAgent(), id:state.selected?.id};
+}
+
+function restoreComposerFocus(scope) {
+  const input = $('message');
+  if (!scope?.agent || state.locked || state.busy || navigation.pending || navigation.returning
+    || state.chatReadFailure || state.directChanged || state.writeUnconfirmed
+    || draftAgent() !== scope.agent || state.selected?.id !== scope.id
+    || input.disabled || input.readOnly || input.closest('[hidden], [inert]') || !input.getClientRects().length) return false;
+  input.focus({preventScroll:true});
+  return document.activeElement === input;
+}
+
+function openBackendChat(requested, fromComposer = false) {
   if (!backendChatAllowed()) return;
   if (hasPromptDraft()) {
     $('thread-options').open = false;
@@ -1728,7 +1744,8 @@ function openBackendChat(requested) {
     $('message').focus();
     return;
   }
-  state.backendChatPreview = {agent:row.agent,id:row.id,revision:row.revision};
+  const preview = {agent:row.agent,id:row.id,revision:row.revision,returnComposer:fromComposer};
+  state.backendChatPreview = preview;
   const choices = $('backend-chat-choice');
   choices.replaceChildren(...row.backendChoices.map(choice => {
     const option = new Option(`${choice.id} · ${choice.available ? 'configured, not verified' : 'unavailable'}`, choice.id);
@@ -1744,7 +1761,14 @@ function openBackendChat(requested) {
     : 'Start your first conversation using one of the host-approved backends.';
   $('thread-options').open = false;
   $('backend-chat-start').disabled = !choices.value;
-  $('backend-chat-preview').showModal();
+  const dialog = $('backend-chat-preview');
+  dialog.showModal();
+  // Native/manual dialog focus restoration remains separate. A command
+  // option is hidden when selected, so only a composer-issued cancellation
+  // needs this extra return to the still-accessible source chat.
+  if (fromComposer) dialog.addEventListener('close', () => {
+    if (!dialog.open && preview.returnComposer) restoreComposerFocus(preview);
+  }, {once:true});
 }
 $('new-backend-chat').addEventListener('click', () => openBackendChat());
 $('backend-chat-choice').addEventListener('change', () => syncControls());
@@ -1756,6 +1780,8 @@ $('backend-chat-start').addEventListener('click', () => {
   const {backendChoices} = state.selected;
   const backend = $('backend-chat-choice').value;
   if (!backendChoices.some(choice => choice.id === backend && choice.available)) return;
+  // A confirmed switch owns its own focus/navigation; cancellation alone returns.
+  state.backendChatPreview.returnComposer = false;
   $('backend-chat-preview').close();
   void perform(async () => {
     try {
@@ -2266,7 +2292,7 @@ function openCommandConfiguration({backend, option, unavailable}) {
   // Only navigate to the authenticated revision-checked editor. No config
   // edit, credential, prompt or new conversation is submitted by this action.
   document.dispatchEvent(new CustomEvent('workspace-configuration-request', {
-    detail: {agent: draftAgent(), backend, option}
+    detail: {agent: draftAgent(), backend, option, invoker:'composer'}
   }));
 }
 
@@ -2312,7 +2338,7 @@ function runWorkspaceCommand(command) {
     } else if (!backendChatAllowed()) {
       commandStatus('Wait for the current turn or refresh this chat before starting a new backend chat.');
     } else {
-      openBackendChat(command.backend === 'list' ? undefined : command.backend);
+      openBackendChat(command.backend === 'list' ? undefined : command.backend, true);
       return;
     }
     input.focus();
