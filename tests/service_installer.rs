@@ -144,25 +144,24 @@ fn user_install_creates_private_unit_once_and_refuses_conflicts() {
 }
 
 #[test]
-fn service_preview_without_config_names_the_required_flag() {
-    let temporary = temporary_directory("service-config-required-");
+fn service_preview_without_config_uses_scope_default() {
+    let temporary = temporary_directory("service-config-default-");
     let work = temporary.path();
     let home = work.join("home");
     let xdg_config_home = work.join("xdg-config");
     let output = messaging(
         &["service", "install", "--user", "--dry-run"],
-        work,
-        &home,
-        &xdg_config_home,
+        work, &home, &xdg_config_home,
     );
-    assert!(!output.status.success(), "{}", output_text(&output));
-    assert!(output.stdout.is_empty(), "{}", output_text(&output));
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(
-        stderr.contains("service install requires --config PATH"),
-        "{stderr}"
+    assert!(output.status.success(), "{}", output_text(&output));
+    let expected = home.join(".soulsteads/messaging/workspace/workspace.json");
+    assert!(String::from_utf8_lossy(&output.stdout).contains(expected.to_str().unwrap()));
+    let system = messaging(
+        &["service", "install", "--system", "--run-as", "messaging", "--dry-run"],
+        work, &home, &xdg_config_home,
     );
-    assert!(!stderr.contains("Chat bridge failed"), "{stderr}");
+    assert!(system.status.success(), "{}", output_text(&system));
+    assert!(String::from_utf8_lossy(&system.stdout).contains("/etc/soulsteads/messaging/bridge.json"));
     assert!(!home.exists());
     assert!(!xdg_config_home.exists());
 }
@@ -179,7 +178,7 @@ fn service_install_help_explains_required_options() {
     );
     assert!(output.status.success(), "{}", output_text(&output));
     let help = String::from_utf8(output.stdout).unwrap();
-    assert!(help.contains("--config PATH is required"), "{help}");
+    assert!(help.contains("--config PATH overrides"), "{help}");
     assert!(help.contains("--system requires --run-as USER"), "{help}");
 }
 

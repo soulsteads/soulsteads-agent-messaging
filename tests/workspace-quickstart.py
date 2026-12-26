@@ -129,6 +129,7 @@ exit "$BOOTSTRAP_STATUS"
             assert b"download failed" in result.stderr
             assert not marker.exists() and not (scratch / "data").exists()
             assert not (scratch / ".soulsteads-messaging-local").exists()
+            assert not (scratch / ".soulsteads").exists()
             assert not list(downloads.iterdir())
 
         for command in (strict, strict_foreground):
@@ -136,15 +137,24 @@ exit "$BOOTSTRAP_STATUS"
             assert result.returncode == 18, (command, result)
             assert b"download failed" in result.stderr
             assert not marker.exists(), "Automation ran setup before curl confirmed success"
+            assert not (scratch / ".soulsteads").exists()
             assert not list(downloads.iterdir())
 
         for command, flags in ((raw, []), (foreground, ["--foreground"]),
                                (strict, []), (strict_foreground, ["--foreground"])):
             result = run(command, 0, SCRIPT)
             assert result.returncode == 0, (command, result)
-            assert marker.read_text().splitlines() == ["workspace", "setup", *flags]
+            default_dir = scratch / ".soulsteads/messaging/workspace"
+            assert marker.read_text().splitlines() == ["workspace", "setup", "--directory", str(default_dir), *flags]
+            for parent in (default_dir.parent, default_dir.parent.parent):
+                assert parent.stat().st_mode & 0o777 == 0o700
             marker.unlink()
             assert not list(downloads.iterdir())
+        custom = scratch / "explicit-root"
+        result = run(f"{raw} -s -- --prepare --directory {custom}", 0, SCRIPT)
+        assert result.returncode == 0, result.stderr
+        assert marker.read_text().splitlines() == ["workspace", "setup", "--prepare", "--directory", str(custom)]
+        marker.unlink()
         result = run(strict, 0, SCRIPT, setup_status=7)
         assert result.returncode == 7 and marker.exists(), result
         assert not list(downloads.iterdir())
@@ -244,7 +254,7 @@ def smoke():
                         page = response.read()
                         assert b"Workspace access key" in page
                         assert b"<summary>Where do I find my key?</summary>" in page
-                        assert b"~/.soulsteads-messaging-local/login-key" in page
+                        assert b"~/.soulsteads/messaging/workspace/login-key" in page
                         assert b"PRIVATE-WORKSPACE.md#browser-sign-in" in page
                         assert key.encode() not in page
                     break
@@ -370,7 +380,7 @@ def download_path():
         tools = scratch / "tools"
         tools.mkdir()
         for name in ("bash", "uname", "getconf", "tar", "gzip", "sha256sum", "awk",
-                     "mktemp", "mkdir", "chmod", "cat", "ln", "rm", "cmp"):
+                     "mktemp", "mkdir", "chmod", "cat", "ln", "rm", "cmp", "stat"):
             (tools / name).symlink_to(Path(shutil.which(name)).resolve())
         fake = tools / "codex"
         fake.write_bytes(FIXTURE.read_bytes())
@@ -397,15 +407,19 @@ def download_path():
             "    shutil.copyfile(root/url.rsplit('/',1)[1],args[args.index('-o')+1])\n"
             "else: raise SystemExit('Unexpected download')\n")
         curl.chmod(0o700)
-        data = scratch / "data with spaces"
-        env = {**os.environ, "PATH": str(tools), "XDG_DATA_HOME": str(data)}
-        trial = scratch / "workspace"
-        args = ["bash", str(SCRIPT), "--prepare", "--backend", "codex",
-                "--directory", str(trial)]
+        home = scratch / "home with spaces"
+        home.mkdir(mode=0o700)
+        env = {**os.environ, "PATH": str(tools), "HOME": str(home)}
+        trial = home / ".soulsteads/messaging/workspace"
+        args = ["bash", str(SCRIPT), "--prepare", "--backend", "codex"]
         first = subprocess.run(args, env=env, check=True, capture_output=True,
                                text=True, timeout=60)
-        installed = data / "soulsteads-agent-messaging/v99.0.0/soulsteads-messaging"
+        installed = home / ".soulsteads/bin/soulsteads-messaging"
         assert installed.read_bytes() == binary.read_bytes()
+        assert installed.parent.stat().st_mode & 0o777 == 0o700
+        assert trial.stat().st_mode & 0o777 == 0o700
+        assert (trial / "login-key").stat().st_mode & 0o777 == 0o600
+        assert not (home / ".soulsteads-messaging-local").exists()
         key = (trial / "login-key").read_bytes()
         manifest = (trial / "workspace.json").read_bytes()
         prefix = "To use Messaging by name in this shell: "
@@ -415,7 +429,7 @@ def download_path():
         replay = subprocess.run(
             ["bash", "-c", followup + '; exec soulsteads-messaging "$@"',
              "path-check", "workspace", "setup", "--prepare",
-             "--backend", "codex", "--directory", str(trial)],
+             "--backend", "codex"],
             env=env, check=True, capture_output=True, text=True, timeout=30)
         assert "Prepared " in replay.stdout
         assert key == (trial / "login-key").read_bytes()
@@ -424,11 +438,65 @@ def download_path():
         print("Downloaded candidate CLI is usable from a new shell; Workspace state is unchanged.")
 
 
+def default_setup_coexistence():
+    """Exercise both first-use orders with a built candidate and no service start."""
+    binary = Path(shutil.which("soulsteads-messaging")).resolve()
+    helper = SCRIPT.parent / "scripts/setup_gateway.py"
+
+    def snapshot(root):
+        return {str(path.relative_to(root)): (path.stat().st_mode & 0o777,
+                    path.read_bytes() if path.is_file() else None)
+                for path in root.rglob("*")}
+
+    for telegram_first in (True, False):
+        with tempfile.TemporaryDirectory(prefix="messaging-coexistence-") as temp:
+            scratch = Path(temp).resolve()
+            home = scratch / "home"
+            home.mkdir(mode=0o700)
+            backend = scratch / "codex"
+            backend.write_bytes(FIXTURE.read_bytes())
+            backend.chmod(0o700)
+            token = scratch / "fixture.env"
+            token.write_text("TELEGRAM_BOT_TOKEN=fixture-secret-token\n")
+            token.chmod(0o600)
+            env = {**os.environ, "HOME": str(home),
+                   "PATH": str(scratch) + os.pathsep + os.environ["PATH"]}
+            product = home / ".soulsteads/messaging"
+            workspace = product / "workspace"
+            gateway = product / "telegram-gateway"
+            commands = {
+                "workspace": ([str(binary), "workspace", "setup", "--prepare",
+                               "--backend", "codex"], workspace),
+                "telegram": ([sys.executable, str(helper), "prepare", "--backend", "codex",
+                              "--telegram-user", "12345", "--env-file", str(token),
+                              "--binary", str(binary), "--harness-binary", str(backend)], gateway),
+            }
+            first, second = ("telegram", "workspace") if telegram_first else ("workspace", "telegram")
+            for name in (first, second):
+                command, root = commands[name]
+                result = subprocess.run(command, env=env, capture_output=True,
+                                        check=True, timeout=60)
+                assert b"fixture-secret-token" not in result.stdout + result.stderr
+                assert root.is_dir()
+                if name == first:
+                    original = snapshot(root)
+            assert snapshot(commands[first][1]) == original
+            for directory in (product.parent, product, workspace, gateway):
+                assert directory.stat().st_mode & 0o777 == 0o700
+            assert (workspace / "workspace.json").is_file()
+            assert (workspace / "login-key").stat().st_mode & 0o777 == 0o600
+            assert (gateway / "config/soulsteads-messaging.json").is_file()
+            assert (gateway / "runtime/.env").stat().st_mode & 0o777 == 0o600
+            assert not (home / ".soulsteads-messaging-local").exists()
+    print("Both default first-use orders preserve separate private setup roots.")
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--bootstrap-only"]:
         bootstrap_contract()
     elif len(sys.argv) == 1:
         bootstrap_contract()
+        default_setup_coexistence()
         download_path()
         smoke()
     else:

@@ -534,8 +534,19 @@ pub async fn run(request: Request) -> Result<()> {
     let mode = request.mode;
     let root = match request.directory {
         Some(path) => path,
-        None => PathBuf::from(env::var_os("HOME").context("HOME is not set.")?)
-            .join(".soulsteads-messaging-local"),
+        None => {
+            let home = PathBuf::from(env::var_os("HOME").context("HOME is not set.")?);
+            ensure!(home.is_absolute() && home.canonicalize()? == home,
+                "HOME must be a canonical absolute directory.");
+            let suite = home.join(".soulsteads");
+            validate_private_ancestry(&suite)?;
+            mkdir_private(&suite)?;
+            validate_private_directory(&suite)?;
+            let product = suite.join("messaging");
+            mkdir_private(&product)?;
+            validate_private_directory(&product)?;
+            product.join("workspace")
+        }
     };
     let (backend, executable) = select_backend(request.backend)?;
     let (acp, variables) = if backend == Backend::Soulsteads {
