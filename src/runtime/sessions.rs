@@ -285,16 +285,27 @@ impl Bridge {
             let _ = client.shutdown().await;
             return Err(error);
         }
+        state.handoff = Default::default();
+        Self::activate_session(platform, backend, state, &client).await;
+        #[cfg(feature = "agent-network")]
+        {
+            state.agent_tools = tool_session;
+        }
+        Ok(client)
+    }
+
+    pub(super) async fn activate_session(
+        platform: &str,
+        backend: &str,
+        state: &mut Conversation,
+        client: &Client,
+    ) {
         #[cfg(feature = "agent-network")]
         if let Some(old_tools) = state.agent_tools.take() {
             old_tools.close();
         }
         if let Some(old) = state.client.replace(client.clone()) {
             let _ = old.shutdown().await;
-        }
-        #[cfg(feature = "agent-network")]
-        {
-            state.agent_tools = tool_session;
         }
         if state.backend != backend {
             state.projects.clear();
@@ -310,10 +321,9 @@ impl Bridge {
             state.input_chars = 0;
             state.output_chars = 0;
         }
-        Ok(client)
     }
 
-    async fn new_configured_session(&self, client: &Client, backend: &str) -> Result<String> {
+    pub(super) async fn new_configured_session(&self, client: &Client, backend: &str) -> Result<String> {
         let defaults = crate::backend::session_defaults::SessionDefaults::read(self.backend_config(backend)?)?;
         let session = client.new_session().await?;
         defaults.apply(client).await?;
@@ -471,7 +481,7 @@ impl Bridge {
     }
 
     #[cfg(feature = "agent-network")]
-    fn agent_tool_owner(&self, platform: &str, context: &str, backend: &str) -> bool {
+    pub(super) fn agent_tool_owner(&self, platform: &str, context: &str, backend: &str) -> bool {
         if let Some((_, peer)) = &self.gateway_peer {
             return platform == "workspace" && peer.conversation.to_string() == context && peer.backend == backend;
         }
@@ -759,6 +769,7 @@ impl Bridge {
         }
         state.backend = backend.into();
         state.selected_cwd = Some(cwd.into());
+        state.handoff = Default::default();
         let header = if reload {
             "Reloaded session"
         } else {

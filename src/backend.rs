@@ -27,7 +27,6 @@ impl std::fmt::Display for PromptNotDispatched {
 impl std::error::Error for PromptNotDispatched {}
 
 impl PromptControl {
-    #[cfg(unix)]
     pub(crate) fn new(
         cancel: watch::Receiver<bool>,
         collected: CollectedReply,
@@ -44,7 +43,6 @@ impl PromptControl {
         )
     }
 
-    #[cfg(unix)]
     pub(crate) fn was_dispatched(&self) -> bool {
         *self.dispatched.borrow()
     }

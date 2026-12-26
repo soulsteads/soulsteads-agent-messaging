@@ -101,6 +101,19 @@ impl Bridge {
                 .emit(json!({"type":"notice","text":"Mattermost reply recovery is not enabled."}))
                 .await;
         }
+        let handoff_enabled = self.handoff_enabled(event);
+        let portable_text = matches!(source, HumanInput::Chat)
+            && !command.is_empty()
+            && !command.starts_with('/')
+            && event.images.is_empty();
+        if handoff_enabled
+            && portable_text
+            && let Some(attempt) = conversation.handoff_control.begin()
+        {
+            return self
+                .carry_context(event, context, conversation, sink, attempt, receipt)
+                .await;
+        }
         // This bridge-owned command doesn't open or switch the backend. It
         // still supersedes Telegram's previous interactive view.
         if matches!(command.as_str(), "/bridge-config" | "/bridge_config") {
@@ -346,6 +359,8 @@ impl Bridge {
         }
         if matches!(command.as_str(), "/clear" | "/reset" | "/d" | "/detach") {
             let backend = self.selected(&event.platform, context)?;
+            conversation.handoff_control.clear();
+            state.handoff = Default::default();
             let had_session = matches!(event.platform.as_str(), "matrix" | "cli")
                 || state.client.is_some()
                 || self
@@ -427,16 +442,31 @@ impl Bridge {
                     if names.is_empty() { "none".into() } else { names.join(", ") }
                 };
                 let unavailable_names: Vec<_> = unavailable.iter().map(String::as_str).collect();
-                let text = format!(
+                let mut text = format!(
                     "Backend: {selected}\nConfigured (not verified): {}\nUnavailable: {}",
                     describe(&configured),
                     describe(&unavailable_names)
                 );
+                if handoff_enabled && let Some(target) = conversation.handoff_control.queued() {
+                    text.push_str(&format!(
+                        "\nContext handoff to {target} queued for your next text message."
+                    ));
+                }
                 let kind = if event.platform == "matrix" { "notice" } else { "response" };
                 return sink
                     .emit(json!({"type":kind,"text":text}))
                     .await
                     .map_err(|error| error.context(BackendReplyDelivery::Status));
+            }
+            conversation.handoff_control.clear();
+            if let [target, "--carry"] = arguments.as_slice() {
+                if !handoff_enabled {
+                    return sink.emit(json!({"type":"response","text":"Context handoff requires an enabled, isolated Mattermost thread with one allowed user."})).await;
+                }
+                self.handoff_workspace(context, &state, target).await?;
+                sink.emit(json!({"type":"response","text":format!("Context handoff to {target} queued for your next text message.")})).await?;
+                conversation.handoff_control.enqueue((*target).into());
+                return Ok(());
             }
             if arguments.len() != 1 {
                 return Err(BackendSwitchIssue::Usage.into());
@@ -601,6 +631,9 @@ impl Bridge {
             .as_ref()
             .map(|(store, scope)| store.begin(scope))
             .transpose()?;
+        if handoff_enabled {
+            state.handoff.start();
+        }
         drop(state);
         let local_client = self
             .issue_local_client(event, context, &backend, &client, sink)
@@ -836,6 +869,9 @@ impl Bridge {
         let clean = crate::core::sanitize(&clean);
         let completed_answer =
             !clean.trim().is_empty() && result.stop_reason.as_deref() == Some("end_turn");
+        if handoff_enabled && portable_text && completed_answer && !result.output.output_lost {
+            state.handoff.complete(&event.text, &clean);
+        }
         if !matches!(event.platform.as_str(), "matrix" | "cli") {
             state.output_chars += clean.encode_utf16().count();
         }

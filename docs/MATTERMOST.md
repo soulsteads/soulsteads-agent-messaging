@@ -104,6 +104,26 @@ Send `!oc !help` (replace `!oc` with your configured trigger). The reply
 lists plain-text forms for status, backend setup, and model commands such as
 `!oc !model`. This path needs no custom slash command or callback receiver.
 
+## Optional: carry recent context when switching backends
+
+For a dedicated Mattermost bot with `threadIsolation: true` and exactly one
+allowed user, set `mattermost.backendContextHandoff` to `true` to opt in. After a
+completed text turn, send `!agent /backend codex --carry` in the same thread
+(replace the trigger and target with your own). The command queues the switch
+without prompting the target. Your next plain-text message opens a fresh target
+session in the same workspace and includes bounded excerpts from recent
+completed turns. It does not resume the source backend's native session.
+
+The bridge does not transfer attachments, tool calls or results, approvals, or
+private reasoning. Review which providers may receive your recent chat text
+before enabling this option. The queue and its excerpts are held in memory and
+do not survive a Messaging restart; the prior native session is not deleted.
+
+Send `!agent /cancel` to cancel a queued or starting handoff. Once dispatch has
+started, cancellation cannot retract context already sent to the target. This
+path does not support a target that uses Agent Messaging peer tools or OpenCode
+profile-copy mode. Ordinary `/backend NAME` behavior is unchanged.
+
 ## Optional: native slash commands and model dropdown
 
 Mattermost does not discover these commands from the bot. The gateway callback

@@ -7,7 +7,7 @@ use super::human_turn::{HumanInput, RequestStage};
 use super::{
     Bridge, Event, MatrixAdmissionGuard, MatrixTurn, RequestAdmissionGuard, Sink,
     controls::{matrix_control, matrix_query, matrix_session_change, text_command_alias},
-    csv, matrix_read,
+    matrix_read,
     sessions::{BackendReplyDelivery, BackendSwitchIssue, CHAT_BACKENDS, StoredBackendMismatch},
     telegram_approval_control,
 };
@@ -158,13 +158,7 @@ impl Bridge {
                 .await;
         }
         let config = &self.config[&event.platform];
-        let allow_env = self
-            .env
-            .get(&format!("{}_ALLOWED_USERS", event.platform.to_uppercase()));
-        let allowed = allow_env
-            .map(|value| csv(value))
-            .filter(|list| !list.is_empty())
-            .unwrap_or_else(|| strings(config, "allowedUsers"));
+        let allowed = self.allowed_users(&event.platform);
         if !allowed.is_empty() && !allowed.contains(&event.user) {
             return Ok(());
         }
@@ -184,12 +178,7 @@ impl Bridge {
             }
         }
         let context = self.context(&event);
-        let trigger = self
-            .env
-            .get(&format!("{}_TRIGGER", event.platform.to_uppercase()))
-            .map(String::as_str)
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| string(&self.config, "trigger"));
+        let trigger = self.trigger(&event.platform);
         let trimmed = event.text.trim();
         let matrix_user_id = sink
             .matrix_user_id()
@@ -313,6 +302,13 @@ impl Bridge {
         } else {
             None
         };
+        if let Some(slot) = self
+            .handoff_cancel_slot(&event, input.command_text(&event.text))
+            .await
+            && let Some(text) = slot.handoff_control.cancel()
+        {
+            return sink.emit(json!({"type":"response", "text":text})).await;
+        }
         if event.platform != "matrix" && !self.take_rate(&event, sink).await? {
             return Ok(());
         }
@@ -332,6 +328,16 @@ impl Bridge {
             .next()
             .unwrap_or("")
             .to_ascii_lowercase();
+        let _handoff_gate = if self.handoff_enabled(&event)
+            && !matches!(command.as_str(), "/cancel" | "/status" | "/recover")
+        {
+            let Ok(guard) = conversation.handoff_gate.try_lock() else {
+                return sink.emit(json!({"type":"notice","text":"A request is already running in this thread."})).await;
+            };
+            Some(guard)
+        } else {
+            None
+        };
         let (mut turn, mut _admission_guard, refusal) = if event.platform == "matrix" {
             let mut admission = conversation.matrix_admission.lock().unwrap();
             if (matrix_control(&command) || matrix_session_change(&command))

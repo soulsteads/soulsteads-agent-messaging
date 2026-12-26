@@ -1,6 +1,7 @@
 //! Bridge ownership and entry points; behavior lives in focused runtime modules.
 
 mod bridge_config;
+mod context_handoff;
 mod controls;
 pub(crate) use controls::append_text_command_menu;
 #[cfg(feature = "agent-network")]
@@ -532,6 +533,7 @@ enum SessionOpen {
 struct Conversation {
     client: Option<Client>,
     backend: String,
+    handoff: context_handoff::History,
     created_at: Instant,
     last_activity: Instant,
     message_count: usize,
@@ -548,6 +550,8 @@ struct Conversation {
 #[derive(Default)]
 struct ConversationSlot {
     state: Mutex<Conversation>,
+    handoff_gate: Mutex<()>,
+    handoff_control: context_handoff::Control,
     matrix_admission: std::sync::Mutex<MatrixAdmission>,
     expiry_cleanup: Mutex<Option<Client>>,
     #[cfg(unix)]
@@ -719,6 +723,7 @@ impl Default for Conversation {
         Self {
             client: None,
             backend: String::new(),
+            handoff: context_handoff::History::default(),
             created_at: Instant::now(),
             last_activity: Instant::now(),
             message_count: 0,
@@ -1053,14 +1058,25 @@ impl Bridge {
         }
     }
 
-    pub fn user_allowed(&self, event: &Event) -> bool {
-        let config = &self.config[&event.platform];
-        let allowed = self
-            .env
-            .get(&format!("{}_ALLOWED_USERS", event.platform.to_uppercase()))
+    fn allowed_users(&self, platform: &str) -> Vec<String> {
+        self.env
+            .get(&format!("{}_ALLOWED_USERS", platform.to_uppercase()))
             .map(|value| csv(value))
             .filter(|values| !values.is_empty())
-            .unwrap_or_else(|| strings(config, "allowedUsers"));
+            .unwrap_or_else(|| strings(&self.config[platform], "allowedUsers"))
+    }
+
+    fn trigger(&self, platform: &str) -> &str {
+        self.env
+            .get(&format!("{}_TRIGGER", platform.to_uppercase()))
+            .map(String::as_str)
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| string(&self.config, "trigger"))
+    }
+
+    pub fn user_allowed(&self, event: &Event) -> bool {
+        let config = &self.config[&event.platform];
+        let allowed = self.allowed_users(&event.platform);
         self.conversation_allowed(event)
             && (allowed.is_empty() || allowed.contains(&event.user))
             && !strings(config, "ignoreUsers").contains(&event.user)
@@ -1088,6 +1104,16 @@ impl Bridge {
         }
         if telegram_approval_control(event) {
             return true;
+        }
+        if self.handoff_enabled(event) {
+            let text = event.text.trim();
+            let query = text
+                .strip_prefix(self.trigger(&event.platform))
+                .unwrap_or(text)
+                .trim();
+            if self.handoff_cancel_slot(event, query).await.is_some() {
+                return true;
+            }
         }
         let rate = format!("{}\0{}", event.platform, event.user);
         let seconds = self.config["rateLimitSeconds"]

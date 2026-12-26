@@ -244,6 +244,8 @@ impl Bridge {
                     continue;
                 }
                 *cleanup = state.client.take();
+                session.handoff_control.clear();
+                state.handoff = Default::default();
                 #[cfg(feature = "agent-network")]
                 if let Some(tools) = state.agent_tools.take() {
                     tools.close();
