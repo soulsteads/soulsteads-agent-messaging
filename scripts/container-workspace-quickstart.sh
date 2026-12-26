@@ -73,7 +73,7 @@ compose() { docker compose -p "$name" -f "$repo/compose.yaml" "$@"; }
 fresh() {
   volumes=$(run_engine volume ls --format '{{.Name}}') || fail 'Cannot inspect existing volumes.'
   if printf '%s\n' "$volumes" | grep -Fxq "$volume"; then
-    fail "Data volume $volume already exists. Preserve it; use the existing service or the manual recovery guide, not first setup again."
+    fail "Data volume $volume already exists. Preserve it; use the existing service or the docs/containers.md#resume-an-interrupted-first-run, not first setup again."
   fi
   if [ "$engine" = docker ]; then
     containers=$(compose ps -a -q) || fail 'Cannot inspect existing Compose project.'
@@ -99,7 +99,7 @@ fi
 fresh
 port_free
 # Once a private volume exists, never delete it automatically on failure.
-trap 'status=$?; if [ "$status" -ne 0 ]; then printf "First setup did not finish. If %s was created, keep it and follow the manual recovery guide.\\n" "$volume" >&2; fi' EXIT
+trap 'status=$?; if [ "$status" -ne 0 ]; then printf "First setup did not finish. If %s was created, keep it and follow the docs/containers.md#resume-an-interrupted-first-run.\\n" "$volume" >&2; fi' EXIT
 if [ "$engine" = docker ]; then
   compose run --rm --no-deps -T messaging workspace setup --setup-only --prepare --port "$port"
 else
@@ -122,7 +122,7 @@ else
   container=$(run_engine run -d --pull=never --name "$name" --init --network host --read-only --tmpfs /tmp -v "$volume:/data" "$image" \
     --serve --config "$manifest")
 fi
-[ -n "$container" ] || fail "Workspace did not start. Preserve $volume and see the manual recovery guide."
+[ -n "$container" ] || fail "Workspace did not start. Preserve $volume and see the docs/containers.md#resume-an-interrupted-first-run."
 # Only local requests. Validate the launched container is still running, not just
 # that a process on the host's port answered. No redirects or credentials.
 attempt=0
@@ -143,4 +143,4 @@ while [ "$attempt" -lt 20 ]; do
   attempt=$((attempt+1))
   sleep 1
 done
-fail "Workspace did not become ready at $origin/. Preserve $volume; inspect the existing service or follow the manual recovery guide. Do not run first setup again."
+fail "Workspace did not become ready at $origin/. Preserve $volume; inspect the existing service or follow the docs/containers.md#resume-an-interrupted-first-run. Do not run first setup again."
