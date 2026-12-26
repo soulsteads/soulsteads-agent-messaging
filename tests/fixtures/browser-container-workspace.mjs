@@ -166,6 +166,12 @@ try{
   const {chromium}=await import(modulePath?pathToFileURL(resolve(modulePath)).href:'playwright');
   browser=await chromium.launch({executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,chromiumSandbox:true});
   const first=await newPage();
+  const errors=[], configResponses=[];
+  first.page.on('pageerror',error=>errors.push({type:error.name,message:error.message.slice(0,180)}));
+  first.page.on('response',response=>{
+    if(new URL(response.url()).pathname==='/api/configuration')
+      configResponses.push({method:response.request().method(),status:response.status()});
+  });
   assert.equal((await first.context.request.get('/api/workspace')).status(),401);
   await first.page.getByRole('heading',{name:'Create the first owner account',exact:true}).waitFor();
   await first.page.getByLabel('One-time enrollment code',{exact:true}).fill(code);
@@ -177,6 +183,15 @@ try{
   code=''; // Do not retain the already consumed enrollment code.
   await delay(550);
   await logIn(first);
+  async function checkConfiguration(label){
+    const response=await first.context.request.get('/api/configuration');
+    const view=response.ok()?await response.json():null;
+    const agents=view?.agents?.map(a=>({id:a.id,defaultBackend:a.defaultBackend}));
+    console.log(label+' configuration status '+response.status()+' agents '+JSON.stringify(agents??[]));
+    assert.equal(response.status(),200);
+    assert(agents.some(agent=>agent.id==='local'&&agent.defaultBackend==='pi'));
+  }
+  await checkConfiguration('Before first turn');
   // First reply via the real browser, gateway, ACP adapter, and bundled Pi.
   await selectLocal(first);
   await first.page.getByRole('textbox',{name:'Message',exact:true}).fill('Container onboarding test');
@@ -184,11 +199,46 @@ try{
   await first.page.getByText(expectedReply,{exact:true}).waitFor({timeout:60000});
   assert.equal(providerRequests,1,'Exactly one local model request');
   assert(!invalidRequest,'Unexpected local model request');
+  console.log(engine+': actual owner enrollment/login, visible packaged Pi fixture reply and exactly one loopback model request passed.');
+  // A rendered streaming reply is not necessarily a completed turn.
+  // Require the authoritative terminal state, not just a text fragment.
+  let completed=false;
+  for(let i=0;i<100;i++){
+    const response=await first.context.request.get('/api/agents/local/chat');
+    assert.equal(response.status(),200);
+    const chat=await response.json();
+    const turn=chat.turns?.[0];
+    if(turn && turn.state!=='running'){
+      assert.equal(turn.state,'completed');
+      assert(turn.reply.includes(expectedReply));
+      completed=true;
+      break;
+    }
+    await delay(100);
+  }
+  assert(completed,'Actual first turn did not reach terminal completion');
+  await checkConfiguration('After completed first turn');
   // A configuration save must survive container replacement without repeating setup.
   await first.page.getByRole('button',{name:'Configuration',exact:true}).click();
   const panel=first.page.locator('#workspace-configuration');
   const backend=panel.getByLabel('Default backend',{exact:true});
-  assert.equal(await backend.inputValue(),'pi');
+  try{
+    assert.equal(await backend.inputValue(),'pi');
+  }catch(error){
+    // All credentials and content in this specific test are disposable fixtures.
+    // Report only the UI's bounded status and structural diagnostics, not HTML or response bodies.
+    console.log('Configuration browser diagnostic '+JSON.stringify({
+      responses:configResponses,
+      view:await first.page.evaluate(()=>({
+        hidden:document.querySelector('#workspace-configuration').hidden,
+        children:document.querySelector('#configuration-fields').childElementCount,
+        notice:document.querySelector('#configuration-status').textContent.slice(0,180),
+        pressed:document.querySelector('#open-configuration').getAttribute('aria-pressed')
+      })),
+      errors
+    }));
+    throw error;
+  }
   await backend.selectOption('codex');
   const saved=first.page.waitForResponse(r=>r.request().method()==='PATCH'&&new URL(r.url()).pathname==='/api/configuration');
   await panel.locator('form').filter({has:backend}).getByRole('button',{name:'Save changes',exact:true}).click();
