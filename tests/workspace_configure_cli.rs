@@ -830,3 +830,240 @@ fn all_connector_setup_paths_are_staged_and_never_claim_verified_delivery() {
     assert!(String::from_utf8_lossy(&denied.stderr).contains("host allow-all policy"));
     assert_eq!(fs::read(&path).unwrap(), before);
 }
+
+struct SetupTerminal {
+    master: fs::File,
+    slave: fs::File,
+    child: std::process::Child,
+    transcript: Vec<u8>,
+}
+impl SetupTerminal {
+    fn start(root: &Path) -> Self {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::process::CommandExt;
+        let mut master = -1;
+        let mut slave = -1;
+        // SAFETY: openpty writes its two descriptors on success; no
+        // caller-provided name/settings/window-size buffers are needed.
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0
+        );
+        let (master, slave) =
+            unsafe { (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave)) };
+        use std::os::fd::AsRawFd;
+        for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
+            assert_eq!(
+                unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
+                0
+            );
+        }
+        let mut cmd = command(root);
+        cmd.args([
+            "workspace",
+            "configure",
+            "connector",
+            "telegram",
+            "--interactive",
+        ])
+        .stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(Stdio::from(slave.try_clone().unwrap()))
+        .stderr(Stdio::from(slave.try_clone().unwrap()));
+        // SAFETY: only async-signal-safe syscalls run in pre_exec. Assign the
+        // new child a controlling disposable terminal for /dev/tty prompts.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            })
+        };
+        let terminal = Self {
+            master,
+            slave,
+            child: cmd.spawn().unwrap(),
+            transcript: Vec::new(),
+        };
+        assert!(
+            terminal.echo_enabled(),
+            "fixture terminal must begin with echo"
+        );
+        terminal
+    }
+
+    fn echo_enabled(&self) -> bool {
+        use std::os::fd::AsRawFd;
+        let mut settings = std::mem::MaybeUninit::<libc::termios>::uninit();
+        assert_eq!(
+            unsafe { libc::tcgetattr(self.slave.as_raw_fd(), settings.as_mut_ptr()) },
+            0
+        );
+        unsafe { settings.assume_init() }.c_lflag & libc::ECHO != 0
+    }
+
+    fn read_available(&mut self, timeout: i32) -> bool {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        let mut fd = libc::pollfd {
+            fd: self.master.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut fd, 1, timeout) };
+        if ready <= 0 || fd.revents & libc::POLLIN == 0 {
+            return false;
+        }
+        let mut data = [0; 1024];
+        let count = self.master.read(&mut data).unwrap();
+        self.transcript.extend_from_slice(&data[..count]);
+        count != 0
+    }
+
+    fn until(&mut self, prompt: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while !String::from_utf8_lossy(&self.transcript).contains(prompt) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for safe prompt {prompt}"
+            );
+            self.read_available(100);
+            assert!(
+                self.child.try_wait().unwrap().is_none(),
+                "interactive setup exited before safe prompt {prompt}"
+            );
+        }
+    }
+
+    fn answer(&mut self, data: &[u8]) {
+        self.master.write_all(data).unwrap();
+    }
+
+    fn finish(&mut self) -> std::process::ExitStatus {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            self.read_available(50);
+            if let Some(status) = self.child.try_wait().unwrap() {
+                while self.read_available(20) {}
+                assert!(
+                    self.echo_enabled(),
+                    "interactive process failed to restore terminal echo"
+                );
+                return status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "interactive setup did not exit"
+            );
+        }
+    }
+}
+
+impl Drop for SetupTerminal {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+#[test]
+fn live_pty_connector_wizard_hides_credentials_and_cancel_never_saves() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    executable(&root.join("codex"));
+    success(run(
+        &root,
+        &["workspace", "setup", "--prepare", "--backend", "codex"],
+        None,
+    ));
+    let path = manifest(&root);
+    let original = fs::read(&path).unwrap();
+    // A piped invocation must not unexpectedly start prompting.
+    let piped = configure(&root, &["connector", "telegram", "--interactive"], None);
+    assert!(!piped.status.success());
+    assert_eq!(fs::read(&path).unwrap(), original);
+
+    let mut accepted = SetupTerminal::start(&root);
+    accepted.until("Allowed user IDs");
+    accepted.answer(b"123,456\n");
+    accepted.until("Bot token (hidden");
+    assert!(!accepted.echo_enabled());
+    accepted.answer(b"123:synthetic_private_pty\n");
+    accepted.until("Enable this connector");
+    assert!(accepted.echo_enabled());
+    accepted.answer(b"y\n");
+    accepted.until("Save these settings");
+    accepted.answer(b"y\n");
+    assert!(accepted.finish().success());
+    assert!(!String::from_utf8_lossy(&accepted.transcript).contains("synthetic_private_pty"));
+    let configured = read(&path);
+    assert_eq!(
+        configured["agents"][0]["config"]["telegram"]["token"],
+        "123:synthetic_private_pty"
+    );
+    assert_eq!(
+        configured["agents"][0]["config"]["telegram"]["allowedUsers"],
+        json!(["123", "456"])
+    );
+    assert_eq!(
+        configured["agents"][0]["config"]["telegram"]["enabled"],
+        true
+    );
+    let ready = configure(&root, &["status", "--json"], None);
+    assert!(ready.status.success());
+    let value: Value = serde_json::from_slice(&ready.stdout).unwrap();
+    let telegram = value["agent"]["connectors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "telegram")
+        .unwrap();
+    assert_eq!(telegram["setupConfigured"], true);
+    assert_eq!(telegram["connectionVerified"], false);
+
+    let frozen = fs::read(&path).unwrap();
+    for cancel in [b'\x03', b'\x04'] {
+        let mut terminal = SetupTerminal::start(&root);
+        terminal.until("Allowed user IDs");
+        terminal.answer(b"789\n");
+        terminal.until("Bot token (hidden");
+        assert!(!terminal.echo_enabled());
+        terminal.answer(&[cancel]);
+        assert!(!terminal.finish().success());
+        assert_eq!(fs::read(&path).unwrap(), frozen);
+    }
+    for (token, confirm) in [
+        (
+            b"123:synthetic_private_declined\n".as_slice(),
+            b"n\n".as_slice(),
+        ),
+        (
+            b"invalid synthetic_private_pty\n".as_slice(),
+            b"y\n".as_slice(),
+        ),
+    ] {
+        let mut terminal = SetupTerminal::start(&root);
+        terminal.until("Allowed user IDs");
+        terminal.answer(b"789\n");
+        terminal.until("Bot token (hidden");
+        terminal.answer(token);
+        terminal.until("Enable this connector");
+        terminal.answer(b"y\n");
+        terminal.until("Save these settings");
+        terminal.answer(confirm);
+        assert!(!terminal.finish().success());
+        assert!(!String::from_utf8_lossy(&terminal.transcript).contains("synthetic_private"));
+        assert_eq!(fs::read(&path).unwrap(), frozen);
+    }
+}

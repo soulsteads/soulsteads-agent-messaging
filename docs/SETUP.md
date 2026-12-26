@@ -47,7 +47,16 @@ directory if you rely on a local `.env` file. Edits validate and save the
 configuration atomically; they do not start clients, authenticate against a
 provider, or change a running conversation.
 
-**Connect a chat app.** For Telegram, prepare a private mode-0600 input JSON
+**Connect a chat app.** For an interactive terminal, choose a connector and
+follow the prompts. Credentials are not echoed, and cancelling or declining
+confirmation leaves the saved manifest unchanged. This is only staged setup,
+not a provider sign-in or connection test.
+
+```sh
+soulsteads-messaging workspace configure connector telegram --interactive
+```
+
+For scripts, prepare a private mode-0600 input JSON
 file with `{"token":"{env:TELEGRAM_BOT_TOKEN}"}`, and supply the named token in
 the service environment (never in command arguments or a checked-in file).
 Replace the sample user ID below with the user you intend to admit.

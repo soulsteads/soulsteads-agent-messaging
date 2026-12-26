@@ -15,6 +15,8 @@ use std::{
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 mod cli_images;
+#[cfg(unix)]
+mod cli_setup;
 mod connector_lifecycle;
 use connector_lifecycle::{ConnectorStops, PreparedTask, TaskOutcome};
 mod startup_diagnostic;
@@ -183,6 +185,9 @@ enum SetupEdit {
         /// Read advanced typed fields and host credentials/URLs as one private JSON object from stdin.
         #[arg(long)]
         details_stdin: bool,
+        /// Guided local terminal prompts (credentials are not echoed).
+        #[arg(long, conflicts_with_all = ["enable", "disable", "allow_user", "details_stdin"])]
+        interactive: bool,
     },
     /// Select an installed backend, optionally setting defaults for new sessions.
     Backend {
@@ -353,6 +358,18 @@ impl std::fmt::Display for OneShotRejected {
 
 impl std::error::Error for OneShotRejected {}
 
+/// Workspace configuration has already printed a specific safe diagnostic.
+#[derive(Debug)]
+struct WorkspaceConfigurationFailed;
+
+impl std::fmt::Display for WorkspaceConfigurationFailed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Workspace configuration not saved")
+    }
+}
+
+impl std::error::Error for WorkspaceConfigurationFailed {}
+
 #[tokio::main]
 async fn run_bridge() {
     if let Err(error) = start().await {
@@ -364,7 +381,10 @@ async fn run_bridge() {
             eprintln!("{failure}");
         } else if let Some(diagnostic) = error.downcast_ref::<config::Diagnostic>() {
             eprintln!("{diagnostic}");
-        } else if !error.is::<OneShotRejected>() && !error.is::<SavedSessionAuditFailed>() {
+        } else if !error.is::<OneShotRejected>()
+            && !error.is::<SavedSessionAuditFailed>()
+            && !error.is::<WorkspaceConfigurationFailed>()
+        {
             eprintln!("Chat bridge failed; verify local configuration and connector availability.");
         }
         std::process::exit(1);
@@ -1601,9 +1621,13 @@ fn configure_workspace_cli(agent: &str, command: SetupEdit, config: Option<PathB
             disable,
             allow_user,
             details_stdin,
+            interactive,
         } => {
-            let mut values = Map::new();
-            let mut details = Map::new();
+            let (mut values, mut details) = if interactive {
+                cli_setup::interactive_connector(&connector)?
+            } else {
+                (Map::new(), Map::new())
+            };
             if enable || disable {
                 values.insert("enabled".into(), json!(enable));
             }
@@ -1686,7 +1710,7 @@ async fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
             command: WorkspaceCommand::Configure { agent, command },
         } => configure_workspace_cli(&agent, command, config).map_err(|error| {
             eprintln!("Workspace configuration: {error}");
-            error
+            WorkspaceConfigurationFailed.into()
         }),
         #[cfg(unix)]
         Command::Workspace {
