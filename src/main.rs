@@ -74,6 +74,14 @@ enum Command {
 #[cfg(unix)]
 #[derive(Subcommand)]
 enum WorkspaceCommand {
+    /// Configure a stopped Workspace without signing in to the browser.
+    Configure {
+        /// Workspace agent ID (the standalone setup creates "local").
+        #[arg(long, default_value = "local", global = true)]
+        agent: String,
+        #[command(subcommand)]
+        command: SetupEdit,
+    },
     /// Create a standalone local Workspace and start a user service.
     Setup {
         /// Absolute Workspace state root (not a project); choose a nonexistent path for first setup or reuse an existing complete setup.
@@ -148,6 +156,49 @@ enum WorkspaceCommand {
         /// Replace the existing key instead of failing if one exists.
         #[arg(long)]
         rotate: bool,
+    },
+}
+
+#[cfg(unix)]
+#[derive(Subcommand)]
+enum SetupEdit {
+    /// Show saved readiness, backend launcher and endpoint-preset choices (no live connection check).
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change connector settings and optionally enroll host-managed credentials.
+    Connector {
+        /// Connector name: telegram, matrix, mattermost, slack, discord, whatsapp, or web.
+        connector: String,
+        /// Enable the connector while saving its setup.
+        #[arg(long, conflicts_with = "disable")]
+        enable: bool,
+        /// Disable the connector.
+        #[arg(long)]
+        disable: bool,
+        /// Replace its allowed users with this explicit list (repeat for more users).
+        #[arg(long)]
+        allow_user: Vec<String>,
+        /// Read advanced typed fields and host credentials/URLs as one private JSON object from stdin.
+        #[arg(long)]
+        details_stdin: bool,
+    },
+    /// Select an installed backend, optionally setting defaults for new sessions.
+    Backend {
+        backend: String,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        reasoning_effort: Option<String>,
+    },
+    /// Select an enrolled native Harness endpoint/model preset; no provider call is made.
+    Endpoint {
+        preset: String,
+        /// Instead of selecting, enroll the preset from private JSON (baseUrl, model).
+        /// Review the destination: future selection can send existing provider credentials and prompts there.
+        #[arg(long)]
+        enroll_stdin: bool,
     },
 }
 
@@ -1382,8 +1433,200 @@ async fn serve_agents_until(
         .and(cleanup.into_iter().collect::<Result<()>>())
 }
 
+#[cfg(unix)]
+fn default_workspace_manifest() -> Result<PathBuf> {
+    Ok(std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .context("Set an absolute HOME or use --config PATH")?
+        .join(".soulsteads/messaging/workspace/workspace.json"))
+}
+
+#[cfg(unix)]
+fn setup_details() -> Result<serde_json::Map<String, serde_json::Value>> {
+    use std::io::{IsTerminal, Read};
+    anyhow::ensure!(
+        !std::io::stdin().is_terminal(),
+        "Pass private JSON using redirected input, not command arguments"
+    );
+    let mut input = String::new();
+    std::io::stdin()
+        .take(65537)
+        .read_to_string(&mut input)
+        .map_err(|_| anyhow::anyhow!("Invalid private JSON input"))?;
+    anyhow::ensure!(input.len() <= 65536, "Private JSON input exceeds 64 KiB");
+    soulsteads_messaging::workspace::parse_setup_details(&input)
+}
+
+#[cfg(unix)]
+fn configure_workspace_cli(agent: &str, command: SetupEdit, config: Option<PathBuf>) -> Result<()> {
+    use serde_json::{Map, json};
+    use soulsteads_messaging::workspace::{OfflineChange, configure_offline};
+    let path = match config {
+        Some(path) => std::env::current_dir()?.join(path),
+        None => default_workspace_manifest()?,
+    };
+    if let SetupEdit::Status { json } = command {
+        let status = soulsteads_messaging::workspace::ConfigurationEditor::inspect_setup(
+            &path,
+            std::env::vars().collect(),
+        )
+        .map_err(|_| {
+            anyhow::anyhow!("Check the saved owner-only Workspace manifest and environment")
+        })?;
+        let selected = status["agents"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|row| row["id"].as_str() == Some(agent))
+            .context("Choose a saved Workspace agent with --agent")?;
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({"source":"saved_manifest","connectionVerified":false,"agent":selected})
+            );
+        } else {
+            println!(
+                "Saved setup only; no running service, runtime sign-in, or provider connection checked."
+            );
+            println!("Agent: {agent}");
+            println!(
+                "Default backend: {}",
+                selected["defaultBackend"]
+                    .as_str()
+                    .unwrap_or("unconfigured")
+            );
+            for backend in selected["backends"].as_array().into_iter().flatten() {
+                println!(
+                    "  {}: {}",
+                    backend["id"].as_str().unwrap_or_default(),
+                    if backend["launcherAvailable"] == true {
+                        "launcher available"
+                    } else {
+                        "launcher unavailable"
+                    }
+                );
+                if let Some(catalog) = backend.get("endpointPresets") {
+                    for preset in catalog["presets"].as_array().into_iter().flatten() {
+                        let id = preset["id"].as_str().unwrap_or_default();
+                        println!(
+                            "    endpoint preset: {id}{}",
+                            if catalog["selected"].as_str() == Some(id) {
+                                " (selected)"
+                            } else {
+                                ""
+                            }
+                        );
+                    }
+                }
+            }
+            for connector in selected["connectors"].as_array().into_iter().flatten() {
+                let state = if connector.get("unavailable").is_some() {
+                    "unavailable in this build"
+                } else if connector["id"] == "web" {
+                    "built in"
+                } else if connector["enabledInConfig"] == true {
+                    "enabled in saved config"
+                } else {
+                    "disabled in saved config"
+                };
+                println!(
+                    "  {}: {state}; setup {}",
+                    connector["id"].as_str().unwrap_or_default(),
+                    if connector["setupConfigured"] == true {
+                        "configured"
+                    } else {
+                        "incomplete or unavailable"
+                    }
+                );
+            }
+        }
+        return Ok(());
+    }
+    let edit = match command {
+        SetupEdit::Status { .. } => unreachable!("handled above"),
+        SetupEdit::Connector {
+            connector,
+            enable,
+            disable,
+            allow_user,
+            details_stdin,
+        } => {
+            let mut values = Map::new();
+            let mut details = Map::new();
+            if enable || disable {
+                values.insert("enabled".into(), json!(enable));
+            }
+            if !allow_user.is_empty() {
+                values.insert("allowedUsers".into(), json!(allow_user));
+            }
+            if details_stdin {
+                for (key, value) in setup_details()? {
+                    if matches!(
+                        key.as_str(),
+                        "token" | "accessToken" | "botToken" | "appToken" | "url" | "homeserver"
+                    ) {
+                        details.insert(key, value);
+                    } else {
+                        anyhow::ensure!(
+                            !values.contains_key(&key),
+                            "A setting was supplied both as a flag and private input"
+                        );
+                        values.insert(key, value);
+                    }
+                }
+            }
+            anyhow::ensure!(
+                !values.is_empty() || !details.is_empty(),
+                "Choose --enable, --disable, --allow-user, or --details-stdin"
+            );
+            OfflineChange::Connector {
+                connector,
+                values,
+                details,
+            }
+        }
+        SetupEdit::Backend {
+            backend,
+            model,
+            reasoning_effort,
+        } => {
+            let mut values = Map::new();
+            for (key, value) in [("model", model), ("reasoningEffort", reasoning_effort)] {
+                if let Some(value) = value {
+                    values.insert(key.into(), json!(value));
+                }
+            }
+            OfflineChange::Backend { backend, values }
+        }
+        SetupEdit::Endpoint {
+            preset,
+            enroll_stdin: true,
+        } => OfflineChange::EnrollEndpoint {
+            preset,
+            details: setup_details()?,
+        },
+        SetupEdit::Endpoint {
+            preset,
+            enroll_stdin: false,
+        } => OfflineChange::SelectEndpoint { preset },
+    };
+    configure_offline(&path, std::env::vars().collect(), agent, edit)?;
+    println!(
+        "Saved setup. Start or restart Messaging to activate it. No live provider or connector connection was tested."
+    );
+    Ok(())
+}
+
 async fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
     match command {
+        #[cfg(unix)]
+        Command::Workspace {
+            command: WorkspaceCommand::Configure { agent, command },
+        } => configure_workspace_cli(&agent, command, config).map_err(|error| {
+            eprintln!("Workspace configuration: {error}");
+            error
+        }),
         #[cfg(unix)]
         Command::Workspace {
             command:
@@ -1431,8 +1674,10 @@ async fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
                     access_key_stdin,
                 },
         } => {
-            let path = config.context("workspace connectors requires --config PATH")?;
-            let path = std::env::current_dir()?.join(path);
+            let path = match config {
+                Some(path) => std::env::current_dir()?.join(path),
+                None => default_workspace_manifest()?,
+            };
             let status = if access_key_stdin {
                 use std::io::{IsTerminal, Read};
                 anyhow::ensure!(!std::io::stdin().is_terminal(), "Supply the Workspace access key from private non-terminal input");

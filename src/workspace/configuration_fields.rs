@@ -336,6 +336,61 @@ pub(super) fn update_connector(
     Ok(())
 }
 
+/// Local host-managed fields; an explicitly enrolled browser credential
+/// editor may reuse the same validator with allow_server_urls=false, which
+/// never grants endpoint, path or policy authority.
+pub(super) fn update_host_connector(
+    config: &mut Value,
+    connector: &str,
+    details: Map<String, Value>,
+    allow_server_urls: bool,
+) -> Result<()> {
+    let (_, credentials) = fields(connector).ok_or_else(|| anyhow::anyhow!("Unknown connector"))?;
+    ensure!(!details.is_empty(), "No host fields supplied");
+    let mut section = config.get(connector).cloned().unwrap_or_else(|| json!({}));
+    let object = section
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("Invalid connector"))?;
+    for (key, value) in details {
+        let is_server_url = matches!(
+            (connector, key.as_str()),
+            ("matrix", "homeserver") | ("mattermost", "url")
+        );
+        ensure!(
+            credentials.contains(&key.as_str()) || allow_server_urls && is_server_url,
+            "Unknown host-managed connector field"
+        );
+        let text = value
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("Connector fields must be strings"))?;
+        ensure!(
+            !text.is_empty()
+                && text.len() <= 4096
+                && !text.chars().any(|c| c.is_whitespace() || c.is_control()),
+            "Connector field is empty or invalid"
+        );
+        if is_server_url {
+            let url =
+                url::Url::parse(text).map_err(|_| anyhow::anyhow!("Invalid connector URL"))?;
+            ensure!(
+                matches!(url.scheme(), "http" | "https")
+                    && url.host().is_some()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none(),
+                "Use an HTTP(S) server URL without credentials, query, or fragment"
+            );
+        }
+        object.insert(key, value);
+    }
+    config
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("Invalid agent"))?
+        .insert(connector.to_owned(), section);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
