@@ -506,6 +506,34 @@ fn complete(root: &Path, acp: Value, port: u16, agent_directory: Option<&Path>) 
     bail!("Setup completion publication could not be confirmed")
 }
 
+/// Host-only stopped completion using the same generated native model profile
+/// as the first-owner browser. No command, key, or endpoint is accepted from
+/// CLI text; the host explicitly supplies HARNESS_BASE_URL and optionally
+/// HARNESS_API_KEY in its launch environment. Never start or probe an agent.
+pub fn complete_generated_harness(
+    root:&Path,port:u16,protocol:&str,model:&str,use_host_key:bool,
+    environment:std::collections::BTreeMap<String,String>,
+)->Result<()> {
+    let state=root.join("state");let workspace=root.join("workspace");
+    for directory in [root,&state,&state.join("local"),&workspace,&root.join("files")] {validate_private_directory(directory)?;}
+    let state_guard=Disk::open(&state,"sessions.json",1)?;
+    let disk=Disk::open(root,MANIFEST,32*1024)?;
+    let owner_guard=Disk::open(&workspace,super::login::VERIFIER_FILE,super::login::VERIFIER_LIMIT)?;
+    super::login::check_verifier_metadata(&workspace)?;
+    ensure!(super::owner::read(&owner_guard)?.is_some(),"Issue a first-owner enrollment code before completing setup");
+    let previous=disk.read()?.context("Missing setup-only manifest")?;
+    let raw:Value=serde_json::from_slice(&previous).map_err(|_|anyhow::anyhow!("Invalid setup-only manifest"))?;
+    let completion=super::setup_web::complete_host_harness(root,port,&raw,protocol,model,use_host_key,&environment)?;
+    state_guard.rebind()?;owner_guard.rebind()?;
+    ensure!(disk.read()?.as_deref()==Some(previous.as_slice()),"Setup-only manifest changed");
+    let bytes=serde_json::to_vec_pretty(&completion.manifest)?;
+    if let Some(generated)=completion.generated {let _=generated.keep();}
+    let write=disk.write(&bytes,false);
+    disk.confirm_pending_publication()?;
+    if disk.read()?.as_deref()==Some(bytes.as_slice()){return Ok(());}
+    write?;bail!("Setup completion publication could not be confirmed")
+}
+
 fn command(exe: &Path, root: &Path) -> Command {
     let mut cmd = Command::new(exe);
     cmd.current_dir(root).stdin(Stdio::null());

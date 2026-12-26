@@ -20,6 +20,9 @@ on:
       - 'tests/workspace-auto-empty-onboarding.py'
       - 'tests/workspace-published-install.py'
       - 'tests/workspace-web-completion.py'
+      - 'tests/workspace-harness-web-provider.py'
+      - 'tests/fixtures/install-tested-harness.py'
+      - 'tests/fixtures/harness_setup_provider.py'
       - 'tests/workspace-native-harness.py'
       - 'tests/fixtures/workspace-quickstart-codex.py'
       - 'tests/fixtures/workspace-quickstart-systemd.py'
@@ -58,6 +61,8 @@ jobs:
           python3 tests/workspace-browser-launch.py
           python3 -B tests/workspace-auto-empty-onboarding.py
           python3 -B tests/workspace-web-completion.py target/debug/soulsteads-messaging
+          python3 -B tests/fixtures/install-tested-harness.py "$RUNNER_TEMP/verified-harness"
+          python3 -B tests/workspace-harness-web-provider.py target/debug/soulsteads-messaging "$RUNNER_TEMP/verified-harness/soulsteads-harness"
 
   candidate-macos-browser-launch:
     name: Native setup and browser launch fixture (${{ matrix.runner }})
@@ -91,6 +96,8 @@ jobs:
           python3 tests/workspace-browser-launch.py
           python3 -B tests/workspace-auto-empty-onboarding.py
           python3 -B tests/workspace-web-completion.py target/debug/soulsteads-messaging
+          python3 -B tests/fixtures/install-tested-harness.py "$RUNNER_TEMP/verified-harness"
+          python3 -B tests/workspace-harness-web-provider.py target/debug/soulsteads-messaging "$RUNNER_TEMP/verified-harness/soulsteads-harness"
 
   published-linux:
     name: Published Linux release first run

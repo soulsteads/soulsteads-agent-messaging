@@ -550,7 +550,7 @@ pub(crate) fn validate_private_directory(path: &Path) -> Result<()> {
     validate_private_ancestry(path)
 }
 
-fn validate_private_ancestry(path: &Path) -> Result<()> {
+pub(crate) fn validate_private_ancestry(path: &Path) -> Result<()> {
     #[cfg(not(unix))]
     let _ = path;
     #[cfg(unix)]
