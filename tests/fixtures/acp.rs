@@ -167,7 +167,11 @@ fn main() {
                 .create(true)
                 .open(path)
                 .unwrap();
-            writeln!(file, "{request}").unwrap();
+            // One write per record: concurrent fixtures append to this file, and
+            // `writeln!` on an unbuffered file issues several writes that interleave.
+            let mut record = request.to_string();
+            record.push('\n');
+            file.write_all(record.as_bytes()).unwrap();
         }
         if matches!(
             request["method"].as_str(),
