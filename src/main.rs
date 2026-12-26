@@ -28,10 +28,13 @@ use startup_diagnostic::{Failure, Phase, ResultExt};
     after_help = "Read-only settings: soulsteads-messaging --settings <list|validate|get> --help"
 )]
 struct Arguments {
+    /// Run as an ACP adapter for the named backend instead of serving chat.
     #[arg(long, value_enum, conflicts_with_all = ["config", "check_config", "check_startup", "check_session_paths", "serve", "no_images", "prompt"])]
     acp_adapter: Option<soulsteads_messaging::adapters::Kind>,
+    /// Configuration file (or gateway manifest) to load.
     #[arg(long, global = true)]
     config: Option<PathBuf>,
+    /// Validate the configuration and exit without serving.
     #[arg(long, visible_alias = "check")]
     check_config: bool,
     /// Audit saved session working directories without launching a backend.
@@ -40,10 +43,13 @@ struct Arguments {
     /// Check local startup prerequisites without starting adapters or connectors.
     #[arg(long, conflicts_with_all = ["check_config", "serve", "no_images", "prompt"])]
     check_startup: bool,
+    /// Serve the configured connectors and Private Workspace until stopped.
     #[arg(long)]
     serve: bool,
+    /// Disable image rendering in the interactive console.
     #[arg(long)]
     no_images: bool,
+    /// One-shot prompt to send to the configured agent, then exit.
     #[arg(trailing_var_arg = true)]
     prompt: Vec<String>,
     #[command(subcommand)]
@@ -52,11 +58,13 @@ struct Arguments {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Install a system or user service definition.
     Service {
         #[command(subcommand)]
         command: ServiceCommand,
     },
     #[cfg(unix)]
+    /// Set up and manage the Private Workspace.
     Workspace {
         #[command(subcommand)]
         command: WorkspaceCommand,
@@ -71,6 +79,7 @@ enum WorkspaceCommand {
         /// Absolute Workspace state root (not a project); choose a nonexistent path for first setup or reuse an existing complete setup.
         #[arg(long)]
         directory: Option<PathBuf>,
+        /// Agent backend to configure (codex, claude, opencode, pi, or soulsteads).
         #[arg(long, value_enum)]
         backend: Option<soulsteads_messaging::workspace::setup::Backend>,
         /// Existing owner-reviewed Harness TOML (for --backend soulsteads).
@@ -79,10 +88,13 @@ enum WorkspaceCommand {
         /// Existing private Harness state directory (for --backend soulsteads).
         #[arg(long)]
         harness_home: Option<PathBuf>,
+        /// Loopback port for the Workspace web chat.
         #[arg(long, default_value_t = 8787)]
         port: u16,
+        /// Create the Workspace without starting a listener or service.
         #[arg(long, conflicts_with = "foreground")]
         prepare: bool,
+        /// Run the Workspace in this terminal instead of a user service.
         #[arg(long, conflicts_with = "prepare")]
         foreground: bool,
     },
@@ -97,13 +109,16 @@ enum WorkspaceCommand {
     },
     /// Check a saved Telegram credential and webhook state without starting a consumer.
     TestTelegram {
+        /// Gateway agent ID whose saved Telegram credential to check.
         #[arg(long)]
         agent: String,
+        /// Emit structured, non-secret status as JSON.
         #[arg(long)]
         json: bool,
     },
     /// Apply the host-saved token to the same running Telegram bot.
     ApplyTelegram {
+        /// Gateway agent ID whose saved Telegram token to apply.
         #[arg(long)]
         agent: String,
         /// Read the Workspace access key from private non-terminal input.
@@ -112,6 +127,7 @@ enum WorkspaceCommand {
     },
     /// Validate and apply a new token for the same enrolled Telegram bot.
     RotateTelegram {
+        /// Gateway agent ID whose Telegram token to rotate.
         #[arg(long)]
         agent: String,
         /// Read a private JSON object containing accessKey and token on non-terminal stdin.
@@ -120,6 +136,7 @@ enum WorkspaceCommand {
     },
     /// Issue or reissue a one-time browser-owner enrollment code while stopped.
     IssueEnrollment {
+        /// Existing absolute privateWorkspace.directory (owned by you, mode 0700).
         #[arg(long)]
         directory: PathBuf,
     },
@@ -141,12 +158,16 @@ enum ServiceCommand {
         group(ArgGroup::new("scope").required(true).args(["user", "system"]))
     )]
     Install {
+        /// Install a per-user service.
         #[arg(long)]
         user: bool,
+        /// Install a system-wide service (requires --run-as).
         #[arg(long)]
         system: bool,
+        /// User account the system service runs as.
         #[arg(long, value_name = "USER")]
         run_as: Option<String>,
+        /// Print the service definition without installing it.
         #[arg(long)]
         dry_run: bool,
     },
@@ -165,12 +186,16 @@ enum SettingsOperation {
     disable_help_subcommand = true
 )]
 struct SettingsArguments {
+    /// Settings operation: list, validate, or get.
     #[arg(long, value_enum, required = true, num_args = 0..=1)]
     settings: Option<SettingsOperation>,
+    /// Configuration file to inspect (defaults to soulsteads-messaging.json).
     #[arg(long)]
     config: Option<PathBuf>,
+    /// Emit JSON output.
     #[arg(long)]
     json: bool,
+    /// JSON Pointer of the setting to read (required with get).
     #[arg(value_name = "JSON_POINTER", required_if_eq("settings", "get"))]
     path: Option<String>,
 }
@@ -421,7 +446,7 @@ async fn start() -> Result<()> {
             return Ok(());
         } else {
             let mut lines = BufReader::new(tokio::io::stdin()).lines();
-            println!("OpenCode chat bridge; /quit exits.");
+            println!("Soulsteads Messaging chat; /quit exits.");
             loop {
                 let line =
                     tokio::select! {line=lines.next_line()=>line?,_=tokio::signal::ctrl_c()=>None};
