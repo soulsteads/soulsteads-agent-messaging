@@ -955,6 +955,10 @@ mod tests {
 
     #[test]
     fn common_credentials_are_redacted_before_display_bounding() {
+        let mut url = url::Url::parse("https://example.invalid/path").unwrap();
+        url.set_username("fixture-name").unwrap();
+        url.set_password(Some("fixture-value")).unwrap();
+        let url_command = format!("custom-tool {url}");
         for (input, expected) in [
             (
                 r#"TOKEN='fixture value with spaces' custom-tool"#,
@@ -985,7 +989,7 @@ mod tests {
                 "AWS_SECRET_ACCESS_KEY=[redacted]",
             ),
             (
-                r#"custom-tool https://fixture-user:fixture-pass@example.invalid/path"#,
+                url_command.as_str(),
                 "custom-tool https://[redacted]",
             ),
             (

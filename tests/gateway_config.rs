@@ -302,6 +302,7 @@ async fn all_five_gateway_bindings_and_workspace_validate_offline_without_secret
             .collect::<BTreeMap<_, _>>()
     };
     let before = key(&workspace);
+    let homeserver = "http://127.0.0.1:1";
     let mut manifest = json!({
         "stateDir": state,
         "privateWorkspace": {
@@ -311,7 +312,7 @@ async fn all_five_gateway_bindings_and_workspace_validate_offline_without_secret
         },
         "agents":[{"id":"research","config":{
             "telegram":{"enabled":true,"token":"{env:FIXTURE_TG}","allowedUsers":["1"]},
-            "matrix":{"enabled":true,"homeserver":"http://127.0.0.1:1","userId":"@bot:local",
+            "matrix":{"enabled":true,"homeserver":homeserver,"userId":"@bot:local",
                 "accessToken":"{env:FIXTURE_MX}","encryption":{"enabled":false},
                 "allowedUsers":["@human:local"],"allowedRooms":["!room:local"]},
             "mattermost":{"enabled":true,"url":"http://127.0.0.1:1","token":"{env:FIXTURE_MM}",

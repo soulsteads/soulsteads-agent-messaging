@@ -616,9 +616,10 @@ mod tests {
 
     #[test]
     fn complete_saved_setup_is_not_live_and_missing_server_or_admission_is_flagged() {
+        let homeserver = "https://private.example";
         let raw = json!({
             "telegram":{"token":"123:fixture-token","allowedUsers":["1"]},
-            "matrix":{"homeserver":"https://private.example","accessToken":"private-matrix-token","allowedUsers":["@user:example"]},
+            "matrix":{"homeserver":homeserver,"accessToken":"private-matrix-token","allowedUsers":["@user:example"]},
             "mattermost":{"token":"private-mm-token","allowedUsers":["1"]},
             "slack":{"botToken":"private-slack-bot","appToken":"private-slack-app"},
             "discord":{"botToken":"private-discord-token","allowedUsers":["2"]}
