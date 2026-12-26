@@ -217,7 +217,7 @@ try {
   await writeFile(manifest, JSON.stringify({
     stateDir: join(root, 'agents'),
     agents: [
-      {id: 'research', config: {...agent, web: {attachments: {enabled: true, allowedMimeTypes: ['image/png']}}}},
+      {id: 'research', config: {...agent, web: {attachments: {enabled: true, maxFilesPerMessage: 2, allowedMimeTypes: ['image/png']}}}},
       {id: 'build', config: agent},
       {id: 'history', config: agent},
       {id: 'operations', config: {rateLimitSeconds: 0, acp: {command: backend, args: []},
@@ -510,7 +510,7 @@ try {
   const message = page.getByLabel('Message', {exact: true});
   const send = page.getByRole('button', {name: 'Send message'});
   assert.equal(await message.getAttribute('placeholder'), 'Message your agent…');
-  await says(page, '#image-limits', '1 image');
+  await says(page, '#image-limits', 'Up to 2 images');
   assert.equal(await page.locator('#turn-state').textContent(), '');
   await assertTurnStatusExposed(page, 'before the first send');
 
@@ -812,6 +812,14 @@ try {
   assert.equal(await previews.getByRole('listitem').count(),2);
   assert.equal(await pixel.isVisible(),true);
   assert.equal(await extra.isVisible(),true);
+  // The configured count cap is still enforced during subsequent picks.
+  await page.getByLabel('Attach images').setInputFiles({...attachment, name:'third.png'});
+  await says(page, '#image-error', 'third.png: at most 2 images per message');
+  assert.equal(await previews.getByRole('listitem').count(),2);
+  assert.equal(await pixel.isVisible(),true);
+  assert.equal(await extra.isVisible(),true);
+  assert.equal(await message.inputValue(),firstMessage);
+  assert.equal(await previews.getByText('third.png',{exact:true}).count(),0);
   // The agent allows PNG only. An unsupported selection is rejected now,
   // preserving both accepted attachments and the prompt rather than failing at send.
   await page.getByLabel('Attach images').setInputFiles({name:'unsupported.txt', mimeType:'text/plain', buffer:Buffer.from('fixture')});
