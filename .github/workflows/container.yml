@@ -2,7 +2,7 @@ name: Container smoke
 on:
   workflow_dispatch:
   pull_request:
-    branches: [main, integration/messaging-native-container-round2]
+    branches: [main, integration/messaging-native-container-round2, feat/container-private-quickstart]
     paths:
       - 'Dockerfile'
       - '.dockerignore'
@@ -112,3 +112,4 @@ jobs:
           export SOULSTEADS_PLAYWRIGHT_MODULE="$browser_dir/node_modules/playwright/index.mjs"
           node tests/fixtures/browser-container-workspace.mjs "$ENGINE" "${IMAGE}-harnesses"
           node tests/fixtures/browser-container-workspace.mjs "$ENGINE" "${IMAGE}-harnesses" --quickstart
+          node tests/fixtures/browser-container-workspace.mjs "$ENGINE" "${IMAGE}-harnesses" --recovery
