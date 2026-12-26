@@ -1,9 +1,13 @@
 # Agent Messaging overview
 
-The [README](../README.md) is the short version. This page keeps the detail:
-what to check before installing, what works with what, how Private Workspace
-behaves, what to know before connecting a chat app, and how to check a gateway
-before starting it.
+Reach an agent you already use from a private browser chat or a chat app.
+Start with the kind of conversation you want, then connect only the parts that
+serve it. The [README](../README.md) is the short introduction; this page
+explains what to check before connecting and what persists when you return.
+
+For installation choose [Install and deploy](install-and-deploy.md); for a
+particular chat app choose [Setup](SETUP.md#find-your-platform). The current
+source guides include capabilities beyond the published [v0.7.0 guides](https://github.com/soulsteads/soulsteads-agent-messaging/tree/v0.7.0/docs).
 
 ## What you can do
 

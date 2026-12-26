@@ -7,8 +7,17 @@ Telegram-only `setup_gateway.py` helper. Follow the [Matrix](MATRIX.md) or
 [Mattermost](MATTERMOST.md) guide alongside this page.
 
 Use a systemd user session on Linux or a logged-in GUI session on macOS. Your
-host must be able to reach the messaging server and the services used by your
+host must be able to reach the messaging server and services used by your
 harness.
+
+**The end result:** one dedicated user service, with private credentials and
+configuration, a confirmed first reply, and commands to stop, restart or
+inspect it without losing saved session bindings.
+
+Follow the numbered steps from [prerequisites](#1-check-prerequisites-and-ownership)
+through [activation and verification](#6-activate-and-verify). For an existing
+installation, read [operate, upgrade, and remove](#operate-upgrade-and-remove)
+before replacing anything. On macOS, use [Load a macOS LaunchAgent](#load-a-macos-launchagent).
 
 ## Multiple connectors, one agent
 
@@ -59,11 +68,11 @@ existing installation, review how to retain each connector's session bindings
 and state before consolidating units; copying one store over the others does
 not merge them.
 
-The enabled connectors share the configured agent home, backend defaults, and
-process lifetime. Users, rooms, replies, and conversation sessions remain
-platform-scoped. This is not a cross-platform shared transcript, and a service
-restart affects all its connectors. A connector that fails fatally can bring
-this whole process down; keep separate units if that failure isolation matters.
+Know what the combined service shares before adding a connector:
+
+- **Shared:** configured agent home, backend defaults and process lifetime. A service restart affects all enabled connectors.
+- **Separate:** users, rooms, replies and conversation sessions remain platform-scoped. This is not a cross-platform shared transcript.
+- **Failure isolation:** one fatal connector failure can bring the whole process down. Keep separate units if you need that isolation.
 
 ### Multiple agents in one service
 

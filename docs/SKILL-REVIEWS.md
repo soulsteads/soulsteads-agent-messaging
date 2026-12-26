@@ -6,6 +6,13 @@ Agent Messaging can check a configured Skillstore registry for open proposals
 and announce them in one private Telegram chat. The reviewer can inspect the
 diff and approve or reject the proposal from that chat.
 
+The workflow is a human review inbox, not automatic publication. The registry
+owns the proposal, the permitted Telegram reviewer reads the diff and records a
+specific decision, and Skillstore reports the status. Separate contributor and
+reviewer credentials before following [the inbox setup](#configure-the-inbox).
+When a notice arrives, use [the review steps](#review-a-correction); after an
+uncertain decision, check the recorded state before retrying.
+
 ## Configure the inbox
 
 Use a running Telegram connector and a Skillstore registry served by

@@ -3,8 +3,15 @@
 [Agent Messaging](../README.md) / [All guides](guide.md)
 
 Choose files from the [published release](https://github.com/soulsteads/soulsteads-agent-messaging/releases/latest)
-for your target. The 0.7.0 release contract includes these targets. Exact
+for your target. The examples below describe the 0.7.0 release contract; exact
 downloads for 0.6.1 and earlier releases remain on their original release pages.
+
+1. Choose your host in the table, then [install and verify](#install-and-verify)
+   the matching package and checksum from the same release.
+2. If replacing an existing installation, follow [upgrade steps](#upgrade-an-existing-installation)
+   first to preserve the configuration and state.
+3. If preparing a release rather than installing it, use the separate
+   [maintainer handoff](#maintainer-release-handoff).
 
 | Host | Archive suffix | Optional Debian package |
 | --- | --- | --- |
@@ -49,9 +56,11 @@ Keep the archive's `LICENSE`, `NOTICE`, `MPL-SOURCE.md` and
 `dependency-notices/` with any redistributed copy. Debian installs them under
 `/usr/share/doc/soulsteads-agent-messaging/`.
 
-The standalone Bash quickstart still supports automatic download on Linux
-x86-64. On other targets, put the verified binary on `PATH` before following
-the [private Workspace guide](PRIVATE-WORKSPACE.md).
+For the published v0.7.0 standalone Bash quickstart, automatic download is
+supported on Linux x86-64. On other targets, put the verified binary on `PATH`
+before following the [private Workspace guide](PRIVATE-WORKSPACE.md). The
+current source installer may offer newer setup choices; match the instructions
+to the actual binary you installed.
 
 ### Homebrew
 

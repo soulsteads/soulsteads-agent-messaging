@@ -1,6 +1,13 @@
 # Markdown browser QA
 
-A Markdown plan gives an AI tester a user goal, allowed actions and constraints. The tester sees a redacted accessibility snapshot and numbered visible controls. It picks one action and sees the resulting screen. A separate oracle checks the real app against independent facts such as Git identity, HTTP responses, settings revisions and a second browser session.
+Use this developer guide to evaluate a real Messaging UI journey in a disposable
+browser and workspace. A Markdown plan defines the user goal, allowed actions
+and constraints. The tester sees a redacted accessibility snapshot and numbered
+visible controls, chooses one action and sees its resulting screen.
+
+**Evidence is separate from the tester's report.** An independent oracle checks
+the real application against facts such as Git identity, HTTP responses, settings
+revisions and a second browser session.
 
 For a first live run, a recorded replay and a walkthrough for extending a plan, use the [onboarding guide](ONBOARDING.md).
 
@@ -37,13 +44,33 @@ node tests/qa/run.mjs tests/qa/plans/workspace-stale-send.md valid "$qa_evidence
 node --test tests/qa/*.test.mjs
 ```
 
-The launcher creates a new evidence directory per run. Review `report.json` for the executable, plan and runner hashes, counts, the tester's typed facts, and independently observed outcomes. The optional `final.png` captures the last screen of the synthetic browser session. Exit status 0 means the plan passed, 2 means the oracle verified a product defect, and 1 means the journey or fixture needs investigation. The outcome status distinguishes inaccurate reports, incomplete journeys, fixture failures, and inference failures.
+The launcher creates a new evidence directory per run:
+
+- `report.json`: executable, plan and runner hashes, counts, the tester's typed facts, and independently observed outcomes.
+- Optional `final.png`: the last screen of the synthetic browser session.
+
+| Exit status | Meaning |
+|---|---|
+| 0 | The plan passed. |
+| 1 | The journey or fixture needs investigation. |
+| 2 | The oracle verified a product defect. |
+
+The outcome status distinguishes inaccurate reports, incomplete journeys,
+fixture failures, and inference failures. Inspect it alongside the exit status.
 
 The live report records the requested model and each model identifier returned by the Chat Completions server. A mismatched or missing response identity stops the run before its decision is applied. With an aliasing router this identifier describes the routed response alias. Replay records zero inference calls and has no requested or observed model.
 
 ## Replay a recorded run
 
-Replay needs the binary and browser setup. It makes zero model calls. Use the byte-identical original Markdown plan and the original runner report, with its plan digest and action observations intact. If the plan changed, restore the original file or run a new test. A missing, malformed or mismatched plan digest prevents startup. Legacy reports can replay their recorded UI actions for independent readback when their plan and action identities are present. Their prose verdict cannot qualify a pass.
+Replay needs the binary and browser setup but makes zero model calls.
+
+1. Use the byte-identical original Markdown plan and original runner report,
+   with its plan digest and action observations intact.
+2. If the plan changed, restore the original file or run a new test. A missing,
+   malformed or mismatched plan digest prevents startup.
+3. Legacy reports can replay recorded UI actions for independent readback when
+   their plan and action identities are present. Their prose verdict cannot
+   qualify a pass.
 
 ```sh
 node tests/qa/run.mjs tests/qa/plans/mobile-settings-recovery.md valid "$qa_evidence/mobile-replay" \

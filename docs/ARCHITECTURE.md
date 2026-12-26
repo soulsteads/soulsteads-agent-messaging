@@ -2,7 +2,15 @@
 
 **[Agent Messaging](../README.md)**  /  [All guides](guide.md)
 
-Soulsteads Agent Messaging is a local bridge between chat connectors and an existing coding-agent backend. It accepts an admitted chat event, maps it to a conversation, runs or resumes an agent session, and presents activity and the final reply through the originating connector. The executable owns bridge policy and bindings; the native backend owns its own model execution, session implementation, and tool permissions.
+Soulsteads Agent Messaging connects chat to a separate coding-agent backend.
+Follow one message through the system: an admitted chat event maps to a
+conversation; Messaging runs or resumes its agent session and returns tool
+activity and the final reply through the originating connector.
+
+**Who owns what?** The Messaging executable owns bridge policy and session
+bindings. The native backend owns model execution, its session implementation,
+and its tool permissions. A chat connector does not grant additional tools or
+replace the backend's authority.
 
 ```mermaid
 flowchart LR

@@ -6,10 +6,16 @@ Follow [shared setup](SETUP.md#before-you-start) to install Soulsteads Messaging
 
 ## Configure and pair
 
-The bridge links to a WhatsApp account as a device; it doesn't create a separate bot account. Use a test account if possible. Keep the QR code and the authentication directory private, and don't share an auth directory across independent instances.
+WhatsApp needs the default-feature build. The bridge links to a WhatsApp account
+as a device, like a WhatsApp Web session; it doesn't create a separate bot account.
+Use a test account if possible.
 
-WhatsApp needs the default-feature build and links to your account like a
-WhatsApp Web session.
+> [!IMPORTANT]
+> Keep the QR code and the authentication directory private. Do not share an
+> auth directory across independent instances.
+
+After pairing, [verify a first reply](#verify-a-first-reply) in **Message yourself**
+before allowing messages from other people.
 
 ```json
 {

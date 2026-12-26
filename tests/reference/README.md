@@ -2,6 +2,10 @@
 
 **[Agent Messaging](../../README.md)**  /  [All guides](../../docs/guide.md)
 
+Use the self-contained public tests for normal development. The comparison
+below is an optional developer check against the historical implementation,
+not a runtime dependency or an additional install step for users.
+
 `opencode-chat-bridge` is an external test reference, not included in this
 repository. The comparison baseline is commit
 `506fbb3bbe72d4e710c15373bea3f73f10c34b2c`. Supply an authorized copy at

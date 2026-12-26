@@ -2,6 +2,12 @@
 
 [Back to the project overview](../README.md)
 
+Choose between installing just the executable and setting up a browser or
+chat service. The published CLI and the current `main` installer/source builds
+are different release channels: use the [v0.7.0 setup guide](https://github.com/soulsteads/soulsteads-agent-messaging/blob/v0.7.0/docs/SETUP.md)
+if that is the version you installed. Newer, source-only setup choices need a
+compatible binary; the presence of instructions on `main` is not a release.
+
 ## Get started
 
 | I want to… | Start here |
@@ -70,7 +76,11 @@ While the current service is running, use the candidate binary's `--check-config
 
 Use the **same environment setup, service account, and working directory** that the unit will use. A check launched from an interactive shell or run with the old daemon's environment does not validate a changed `ExecStart`. For standalone Discord services, preserve the existing source of `DISCORD_BOT_TOKEN`. For a named gateway, preserve each agent's configured `discord.botToken` secret reference (for example, `{env:NAME}`) and the environment value it resolves to. Do not put the token in an argument or print it during validation.
 
-Keep the previous wrapper and binary available for rollback. After restarting, verify the service stays active on the candidate binary and that the connector actually connects. The offline startup check does not connect to Discord or verify that the token is accepted there.
+**Before restarting:** keep the previous wrapper and binary available for rollback.
+
+**After restarting:** check that the service stays active on the candidate binary,
+then verify that the connector actually connects. The offline startup check
+neither connects to Discord nor verifies that the token is accepted there.
 
 ## More documentation
 

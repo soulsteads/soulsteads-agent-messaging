@@ -1,8 +1,15 @@
 # Matrix/OpenCode C2 qualification gate
 
-This gate separates source-fixture evidence from installed loopback evidence and
-user-facing verification. Passing the source gate is not evidence that a live
-Matrix room, an installed OpenCode runtime, or a production workspace works.
+This is a developer qualification checklist, not a setup walkthrough or a
+claim about any particular production deployment. Record each evidence lane
+separately:
+
+1. [Source-fixture gate](#1-reproducible-source-fixture-gate): deterministic protocol and runtime tests.
+2. [Installed loopback acceptance](#2-installed-isolated-loopback-acceptance): the actual installed binaries in an isolated environment.
+3. [Evidence record](#3-evidence-record-and-separation): record the exact versions and distinguish user-facing verification.
+
+Passing the source gate is not evidence that a live Matrix room, an installed
+OpenCode runtime, or a production workspace works.
 
 ## 1. Reproducible source-fixture gate
 
@@ -29,17 +36,22 @@ targets with `--no-default-features --features matrix-encryption`:
 - `opencode_adapter`
 
 `matrix-encryption` enables `platform-sdks` and the Matrix SDK E2EE features.
-Each target must report at least one passing test and no failures. A target
-with zero tests or only ignored tests does not satisfy the gate, even if Cargo
-exits successfully. The report records each target's counts, the Git source
-revision, and before/after observations of a trusted disposable checkout's
-tracked-source snapshot. The snapshot binds the HEAD commit/tree and all tracked
-files, plus dirty-state indicators and any submodule commit references and
-checkout IDs. It excludes untracked and ignored file contents. Compare both
-snapshots; a matching pair does not prove that the build was isolated or that
-the files never changed in between. The report also records the toolchain and
-Matrix SDK versions, the command, and the `cargo-test.log` SHA-256. These are
-source and log digests, not an installed connector artifact digest.
+
+**Pass criteria:** every target reports at least one passing test and no
+failures. A target with zero tests or only ignored tests does not satisfy the
+gate, even if Cargo exits successfully.
+
+**Read the evidence report:**
+
+- Target counts and the Git source revision identify what was tested.
+- Before/after tracked-source snapshots of a trusted disposable checkout bind
+  the HEAD commit/tree, all tracked files, dirty-state indicators, and any
+  submodule commit references and checkout IDs. Untracked and ignored file
+  contents are excluded. Compare both snapshots, but a matching pair does not
+  prove the build was isolated or that files never changed between observations.
+- Toolchain and Matrix SDK versions, the command, and `cargo-test.log` SHA-256
+  identify the run. These are source and log digests, not an installed connector
+  artifact digest.
 
 This gate does not access a live Matrix account or OpenCode model, and it does
 not qualify a native workspace, live sender policy, live room encryption, or

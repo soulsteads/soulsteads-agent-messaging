@@ -10,6 +10,12 @@ For explicit cross-agent setup in a private gateway Workspace, see
 [Connect Workspace agents to each other](PRIVATE-WORKSPACE.md#connect-workspace-agents-to-each-other).
 The standalone example below remains supported.
 
+Start by checking [scope](#scope) and [configuration](#build-and-configure)
+for the explicitly admitted caller and recipient. Verify [the first exchange](#first-exchange)
+with a disposable request, then use [safety and failure handling](#safety-and-failure-handling)
+to distinguish an answer from a refused or uncertain result. This is not a
+network-wide discovery or automatic agent activation guide.
+
 ## Scope
 
 - `list_agents` returns only recipients that allow the current caller, with their
