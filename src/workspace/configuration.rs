@@ -80,6 +80,7 @@ pub(super) enum Failure {
     Changed,
     UnknownAgent,
     InvalidField,
+    AttachmentRange(&'static str),
     InvalidGateway,
     InvalidBackend,
 }
@@ -145,6 +146,12 @@ impl ConfigurationEditor {
                     let mut result = json!({"id":card["id"],"enabledInConfig":enabled,"setupGuidance":card["setupGuidance"],"connectionVerified":false});
                     for key in ["unavailable", "credentialConfigured", "credentialRequirements", "setupConfigured", "setupRequirements", "usesPairing", "liveStatus"] {
                         if let Some(value) = card.get(key) { result[key] = value.clone(); }
+                    }
+                    if setup {
+                        let limits: Vec<_> = card["fields"].as_array().into_iter().flatten()
+                            .filter(|field| field["kind"] == "number" && field.get("max").is_some())
+                            .cloned().collect();
+                        if !limits.is_empty() { result["attachmentLimits"] = json!(limits); }
                     }
                     result
                 }).collect();
@@ -991,7 +998,11 @@ impl ConfigurationEditor {
                 connector, values, ..
             } => {
                 configuration_fields::update_connector(&mut row["config"], &connector, values)
-                    .map_err(|_| Failure::InvalidField)?;
+                    .map_err(|error| {
+                        error.downcast_ref::<configuration_fields::AttachmentRangeError>()
+                            .map(|range| Failure::AttachmentRange(range.0))
+                            .unwrap_or(Failure::InvalidField)
+                    })?;
                 None
             }
             Change::BackendProfile {
@@ -1459,7 +1470,11 @@ pub fn configure_offline(
     };
     // Inner parse/validation and filesystem errors may include private input.
     // Keep the CLI failure categorical and never emit raw error chains.
-    operation().map_err(|_| anyhow::anyhow!("{}", stage.get()))
+    operation().map_err(|error| {
+        let message = error.downcast_ref::<configuration_fields::AttachmentRangeError>()
+            .map(|range| range.0).unwrap_or_else(|| stage.get());
+        anyhow::anyhow!("{}", message)
+    })
 }
 
 fn revision(nonce: Uuid, bytes: &[u8]) -> String {

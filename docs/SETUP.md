@@ -79,6 +79,14 @@ implicitly be sent to an unreviewed destination. If a host has deliberately
 enabled an allow-all policy, the CLI refuses a restricted-list edit until that
 policy is corrected by the host. Saved settings are not proof of a live connection.
 
+Attachment limits are whole numbers. Private Workspace accepts a configured
+ceiling of at most 4 images and 5 MiB per image; the selected backend can impose
+smaller per-image and total-byte budgets (shown by the composer). Telegram
+accepts at most 16 attachments and 20 MiB per file. These are ceilings, not
+guarantees of delivery. Run `workspace configure status --json` to inspect the
+saved attachment values, supported ceilings, and guidance. An existing saved
+value outside a ceiling is retained until edited; runtime limits still apply.
+
 **Choose a backend and defaults.** Install and configure the backend first;
 Messaging selects its launcher and stages options for future sessions, not
 provider sign-in. For example:

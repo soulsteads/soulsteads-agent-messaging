@@ -57,8 +57,8 @@ const MAX_SESSIONS: usize = 128;
 const LEGACY_MAX_TURNS: usize = 128;
 const MAX_PROMPT: usize = 24 * 1024;
 const MAX_TURN_BODY: usize = 8 * 1024 * 1024;
-const MAX_IMAGE_FILE_BYTES: usize = 5 * 1024 * 1024;
-const MAX_IMAGES: usize = 4;
+const MAX_IMAGE_FILE_BYTES: usize = crate::media::WORKSPACE_MAX_ATTACHMENT_BYTES;
+const MAX_IMAGES: usize = crate::media::WORKSPACE_MAX_ATTACHMENT_FILES;
 // Keep room for escaped prompt text (at most twice MAX_PROMPT), session ID,
 // fields, and framing. The ACP sender still enforces the serialized frame cap.
 const IMAGE_WIRE_HEADROOM: usize = 128 * 1024;
@@ -1287,6 +1287,7 @@ fn configuration_failure(error: super::configuration::Failure) -> Error {
             StatusCode::UNPROCESSABLE_ENTITY,
             "One or more configuration fields are invalid or managed on the host.",
         ),
+        AttachmentRange(message) => (StatusCode::UNPROCESSABLE_ENTITY, message),
         InvalidGateway => (
             StatusCode::UNPROCESSABLE_ENTITY,
             "Gateway validation failed. Check connector credentials, allowed users and listener settings on the host.",

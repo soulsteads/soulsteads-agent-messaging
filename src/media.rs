@@ -6,6 +6,12 @@ use std::{
     io::Read,
     path::{Component, Path},
 };
+// Absolute ingress ceilings shared by runtime admission and typed setup.
+pub(crate) const WORKSPACE_MAX_ATTACHMENT_FILES: usize = 4;
+pub(crate) const WORKSPACE_MAX_ATTACHMENT_BYTES: usize = 5 * 1024 * 1024;
+pub(crate) const TELEGRAM_MAX_ATTACHMENT_FILES: u64 = 16;
+pub(crate) const TELEGRAM_MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
+
 pub struct Media {
     pub name: String,
     pub mime: String,
