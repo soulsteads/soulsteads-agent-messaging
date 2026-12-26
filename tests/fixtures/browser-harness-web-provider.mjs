@@ -83,6 +83,11 @@ try{
   const mobile=await visit({width:411,height:814});await login(mobile);await mobile.page.getByRole('button',{name:'Continue setup',exact:true}).click();
   const panel=mobile.page.locator('#workspace-configuration');const chooser=panel.getByRole('combobox',{name:'Backend for your first agent',exact:true});
   await chooser.selectOption('soulsteads');
+  assert.equal(await chooser.locator('option[value="soulsteads"]').textContent(),'Soulsteads Agent Harness');
+  await panel.getByText('Read-only. Change HARNESS_BASE_URL on the host and restart setup to use another server.',{exact:true}).waitFor();
+  await panel.getByText('Most OpenAI-compatible servers use Chat Completions. Choose Responses only if supported.',{exact:true}).waitFor();
+  await panel.getByText('Model server key, not a Slack or Discord bot token. Configure chat apps separately.',{exact:true}).waitFor();
+  assert.equal(await mobile.page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1),true);
   const endpointLabel=panel.getByText(env.HARNESS_BASE_URL,{exact:true});await endpointLabel.waitFor();
   const kind=panel.getByRole('combobox',{name:'Provider protocol',exact:true});assert.equal(await kind.inputValue(),'openai-compat');
   await panel.getByLabel('Model ID',{exact:true}).fill(model);
@@ -90,12 +95,13 @@ try{
   const token=panel.getByLabel('API key',{exact:true});await token.waitFor();
   const save=panel.getByRole('button',{name:'Save backend and continue',exact:true});assert.equal(await save.isDisabled(),true);
   await shot(mobile.page,'form-mobile');
+  if(capture){assert.equal(await token.inputValue(),'');await panel.locator('.setup-harness-fields').screenshot({path:join(capture,'harness-model-form-card-mobile.png'),animations:'disabled'});}
   await kind.selectOption('openai-responses');await auth.selectOption('none');assert.equal(await save.isDisabled(),true);
   await kind.selectOption('openai-compat');await auth.selectOption('provided');await token.fill(fakeKey);
   const result=mobile.page.waitForResponse(r=>r.request().method()==='POST'&&new URL(r.url()).pathname==='/api/configuration/complete-setup');
   await save.click();const saved=await result;assert.equal(saved.status(),200);assert.ok(!(await saved.text()).includes(fakeKey));
   await panel.getByRole('heading',{name:'Backend saved · restart required',exact:true}).waitFor();
-  await panel.getByText('Credential: configured, not verified',{exact:true}).waitFor();
+  await panel.getByText('Model API key: configured, not verified',{exact:true}).waitFor();
   assert.equal(await token.count(),0);await shot(mobile.page,'staged-mobile');
   await panel.getByRole('button',{name:'Discard saved setup',exact:true}).click();
   await panel.getByRole('button',{name:'Keep saved setup',exact:true}).click();
@@ -120,8 +126,11 @@ try{
   const message=desktop.page.getByRole('textbox',{name:'Message',exact:true});await message.waitFor();
   await desktop.page.getByRole('button',{name:'Configuration',exact:true}).click();
   await desktop.page.getByRole('heading',{name:'Native Harness provider',exact:true}).waitFor();
-  await desktop.page.getByText('Credential: configured, not shown',{exact:true}).waitFor();
+  await desktop.page.getByText('Model API key: configured, not shown',{exact:true}).waitFor();
   await desktop.page.getByRole('region',{name:'Set up this agent'}).getByText('Saved native model: '+model+' · openai-compat. Provider access is not verified until your first reply.',{exact:true}).waitFor();
+  await desktop.page.getByRole('button',{name:'Review model and endpoint',exact:true}).click();
+  assert.equal(await desktop.page.evaluate(()=>document.activeElement?.id),'setup-profile-title');
+  await desktop.page.getByRole('heading',{name:'Model and endpoint',exact:true}).waitFor();
   await shot(desktop.page,'profile-desktop');
   await desktop.page.getByRole('button',{name:'Back to chats',exact:false}).click();
   await message.fill(prompt);await desktop.page.getByRole('button',{name:'Send message'}).click();

@@ -690,11 +690,11 @@
     selectedProfile = current.id;
     const section = node('section');
     section.className = 'panel configuration-card configuration-backend';
-    const title = node('h3','Backend session defaults');
+    const title = node('h3',current.harnessGenerated?'Model and endpoint':'Backend session defaults');
     title.id = 'setup-profile-title';
     title.tabIndex = -1;
     section.append(title,
-      node('p','Optional model and effort IDs for new sessions. Obtain the available IDs from the native client or a connector that supports /model and /effort. Existing sessions keep their settings.'));
+      node('p',current.harnessGenerated?'Review this saved model profile. Existing chats stay bound to its reviewed endpoint and model.':'Optional model and effort IDs for new sessions. Obtain the available IDs from the native client or a connector that supports /model and /effort. Existing sessions keep their settings.'));
     const picker = node('div');
     picker.className = 'configuration-agent';
     const label = node('label','Backend profile');
@@ -720,7 +720,7 @@
     if (current.id === 'soulsteads') {
       const generated=current.harnessGenerated;
       if(generated){
-        section.append(node('h4','Native Harness provider'),node('p','Endpoint: '+generated.endpoint),node('p','Model: '+generated.model+' · '+generated.kind),node('p','Credential: '+(generated.credentialConfigured?'configured, not shown':'none')),node('p','This dedicated first-run profile is pinned to its reviewed endpoint and model. Existing sessions remain bound to it. To change destinations, use a separate reviewed native profile.'));
+        section.append(node('h4','Native Harness provider'),node('p','Endpoint: '+generated.endpoint),node('p','Model: '+generated.model+' · '+generated.kind),node('p','Model API key: '+(generated.credentialConfigured?'configured, not shown':'none')),node('p','This dedicated first-run profile is pinned to its reviewed endpoint and model. Existing sessions remain bound to it. To change destinations, use a separate reviewed native profile.'));
         parent.append(section);return;
       }
       const provider = current.harnessProvider;
@@ -846,7 +846,7 @@
       const label=new Map([['codex','Codex'],['claude','Claude Code'],['opencode','OpenCode'],['pi','Pi'],['soulsteads','Soulsteads Agent Harness']]).get(model.setupCompletionBackend);
       section.append(node('p',(label||'The reviewed backend')+' is saved with the dedicated private files directory. No agent or connector is running in this setup-only process.'),
         node('p','Restart Messaging or its container from the host, then sign in with your existing owner account. Continue model and chat-app setup before sending your first message.'));
-      if(model.setupCompletionProvider) section.append(node('p','Model: '+model.setupCompletionProvider.model+' · '+model.setupCompletionProvider.kind),node('p','Credential: '+(model.setupCompletionProvider.credentialConfigured?'configured, not verified':'none')));
+      if(model.setupCompletionProvider) section.append(node('p','Model: '+model.setupCompletionProvider.model+' · '+model.setupCompletionProvider.kind),node('p','Model API key: '+(model.setupCompletionProvider.credentialConfigured?'configured, not verified':'none')));
       const discard=node('button','Discard saved setup');discard.type='button';
       const discardHelp=node('p','Made a mistake? Discard the saved backend and its setup credential before restarting. No agent has run yet.');
       const discardResult=node('p');discardResult.setAttribute('role','status');
@@ -887,8 +887,7 @@
     label.htmlFor=input.id;
     input.append(new Option('Choose an installed backend',''));
     for(const candidate of options){
-      const missing=candidate.id==='soulsteads'&&candidate.launcherAvailable?' · host endpoint required':' · install on host';
-      const option=new Option(candidate.label+(candidate.available?' · installed launcher':missing),candidate.id);
+      const option=new Option(candidate.label,candidate.id);
       option.disabled=!candidate.available;
       input.append(option);
     }
@@ -897,17 +896,23 @@
     const harnessFields=node('div');harnessFields.className='setup-harness-fields';harnessFields.hidden=true;
     const endpointText=node('p','Host-approved model endpoint: ');
     endpointText.append(node('code',native?.providerEndpoint||'Not configured'));
+    const endpointHelp=node('p','Read-only. Change HARNESS_BASE_URL on the host and restart setup to use another server.');
+    endpointHelp.className='configuration-hint';
     const kindLabel=node('label','Provider protocol');const kind=node('select');kind.id='setup-harness-kind';kindLabel.htmlFor=kind.id;
     kind.append(new Option('OpenAI-compatible Chat Completions','openai-compat'),new Option('OpenAI Responses','openai-responses'));
+    const protocolHelp=node('p','Most OpenAI-compatible servers use Chat Completions. Choose Responses only if supported.');
+    protocolHelp.id='setup-harness-protocol-help';protocolHelp.className='configuration-hint';kind.setAttribute('aria-describedby',protocolHelp.id);
     const modelLabel=node('label','Model ID');const modelId=node('input');modelId.id='setup-harness-model';modelId.type='text';modelId.maxLength=128;modelId.autocomplete='off';modelId.placeholder='Exact model ID from your provider';modelLabel.htmlFor=modelId.id;
     const authLabel=node('label','Model API key');const auth=node('select');auth.id='setup-harness-auth';authLabel.htmlFor=auth.id;
     auth.append(new Option('No API key required','none'),new Option('Use host credential','host'),new Option('Enter API key','provided'));
     auth.querySelector('option[value="host"]').disabled=!native?.hostCredentialAvailable;
+    const authHelp=node('p','Model server key, not a Slack or Discord bot token. Configure chat apps separately.');
+    authHelp.id='setup-harness-auth-help';authHelp.className='configuration-hint';auth.setAttribute('aria-describedby',authHelp.id);
     const keyLabel=node('label','API key');const key=node('input');key.id='setup-harness-key';key.type='password';key.maxLength=4096;key.autocomplete='new-password';key.dataset.connectorSecret='';keyLabel.htmlFor=key.id;
     const keyField=node('div');keyField.className='setup-harness-secret';keyField.append(keyLabel,key);keyField.hidden=true;
-    const help=node('p','This creates a separate private Harness profile for ordinary chat only. No tool access or model requests are granted by this save. A credential is write-only; verify the model with your first message after restarting.');
+    const help=node('p','This creates a private ordinary-chat profile without tools. Saving does not contact the model. Your API key is never shown again. Try your first message after restarting.');
     help.className='configuration-hint';
-    harnessFields.append(endpointText,kindLabel,kind,modelLabel,modelId,authLabel,auth,keyField,help);
+    harnessFields.append(endpointText,endpointHelp,kindLabel,kind,protocolHelp,modelLabel,modelId,authLabel,auth,authHelp,keyField,help);
     fieldset.append(harnessFields);
     const installed=node('ul');
     installed.className='setup-candidate-list';
@@ -915,7 +920,7 @@
     for(const candidate of options){
       const item=node('li');
       const nativeStatus=candidate.id==='soulsteads'&&candidate.launcherAvailable?'Installed launcher · host-approved HARNESS_BASE_URL required':'Not available in the service’s trusted PATH';
-      item.append(node('strong',candidate.label),node('span',candidate.available?'Installed launcher · account not verified':nativeStatus));
+      item.append(node('strong',candidate.label),node('span',candidate.available?'Launcher detected · runtime and account unverified':nativeStatus));
       if(candidate.id==='soulsteads'&&!candidate.providerEndpoint) item.append(node('span','Set HARNESS_BASE_URL in the trusted Messaging service environment, then restart this setup-only process.'));
       const url=docs.get(candidate.id);
       if(url&&!candidate.available&&!candidate.launcherAvailable){
