@@ -236,6 +236,29 @@ pub(crate) fn interactive_connector(
     Ok((values, details))
 }
 
+/// Stopped generated native profile via the same fixed host-approved helper
+/// used by browser onboarding. Never read or print the host key here.
+pub(crate) fn complete_native_profile(
+    path: &std::path::Path,
+    agent: &str,
+    protocol: &str,
+    model: &str,
+    use_host_key: bool,
+    port: Option<u16>,
+) -> Result<()> {
+    ensure!(
+        agent == "local"
+            && path.file_name().and_then(|name| name.to_str()) == Some("workspace.json"),
+        "Generated native setup requires the standalone setup-only local Workspace."
+    );
+    let root = path.parent().context("Missing Workspace root")?;
+    soulsteads_messaging::workspace::setup::complete_generated_harness(
+        root,port,protocol,model,use_host_key,std::env::vars().collect()
+    ).map_err(|_|anyhow::anyhow!(
+        "Native profile could not be saved. Stop Messaging; use the unchanged setup-only Workspace with its first-owner code already issued. Check the saved port, trusted native Harness launcher, explicit safe HARNESS_BASE_URL, protocol/model and optional HARNESS_API_KEY host reference. Inspect saved status before retrying."
+    ))
+}
+
 /// Guided host setup uses the exact typed stopped writer used by script flags.
 /// Every stage is separately confirmed; no hidden service start or probe.
 pub(crate) async fn wizard(path: &std::path::Path, agent: &str) -> Result<()> {
@@ -279,6 +302,23 @@ pub(crate) async fn wizard(path: &std::path::Path, agent: &str) -> Result<()> {
                     "soulsteads" => Backend::Soulsteads,
                     _ => bail!("Choose a listed backend; this stage was not saved."),
                 };
+                if backend == Backend::Soulsteads {
+                    let choice = prompt(&mut tty, "Native Harness profile: existing reviewed config/home or new dedicated restricted profile [existing/new]")?;
+                    match choice.trim() {
+                        "new" => {
+                            writeln!(tty, "Set HARNESS_BASE_URL explicitly in the host environment before running this wizard. That reviewed endpoint is pinned into the new private profile; future native requests use it. No raw model key is collected here.")?;
+                            let protocol=prompt(&mut tty, "Provider protocol (openai-compat or openai-responses)")?;
+                            let model=prompt(&mut tty, "Model ID")?;
+                            let use_host_key=yes(&mut tty,"Use the explicit host HARNESS_API_KEY reference? [y/N]")?;
+                            if !yes(&mut tty,"Save dedicated reviewed native profile and complete first setup? [y/N]")? {break;}
+                            complete_native_profile(path,agent,protocol.trim(),model.trim(),use_host_key,None)?;
+                            saved+=1;
+                            continue;
+                        }
+                        "" | "existing" => {},
+                        _ => bail!("Choose existing or new; this stage was not saved."),
+                    }
+                }
                 let (harness_config, harness_home, agent_directory) = if backend == Backend::Soulsteads {
                     let config = prompt(&mut tty, "Reviewed native Harness configuration path")?;
                     let home = prompt(&mut tty, "Reviewed private native Harness state directory")?;
@@ -318,7 +358,9 @@ pub(crate) async fn wizard(path: &std::path::Path, agent: &str) -> Result<()> {
                         .find(|row| row["id"].as_str() == Some(&backend) && row["launcherAvailable"] == true)
                         .context("Choose an installed backend; this stage was not saved.")?;
                     let mut values = Map::new();
-                    if backend == "soulsteads" && profile.get("endpointPresets").is_some() {
+                    if backend == "soulsteads" && profile.get("generatedNativeProfile").is_some() {
+                        writeln!(tty, "This generated native profile pins its reviewed endpoint and model. Use a separate reviewed native profile to change them.")?;
+                    } else if backend == "soulsteads" && profile.get("endpointPresets").is_some() {
                         writeln!(tty, "Model is bound to the reviewed endpoint preset. Use stage 2 to change it.")?;
                     } else {
                         writeln!(tty, "Optional new-session IDs are validated by the backend when a real session starts; this wizard does not discover remote models.")?;
@@ -339,6 +381,12 @@ pub(crate) async fn wizard(path: &std::path::Path, agent: &str) -> Result<()> {
                         writeln!(tty, "No admitted native Harness launcher. Configure its reviewed local profile first; other backends manage endpoints in their own runtime.")?;
                         continue;
                     };
+                    if let Some(generated)=profile.get("generatedNativeProfile") {
+                        writeln!(tty, "Generated native model: {} · {}. Reviewed endpoint pinned (not shown); use a separate reviewed native profile to change it.",
+                            generated["model"].as_str().unwrap_or("unavailable"),
+                            generated["kind"].as_str().unwrap_or("unavailable"))?;
+                        continue;
+                    }
                     let catalog = &profile["endpointPresets"];
                     writeln!(tty, "Reviewed native Harness presets (saved only):")?;
                     for preset in catalog["presets"].as_array().into_iter().flatten() {

@@ -68,6 +68,28 @@ browser owner enrollment is still required to use the browser UI.
 For non-interactive automation, use `workspace configure --help` and the
 individual scriptable commands below, not the wizard.
 
+**First native Harness profile without a browser.** In a prepared setup-only
+Workspace with its owner code already issued, the wizard can either use an
+existing reviewed native config/home or generate a new dedicated no-tools
+profile. The host must explicitly set the reviewed `HARNESS_BASE_URL` and
+install native Harness. For example, with your intended host environment
+already set, run:
+
+```sh
+soulsteads-messaging workspace configure native-harness --protocol openai-compat --model your-model-id
+```
+
+For a provider using the Responses API, select `openai-responses` and pass
+`--use-host-key` with the host's privately supplied `HARNESS_API_KEY` variable
+available to the Messaging service. The same flag is optional for Chat
+Completions providers requiring a key. Never put the key in arguments,
+command history, or chat. The saved profile retains only the host key reference;
+the destination and model are pinned, no provider request occurs, and setup
+reuses the existing saved port. The dedicated profile does not gain tools or
+change prior reviewed profiles. Start Messaging separately and send a first
+message to verify model access. Status shows the saved model and protocol,
+not private endpoint URLs or key values.
+
 **Connect a chat app.** For an interactive terminal, choose a connector and
 follow the prompts. Credentials are not echoed, and cancelling or declining
 confirmation leaves the saved manifest unchanged. This is only staged setup,

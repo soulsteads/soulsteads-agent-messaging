@@ -178,6 +178,20 @@ enum WorkspaceCommand {
 enum SetupEdit {
     /// Guided local terminal for reviewed backend, endpoint, directory and chat setup.
     Wizard,
+    /// Complete empty Workspace setup with a dedicated native Harness profile.
+    /// Set the reviewed HARNESS_BASE_URL in the host environment; optional key
+    /// is an explicit HARNESS_API_KEY reference, never a command argument.
+    NativeHarness {
+        #[arg(long, value_parser = ["openai-compat", "openai-responses"])]
+        protocol: String,
+        #[arg(long)]
+        model: String,
+        #[arg(long)]
+        use_host_key: bool,
+        /// Omit to keep the saved port; an explicit mismatch is refused.
+        #[arg(long)]
+        port: Option<u16>,
+    },
     /// Show saved readiness, backend launcher and endpoint-preset choices (no live connection check).
     Status {
         #[arg(long)]
@@ -1549,6 +1563,11 @@ async fn configure_workspace_cli(
     if let SetupEdit::Wizard = command {
         return cli_setup::wizard(&path, agent).await;
     }
+    if let SetupEdit::NativeHarness { protocol, model, use_host_key, port } = &command {
+        cli_setup::complete_native_profile(&path, agent, protocol, model, *use_host_key, *port)?;
+        println!("Saved dedicated native Harness profile. Owner state retained. Start Messaging separately; no provider was contacted.");
+        return Ok(());
+    }
     if let SetupEdit::Test { connector, json } = &command {
         use soulsteads_messaging::workspace::ConfigurationEditor;
         let setup = ConfigurationEditor::inspect_setup(&path, std::env::vars().collect())
@@ -1685,6 +1704,12 @@ async fn configure_workspace_cli(
                         "launcher unavailable"
                     }
                 );
+                if let Some(profile) = backend.get("generatedNativeProfile") {
+                    println!("    Generated native model: {} · {}; reviewed endpoint pinned (not shown); credential {}.",
+                        profile["model"].as_str().unwrap_or("unavailable"),
+                        profile["kind"].as_str().unwrap_or("unavailable"),
+                        if profile["credentialConfigured"] == true {"configured, not shown"} else {"none"});
+                }
                 if let Some(catalog) = backend.get("endpointPresets") {
                     for preset in catalog["presets"].as_array().into_iter().flatten() {
                         let id = preset["id"].as_str().unwrap_or_default();
@@ -1765,7 +1790,7 @@ async fn configure_workspace_cli(
         return Ok(());
     }
     let edit = match command {
-        SetupEdit::Wizard | SetupEdit::Status { .. } | SetupEdit::Test { .. } => unreachable!("handled above"),
+        SetupEdit::Wizard | SetupEdit::NativeHarness { .. } | SetupEdit::Status { .. } | SetupEdit::Test { .. } => unreachable!("handled above"),
         SetupEdit::Connector {
             connector,
             enable,

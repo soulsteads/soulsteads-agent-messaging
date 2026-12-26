@@ -511,7 +511,7 @@ fn complete(root: &Path, acp: Value, port: u16, agent_directory: Option<&Path>) 
 /// CLI text; the host explicitly supplies HARNESS_BASE_URL and optionally
 /// HARNESS_API_KEY in its launch environment. Never start or probe an agent.
 pub fn complete_generated_harness(
-    root:&Path,port:u16,protocol:&str,model:&str,use_host_key:bool,
+    root:&Path,port:Option<u16>,protocol:&str,model:&str,use_host_key:bool,
     environment:std::collections::BTreeMap<String,String>,
 )->Result<()> {
     let state=root.join("state");let workspace=root.join("workspace");
@@ -523,7 +523,15 @@ pub fn complete_generated_harness(
     ensure!(super::owner::read(&owner_guard)?.is_some(),"Issue a first-owner enrollment code before completing setup");
     let previous=disk.read()?.context("Missing setup-only manifest")?;
     let raw:Value=serde_json::from_slice(&previous).map_err(|_|anyhow::anyhow!("Invalid setup-only manifest"))?;
-    let completion=super::setup_web::complete_host_harness(root,port,&raw,protocol,model,use_host_key,&environment)?;
+    // The saved setup-only template, not a new CLI default, defines the port.
+    // The complete_host_harness helper checks the exact entire template under
+    // these same stopped state, manifest and owner locks.
+    let saved_port=raw["privateWorkspace"]["origin"].as_str()
+        .and_then(|origin|url::Url::parse(origin).ok())
+        .and_then(|origin|origin.port_or_known_default())
+        .filter(|port|*port>=1024).context("Invalid saved setup-only port")?;
+    ensure!(port.is_none_or(|port|port==saved_port),"Explicit port does not match the saved setup-only Workspace");
+    let completion=super::setup_web::complete_host_harness(root,saved_port,&raw,protocol,model,use_host_key,&environment)?;
     state_guard.rebind()?;owner_guard.rebind()?;
     ensure!(disk.read()?.as_deref()==Some(previous.as_slice()),"Setup-only manifest changed");
     let bytes=serde_json::to_vec_pretty(&completion.manifest)?;
