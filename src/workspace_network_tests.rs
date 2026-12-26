@@ -38,8 +38,9 @@ async fn boot(root: &Path, manifest: &Value) -> (oneshot::Sender<()>, JoinHandle
             network.register(&agent.id, &bridge).unwrap();
         }
         bridge.prepare_agent_tools().await.unwrap();
-        bindings.insert(agent.id, bridge.clone());
+        bindings.insert(agent.id.clone(), bridge.clone());
         agents.push(ServiceAgent {
+            id: agent.id.clone(),
             bridge,
             socket_credentials: Default::default(),
             #[cfg(feature = "platform-sdks")]

@@ -65,6 +65,9 @@ impl NativeServer {
         command
             .envs(options.env)
             .env("OPENCODE_PASSWORD", &password);
+        for key in crate::config::MATTERMOST_NATIVE_CREDENTIALS {
+            command.env_remove(key);
+        }
         #[cfg(unix)]
         command.process_group(0);
         let mut child = command

@@ -167,7 +167,11 @@ fn main() {
                 .create(true)
                 .open(path)
                 .unwrap();
-            writeln!(file, "{request}").unwrap();
+            // One write per record: concurrent fixtures append to this file, and
+            // `writeln!` on an unbuffered file issues several writes that interleave.
+            let mut record = request.to_string();
+            record.push('\n');
+            file.write_all(record.as_bytes()).unwrap();
         }
         if matches!(
             request["method"].as_str(),
@@ -284,7 +288,13 @@ fn main() {
                 if let Some(options) = config_options.as_array_mut() {
                     for option in options {
                         if option["id"] == params["configId"] {
-                            option["currentValue"] = params["value"].clone();
+                            option["currentValue"] = if option["category"] == "model"
+                                && let Ok(effective) = std::env::var("ACP_FIXTURE_EFFECTIVE_MODEL")
+                            {
+                                json!(effective)
+                            } else {
+                                params["value"].clone()
+                            };
                         }
                     }
                     json!({"configOptions":config_options})

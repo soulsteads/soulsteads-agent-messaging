@@ -1,6 +1,6 @@
 //! Bounded, per-turn tool activity shared by the chat connectors.
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::{borrow::Cow, collections::BTreeSet, sync::OnceLock};
 
 use super::{Presenter, is_console_tool, utf16_prefix};
 
@@ -362,6 +362,63 @@ fn simple_shell_payload(command: &str) -> Option<String> {
     Some(decoded)
 }
 
+/// Best-effort display-only filter for common credential-bearing arguments.
+/// Cut at the start of the first recognizable value and mask the remainder:
+/// shell values may contain quoted spaces, escapes or multiple words. Guessing
+/// their end risks displaying part of a secret. Never evaluate command input,
+/// and do not alter real execution, output selection or other tool arguments.
+pub(super) fn redact_credential_preview(line: &str) -> Cow<'_, str> {
+    static ASSIGNMENT_OR_FLAG: OnceLock<regex::Regex> = OnceLock::new();
+    static AUTH_HEADER: OnceLock<regex::Regex> = OnceLock::new();
+    static USERINFO: OnceLock<regex::Regex> = OnceLock::new();
+    static BASIC_AUTH_FLAG: OnceLock<regex::Regex> = OnceLock::new();
+    static JSON_FIELD: OnceLock<regex::Regex> = OnceLock::new();
+    let json_field = JSON_FIELD.get_or_init(|| {
+        regex::Regex::new(r#"(?i)["'](?:[a-z0-9]+[_-])*(?:api[_-]?key|access[_-]?key(?:[_-]?id)?|secret[_-]?key|api[_-]?token|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd|token|secret|credential|key)["']\s*:\s*"#)
+            .expect("valid JSON credential field pattern")
+    });
+    let assignment_or_flag = ASSIGNMENT_OR_FLAG.get_or_init(|| {
+        regex::Regex::new(r#"(?ix)(?:^|[\s;'"|&()?])\s*(?:(?:[a-z0-9]+[_-])*(?:api[_-]?key|access[_-]?key(?:[_-]?id)?|secret[_-]?key|api[_-]?token|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd|token|secret|credential)\s*=\s*|(?:[a-z0-9]+[_-])+key\s*=\s*|--(?:api[_-]?key|access[_-]?key(?:[_-]?id)?|secret[_-]?key|api[_-]?token|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd|token|secret|credential|authorization)(?:\s*=\s*|\s+))"#).expect("valid credential marker pattern")
+    });
+    let auth_header = AUTH_HEADER.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)\b(?:(?:proxy-)?authorization|(?:x-)?(?:api-key|auth-token|access-token)|(?:set-)?cookie)\s*:\s*",
+        )
+        .expect("valid authorization marker pattern")
+    });
+    let userinfo = USERINFO.get_or_init(|| {
+        regex::Regex::new(r#"(?i)[a-z][a-z0-9+.-]*://(?P<userinfo>[^\s/?#@'"]+@)"#)
+            .expect("valid embedded credential pattern")
+    });
+    let basic_auth = BASIC_AUTH_FLAG.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?i)(?:^|[\s;'"|&()])(?:--user|-u)(?:=|\s+)(?P<value>['"]?[^\s:'"]+:[^\s'"]+)"#,
+        )
+        .expect("valid basic-auth flag pattern")
+    });
+    let cut = [
+        assignment_or_flag.find(line).map(|found| found.end()),
+        basic_auth
+            .captures(line)
+            .and_then(|matched| matched.name("value"))
+            .map(|found| found.start()),
+        auth_header.find(line).map(|found| found.end()),
+        json_field.find(line).map(|found| found.end()),
+        userinfo
+            .captures(line)
+            .and_then(|matched| matched.name("userinfo"))
+            .map(|found| found.start()),
+    ]
+    .into_iter()
+    .flatten()
+    .min();
+    if let Some(cut) = cut {
+        Cow::Owned(format!("{}[redacted]", &line[..cut]))
+    } else {
+        Cow::Borrowed(line)
+    }
+}
+
 /// Grouped command previews intentionally show input, not tool results.
 /// Keep only the first display line and reject terminal/bidi control text.
 pub(super) fn literal_command_preview(command: &str) -> Option<String> {
@@ -377,6 +434,8 @@ pub(super) fn literal_command_preview(command: &str) -> Option<String> {
     {
         return None;
     }
+    let sanitized = redact_credential_preview(line);
+    let line = sanitized.as_ref();
     let bounded = utf16_prefix(line, PREVIEW_LIMIT);
     Some(if bounded.len() < line.len() || command.contains(split) {
         format!("{}…", bounded.trim_end())
@@ -895,6 +954,83 @@ mod tests {
     }
 
     #[test]
+    fn common_credentials_are_redacted_before_display_bounding() {
+        for (input, expected) in [
+            (
+                r#"TOKEN='fixture value with spaces' custom-tool"#,
+                "TOKEN=[redacted]",
+            ),
+            (
+                r#"custom-tool --api-key='fixture value' --flag=yes"#,
+                "custom-tool --api-key=[redacted]",
+            ),
+            (
+                r#"custom-tool --PASSWORD "fixture value" --flag=yes"#,
+                "custom-tool --PASSWORD [redacted]",
+            ),
+            (
+                r#"custom-tool -H 'Authorization: Bearer fixture-value'"#,
+                "custom-tool -H 'Authorization: [redacted]",
+            ),
+            (
+                r#"custom-tool -H 'X-API-Key: fixture-value'"#,
+                "custom-tool -H 'X-API-Key: [redacted]",
+            ),
+            (
+                r#"custom-tool --user 'fixture-name:fixture-value'"#,
+                "custom-tool --user [redacted]",
+            ),
+            (
+                r#"AWS_SECRET_ACCESS_KEY=fixture-value custom-tool"#,
+                "AWS_SECRET_ACCESS_KEY=[redacted]",
+            ),
+            (
+                r#"custom-tool https://fixture-user:fixture-pass@example.invalid/path"#,
+                "custom-tool https://[redacted]",
+            ),
+            (
+                r#"/bin/bash -lc 'OPENAI_API_KEY=fixture-value custom-tool'"#,
+                "OPENAI_API_KEY=[redacted]",
+            ),
+            (
+                r#"MY_SERVICE_KEY=fixture-value custom-tool"#,
+                "MY_SERVICE_KEY=[redacted]",
+            ),
+            (
+                r#"custom-tool -d '{"password":"fixture-value"}' https://example.invalid"#,
+                r#"custom-tool -d '{"password":[redacted]"#,
+            ),
+            (
+                r#"custom-tool -H 'Cookie: session=fixture-value'"#,
+                "custom-tool -H 'Cookie: [redacted]",
+            ),
+            (
+                r#"custom-tool 'https://example.invalid/path?access_token=fixture-value'"#,
+                "custom-tool 'https://example.invalid/path?access_token=[redacted]",
+            ),
+        ] {
+            assert_eq!(literal_command_preview(input).as_deref(), Some(expected));
+        }
+        for harmless in [
+            "custom-tool --token-count=5 --password-policy=strict",
+            "MONKEY=blue custom-tool",
+            "custom-tool https://example.invalid/path@user",
+            "printf '%s' 'tokenizer'",
+            r#"custom-tool -d '{"tokenizer":"fixture"}'"#,
+            "custom-tool --keyboard=us KEYBOARD=us",
+        ] {
+            assert_eq!(literal_command_preview(harmless).as_deref(), Some(harmless));
+        }
+        let long = format!(
+            "custom-tool --api-key={} --flag",
+            "fixture-value".repeat(PREVIEW_LIMIT)
+        );
+        let preview = literal_command_preview(&long).unwrap();
+        assert_eq!(preview, "custom-tool --api-key=[redacted]");
+        assert!(!preview.contains("fixture-value"));
+    }
+
+    #[test]
     fn hidden_command_preview_uses_generic_selected_output_heading() {
         const TITLE: &str = "example-tool --fixture-command";
         for platform in ["slack", "telegram"] {
@@ -929,6 +1065,30 @@ mod tests {
                     assert!(!output.to_string().contains(TITLE));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn redacted_command_output_heading_does_not_change_output_selection() {
+        const TITLE: &str = "example-tool --password=fixture-output-title";
+        for platform in ["slack", "telegram"] {
+            let mut presenter = super::super::TurnPresenter::new(
+                json!({"mode":"events","showCalls":false,"showOutputFor":[TITLE]}),
+                platform,
+                Value::Null,
+            ).with_chat_tool_groups(Some(true));
+            presenter.update(&json!({
+                "sessionUpdate":"tool_call","toolCallId":"fixture","kind":"execute",
+                "title":TITLE,"status":"in_progress","rawInput":{"command":TITLE}
+            }));
+            let events = presenter.update(&json!({
+                "sessionUpdate":"tool_call_update","toolCallId":"fixture","status":"completed",
+                "rawOutput":{"output":"selected harmless output"}
+            }));
+            let output = events.iter().find(|event| event["type"] == "response").unwrap();
+            assert_eq!(output["toolPresentation"]["tool"], "example-tool --password=[redacted]");
+            assert_eq!(output["text"], "selected harmless output");
+            assert!(!output.to_string().contains("fixture-output-title"));
         }
     }
 

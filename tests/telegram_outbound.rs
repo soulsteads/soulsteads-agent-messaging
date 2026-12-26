@@ -307,7 +307,7 @@ async fn copilot_acp_tools_reach_native_telegram_with_independent_privacy_gates(
                     // Grouped events use their own command-preview gate. Other modes
                     // retain the general argument visibility rule.
                     let command_visible = if mode == "events" {
-                        command_preview.unwrap_or(true)
+                        command_preview.unwrap_or(false)
                     } else {
                         show_arguments
                     };

@@ -36,6 +36,11 @@ account's number with country code, digits only. Once the bridge is running,
 open **Message yourself** in WhatsApp on the linked account and send
 `Reply with OK.` Look for the agent's reply in that same chat.
 
+In **Message yourself**, send `!help` to see the available Messaging
+commands. The reply includes plain-text commands such as `!status`,
+`!bridge-config`, and `!model`. This uses the existing linked-device
+connection and does not require a WhatsApp Business account.
+
 If the bridge is linked but silent, check that you're in the linked account's
 self-chat and that its sender ID is in the effective allowlist. A nonempty
 `WHATSAPP_ALLOWED_USERS` environment list overrides `whatsapp.allowedUsers`.

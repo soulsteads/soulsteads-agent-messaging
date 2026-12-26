@@ -40,6 +40,7 @@ pub struct OutputPresenter {
     platform: String,
     connector_presentation: bool,
     hide_grouped_output_labels: bool,
+    redact_grouped_output_labels: bool,
     seen: std::collections::HashMap<String, usize>,
     sent: std::collections::HashSet<(String, String)>,
     connector_tools: std::collections::HashMap<String, (String, bool)>,
@@ -50,6 +51,7 @@ impl OutputPresenter {
             options,
             connector_presentation: connector_presentation(platform),
             hide_grouped_output_labels: false,
+            redact_grouped_output_labels: false,
             platform: platform.into(),
             seen: Default::default(),
             sent: Default::default(),
@@ -218,6 +220,8 @@ impl OutputPresenter {
                     } else {
                         "Tool".to_owned()
                     }
+                } else if self.redact_grouped_output_labels {
+                    bounded_presentation_text(&chat_activity::redact_credential_preview(tool))
                 } else {
                     bounded_presentation_text(tool)
                 };
@@ -277,6 +281,7 @@ impl TurnPresenter {
             // Explicitly selected output can still be sent without activity
             // rows. Its heading must honor the same preview policy.
             self.output.hide_grouped_output_labels = !show_preview;
+            self.output.redact_grouped_output_labels = show_preview;
             if self.options["showCalls"] != false {
                 // Reuse basename-only file notices in the mixed group.
                 self.calls.matrix_file_paths.get_or_insert(false);

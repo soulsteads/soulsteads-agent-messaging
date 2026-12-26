@@ -1,0 +1,39 @@
+# Install as a dedicated server, not inside the Mattermost application vhost.
+# Replace the example listener/source addresses, hostname, and certificate paths.
+# Use a private listener and keep the proxy key outside this tracked file.
+
+server {
+    listen 192.0.2.20:443 ssl;
+    server_name messaging-callback.example.org;
+
+    ssl_certificate /etc/nginx/tls/messaging-callback.fullchain.pem;
+    ssl_certificate_key /etc/nginx/tls/messaging-callback.key;
+
+    # Do not serve this callback using the host of a different application.
+    if ($host != messaging-callback.example.org) {
+        return 421;
+    }
+
+    location ~ ^/mattermost/native/(slash|action)$ {
+        # The exact Mattermost egress address as seen by this proxy.
+        allow 192.0.2.10;
+        deny all;
+
+        limit_except POST {
+            deny all;
+        }
+
+        # Protect this file; it contains exactly this directive with the real key:
+        # proxy_set_header X-Messaging-Mattermost-Key "REPLACE_WITH_THE_PRIVATE_KEY";
+        # proxy_set_header replaces a client-provided header of the same name.
+        include /etc/nginx/secrets/mattermost-native-proxy-key.conf;
+
+        # No URI suffix: preserve the native endpoint path and request body.
+        proxy_pass http://127.0.0.1:17432;
+    }
+
+    # This virtual host has no other application or proxy routes.
+    location / {
+        return 404;
+    }
+}

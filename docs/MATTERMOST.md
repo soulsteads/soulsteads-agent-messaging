@@ -98,6 +98,125 @@ After an authorized test start, check a reply in the source thread. Config
 validation does not prove authentication, channel membership, WebSocket
 delivery, harness login, or actual sender and channel admission.
 
+## Find commands in the original thread
+
+Send `!oc !help` (replace `!oc` with your configured trigger). The reply
+lists plain-text forms for status, backend setup, and model commands such as
+`!oc !model`. This path needs no custom slash command or callback receiver.
+
+## Optional: native slash commands and model dropdown
+
+Mattermost does not discover these commands from the bot. The gateway callback
+and the team's command registrations are separate: autocomplete appears only
+after the commands exist in that team. An enabled `mattermost` connector alone
+does not enable native controls.
+
+Before registering either command, verify that **Enable Custom Slash Commands**
+(`ServiceSettings.EnableCommands`) is on in **System Console > Integrations >
+Integration Management**. If it is off, Mattermost rejects both registration and
+execution. If you cannot see the Integrations menu or Mattermost reports that
+commands are disabled, ask a Mattermost system administrator to check the setting
+and your registration permissions. If server policy leaves custom commands
+disabled, use the plain-text commands instead. See the
+[Mattermost custom slash command guide](https://docs.mattermost.com/developers/integrate/slash-commands/custom).
+
+The [Nginx example](examples/mattermost-native-callback.nginx) is a complete
+virtual host for a dedicated callback, separate from the Mattermost application
+and Workspace. Configure it as follows:
+
+1. Give the callback its own private DNS name and listener address. From the
+   Mattermost server, verify that the name resolves to the private listener and
+   that the certificate for that name chains to a CA Mattermost trusts. Do not
+   publish a public HTTP listener for the callback.
+2. Set `mattermost.nativeControls.callbackBase` to the callback's HTTPS origin
+   (no path). Register both commands with that origin plus
+   `/mattermost/native/slash`. The model dropdown uses the same origin plus
+   `/mattermost/native/action`; it does not need a separate command registration.
+3. Substitute the exact source address Mattermost uses to reach Nginx, not a
+   subnet. Put the key in the protected Nginx include, and use the same value
+   for `MATTERMOST_NATIVE_PROXY_KEY` in the Messaging service's secret store.
+   Point `proxy_pass` to the loopback receiver or a loopback tunnel to it.
+4. If Mattermost blocks private outbound URLs, a server operator can add only
+   the dedicated callback hostname to `ServiceSettings.AllowedUntrustedInternalConnections`.
+   Preserve existing entries; do not allow a subnet or the Mattermost application
+   hostname.
+5. Register the commands as an operator with the team's `manage_own_slash_commands`
+   permission. This is separate from the server setting above; do not change the
+   bot's permissions for registration.
+
+After setup, list the team's commands and confirm both triggers appear once with
+POST and the exact callback URL. From the allowed channel, invoke
+`/messaging_help`; then open an existing agent thread and invoke
+`/messaging_model`. Seeing the autocomplete entry alone does not exercise the
+callback. Verify the proxy rejects other request paths and non-POST requests,
+and do not include token values in troubleshooting output.
+
+`/messaging_help` shows private help. `/messaging_model` opens a private
+Mattermost dropdown inside a thread that already has a running agent session.
+It marks the current model and lists up to 24 models advertised by that backend.
+A selection affects only that session and is reported as selected only when
+the backend confirms it. In the channel composer, the model command asks you
+to open the thread first; it does not create a channel-wide session. If the
+thread's backend session is unavailable, the command does not show cached choices
+or start a replacement session. Neither command starts a prompt or grants tool
+approval. The addressed text commands still work with or without native controls.
+
+Native controls are off by default and currently supported in a dedicated
+single-agent service, not in a multi-agent gateway manifest. To opt in:
+
+1. Keep `threadIsolation: true` and explicit `allowedUsers` and
+   `allowedChannels` lists. Use the real Mattermost IDs and leave `allowAllUsers`
+   off. Under `mattermost`, add:
+
+   ```json
+   "nativeControls": {
+     "listenPort": 17432,
+     "callbackBase": "https://messaging-callback.internal.example.org",
+     "teamId": "REPLACE_WITH_MATTERMOST_TEAM_ID"
+   }
+   ```
+
+2. Keep the receiver private. Messaging binds only `127.0.0.1:17432` in this
+   example. Your private HTTPS proxy must accept connections for this origin
+   **only from the Mattermost server** (for example, on a private network with
+   an exact source-IP rule). Forward only `POST /mattermost/native/slash` and
+   `POST /mattermost/native/action` to the local receiver, without rewriting
+   their paths. Strip any incoming `X-Messaging-Mattermost-Key` and set it to
+   your own random shared value before forwarding. Preserve the slash request's
+   `Authorization` header. Do not expose these routes on a public virtual host,
+   forward the header from a browser, or log headers or bodies. If Mattermost
+   restricts integration requests to internal hosts, have its administrator
+   approve this exact host; do not open the server's general egress policy.
+   The `/action` route has no Mattermost token. It is protected by the proxy
+   key and a one-use menu nonce, and your proxy adds the key to every request
+   it forwards, so the source rule is what keeps others out. Allow the address
+   your proxy actually sees for Mattermost requests, which differs from the
+   server's own address behind NAT, a load balancer or another proxy hop.
+3. In the configured team, create two **Custom Slash Commands** with triggers
+   `messaging_help` and `messaging_model`. Choose **POST** and use your private
+   HTTPS origin followed by `/mattermost/native/slash` as the Request URL for
+   both. Enable autocomplete for each. Mattermost may advertise the trigger to
+   the whole team; only the configured users and channels can use it. No command
+   is registered by Messaging on startup.
+4. Put the two Mattermost-issued tokens into the private service `.env` as
+   `MATTERMOST_NATIVE_HELP_TOKEN` and `MATTERMOST_NATIVE_MODEL_TOKEN`. Set
+   `MATTERMOST_NATIVE_PROXY_KEY` to the same random value used by the private
+   proxy (at least 32 ASCII letters, digits, hyphens, or underscores). All three
+   values must be distinct from one another and the bot token. The action
+   callback relies on the private proxy and the one-use, server-held menu
+   context, not on the slash tokens. Do not put any credentials in a URL or
+   grant the bot administrator or additional posting permissions.
+5. Run `--check-config` locally. After authorized activation, use the actual
+   Mattermost client to verify autocomplete, the private dropdown in one
+   thread, confirmed selection, and an unchanged sibling thread. Menus expire
+   after two minutes or are replaced when the same user opens a newer menu in
+   that thread. If a menu expires, the session changes, or the result is
+   unconfirmed, reopen `/messaging_model` to check. Keep live qualification
+   separate from loopback testing.
+
+To turn the receiver off, remove `nativeControls` and restart Messaging. The
+administrator can then remove the two custom commands and private proxy route.
+
 ## Send attachments to the agent
 
 Attach PNG, JPEG, or WebP images, or UTF-8 TXT and Markdown files, directly to a

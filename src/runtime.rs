@@ -2,12 +2,16 @@
 
 mod bridge_config;
 mod controls;
+pub(crate) use controls::append_text_command_menu;
 #[cfg(feature = "agent-network")]
 mod gateway_network;
 #[cfg(feature = "agent-network")]
 pub use gateway_network::GatewayNetwork;
 mod human_turn;
 mod ingress;
+mod model_menu;
+pub use model_menu::{ModelMenuButton, ModelMenuReceipt};
+pub(crate) use model_menu::ModelSelection;
 pub(crate) use ingress::ChatFileInput;
 mod maintenance;
 mod sessions;
@@ -311,6 +315,10 @@ pub trait Sink: Send + Sync {
 
     async fn emit(&self, event: Value) -> Result<()>;
 
+    async fn send_model_menu(&self, _text: &str, _buttons: &[ModelMenuButton]) -> Result<Option<ModelMenuReceipt>> {
+        Ok(None)
+    }
+
     /// A browser may still show history tied to the current backend binding.
     fn preserve_established_web_session(&self) -> bool {
         false
@@ -517,6 +525,7 @@ struct Conversation {
     picker: Vec<Value>,
     selected_cwd: Option<String>,
     mirror: Option<Mirror>,
+    model_menu: Option<model_menu::PendingModelMenu>,
     #[cfg(feature = "agent-network")]
     agent_tools: Option<Arc<crate::delivery::agent_tools::AgentToolSession>>,
 }
@@ -703,6 +712,7 @@ impl Default for Conversation {
             picker: vec![],
             selected_cwd: None,
             mirror: None,
+            model_menu: None,
             #[cfg(feature = "agent-network")]
             agent_tools: None,
         }
@@ -791,7 +801,37 @@ pub(crate) fn normalize_agent_homes(
     Ok(())
 }
 
+/// Process-local transport evidence; never contains a credential, user identity,
+/// message body, or provider response. A saved configuration is independent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectorHealth {
+    Starting,
+    Connected,
+    Reconnecting,
+    Degraded,
+    AwaitingConnection,
+    Stopped,
+}
+impl ConnectorHealth {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Connected => "connected",
+            Self::Reconnecting => "reconnecting",
+            Self::Degraded => "degraded",
+            Self::AwaitingConnection => "awaiting_connection",
+            Self::Stopped => "stopped",
+        }
+    }
+}
+struct ConnectorObservation {
+    state: ConnectorHealth,
+    observed: Instant,
+    observed_at: String,
+}
+
 pub struct Bridge {
+    connector_health: std::sync::Mutex<HashMap<String, ConnectorObservation>>,
     pub config: Value,
     pub env: BTreeMap<String, String>,
     home_link: Option<crate::gateway::HomeLink>,
@@ -857,6 +897,39 @@ pub(crate) enum WorkspaceHomeAttachment {
 }
 
 impl Bridge {
+    pub fn observe_connector(&self, id: &str, state: ConnectorHealth) {
+        if !crate::gateway::PLATFORMS.contains(&id) {
+            return;
+        }
+        if let Ok(mut status) = self.connector_health.lock() {
+            status.insert(
+                id.to_owned(),
+                ConnectorObservation {
+                    state,
+                    observed: Instant::now(),
+                    observed_at: chrono::Utc::now().to_rfc3339(),
+                },
+            );
+        }
+    }
+
+    pub fn connector_health(&self, id: &str) -> Value {
+        let Ok(status) = self.connector_health.lock() else {
+            return json!({"state":"unknown","connectionVerified":false});
+        };
+        let Some(observed) = status.get(id) else {
+            return json!({"state":"not_running","connectionVerified":false});
+        };
+        let age = observed.observed.elapsed().as_secs();
+        let fresh = observed.state == ConnectorHealth::Connected && age <= 120;
+        let state = if observed.state == ConnectorHealth::Connected && !fresh {
+            "unverified"
+        } else {
+            observed.state.label()
+        };
+        json!({"state":state,"connectionVerified":fresh,"observedAt":observed.observed_at,"ageSeconds":age})
+    }
+
     fn permission_scope(
         &self,
         event: &Event,
@@ -1063,6 +1136,7 @@ impl Bridge {
             .transpose()
             .context("Cannot open agent review queue")?;
         Ok(Self {
+            connector_health: Default::default(),
             config,
             env,
             home_link: None,
@@ -1137,7 +1211,10 @@ impl Bridge {
         if let Some(backend) = approved_backend {
             // The private Workspace journal owns this explicit selection; do
             // not read, mutate or fall back to the independent native selector.
-            ensure!(selection.is_none() && self.home_link.is_none(), "Incompatible explicit Workspace backend binding");
+            ensure!(
+                selection.is_none() && self.home_link.is_none(),
+                "Incompatible explicit Workspace backend binding"
+            );
             self.backend_config(backend)?;
             return Ok(backend.to_owned());
         }
@@ -1815,16 +1892,26 @@ impl Bridge {
         let Some(slot) = self.sessions.lock().await.get(&key).cloned() else {
             return Ok(());
         };
-        let _gate = slot.workspace_gate.try_lock().context("Workspace retirement busy")?;
+        let _gate = slot
+            .workspace_gate
+            .try_lock()
+            .context("Workspace retirement busy")?;
         {
             let mut admission = slot.matrix_admission.lock().unwrap();
-            anyhow::ensure!(!admission.direct_owner && admission.turn.is_none() && !admission.control_pending && admission.requests == 0, "Workspace retirement busy");
+            anyhow::ensure!(
+                !admission.direct_owner
+                    && admission.turn.is_none()
+                    && !admission.control_pending
+                    && admission.requests == 0,
+                "Workspace retirement busy"
+            );
             admission.control_pending = true;
         }
         let _reservation = MatrixAdmissionGuard(&slot, None);
         let mut state = slot.lock().await;
         if state.client.is_some() {
-            slot.workspace_needs_retirement.store(true, Ordering::Release);
+            slot.workspace_needs_retirement
+                .store(true, Ordering::Release);
             slot.retire_workspace_client(&mut state).await?;
         }
         #[cfg(feature = "agent-network")]
@@ -1834,7 +1921,10 @@ impl Bridge {
         self.revoke_local_client("workspace", &id.to_string());
         drop(state);
         let mut sessions = self.sessions.lock().await;
-        if sessions.get(&key).is_some_and(|current| Arc::ptr_eq(current, &slot)) {
+        if sessions
+            .get(&key)
+            .is_some_and(|current| Arc::ptr_eq(current, &slot))
+        {
             sessions.remove(&key);
         }
         Ok(())
