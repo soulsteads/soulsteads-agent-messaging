@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {execFileSync, spawn, spawnSync} from 'node:child_process';
 import {once} from 'node:events';
-import {chmod, copyFile, mkdtemp, readFile, realpath, rm, writeFile} from 'node:fs/promises';
+import {chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile} from 'node:fs/promises';
 import {createServer} from 'node:net';
 import {tmpdir} from 'node:os';
 import {delimiter, join, resolve} from 'node:path';
@@ -49,8 +49,8 @@ async function stop(){
   const fallback=setTimeout(()=>service.kill('SIGKILL'),4000);
   try{await exited;}finally{clearTimeout(fallback);}
 }
-async function login(){
-  const context=await browser.newContext({baseURL:origin,viewport:{width:411,height:814}});
+async function login(viewport={width:411,height:814}){
+  const context=await browser.newContext({baseURL:origin,viewport});
   await context.route('**/*', route=>new URL(route.request().url()).origin===origin?route.continue():route.abort());
   const page=await context.newPage();
   await page.goto('/login');
@@ -157,6 +157,73 @@ try{
   // regain the temporary legacy exemption in this same open form.
   await fileCount.fill('5');
   assert(await fileCount.evaluate(input=>input.validity.rangeOverflow));
+  // A small screen and desktop keep connection/access controls visible.
+  // Both disclosure sections stay in one transactional form. Only saved
+  // values change, and the disabled Telegram connector never connects.
+  await panel.getByRole('button',{name:/All connectors/}).click();
+  await panel.getByRole('button',{name:'Configure Telegram',exact:true}).click();
+  const advanced=panel.locator('details[data-settings-group=advanced]');
+  const attachments=panel.locator('details[data-settings-group=attachments]');
+  const allowed=panel.getByLabel('Allowed users',{exact:true});
+  const native=panel.getByLabel('Native slash commands',{exact:true});
+  const telegramCount=panel.getByLabel('Maximum files per message',{exact:true});
+  assert(await allowed.isVisible()); assert(!await native.isVisible()); assert(!await telegramCount.isVisible());
+  const snapshots=process.env.SOULSTEADS_CONFIGURATION_SCREENSHOT_DIR;
+  if(snapshots){
+    await mkdir(snapshots,{recursive:true});
+    await page.locator('#workspace-configuration form').filter({has:page.locator('[data-settings-group=basic]')}).screenshot({path:join(snapshots,'connector-basic-mobile.png'),animations:'disabled'});
+  }
+  await advanced.locator('summary').focus();
+  await page.keyboard.press('Space');
+  assert(await native.isVisible(),'Keyboard opens advanced details');
+  if(snapshots) await page.locator('#workspace-configuration form').filter({has:page.locator('[data-settings-group=basic]')}).screenshot({path:join(snapshots,'connector-advanced-mobile.png'),animations:'disabled'});
+  await native.uncheck();
+  await advanced.locator('summary').click();
+  assert(!await native.isVisible());
+  assert.equal(await advanced.locator('.configuration-group-pending').textContent(),'1 unsaved edit');
+  await allowed.fill('12345');
+  await attachments.locator('summary').click();
+  await telegramCount.fill('18');
+  await attachments.locator('summary').click();
+  const beforeInvalid=await bytes();
+  const saveTelegram=panel.getByRole('button',{name:'Save changes',exact:true});
+  await saveTelegram.click();
+  assert(await telegramCount.isVisible(),'Invalid hidden field expands on Save');
+  assert(await telegramCount.evaluate(el=>el===document.activeElement),'Invalid control receives native focus');
+  assert.deepEqual(await bytes(),beforeInvalid);
+  await telegramCount.fill('16');
+  await attachments.locator('summary').click();
+  // Navigating away and returning preserves hidden edits and disclosures.
+  await panel.getByRole('button',{name:/All connectors/}).click();
+  await panel.getByRole('button',{name:'Configure Telegram',exact:true}).click();
+  assert(!await native.isVisible()); assert(!await telegramCount.isVisible());
+  assert.equal(await advanced.locator('.configuration-group-pending').textContent(),'1 unsaved edit');
+  assert.equal(await attachments.locator('.configuration-group-pending').textContent(),'1 unsaved edit');
+  assert.equal(await allowed.inputValue(),'12345');
+  const transaction=page.waitForResponse(r=>r.request().method()==='PATCH'&&new URL(r.url()).pathname==='/api/configuration');
+  await saveTelegram.click();
+  assert.equal((await transaction).status(),200);
+  const telegram=agent(await saved()).telegram;
+  assert.equal(telegram.nativeCommands,false);
+  assert.equal(telegram.attachments.maxFilesPerMessage,16);
+  assert.deepEqual(telegram.allowedUsers,['12345']);
+  assert.equal(telegram.enabled,false);
+  assert.equal(await advanced.locator('.configuration-group-pending').isVisible(),false);
+  assert.equal(await attachments.locator('.configuration-group-pending').isVisible(),false);
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+  await context.close();
+  ({context,page}=await login({width:1280,height:820}));
+  await page.getByRole('button',{name:'Configuration',exact:true}).click();
+  await page.getByRole('button',{name:'Configure Telegram',exact:true}).click();
+  assert(await page.getByLabel('Allowed users',{exact:true}).isVisible());
+  assert(!await page.getByLabel('Native slash commands',{exact:true}).isVisible());
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+  if(snapshots){
+    await page.locator('#workspace-configuration form').filter({has:page.getByLabel('Allowed users',{exact:true})}).screenshot({path:join(snapshots,'connector-basic-desktop.png'),animations:'disabled'});
+    await page.locator('details[data-settings-group=advanced]').locator('summary').click();
+    await page.locator('#workspace-configuration form').filter({has:page.getByLabel('Allowed users',{exact:true})}).screenshot({path:join(snapshots,'connector-advanced-desktop.png'),animations:'disabled'});
+  }
+  console.log('Actual connector disclosure: keyboard, hidden draft counters, automatic invalid-field focus, one saved transaction, mobile and desktop layout passed.');
   await context.close(); await stop(); await start();
   ({context,page}=await login());
   const restarted=await api(page);

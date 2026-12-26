@@ -660,6 +660,13 @@ pre, .message { white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0
 .configuration-card fieldset { display: grid; gap: .6rem; min-width: 0; margin: 0; padding: 0; border: 0; }
 .configuration-card label { display: grid; gap: .25rem; min-width: 0; }
 .configuration-field small { display: block; margin-top: .2rem; color: var(--muted); }
+.configuration-settings-group { min-width: 0; border: 1px solid var(--line); border-radius: .65rem; padding: .7rem .85rem; }
+.configuration-settings-group > h4 { margin: 0; font-weight: 650; }
+.configuration-settings-group > summary { min-height: var(--control-size); padding-block: .35rem; cursor: pointer; font-weight: 650; }
+.configuration-settings-group > summary:focus-visible { outline-offset: .2rem; }
+.configuration-group-fields { display: grid; gap: .6rem; min-width: 0; margin-top: .45rem; }
+.configuration-group-fields > p { font-size: .9rem; margin: 0; }
+.configuration-group-pending:not([hidden]) { display: inline-block; margin-inline-start: .5rem; font-size: .8rem; font-weight: 500; color: var(--muted); }
 .configuration-card textarea { resize: vertical; }
 .configuration-card select[multiple] { min-height: 5rem; }
 .configuration-card .configuration-check { display: flex; align-items: center; justify-content: space-between; min-height: var(--control-size); gap: .75rem; border-bottom: 1px solid var(--line); padding: .35rem .4rem .35rem 0; cursor: pointer; }
