@@ -670,6 +670,13 @@ pre, .message { white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0
 .connector-detail .connector-instructions { margin-block: .85rem 1rem; border-radius: .5rem; padding: .55rem .7rem; background: var(--tint); }
 .configuration-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem 1rem; margin-top: .4rem; }
 .configuration-actions p { flex-basis: 100%; }
+.connector-credential-setup { margin-block: 1rem; padding: .9rem; border: 1px solid var(--line); border-radius: .7rem; background: var(--tint); }
+.connector-credential-setup h4 { margin-block-end: .35rem; }
+.connector-credential-setup form { margin-block-start: .65rem; }
+.connector-authentication { font-weight: 650; }
+.connector-authentication[data-tone=ready] { color: var(--brand-strong); }
+.connector-authentication[data-tone=ready]::before { content: '✓ '; }
+
 @media (max-width: 40rem) {
   .configuration-header, .configuration-toolbar { align-items: stretch; flex-direction: column; gap: .65rem; }
   .configuration-header > button, .configuration-agent { width: fit-content; }

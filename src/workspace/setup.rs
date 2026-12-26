@@ -348,6 +348,7 @@ fn manifest(root: &Path, acp: Option<Value>, port: u16, agent_directory: Option<
         "privateWorkspace": {
             "directory": workspace, "owner": "local-owner",
             "origin": format!("http://127.0.0.1:{port}"), "browserLogin": true,
+            "connectorCredentialSetup": {"local":["telegram","slack","discord","matrix","mattermost"]},
             "agents": ["local"]
         }
     });
@@ -426,8 +427,13 @@ fn prepare(root: &Path, acp: Option<Value>, port: u16, mode: Mode, agent_directo
         let previous = Disk::read_snapshot(root, MANIFEST, 32 * 1024)?.context(
             "Existing Workspace setup is incomplete; choose a new nonexistent --directory (Workspace state root, not a project directory). Existing state was not changed.",
         )?;
+        let previous: Value = serde_json::from_slice(&previous)?;
+        let mut older = expected.clone();
+        if let Some(settings) = older["privateWorkspace"].as_object_mut() {
+            settings.remove("connectorCredentialSetup");
+        }
         ensure!(
-            serde_json::from_slice::<Value>(&previous)? == expected,
+            previous == expected || previous == older,
             "Existing Workspace settings differ. Use the same options or a new directory."
         );
         super::login::check_verifier_metadata(&workspace)?;
