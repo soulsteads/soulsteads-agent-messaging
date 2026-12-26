@@ -8,7 +8,7 @@ For your first reply, use a private chat or test channel, allow only intended
 users, and keep tokens out of version control.
 
 **Prefer help from your agent?** Start with the
-[setup prompt in the README](../README.md#the-easy-way-ask-your-agent).
+[setup prompt](install-and-deploy.md#the-easy-way-ask-your-agent).
 
 ## Find your platform
 
@@ -51,14 +51,18 @@ The first build downloads dependencies and can take a while.
 - **Configuration file.** The bridge reads `soulsteads-messaging.json` from the
   directory it runs in, or the file you pass with `--config`. Anything you omit
   falls back to the [configuration defaults](../src/defaults.json), which list
-  every option.
+  the core options; gateway, Private Workspace, and other opt-in sections are
+  documented in their own guides and are not all present there.
 - **Secrets.** Keep tokens out of the configuration file. Put them in an
   environment file and refer to them as `"{env:NAME}"`. The bridge reads `.env`
   and `.env.local` from its working directory, and real environment variables
-  take precedence. [`.env.example`](../.env.example) lists every variable the
-  bridge understands. Never commit real values.
+  take precedence. [`.env.example`](../.env.example) lists the common
+  connector and session variables; backend- and feature-specific variables are
+  documented with those features. Never commit real values.
 - **Choose an agent.** `acp.defaultBackend` selects the agent. Built-in backends
-  are `claude`, `codex`, `pi` and `copilot`; the default is `opencode`. For example,
+  are `opencode` (the default), `claude`, `codex`, `pi`, `copilot`, and the
+  opt-in `soulsteads` native harness (see
+  [Soulsteads native harness](#soulsteads-native-harness-opt-in-acp) below). For example,
   `{"acp": {"defaultBackend": "claude"}}`.
 - **Use an existing agent home (optional).** Set `acp.agentHome` to an absolute
   directory or `~/…` path to run new ACP and native sessions in that exact
@@ -195,14 +199,109 @@ For an existing private gateway manifest, use the same owner-only file that the 
 soulsteads-messaging workspace connectors --config /absolute/private/gateway.json
 ```
 
-Add `--json` for the saved configuration status of each enrolled agent. The
-Workspace connector cards and CLI identify required credentials individually
-(including Slack's two tokens), without revealing credential values or testing
-connections. WhatsApp uses account pairing instead of an API key. The browser
-Workspace has its own access key. This is a read-only saved-configuration
-inspection, not a live connection check or a configuration writer. Existing
+Add `--json` for each enrolled agent's saved setup fields and required
+credentials, including Slack's two tokens, the Matrix homeserver and Mattermost
+server URL, and an admitted-user policy. Values of credentials and host-owned
+destinations are not exposed. WhatsApp requires pairing rather than an API key;
+the browser Workspace has its own access key.
+
+The Workspace cards distinguish saved setup from the actual running connection.
+**Configured** means the required setup fields are present, not that a provider
+accepted the credential. **Connected** means the running transport acknowledged
+its connection or poll; it does not guarantee message delivery. An old or
+disconnected observation is not reported as working. The open Configuration
+panel refreshes observations every ten seconds and when reopened, without
+changing unsaved edits. A connected observation expires after 120 seconds;
+failed status reads show Unknown. Reload explicitly to refresh saved settings.
+The separate CLI live view uses the same authenticated
+loopback owner API:
+
+```sh
+soulsteads-messaging workspace connectors --access-key-stdin --config /absolute/private/gateway.json
+```
+
+Provide the Workspace key via trusted private non-terminal input, never as a
+command argument. Without that flag, status is read-only saved configuration
+only. Neither status path starts a second consumer or probes a provider.
+Credentials and provider destinations remain host-managed in this slice. Existing
 Workspace edits are still staged until restart; live credential setup and
 per-connector apply are tracked in [#274](https://github.com/soulsteads/soulsteads-agent-messaging/issues/274).
+
+To explicitly check a **saved Telegram credential** from the CLI:
+
+```sh
+soulsteads-messaging workspace test-telegram --agent research --config /absolute/private/gateway.json
+```
+
+Or select Telegram in the authenticated Workspace Configuration and choose
+**Test saved Telegram connection**. This checks the official Bot API identity
+and whether a webhook conflicts with polling; it does not remove the webhook
+or read/acknowledge messages. A successful check does not mean a consumer is
+active or that messages have been delivered. Credential entry and activation
+without restarting remain separate work under #274. The CLI returns a nonzero
+exit status if the credential or polling readiness cannot be verified.
+
+### Apply an already-saved Telegram token without restarting (opt-in)
+
+A gateway operator may explicitly enroll the authenticated, direct-loopback
+Private Workspace by setting `privateWorkspace.telegramLiveApply: true` in its
+owner-only manifest before starting the gateway. This grants only a live
+handoff of an **already-enabled** Telegram connector to a token already saved
+by the host for the same bot and provider origin. It does not grant browser or
+CLI credential-file writes, new bot identity, connector enablement, or sender
+policy changes. Existing gateways do not gain this capability implicitly;
+native command, skill review, and drop-pending modes are not supported.
+
+After the host saves a replacement token, open its Telegram card in
+Configuration and choose **Apply saved Telegram token**. The current poll
+must settle at an idle boundary; invalid credentials, a different bot, webhook
+conflicts, active work or changed policy refuse the apply. The candidate
+resumes the exact cursor without deleting a webhook or discarding backlog.
+The result distinguishes a new generation starting from a verified polling
+response; reload Configuration to see the current connection status. A
+verified poll does not establish message delivery. If the old token has
+already been revoked and the old poll cannot settle, the operation may be
+deferred; do not blindly retry or replay work. If a controlled Telegram poller
+exhausts its retry budget, its Configuration card reports that Telegram polling
+has stopped (degraded). Other connections keep running. Live apply is
+unavailable in this state: the host operator must recover the connector,
+reviewing the saved token and any uncertain prior work. No automatic cursor
+reset, credential rollback, or replay is attempted.
+
+The CLI calls the same owner-authenticated local Workspace operation:
+```sh
+soulsteads-messaging workspace apply-telegram --agent research --config /absolute/private/gateway.json --access-key-stdin
+```
+Supply the Workspace access key through trusted private **non-terminal standard
+input** (for example, a password manager's secret input), never as a shell
+argument. The CLI opens and closes only its own login session. It never edits
+the manifest or emits the token. Other configuration changes remain staged;
+other chat connector credential entry and live setup remain under #274.
+
+For an existing enrolled, already-enabled **inline-token Telegram** connector,
+the host may also explicitly enroll `privateWorkspace.telegramCredentialWrite:
+true` before service startup along with `telegramLiveApply: true`. This is not
+enabled on older hosts and does not override environment-managed credentials.
+An authenticated owner sees a write-only **Replacement Telegram bot token**
+field. The service verifies the candidate for the same admitted bot and polling
+origin, waits for an idle handoff, joins the old generation, and only then
+atomically saves the token and starts the replacement at the exact settled
+cursor. Busy, invalid, stale or unauthorized requests do not write. If durable
+publication cannot be confirmed, the affected connector stops for safe operator
+recovery; no blind rollback or replay is attempted. A token that later stops
+authenticating may still leave Telegram degraded.
+
+The CLI uses the same owner-authenticated operation:
+
+```sh
+soulsteads-messaging workspace rotate-telegram --agent research --config /absolute/private/gateway.json --credentials-stdin
+```
+
+Provide the access key and replacement token as a private JSON input object with
+keys `accessKey` and `token` through non-terminal stdin. Never place them in
+shell arguments, shell history or chat. Credentials are never returned by the
+configuration API or CLI. This is same-identity rotation, not new bot enrollment.
+Provider destinations and other platform credentials remain host-managed.
 
 ### Inspect and validate settings locally
 
@@ -499,14 +598,28 @@ individual calls’ arguments, even with `toolMessages.showArguments` enabled.
 Argument visibility for other notices and separately selected tool output
 are unchanged.
 
-Command previews are on by default, including OpenCode on Telegram. They show
-the first line of the command and its status, not the tool's output. Long
-previews are shortened. A simple literal shell wrapper such as `/bin/bash -lc "git status"` displays its inner command; complex or ambiguous invocations remain unchanged. In the private Workspace, a host that explicitly enables `toolMessages.showArguments: true` sees the compact command inline in expanded Tool activity, with the original reported command available through Show command. Commands stay hidden by default in the Workspace. **Command text is not redacted and may include
-credentials, private paths or URLs.** Set `toolMessages.showCommandPreview: false`
-for shared or sensitive rooms to hide commands while keeping status visible.
-To disable only Telegram OpenCode previews, set
-`toolMessages.showOpenCodeCommandPreview: false`. Commands with no reported
-result are labeled **outcome unavailable**.
+Grouped chat command previews require an explicit
+`toolMessages.showCommandPreview: true`. With the setting absent or false,
+status remains visible without literal commands; upgrading an existing config
+will not opt it in automatically. They show the first line of the command and
+its status, not the tool's output. Long previews are shortened. A simple
+literal shell wrapper such as `/bin/bash -lc "git status"` displays its inner
+command; complex or ambiguous invocations remain literal. The preview masks
+recognized credential values (common token/password flags and assignments,
+authorization headers, and URL credentials) and the rest of that line rather
+than guessing where a quoted or escaped value ends. **This is best-effort,
+not a secret detector:** unrecognized credentials, paths or URLs may remain.
+Set `toolMessages.showCommandPreview: false` in shared or sensitive rooms.
+An explicit older `toolMessages.showOpenCodeCommandPreview: true` still opts
+in only Telegram OpenCode when the global setting is absent; either explicit
+false takes precedence for that backend. Commands with no reported result
+are labeled **outcome unavailable**.
+
+In the private Workspace, a host that explicitly enables
+`toolMessages.showArguments: true` sees the compact, filtered command inline
+in expanded Tool activity. The separate **Show command** disclosure contains
+the original bounded reported command, which may include secrets. Commands
+stay hidden by default in the Workspace. This argument policy is unchanged.
 
 Separate tool output is off by default. To keep receiving selected results,
 set `toolMessages.showOutputFor` explicitly (for example, `["bash"]`). This
