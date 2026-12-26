@@ -87,29 +87,36 @@ jobs:
           test "$("$ENGINE" image inspect --format '{{.Architecture}}' "${IMAGE}-harnesses")" = arm64
           "$ENGINE" run --rm --network none --read-only --entrypoint sh "${IMAGE}-harnesses" -ec 'test "$(uname -m)" = aarch64; test "$(node -p process.arch)" = arm64; test "$(id -u)" = 10001'
           sh scripts/smoke-harness-container.sh "$ENGINE" "${IMAGE}-harnesses"
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - name: Install pinned native Playwright Chromium
-        run: |
-          set -euo pipefail
-          test "$(node -p process.arch)" = arm64
-          browser_dir="$RUNNER_TEMP/messaging-arm64-browser"
-          npm install --prefix "$browser_dir" --no-save --ignore-scripts --no-audit --no-fund 'playwright@1.65.1'
-          "$browser_dir/node_modules/.bin/playwright" install --with-deps --only-shell chromium
-      - name: Actual packaged Pi first reply and recreation on ARM64
-        run: |
-          set -euo pipefail
-          export SOULSTEADS_PLAYWRIGHT_MODULE="$RUNNER_TEMP/messaging-arm64-browser/node_modules/playwright/index.mjs"
-          node tests/fixtures/browser-container-workspace.mjs "$ENGINE" "${IMAGE}-harnesses"
       - name: Build pinned native Harness variant
         run: |
           set -eu
           "$ENGINE" build --target harnesses-with-soulsteads --tag "${IMAGE}-native" .
           test "$("$ENGINE" image inspect --format '{{.Architecture}}' "${IMAGE}-native")" = arm64
           "$ENGINE" run --rm --network none --read-only --entrypoint sh "${IMAGE}-native" -ec 'test "$(uname -m)" = aarch64; test "$(id -u)" = 10001; test "$(soulsteads-harness --version)" = "soulsteads-harness 0.3.0"'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install native packaged Google Chrome with its sandbox
+        run: |
+          set -euo pipefail
+          test "$(node -p process.arch)" = arm64
+          browser_dir="$RUNNER_TEMP/messaging-arm64-browser"
+          npm install --prefix "$browser_dir" --no-save --ignore-scripts --no-audit --no-fund 'playwright@1.66.1'
+          # Unlike downloaded developer builds, Ubuntu supplies a standard
+          # AppArmor profile for the vendor-installed stable Chrome path.
+          # Playwright 1.66 supports installing Chrome on Linux arm64.
+          "$browser_dir/node_modules/.bin/playwright" install chrome
+          test "$(dpkg-query -W -f='${Architecture}' google-chrome-stable)" = arm64
+          /usr/bin/google-chrome --version
+      - name: Actual packaged Pi first reply and recreation on ARM64
+        run: |
+          set -euo pipefail
+          export SOULSTEADS_PLAYWRIGHT_MODULE="$RUNNER_TEMP/messaging-arm64-browser/node_modules/playwright/index.mjs"
+          export PLAYWRIGHT_CHROMIUM_EXECUTABLE=/usr/bin/google-chrome
+          node tests/fixtures/browser-container-workspace.mjs "$ENGINE" "${IMAGE}-harnesses"
       - name: Actual native Harness first reply and recreation on ARM64
         run: |
           set -euo pipefail
           export SOULSTEADS_PLAYWRIGHT_MODULE="$RUNNER_TEMP/messaging-arm64-browser/node_modules/playwright/index.mjs"
+          export PLAYWRIGHT_CHROMIUM_EXECUTABLE=/usr/bin/google-chrome
           node tests/fixtures/browser-container-workspace.mjs "$ENGINE" "${IMAGE}-native" soulsteads
