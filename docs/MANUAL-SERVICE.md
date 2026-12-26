@@ -125,6 +125,31 @@ conversation that installed it. New conversation directories are created beneath
 Bridge configuration, conversation bindings, platform state, and native harness
 history are separate things. Preserve all relevant stores for continuity.
 
+### Claude Code as a backend
+
+Use the built-in `claude` adapter with the native Claude Code CLI. If the service
+can't find `claude` on its `PATH`, set `CLAUDE_CODE_EXECUTABLE` to an absolute path
+in `acp.backends.claude.env`. Set `acp.backends.claude.agentHome` to an existing
+project directory to use that project's `CLAUDE.md` and skills. Keep Claude's
+native profile and session history available to the service account. If you set
+`CLAUDE_CONFIG_DIR`, keep it stable across restarts. Pass any explicit API
+credential via an environment reference, not a literal value in JSON.
+
+The adapter runs Claude non-interactively. Direct ACP clients can respond to
+supported native tool-approval requests; an individual connector or Workspace
+may offer a narrower set of decisions. Terminal-only commands and interactive
+questions aren't part of this integration.
+
+To qualify your CLI version without live credentials, build the adapter and run
+the following in a disposable, loopback-only environment. The test drives the
+adapter directly, including model controls, native tool calls, interruption, and
+resume; it does not require a browser or active connector.
+
+```sh
+cargo build --locked --bin claude-acp-rust
+node tests/fixtures/claude-backend.mjs target/debug/claude-acp-rust /path/to/claude
+```
+
 ### Optional Agent Home
 
 **Agent Home is not required for this setup.** Home defines an agent, the harness
