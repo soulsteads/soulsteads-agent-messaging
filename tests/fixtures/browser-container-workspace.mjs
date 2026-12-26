@@ -8,8 +8,9 @@ import {randomBytes} from 'node:crypto';
 import {resolve} from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 
-const [engine, image] = process.argv.slice(2);
-assert(['docker','podman'].includes(engine) && image);
+const [engine, image, mode] = process.argv.slice(2);
+assert(['docker','podman'].includes(engine) && image && (!mode || ['--quickstart','--recovery'].includes(mode)));
+const quickstart=mode==='--quickstart', recovery=mode==='--recovery';
 const id = 'messaging-workspace-' + randomBytes(8).toString('hex');
 const compose = engine === 'docker';
 const volume = compose ? id + '_data' : id;
@@ -139,23 +140,90 @@ async function logIn(view){
   assert.equal(await view.page.evaluate(async()=> (await fetch('/api/workspace')).status),200);
 }
 try{
-  if(!compose)cli(['volume','create',volume],{label:'Create Podman test volume'});
+  let code, setupId;
+  const helper=['scripts/container-workspace-quickstart.sh',engine,'--name',id,'--port',String(port),'--skip-build'];
+  const currentContainer=()=>compose?cli([...project,'ps','-q','messaging'],{label:'Compose current container ID'}).trim():
+    cli(['inspect','--format','{{.Id}}',id],{label:'Podman current container ID'}).trim();
+  if(quickstart){
+    // Non-TTY invocation must fail before creating a volume or emitting a code.
+    assert.throws(()=>invoke('sh',helper,{label:'Reject non-interactive quickstart'}));
+    assert(!cli(['volume','ls','--format','{{.Name}}'],{label:'Fresh volume check'}).split(/\r?\n/).includes(volume));
+    // Prebuilt image was built by the actual engine earlier in this job. The
+    // exact documented quickstart executes its preparation, isolated private
+    // TTY enrollment and real start. The PTY helper never logs the transcript.
+    code=invoke('python3',['tests/fixtures/container-enrollment-pty.py','sh',...helper],{label:'Private terminal quickstart'}).trim();
+    setupId=currentContainer();
+    assert(setupId);
+    await ready();
+    assert(!cli(['logs',setupId],{label:'Check serving logs contain no enrollment code'}).includes(code));
+  }else{
+    if(!compose)cli(['volume','create',volume],{label:'Create Podman test volume'});
+  }
   // A truly empty named volume must work as the shipped UID, with no root chown helper.
   oneshot(['-ec','test "$(id -u)" = 10001; test "$(stat -c "%u:%a" /data)" = 10001:700; test -w "$HOME"'],
     {entrypoint:'sh',label:'Initial volume ownership'});
-  const prepared=oneshot(['workspace','setup','--setup-only','--prepare','--port',String(port)],{label:'Empty Workspace setup'});
-  assert(prepared.includes('Prepared setup-only Workspace at '+origin+'/; no backend, connector or listener started.'),'Preparation did not print the exact setup-only URL');
+  if(!quickstart){
+    const prepared=oneshot(['workspace','setup','--setup-only','--prepare','--port',String(port)],{label:'Empty Workspace setup'});
+    assert(prepared.includes('Prepared setup-only Workspace at '+origin+'/; no backend, connector or listener started.'),'Preparation did not print the exact setup-only URL');
+  }
   const initialManifest=oneshot(['-ec','sha256sum "$1"','sh',manifest],{entrypoint:'sh',label:'Empty manifest digest'});
   const initial=JSON.parse(oneshot(['workspace','configure','status','--json'],{label:'Empty setup status'}));
   assert.deepEqual(initial,{source:'saved_manifest',setupOnly:true,connectionVerified:false,agent:null});
   oneshot(['-ec','test "$(stat -c "%u:%a" "$1")" = 10001:600; test "$(stat -c "%u:%a" "$2")" = 10001:700','sh',manifest,root+'/workspace'],
     {entrypoint:'sh',label:'Private manifest and state modes'});
-  let code=oneshot(['workspace','issue-enrollment','--directory',root+'/workspace'],{tty:true,label:'Owner enrollment terminal'}).trim();
+  if(recovery){
+    // Model a genuine interruption: preparation and code issuance finished,
+    // but the service was never started. Keep the same named data volume/port.
+    const recoverCode=()=>invoke('python3',['tests/fixtures/container-enrollment-pty.py',engine,
+      'run','--rm','-it','--pull=never','--log-driver','none','--network','none',...common,image,
+      'workspace','issue-enrollment','--directory',root+'/workspace'],{label:'Private recovery enrollment'}).trim();
+    const interruptedCode=recoverCode();
+    assert(/^swe_[A-Za-z0-9_-]{43}$/.test(interruptedCode));
+    cli(['volume','inspect',volume],{label:'Inspect original data volume'});
+    const pendingBefore=oneshot(['-ec','sha256sum "$1"','sh',root+'/workspace/workspace-owner.json'],{entrypoint:'sh',label:'Pending owner verifier digest'});
+    assert.throws(()=>invoke('python3',['tests/fixtures/container-enrollment-pty.py','sh',...helper],{label:'Reject helper over interrupted volume'}));
+    assert.equal(oneshot(['-ec','sha256sum "$1"','sh',root+'/workspace/workspace-owner.json'],{entrypoint:'sh',label:'Pending verifier unchanged by refused helper'}),pendingBefore);
+    // Exact documented read-only startup check and saved-origin inspection.
+    const offline=['run','--rm','--pull=never','--network','none',...common];
+    cli([...offline,image,'--check-startup','--config',manifest],{label:'Validate retained setup manifest'});
+    const savedOrigin=cli([...offline,'--entrypoint','node',image,'-e',
+      'const u=JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8")).privateWorkspace.origin; if(!/^http:\\/\\/127\\.0\\.0\\.1:[0-9]+$/.test(u))process.exit(1); console.log(u+"/");',
+      manifest],{label:'Read only saved local URL'}).trim();
+    assert.equal(savedOrigin,origin+'/');
+    const replacementCode=recoverCode();
+    assert.notEqual(replacementCode,interruptedCode);
+    assert.equal(oneshot(['-ec','sha256sum "$1"','sh',manifest],{entrypoint:'sh',label:'Retained original manifest after code reissue'}),initialManifest);
+    // Start the absent service by its original project/container name.
+    const created=start();
+    assert(created);await ready();
+    // A second lost-code interruption may happen after creating the service.
+    // Stop (do not remove) that exact container, reissue and restart it.
+    if(compose)cli([...project,'stop','messaging'],{label:'Stop existing recovery service'});
+    else cli(['stop','--time','30',id],{label:'Stop existing Podman recovery service'});
+    code=recoverCode();
+    assert.notEqual(code,replacementCode);
+    if(compose)cli([...project,'start','messaging'],{label:'Resume existing Compose service'});
+    else cli(['start',id],{label:'Resume existing Podman service'});
+    setupId=currentContainer();
+    assert.equal(setupId,created,'Recovery of stopped service must retain its container');
+    await ready();
+    assert(!cli(['logs',setupId],{label:'Serving logs contain no pending enrollment code'}).includes(code));
+    assert.equal(oneshot(['-ec','sha256sum "$1"','sh',manifest],{entrypoint:'sh',label:'Same manifest after interrupted recovery'}),initialManifest);
+    console.log(engine+': interrupted preparation/code recovery retained original volume and custom loopback URL, replaced unused code privately, started absent then same stopped service; serving log contains no code.');
+  }else if(quickstart){
+    // The existing-volume guard runs before any preparation, enrollment or
+    // container start. Repeating the helper cannot rotate the enrollment.
+    assert.throws(()=>invoke('python3',['tests/fixtures/container-enrollment-pty.py','sh',...helper],{label:'Reject repeated quickstart'}));
+    assert.equal(currentContainer(),setupId);
+    assert.equal(oneshot(['-ec','sha256sum "$1"','sh',manifest],{entrypoint:'sh',label:'Unchanged manifest after repeated quickstart'}),initialManifest);
+    console.log(engine+': actual private-terminal quickstart started a fresh workspace; non-TTY and repeat rejected, service log contains no code.');
+  }else{
+    code=oneshot(['workspace','issue-enrollment','--directory',root+'/workspace'],{tty:true,label:'Owner enrollment terminal'}).trim();
+    setupId=start();
+    assert(setupId);
+    await ready();
+  }
   assert(/^swe_[A-Za-z0-9_-]{43}$/.test(code),'Owner enrollment CLI did not issue a code');
-
-  const setupId=start();
-  assert(setupId);
-  await ready();
   const modulePath=process.env.SOULSTEADS_PLAYWRIGHT_MODULE;
   const {chromium}=await import(modulePath?pathToFileURL(resolve(modulePath)).href:'playwright');
   browser=await chromium.launch({executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,chromiumSandbox:true});
@@ -440,6 +508,12 @@ try{
   assert.equal(oneshot(['-e',launcherProbe,manifest,root],{entrypoint:'node',label:'Retained reviewed Pi launcher fingerprint'}).trim(),installedLauncher);
   assert.deepEqual(errors,[]);
   assert.throws(()=>oneshot(['workspace','issue-enrollment','--directory',root+'/workspace'],{tty:true,label:'Second enrollment'}),'Enrolled owner must not be replaced');
+  if(recovery){
+    const enrolledDigest=oneshot(['-ec','sha256sum "$1"','sh',root+'/workspace/workspace-owner.json'],{entrypoint:'sh',label:'Enrolled owner verifier before refused recovery code'});
+    assert.throws(()=>invoke('python3',['tests/fixtures/container-enrollment-pty.py',engine,'run','--rm','-it','--pull=never','--log-driver','none','--network','none',...common,image,'workspace','issue-enrollment','--directory',root+'/workspace'],{label:'Refuse recovery code for enrolled owner'}));
+    assert.equal(oneshot(['-ec','sha256sum "$1"','sh',root+'/workspace/workspace-owner.json'],{entrypoint:'sh',label:'Enrolled owner verifier unchanged'}),enrolledDigest);
+    console.log(engine+': existing owner refused recovery code and verifier stayed unchanged.');
+  }
   console.log(engine+': fresh private volume, setup-only owner and reviewed installed Pi web staging, Chromium owner enrollment, actual bundled Pi local reply, disabled CLI/browser connector setup, approved staged endpoint and backend selection, logout, container replacement, retained transcript/owner/settings, no replay or native fixture launch passed.');
 }finally{
   if(browser)await browser.close();
