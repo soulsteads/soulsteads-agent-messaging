@@ -651,6 +651,14 @@ also select a model or reasoning effort by ID. Find the IDs with `/model` or
 session opens; unsupported values fail before a prompt is sent. Leave a field
 blank to use the harness default. Existing chats keep their backend and settings.
 
+**Message cooldown** controls the local interval between admitted messages for
+this agent (default 5 seconds). Use whole seconds from 0 to 600; 0 disables
+only the interval, not active-turn, access, capacity or external-provider
+limits. Other agents are unaffected. The headless equivalent is
+`soulsteads-messaging workspace configure --agent local cooldown --seconds 10`
+while Messaging is stopped; `workspace configure --agent local status` shows
+the saved value. A host-managed reference is not replaced by either editor.
+
 The editor validates and saves changes without starting connectors or
 restarting the service. Use the normal host restart when ready. Reload and
 review your edits if the manifest changed on the host.

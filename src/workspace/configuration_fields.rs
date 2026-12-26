@@ -255,6 +255,48 @@ fn attachment_range(connector: &str, key: &str) -> Option<AttachmentRange> {
     })
 }
 
+const COOLDOWN_HELP: &str = "Wait between admitted messages for this agent. Default: 5 seconds. Enter 0 to disable only this local interval; active-turn, access, capacity, and service/provider limits still apply. Restart Messaging to apply.";
+const COOLDOWN_RANGE_ERROR: &str = "Message cooldown must be a whole number from 0 to 600 seconds.";
+const COOLDOWN_HOST_ERROR: &str = "Message cooldown is managed on the host; the editor does not replace nonnumeric settings or references.";
+
+fn cooldown_host_managed(raw: &Value) -> bool {
+    raw.get("rateLimitSeconds").is_some_and(|value| !value.is_number())
+}
+
+pub(super) fn cooldown_view(raw: &Value, effective: &Value) -> Value {
+    let mut field = json!({
+        "key":"seconds","label":"Message cooldown (seconds)","kind":"number",
+        "min":0,"max":crate::config::MAX_MESSAGE_COOLDOWN_SECONDS,
+        "help":COOLDOWN_HELP,
+    });
+    if cooldown_host_managed(raw) || !effective["rateLimitSeconds"].is_number() {
+        field["hostManaged"] = true.into();
+        field["help"] = COOLDOWN_HOST_ERROR.into();
+        return field;
+    }
+    let value = &effective["rateLimitSeconds"];
+    field["value"] = value.clone();
+    if value.as_u64().is_none_or(|n| n > crate::config::MAX_MESSAGE_COOLDOWN_SECONDS) {
+        field["savedOutsideRange"] = true.into();
+        field["help"] = format!("{COOLDOWN_HELP} Existing saved value is outside the whole-second editor range; it is retained until explicitly changed. The Workspace interval is bounded to 0–600 seconds.").into();
+    }
+    field
+}
+
+/// The stopped CLI and active loopback editor share one bounded field.
+/// Non-numeric legacy settings and host references are not overwritten.
+pub(super) fn update_cooldown(raw: &mut Value, seconds: Value) -> std::result::Result<(), &'static str> {
+    if cooldown_host_managed(raw) {
+        return Err(COOLDOWN_HOST_ERROR);
+    }
+    if !seconds.as_u64().is_some_and(|n| n <= crate::config::MAX_MESSAGE_COOLDOWN_SECONDS) {
+        return Err(COOLDOWN_RANGE_ERROR);
+    }
+    let config = raw.as_object_mut().ok_or(COOLDOWN_HOST_ERROR)?;
+    config.insert("rateLimitSeconds".into(), seconds);
+    Ok(())
+}
+
 fn valid(kind: &str, value: &Value) -> bool {
     match kind {
         "boolean" => value.is_boolean(),
@@ -482,6 +524,36 @@ pub(super) fn update_host_connector(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn message_cooldown_bounds_and_host_references_are_shared() {
+        let defaults = crate::config::defaults();
+        let mut raw = json!({"acp":{"defaultBackend":"codex"}});
+        let initial = raw.clone();
+        let metadata = cooldown_view(&raw, &defaults);
+        assert_eq!(metadata["value"], crate::config::DEFAULT_MESSAGE_COOLDOWN_SECONDS);
+        assert_eq!(metadata["max"], crate::config::MAX_MESSAGE_COOLDOWN_SECONDS);
+        for invalid in [json!(-1), json!(601), json!(1.5), json!("10"), json!(null)] {
+            assert!(update_cooldown(&mut raw, invalid).is_err());
+            assert_eq!(raw, initial);
+        }
+        update_cooldown(&mut raw, json!(0)).unwrap();
+        update_cooldown(&mut raw, json!(600)).unwrap();
+        assert_eq!(raw["rateLimitSeconds"], 600);
+        assert_eq!(raw["acp"], initial["acp"]);
+        let mut legacy = json!({"rateLimitSeconds":900});
+        let metadata = cooldown_view(&legacy, &legacy);
+        assert_eq!(metadata["savedOutsideRange"], true);
+        assert_eq!(metadata["value"], 900);
+        update_cooldown(&mut legacy, json!(10)).unwrap();
+        let mut managed = json!({"rateLimitSeconds":"{env:PRIVATE_RATE}"});
+        let unchanged = managed.clone();
+        let metadata = cooldown_view(&managed, &managed);
+        assert_eq!(metadata["hostManaged"], true);
+        assert!(!metadata.to_string().contains("PRIVATE_RATE"));
+        assert!(update_cooldown(&mut managed, json!(10)).is_err());
+        assert_eq!(managed, unchanged);
+    }
 
     fn changes(value: Value) -> Map<String, Value> {
         value.as_object().unwrap().clone()

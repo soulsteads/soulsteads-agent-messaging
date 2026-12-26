@@ -57,6 +57,11 @@ pub(super) enum Change {
         agent: String,
         backend: String,
     },
+    AgentCooldown {
+        revision: String,
+        agent: String,
+        seconds: Value,
+    },
     AgentDirectory {
         revision: String,
         agent: String,
@@ -88,6 +93,7 @@ pub(super) enum Failure {
     UnknownAgent,
     InvalidField,
     AttachmentRange(&'static str),
+    CooldownField(&'static str),
     InvalidGateway,
     InvalidBackend,
 }
@@ -188,6 +194,7 @@ impl ConfigurationEditor {
                         info
                     }).collect();
                     result["defaultBackend"] = json!(selected);
+                    result["messageCooldown"] = configuration_fields::cooldown_view(&row["config"], &agent.config);
                     result["backends"] = json!(backends);
                     if let Some(choices) = workspace.directory_choices.get(&agent.id) {
                         let selected = agent.config["acp"]["agentHome"].as_str()
@@ -1102,7 +1109,8 @@ impl ConfigurationEditor {
                     }
                 }
                 let mut view = json!({"id":agent.id, "connectors":connectors,
-                    "backends":backends, "defaultBackend":selected});
+                    "backends":backends, "defaultBackend":selected,
+                    "messageCooldown":configuration_fields::cooldown_view(&raw_agent["config"], &agent.config)});
                 if let Some(directory) = self.directory_view(raw, &agent) {
                     view["directory"] = directory;
                 }
@@ -1150,6 +1158,9 @@ impl ConfigurationEditor {
                 agent, revision, ..
             }
             | Change::AgentDirectory {
+                agent, revision, ..
+            }
+            | Change::AgentCooldown {
                 agent, revision, ..
             }
             | Change::BackendProfile {
@@ -1230,6 +1241,11 @@ impl ConfigurationEditor {
         let agent_name = agent.clone();
         let before = row["config"].clone();
         let selected = match change {
+            Change::AgentCooldown { seconds, .. } => {
+                configuration_fields::update_cooldown(&mut row["config"], seconds)
+                    .map_err(Failure::CooldownField)?;
+                None
+            }
             Change::AgentDirectory { .. } => {
                 match directory {
                     Some(path) => {
@@ -1370,6 +1386,7 @@ impl ConfigurationEditor {
 /// Host-only typed setup, never dispatched over HTTP. Edits require the same
 /// stopped gateway state lock and private manifest publication as the service.
 pub enum OfflineChange {
+    Cooldown { seconds: u64 },
     Connector {
         connector: String,
         values: Map<String, Value>,
@@ -1610,6 +1627,14 @@ fn configure_offline_impl(
             _ => None,
         };
         let selected = match edit {
+            OfflineChange::Cooldown { seconds } => {
+                stage.set("Message cooldown must be a whole number from 0 to 600 seconds.");
+                if let Err(message) = configuration_fields::update_cooldown(config, json!(seconds)) {
+                    stage.set(message);
+                    anyhow::bail!("Invalid or host-managed message cooldown");
+                }
+                None
+            }
             OfflineChange::Connector {
                 connector,
                 values,

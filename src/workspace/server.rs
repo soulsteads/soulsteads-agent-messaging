@@ -1332,7 +1332,7 @@ fn configuration_failure(error: super::configuration::Failure) -> Error {
             StatusCode::UNPROCESSABLE_ENTITY,
             "One or more configuration fields are invalid or managed on the host.",
         ),
-        AttachmentRange(message) => (StatusCode::UNPROCESSABLE_ENTITY, message),
+        AttachmentRange(message) | CooldownField(message) => (StatusCode::UNPROCESSABLE_ENTITY, message),
         InvalidGateway => (
             StatusCode::UNPROCESSABLE_ENTITY,
             "Gateway validation failed. Check connector credentials, allowed users and listener settings on the host.",
@@ -2873,8 +2873,8 @@ fn remaining_send_cooldown(last: Option<Instant>, config: &Value) -> Option<u64>
     // Preserve the existing limit's default and bound its effective window.
     let seconds = config["rateLimitSeconds"]
         .as_f64()
-        .unwrap_or(5.0)
-        .clamp(0.0, 600.0);
+        .unwrap_or(crate::config::DEFAULT_MESSAGE_COOLDOWN_SECONDS as f64)
+        .clamp(0.0, crate::config::MAX_MESSAGE_COOLDOWN_SECONDS as f64);
     last.and_then(|last| {
         let remaining = seconds - last.elapsed().as_secs_f64();
         (remaining > 0.0).then(|| remaining.ceil() as u64)
