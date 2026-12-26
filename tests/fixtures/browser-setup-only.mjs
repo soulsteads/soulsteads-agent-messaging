@@ -121,7 +121,7 @@ try{
   const panel=desktop.page.locator('#workspace-configuration');
   const guide=panel.getByRole('region',{name:'Set up this agent'});
   await guide.getByRole('button',{name:'Review directory',exact:true}).click();
-  const picker=panel.getByLabel('Agent directory',{exact:true});
+  const picker=panel.getByRole('combobox',{name:'Agent directory',exact:true});
   assert.equal(await picker.inputValue(),'files');
   await picker.selectOption('project');
   const saved=desktop.page.waitForResponse(r=>r.request().method()==='PATCH'&&new URL(r.url()).pathname==='/api/configuration');
@@ -141,7 +141,7 @@ try{
   await ready.page.getByRole('button',{name:'Send message'}).click();
   await ready.page.locator('#transcript').getByText('Quickstart test reply',{exact:true}).waitFor({timeout:20000});
   await shot(ready.page,'reply-mobile');
-  const config=await (await ready.context.request.get('/api/configuration')).json();
+  const config=await ready.page.evaluate(async()=>{const response=await fetch('/api/configuration');if(!response.ok)throw Error('Configuration status '+response.status);return response.json()});
   assert.equal(config.setupOnly,false);
   assert.equal(config.pendingRestart,false);
   assert.equal(config.agents[0].directory.selected,'project');
