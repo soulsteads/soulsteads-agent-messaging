@@ -176,23 +176,70 @@ try{
   assert.equal(await setupView.page.getByRole('textbox',{name:'Message',exact:true}).isVisible(),false);
   await setupView.page.getByRole('button',{name:'Continue setup',exact:true}).click();
   await setupView.page.getByRole('heading',{name:'Connect your first backend',exact:true}).waitFor();
-  assert.match(await setupView.page.locator('#configuration-fields').innerText(),/workspace setup --complete --prepare --backend codex/);
+  const setupPanel=setupView.page.locator('#workspace-configuration');
+  const setupBackend=setupPanel.getByRole('combobox',{name:'Backend for your first agent',exact:true});
+  const setupSave=setupPanel.getByRole('button',{name:'Save backend and continue',exact:true});
+  assert.equal(await setupSave.isDisabled(),true);
+  assert.equal(await setupBackend.locator('option[value="pi"]').evaluate(option=>option.disabled),false);
   assert.equal(providerRequests,0,'Setup-only browser must not call a model');
+  // Keep the stopped-host completion contract covered separately; while this
+  // service is active it cannot be bypassed through the local CLI.
   const completion=['workspace','setup','--complete','--prepare','--backend','pi','--port',String(port)];
-  assert.throws(()=>oneshot(completion,{label:'Reject live setup completion'}),'A running setup-only container excludes completion');
+  assert.throws(()=>oneshot(completion,{label:'Reject live setup completion'}),'A running setup-only container excludes host completion');
   assert.equal(oneshot(['-ec','sha256sum "$1"','sh',manifest],{entrypoint:'sh',label:'Unchanged empty manifest'}),initialManifest);
   const ownerBefore=oneshot(['-ec','sha256sum "$1"','sh',root+'/workspace/workspace-owner.json'],{entrypoint:'sh',label:'Owner verifier digest'});
+  // The actual browser discovers the already shipped fixed Pi launcher and
+  // saves it, but this same setup-only process may not acquire agents or dispatch.
+  await setupBackend.selectOption('pi');
+  const stagedBackend=setupView.page.waitForResponse(r=>r.request().method()==='POST'&&new URL(r.url()).pathname==='/api/configuration/complete-setup');
+  await setupSave.click();
+  const stagedResponse=await stagedBackend;
+  assert.equal(stagedResponse.status(),200);
+  const stagedView=await stagedResponse.json();
+  assert.equal(stagedView.setupOnly,true);
+  assert.equal(stagedView.setupCompletionStaged,true);
+  assert.equal(stagedView.setupCompletionBackend,'pi');
+  assert.deepEqual(stagedView.agents,[]);
+  assert.equal(stagedView.pendingRestart,true);
+  assert(!JSON.stringify(stagedView).includes('/opt/harnesses'),'Setup UI must not disclose the installed launch path');
+  await setupPanel.getByRole('heading',{name:'Backend saved · restart required',exact:true}).waitFor();
+  assert.equal(await setupView.page.getByRole('textbox',{name:'Message',exact:true}).isVisible(),false);
+  const stillSetup=await setupView.page.evaluate(async()=>{
+    const response=await fetch('/api/workspace');return {status:response.status,body:await response.json()};
+  });
+  assert.equal(stillSetup.status,200);
+  assert.deepEqual(stillSetup.body.agents,[]);
+  const blockedDispatch=await setupView.page.evaluate(async()=>{
+    const response=await fetch('/api/agents/local/chat/turns',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:'no dispatch before restart',revision:1})});
+    return response.status;
+  });
+  assert.notEqual(blockedDispatch,202);
+  assert.equal(providerRequests,0,'Staging and unavailable dispatch must not call a model');
+  assert.notEqual(oneshot(['-ec','sha256sum "$1"','sh',manifest],{entrypoint:'sh',label:'Staged manifest digest'}),initialManifest);
+  assert.equal(oneshot(['-ec','sha256sum "$1"','sh',root+'/workspace/workspace-owner.json'],{entrypoint:'sh',label:'Unchanged owner verifier'}),ownerBefore);
   assert.deepEqual(setupErrors,[]);
   await setupView.context.close();
   stop();
-  const completedSetup=oneshot(completion,{label:'Stopped promotion to bundled Pi'});
-  assert(completedSetup.includes('Saved the reviewed backend. Owner state retained. Start Messaging with --serve --config '+manifest+'.'));
+  // Restart uses the browser-staged manifest, not another host completion.
   const promoted=JSON.parse(oneshot(['workspace','configure','status','--json'],{label:'Promoted saved Workspace status'}));
   assert.equal(promoted.setupOnly,false);
   assert.equal(promoted.agent.defaultBackend,'pi');
-  assert.notEqual(oneshot(['-ec','sha256sum "$1"','sh',manifest],{entrypoint:'sh',label:'Promoted manifest digest'}),initialManifest);
-  assert.equal(oneshot(['-ec','sha256sum "$1"','sh',root+'/workspace/workspace-owner.json'],{entrypoint:'sh',label:'Unchanged owner verifier'}),ownerBefore);
-  console.log(engine+': actual empty-volume setup-only browser guide, enrolled owner, blocked live completion, stopped promotion passed.');
+  // Preserve the reviewed launcher identity while adding only test-local
+  // provider/profile settings below. Read back an opaque fingerprint, not the path.
+  const launcherProbe=[
+    'const fs=require("node:fs"),path=require("node:path"),assert=require("node:assert/strict"),crypto=require("node:crypto");',
+    'const [manifest,root]=process.argv.slice(1);',
+    'const cfg=JSON.parse(fs.readFileSync(manifest,"utf8")).agents[0].config.acp;',
+    'assert.equal(cfg.agentHome,path.join(root,"files"));',
+    'const launcher=cfg.backends.pi.env.PI_PATH; assert(path.isAbsolute(launcher));',
+    'const meta=fs.statSync(launcher); assert(meta.isFile()&&(meta.mode&0o111)!==0);',
+    'const pinnedPath=cfg.backends.pi.env.PATH, entries=pinnedPath.split(path.delimiter); assert(entries.length&&entries.every(p=>path.isAbsolute(p)));',
+    'assert(entries.some(p=>{try{const node=fs.statSync(path.join(p,"node"));return node.isFile()&&(node.mode&0o111)!==0}catch{return false}}),"Bundled Pi needs the trusted Node runtime in its admitted PATH");',
+    'console.log(crypto.createHash("sha256").update(launcher).update("\\0").update(pinnedPath).update("\\0").update(fs.readFileSync(launcher)).digest("hex"));'
+  ].join('\n');
+  const installedLauncher=oneshot(['-e',launcherProbe,manifest,root],{entrypoint:'node',label:'Reviewed installed Pi fingerprint'}).trim();
+  assert.match(installedLauncher,/^[a-f0-9]{64}$/);
+  console.log(engine+': actual empty-volume owner guide, installed Pi web staging, blocked dispatch/live host completion, unchanged owner and explicit stop passed.');
   // Configure a disposable native Pi profile in the persistent runtime HOME,
   // not a mocked Messaging executable. The shared host network lets the real
   // native client reach this test-only loopback model.
@@ -212,7 +259,8 @@ try{
     'fs.mkdirSync(path.join(h,"state"),{mode:0o700});',
     'fs.writeFileSync(path.join(h,"soulsteads-harness"),"#!/bin/sh\\nprintf unexpected-launch > "+JSON.stringify(path.join(h,"unexpected-launch"))+"\\nexit 91\\n",{mode:0o700});',
     'fs.writeFileSync(path.join(h,"agent.toml"),"[provider]\\nbase_url_env = \\"HARNESS_BASE_URL\\"\\nmodel = \\"baseline-model\\"\\n[grants]\\nworkspace = \\"/data/workspace\\"\\ntools = []\\n");',
-    'value.agents[0].config.acp.backends={pi:{env:{PI_CODING_AGENT_DIR:p,PI_OFFLINE:"1"}},soulsteads:{command:path.join(h,"soulsteads-harness"),args:["--config",path.join(h,"agent.toml"),"--home",path.join(h,"state"),"acp"],agentHome:"/data/workspace",env:{HARNESS_BASE_URL:"http://127.0.0.1:18191/v1"}}};',
+    'const existing=value.agents[0].config.acp.backends,pi=existing.pi; if(!pi?.env?.PI_PATH)throw Error("Expected the reviewed Pi launcher"); pi.env={...pi.env,PI_CODING_AGENT_DIR:p,PI_OFFLINE:"1"};',
+    'value.agents[0].config.acp.backends={...existing,pi,soulsteads:{command:path.join(h,"soulsteads-harness"),args:["--config",path.join(h,"agent.toml"),"--home",path.join(h,"state"),"acp"],agentHome:"/data/workspace",env:{HARNESS_BASE_URL:"http://127.0.0.1:18191/v1"}}};',
     'fs.writeFileSync(manifest,JSON.stringify(value));'
   ].join('\n');
   oneshot(['-e',setupProfile,manifest,'http://127.0.0.1:'+providerPort+'/v1'],{entrypoint:'node',label:'Disposable Pi native profile'});
@@ -389,9 +437,10 @@ try{
     'assert(!fs.existsSync(path.join(fixture,"unexpected-launch")));'
   ].join('\n');
   oneshot(['-e',persistedCheck,manifest,endpointFixture],{entrypoint:'node',label:'Persisted connector and endpoint verification; inert native fixture not launched'});
+  assert.equal(oneshot(['-e',launcherProbe,manifest,root],{entrypoint:'node',label:'Retained reviewed Pi launcher fingerprint'}).trim(),installedLauncher);
   assert.deepEqual(errors,[]);
   assert.throws(()=>oneshot(['workspace','issue-enrollment','--directory',root+'/workspace'],{tty:true,label:'Second enrollment'}),'Enrolled owner must not be replaced');
-  console.log(engine+': fresh private volume, setup-only guide and stopped promotion, Chromium owner enrollment, actual bundled Pi local reply, disabled CLI/browser connector setup, approved staged endpoint and backend selection, logout, container replacement, retained transcript/owner/settings, no replay or native fixture launch passed.');
+  console.log(engine+': fresh private volume, setup-only owner and reviewed installed Pi web staging, Chromium owner enrollment, actual bundled Pi local reply, disabled CLI/browser connector setup, approved staged endpoint and backend selection, logout, container replacement, retained transcript/owner/settings, no replay or native fixture launch passed.');
 }finally{
   if(browser)await browser.close();
   cleanup();
