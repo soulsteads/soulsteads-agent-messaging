@@ -715,6 +715,20 @@ async fn start_gateway(
     } else {
         Some(lock_gateway_state(&gateway.state)?)
     };
+    // A stopped-host setup edit can win the gateway-state lock after this
+    // startup read its manifest. Confirm the explicit Workspace snapshot
+    // under the same lock before any editor, state or connector work.
+    #[cfg(unix)]
+    if !check_only
+        && let (Some(initial), Some(path)) = (initial.as_ref(), manifest_path)
+    {
+        let cwd = std::env::current_dir().startup(Phase::Configuration, "manifest-changed")?;
+        let current = config::load_for_check(&cwd, Some(path), environment)
+            .startup(Phase::Configuration, "manifest-changed")?;
+        if &current != initial {
+            return Err(Failure::new(Phase::Configuration, "manifest-changed").into());
+        }
+    }
     #[cfg(unix)]
     if let Some(workspace) = &gateway.workspace {
         if check_only {
@@ -2120,3 +2134,73 @@ mod service_socket_tests;
 #[cfg(all(test, unix, feature = "agent-network"))]
 #[path = "workspace_network_tests.rs"]
 mod workspace_network_tests;
+
+#[cfg(all(test, unix))]
+mod stopped_setup_snapshot_tests {
+    use super::*;
+    use serde_json::json;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[tokio::test]
+    async fn startup_refuses_an_explicit_workspace_changed_after_its_initial_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        for path in [
+            root.join("state"),
+            root.join("state/local"),
+            root.join("workspace"),
+        ] {
+            fs::create_dir(&path).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let launcher = root.join("fixture");
+        fs::write(&launcher, "#!/bin/sh\nexit 91\n").unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        let manifest = root.join("workspace.json");
+        let initial = json!({
+            "stateDir": root.join("state"),
+            "agents": [{"id":"local","config":{"acp":{"defaultBackend":"codex",
+                "backends":{"codex":{"command":launcher,"args":[]}}}}}],
+            "privateWorkspace":{"directory":root.join("workspace"),"owner":"local-owner",
+                "origin":"http://127.0.0.1:18787","browserLogin":true,"agents":["local"]}
+        });
+        soulsteads_messaging::workspace::issue_access_key(&root.join("workspace"), false).unwrap();
+        let write = |value: &serde_json::Value| {
+            fs::write(&manifest, serde_json::to_vec(value).unwrap()).unwrap();
+            fs::set_permissions(&manifest, fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        let environment = BTreeMap::from([("HOME".into(), root.to_string_lossy().into_owned())]);
+        write(&initial);
+        // Positive control reaches the actual offline startup path without
+        // starting a provider, connector or listener.
+        start_gateway(initial.clone(), &environment, false, true, Some(&manifest))
+            .await
+            .unwrap();
+        let mut edited = initial.clone();
+        edited["agents"][0]["config"]["botName"] = json!("edited-fixture");
+        write(&edited);
+        // Deterministic simulation of a stopped-host edit winning the state
+        // lock after the startup reader loaded its initial snapshot.
+        for startup_only in [false, true] {
+            let error = start_gateway(
+                initial.clone(),
+                &environment,
+                false,
+                startup_only,
+                Some(&manifest),
+            )
+            .await
+            .expect_err("Startup admitted stale saved setup");
+            assert!(error.to_string().contains("manifest-changed"));
+        }
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&manifest).unwrap()).unwrap(),
+            edited
+        );
+        // Fresh snapshot works, proving the edited manifest itself is valid.
+        start_gateway(edited, &environment, false, true, Some(&manifest))
+            .await
+            .unwrap();
+    }
+}
