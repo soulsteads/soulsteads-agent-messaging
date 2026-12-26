@@ -634,6 +634,8 @@
         describe(profile.detail,'Choose a usable backend first.');
       } else if (preset) {
         describe(profile.detail,'Saved preset: ' + preset.id + ' · ' + preset.model + '. The endpoint is not contacted here.');
+      } else if (chosen.harnessGenerated) {
+        describe(profile.detail,'Saved native model: ' + chosen.harnessGenerated.model + ' · ' + chosen.harnessGenerated.kind + '. Provider access is not verified until your first reply.');
       } else if (chosen.id === 'soulsteads') {
         describe(profile.detail,'Native Harness endpoint and model are host-managed until an approved preset is enrolled.');
       } else {

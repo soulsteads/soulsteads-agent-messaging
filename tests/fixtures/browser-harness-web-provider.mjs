@@ -121,6 +121,7 @@ try{
   await desktop.page.getByRole('button',{name:'Configuration',exact:true}).click();
   await desktop.page.getByRole('heading',{name:'Native Harness provider',exact:true}).waitFor();
   await desktop.page.getByText('Credential: configured, not shown',{exact:true}).waitFor();
+  await desktop.page.getByRole('region',{name:'Set up this agent'}).getByText('Saved native model: '+model+' · openai-compat. Provider access is not verified until your first reply.',{exact:true}).waitFor();
   await shot(desktop.page,'profile-desktop');
   await desktop.page.getByRole('button',{name:'Back to chats',exact:false}).click();
   await message.fill(prompt);await desktop.page.getByRole('button',{name:'Send message'}).click();
