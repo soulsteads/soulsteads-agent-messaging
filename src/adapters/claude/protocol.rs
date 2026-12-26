@@ -31,13 +31,38 @@ fn mode_choices(current: &str) -> Vec<Value> {
     }
     choices
 }
+pub(super) fn model_id(value: &Value) -> Option<&str> {
+    value.as_str().filter(|id| {
+        !id.is_empty()
+            && id.len() <= 128
+            && !id.chars().any(|c| c.is_whitespace() || c.is_control())
+    })
+}
+pub(super) fn model_label(settings: &Settings, model: &Value) -> String {
+    let label = model["displayName"]
+        .as_str()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| model["value"].as_str().unwrap_or_default());
+    let resolved = if model["value"] == settings.model {
+        settings.observed_model.as_deref()
+    } else if model["value"] == "default" {
+        // The catalog's recommendation is not the effective startup default.
+        None
+    } else {
+        model_id(&model["resolvedModel"])
+    };
+    match resolved {
+        Some(id) if id != label => format!("{label} · {id}"),
+        _ => label.to_owned(),
+    }
+}
 pub(super) fn config_options(settings: &Settings, catalog: &[Value]) -> Value {
     let permission_modes = mode_choices(&settings.mode)
         .into_iter()
         .map(|mode| json!({"value":mode["id"],"name":mode["name"]}))
         .collect::<Vec<_>>();
     let mut options = vec![
-        json!({"id":"model","name":"Model","category":"model","type":"select","currentValue":settings.model,"options":catalog.iter().map(|model|json!({"value":model["value"],"name":model["displayName"],"description":model["description"]})).collect::<Vec<_>>()}),
+        json!({"id":"model","name":"Model","category":"model","type":"select","currentValue":settings.model,"options":catalog.iter().map(|model|json!({"value":model["value"],"name":model_label(settings,model),"description":model["description"]})).collect::<Vec<_>>()}),
         json!({"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":settings.mode,"options":permission_modes}),
     ];
     if let Some(levels) = catalog

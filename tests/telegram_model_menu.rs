@@ -26,6 +26,7 @@ mod native_model;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Case {
     Normal,
+    ClaudeResolved,
     Disabled,
     BackendRejected,
     EditRefused,
@@ -78,7 +79,7 @@ async fn bot_api(
     }
     let mut result = match method.as_str() {
         "getMe" => json!({"id":BOT,"is_bot":true,"username":"fixture_bot"}),
-        "deleteWebhook" | "setMyCommands" | "answerCallbackQuery" => json!(true),
+        "deleteWebhook" | "setMyCommands" | "answerCallbackQuery" | "sendChatAction" => json!(true),
         "getMyCommands" => json!([]),
         "getUpdates" => json!(peer_state.pending.drain(..).collect::<Vec<_>>()),
         "sendMessage" | "editMessageReplyMarkup" | "editMessageText" => json!({
@@ -158,6 +159,11 @@ async fn private_telegram_model_buttons_select_the_advertised_model_once() -> Re
 }
 
 #[tokio::test]
+async fn claude_model_buttons_show_observed_model_but_select_the_native_alias() -> Result<()> {
+    check_model_menu(Case::ClaudeResolved).await
+}
+
+#[tokio::test]
 async fn native_menu_opt_out_preserves_the_text_only_model_control() -> Result<()> {
     check_model_menu(Case::Disabled).await
 }
@@ -220,6 +226,15 @@ async fn check_model_menu(case: Case) -> Result<()> {
     }
     if case == Case::NativeClosed {
         settings["acp"] = native_model::backend(root.path());
+    }
+    if case == Case::ClaudeResolved {
+        settings["acp"] = json!({"defaultBackend":"claude","agentHome":root.path(),"backends":{"claude":{
+            "command":env!("CARGO_BIN_EXE_claude-acp-rust"),"args":[],"env":{
+                "CLAUDE_CODE_EXECUTABLE":env!("CARGO_BIN_EXE_acp-fixture"),
+                "CLAUDE_CONFIG_DIR":root.path().join("claude"),"ACP_CLAUDE_FIXTURE":"1","CLAUDE_FIXTURE_AUDIT":audit,
+                "CLAUDE_FIXTURE_ACTIVE_MODEL":"claude-sonnet-4-6"
+            }
+        }}});
     }
     if reject {
         settings["acp"]["env"]["ACP_FIXTURE_REJECT_MODEL"] = json!("two");
@@ -287,6 +302,94 @@ async fn check_model_menu(case: Case) -> Result<()> {
             .iter()
             .flat_map(|row| row.as_array().into_iter().flatten())
             .collect();
+        if case == Case::ClaudeResolved {
+            assert_eq!(
+                buttons
+                    .iter()
+                    .map(|b| b["text"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                vec![
+                    "✓ Default (recommended)",
+                    "Sonnet · claude-sonnet-5-6",
+                    "Haiku",
+                    "Custom"
+                ]
+            );
+            assert!(
+                prompt["text"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Current model: Default (recommended)\n")
+            );
+            peer.enqueue(message(2, "Probe current model")).await;
+            peer.wait_for("settled Claude reply", |m, b| {
+                m == "sent" && b["text"] == "native reply"
+            })
+            .await?;
+
+            let mut after = prompt["message_id"].as_u64().context("initial menu ID")?;
+            for (open, click, row, outcome) in [
+                (
+                    3,
+                    4,
+                    0,
+                    "Current model: Default (recommended) · claude-sonnet-4-6.",
+                ),
+                (
+                    5,
+                    6,
+                    1,
+                    "Model selected for this chat: Sonnet · claude-sonnet-5-6.",
+                ),
+            ] {
+                peer.enqueue(message(open, "/model")).await;
+                let observed = peer
+                    .wait_for("next Claude menu", |m, b| {
+                        m == "sent"
+                            && b["reply_markup"].is_object()
+                            && b["message_id"].as_u64().is_some_and(|id| id > after)
+                    })
+                    .await?;
+                assert!(
+                    observed["text"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("Current model: Default (recommended) · claude-sonnet-4-6\n")
+                );
+                assert_eq!(
+                    observed["reply_markup"]["inline_keyboard"][0][0]["text"],
+                    "✓ Default (recommended) · claude-sonnet-4-6"
+                );
+                let handle = observed["reply_markup"]["inline_keyboard"][row][0]["callback_data"]
+                    .as_str()
+                    .context("Claude callback")?;
+                assert!(handle.len() <= 64 && !handle.contains("sonnet"));
+                peer.enqueue(callback(click, USER, &observed, handle)).await;
+                let edit = peer
+                    .wait_for("Claude model outcome", |m, b| {
+                        m == "editMessageText" && b["message_id"] == observed["message_id"]
+                    })
+                    .await?;
+                assert_eq!(edit["text"], outcome);
+                after = observed["message_id"]
+                    .as_u64()
+                    .context("observed menu ID")?;
+            }
+            peer.enqueue(message(7, "/model")).await;
+            let reopened = peer
+                .wait_for("Claude model readback", |m, b| {
+                    m == "sent"
+                        && b["text"].as_str().is_some_and(|s| {
+                            s.starts_with("Current model: Sonnet · claude-sonnet-5-6\n")
+                        })
+                })
+                .await?;
+            assert_eq!(
+                reopened["reply_markup"]["inline_keyboard"][1][0]["text"],
+                "✓ Sonnet · claude-sonnet-5-6"
+            );
+            return Ok(());
+        }
         let (marked, alternative, typed) = if case == Case::NativeClosed {
             ("✓ fake", "alt", "/model fixture/alt")
         } else {
@@ -520,6 +623,23 @@ async fn check_model_menu(case: Case) -> Result<()> {
         .lines()
         .map(serde_json::from_str::<Value>)
         .collect::<Result<Vec<_>, _>>()?;
+    if case == Case::ClaudeResolved {
+        let models = requests
+            .iter()
+            .filter(|row| row["request"]["subtype"] == "set_model")
+            .map(|row| &row["request"]["model"])
+            .collect::<Vec<_>>();
+        assert_eq!(models, [&json!("sonnet")]);
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|row| row["type"] == "user")
+                .map(|row| &row["message"]["content"][0]["text"])
+                .collect::<Vec<_>>(),
+            [&json!("Probe current model")]
+        );
+        return Ok(());
+    }
     #[cfg(target_os = "linux")]
     if case == Case::ClosedBackend {
         assert_eq!(

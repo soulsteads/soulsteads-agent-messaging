@@ -201,6 +201,71 @@ async fn claude_settings_apply_native_controls_and_busy_turns_reject_mutations()
     client.shutdown().await.unwrap();
 }
 #[tokio::test]
+async fn claude_model_observation_requires_a_live_matching_turn() {
+    async fn label(client: &Client, value: &str) -> String {
+        let options = client.config_options().await;
+        options
+            .iter()
+            .find(|option| option["id"] == "model")
+            .unwrap()["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|option| option["value"] == value)
+            .unwrap()["name"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let mut options = options(root.path());
+    options.env.insert(
+        "CLAUDE_FIXTURE_ACTIVE_MODEL".into(),
+        "fixture-observed".into(),
+    );
+    let client = Client::connect(options).await.unwrap();
+    client.new_session().await.unwrap();
+    client.prompt("hello", vec![]).await.unwrap();
+    let observed = label(&client, "default").await;
+    assert!(observed.ends_with(" · fixture-observed"), "{observed}");
+    let held = tokio::spawn({
+        let client = client.clone();
+        async move { client.prompt("hold-model-init", vec![]).await }
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !audit(root.path())
+            .iter()
+            .any(|row| row["message"]["content"][0]["text"] == "hold-model-init")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    client.cancel().await.unwrap();
+    assert_eq!(
+        held.await.unwrap().unwrap().stop_reason.as_deref(),
+        Some("cancelled")
+    );
+    let after_cancel = label(&client, "default").await;
+    client.set_option("model", "sonnet").await.unwrap();
+    let confirmed = label(&client, "sonnet").await;
+    assert!(confirmed.ends_with(" · claude-sonnet-5-6"), "{confirmed}");
+    client
+        .prompt("uncorrelated-model-init", vec![])
+        .await
+        .unwrap();
+    let after_uncorrelated = label(&client, "sonnet").await;
+    client.shutdown().await.unwrap();
+    assert_eq!(
+        [after_cancel, after_uncorrelated],
+        [observed, confirmed],
+        "cancelled and uncorrelated native init must not overwrite model labels",
+    );
+}
+
+#[tokio::test]
 async fn claude_typed_sdk_approve_once_preserves_input_without_saving_permissions() {
     use agent_client_protocol::schema::v1;
     let root = tempfile::tempdir().unwrap();
