@@ -315,10 +315,23 @@ soulsteads-messaging --serve --config ~/.soulsteads/messaging/workspace/workspac
 ```
 
 Open the printed loopback URL, create your owner account with the one-time
-code, and choose **Continue setup**. The browser displays the next trusted
-host steps, not an arbitrary executable or endpoint installer. Install and
-sign in to a backend on that host, stop the setup-only service, and complete
-the same Workspace (for example, Codex):
+code, and choose **Continue setup**. The browser can detect fixed, supported
+Codex, Claude Code, OpenCode, and Pi launchers on the service's trusted host
+PATH without running them. Choose a detected backend and the generated private
+agent files directory, then **Save backend and continue**. No agent is launched until
+you explicitly restart the Workspace. Your owner account and private verifier
+are retained; follow the setup guide after restart. Detection confirms a local
+launcher, not provider authentication or model readiness. Changes to the
+launcher invalidate the selection; refresh detected backends and choose again.
+
+If no supported launcher is available, install and sign in to your chosen
+backend on the host and refresh. The browser neither installs software nor runs
+arbitrary commands. If the launcher is not visible on the service PATH, restart
+the service or use the stopped CLI completion below. Native Soulsteads Agent
+Harness still requires the host-reviewed configuration and Harness home.
+
+For a completely headless setup, stop the setup-only service and complete the
+same Workspace through the CLI (for example, Codex):
 
 ```bash
 soulsteads-messaging workspace setup --complete --prepare --backend codex

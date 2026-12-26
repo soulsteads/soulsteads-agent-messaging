@@ -816,23 +816,94 @@
   function addSetupOnly(parent) {
     const section = node('section');
     section.className = 'panel configuration-card configuration-guide';
-    section.append(node('h3','Connect your first backend'),
-      node('p','Your owner account can be used now. There is no agent, model or external chat connector yet, so sending is disabled.'));
-    const steps = node('ol');
-    steps.className = 'configuration-steps';
-    const install = node('li');
-    install.append(node('h4','Install and sign in'),
-      node('p','On the Messaging host, install and sign in to the backend you want: Codex, Claude Code, OpenCode, Pi, or Soulsteads Harness. For Harness, prepare the reviewed provider configuration and private state first.'));
-    const choose = node('li');
-    choose.append(node('h4','Choose the backend on the host'),
-      node('p','Stop this setup-only process. Complete your saved Workspace from a trusted local terminal, using the same directory and port. For example, to approve an installed Codex:'),
-      node('code','soulsteads-messaging workspace setup --complete --prepare --backend codex'));
-    const finish = node('li');
-    finish.append(node('h4','Restart and sign in'),
-      node('p','Use the exact service start command printed by the host setup. Sign in with your existing owner account. Configuration will guide you through model and chat app setup.'));
-    steps.append(install,choose,finish);
-    section.append(steps);
+    const title=node('h3',model.setupCompletionStaged?'Backend saved · restart required':'Connect your first backend');
+    title.tabIndex=-1;
+    section.append(title);
+    if(model.setupCompletionStaged){
+      const label=new Map([['codex','Codex'],['claude','Claude Code'],['opencode','OpenCode'],['pi','Pi']]).get(model.setupCompletionBackend);
+      section.append(node('p',(label||'The reviewed backend')+' is saved with the dedicated private files directory. No agent or connector is running in this setup-only process.'),
+        node('p','Restart Messaging or its container from the host, then sign in with your existing owner account. Continue model and chat-app setup before sending your first message.'));
+      parent.append(section);
+      return;
+    }
+    section.append(node('p','Your owner account is ready. Choose an installed, host-controlled backend. No backend will be launched by this step.'));
+    const options=model.setupCandidates||[];
+    const docs=new Map([
+      ['codex','https://github.com/openai/codex#quickstart'],
+      ['claude','https://code.claude.com/docs/en/setup'],
+      ['opencode','https://opencode.ai/docs'],
+      ['pi','https://github.com/earendil-works/pi#readme'],
+    ]);
+    const form=node('form'),fieldset=node('fieldset');
+    const label=node('label','Backend for your first agent');
+    const input=node('select');
+    input.id='setup-only-backend';
+    label.htmlFor=input.id;
+    input.append(new Option('Choose an installed backend',''));
+    for(const candidate of options){
+      const option=new Option(candidate.label+(candidate.available?' · installed launcher':' · install on host'),candidate.id);
+      option.disabled=!candidate.available;
+      input.append(option);
+    }
+    fieldset.append(label,input);
+    const installed=node('ul');
+    installed.className='setup-candidate-list';
+    installed.setAttribute('aria-label','Detected backend launchers');
+    for(const candidate of options){
+      const item=node('li');
+      item.append(node('strong',candidate.label),node('span',candidate.available?'Installed launcher · account not verified':'Not available in the service’s trusted PATH'));
+      const url=docs.get(candidate.id);
+      if(url&&!candidate.available){
+        const link=node('a','Official installation guide');
+        link.href=url;link.target='_blank';link.rel='noopener noreferrer';
+        item.append(link);
+      }
+      installed.append(item);
+    }
+    const actions=node('div');
+    actions.className='configuration-actions';
+    const save=node('button','Save backend and continue');
+    save.type='submit';save.className='primary';
+    const recheck=node('button','Refresh detected backends');
+    recheck.type='button';recheck.dataset.configurationNavigation='';
+    const result=node('p');result.setAttribute('role','status');
+    actions.append(save,recheck,result);
+    fieldset.append(actions,installed,node('p','Native Harness requires its own reviewed provider configuration and private state. Use the host setup command for Harness.'),
+      node('p','Working directory: the dedicated private files folder. To use another directory, enroll it on the host and select the approved choice after setup.'));
+    form.append(fieldset);
+    section.append(form,node('p','If a backend was just installed in a directory not present in the service PATH, restart this setup-only process from the trusted host before refreshing. Sign in to the native backend on that host.'));
     parent.append(section);
+    const choice=()=>options.find(item=>item.id===input.value && item.available);
+    const syncSetup=()=>{
+      fieldset.disabled=busy||state.locked;
+      save.disabled=busy||stale||state.locked||!model.credentialOwnerSession||!choice();
+    };
+    updateCards.push(syncSetup);
+    input.addEventListener('change',sync);
+    recheck.addEventListener('click',()=>void load());
+    form.addEventListener('submit',async event=>{
+      event.preventDefault();
+      const selected=choice();
+      if(save.disabled||!selected)return;
+      busy=saving=true;
+      result.textContent='Saving the reviewed backend…';
+      sync();
+      try{
+        const next=await api(endpoint+'/complete-setup','POST',{backend:selected.id,selection:selected.selection,revision:model.revision});
+        if(state.locked)return;
+        model=next;
+        render();
+        statusText('Backend saved. Restart Messaging from the host to apply.');
+        container.querySelector('h3')?.focus();
+      }catch(error){
+        if(state.locked)return;
+        if(error.httpStatus===409)stale=true;
+        result.textContent='Setup save could not be confirmed. Reload detected backends and review the saved settings before retrying.';
+      }finally{
+        busy=saving=false;
+        sync();
+      }
+    });
   }
   function render(drafts = new Map()) {
     for (const [key, edits] of drafts) retained.set(key, edits);
@@ -1172,7 +1243,7 @@
         if (!target && !model.agents.length) statusText('No agents are available to configure.');
         return false;
       }
-      statusText(model.setupOnly ? '' : !model.agents.length ? 'No agents are available to configure.' : drafts.size ? 'Configuration reloaded. Review your retained edits before saving.' : model.pendingRestart ? 'Saved configuration differs from service startup. Changes explicitly applied live do not require a restart; other saved changes still do.' : '');
+      statusText(model.setupOnly ? (model.setupCompletionStaged ? 'Backend saved. Restart Messaging from the host to apply.' : '') : !model.agents.length ? 'No agents are available to configure.' : drafts.size ? 'Configuration reloaded. Review your retained edits before saving.' : model.pendingRestart ? 'Saved configuration differs from service startup. Changes explicitly applied live do not require a restart; other saved changes still do.' : '');
       return true;
     } catch (error) {
       if (state.locked || activeLoad !== owner) return false;

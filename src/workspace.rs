@@ -583,6 +583,8 @@ mod configuration_fields;
 #[cfg(unix)]
 mod connector_enrollment;
 #[cfg(unix)]
+mod setup_web;
+#[cfg(unix)]
 pub(crate) mod directory_choices;
 #[cfg(unix)]
 pub use configuration::{ConfigurationEditor, OfflineChange, configure_offline, configure_offline_reviewed, parse_setup_details};

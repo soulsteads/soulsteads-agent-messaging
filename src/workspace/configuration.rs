@@ -24,6 +24,8 @@ const BACKENDS: &[(&str, &str)] = &[
 
 pub struct ConfigurationEditor {
     disk: Mutex<Disk>,
+    manifest_root: std::path::PathBuf,
+    setup_completion_revision: Mutex<Option<String>>,
     owner: String,
     origin: String,
     setup_only: bool,
@@ -761,6 +763,8 @@ impl ConfigurationEditor {
         }
         Ok(Self {
             disk: Mutex::new(disk),
+            manifest_root: parent.to_owned(),
+            setup_completion_revision: Mutex::default(),
             owner: workspace.owner.clone(),
             origin: workspace.origin.clone(),
             setup_only: workspace.setup_only(),
@@ -792,13 +796,19 @@ impl ConfigurationEditor {
             .ok_or(Failure::Unavailable)?;
         // Host changes to the owner or exposure must not silently expand this live capability.
         let ws = &raw["privateWorkspace"];
+        // Only the exact revision staged by this setup-only process may be
+        // read back with its future agents list. Never admit any of those
+        // agents to the running process, nor accept a host-edited revision.
+        let staged_completion = self.setup_only
+            && self.setup_completion_revision.lock().map_err(|_| Failure::Unavailable)?
+                .as_deref() == Some(revision(self.nonce, &bytes).as_str());
         if ws["owner"].as_str() != Some(&self.owner)
             || ws["origin"].as_str() != Some(&self.origin)
             || ws["browserLogin"] != true
             || ws
                 .get("configurationEditor")
                 .is_some_and(|enabled| enabled != true)
-            || ws["agents"] != json!(self.agents)
+            || (!staged_completion && ws["agents"] != json!(self.agents))
         {
             return Err(Failure::Unavailable);
         }
@@ -1010,8 +1020,42 @@ impl ConfigurationEditor {
         Ok(())
     }
 
+    /// Complete only an unchanged setup-only manifest. Its running listener
+    /// remains setup-only with no Bridge bindings, even after durable save.
+    pub(super) fn complete_web_setup(
+        &self, expected:&str, backend:&str, selection:&str,
+    )->std::result::Result<Value,Failure>{
+        if !self.setup_only { return Err(Failure::InvalidField); }
+        let disk=self.disk.lock().map_err(|_|Failure::Unavailable)?;
+        let (bytes,raw)=self.read(&disk)?;
+        if revision(self.nonce,&bytes)!=expected { return Err(Failure::Changed); }
+        let port=url::Url::parse(&self.origin).ok().and_then(|url|url.port()).ok_or(Failure::InvalidGateway)?;
+        let candidate=super::setup_web::complete(&self.manifest_root,port,&raw,backend,selection,&self.environment,self.nonce)
+            .map_err(|_|Failure::InvalidField)?;
+        let checked=Gateway::load(candidate.clone(),&self.environment).map_err(|_|Failure::InvalidGateway)?;
+        if disk.read().map_err(|_|Failure::Unavailable)?.as_deref()!=Some(bytes.as_slice()) {
+            return Err(Failure::Changed);
+        }
+        let saved=serde_json::to_vec_pretty(&candidate).map_err(|_|Failure::InvalidField)?;
+        let write=disk.write(&saved,false);
+        disk.confirm_pending_publication().map_err(|_|Failure::Unavailable)?;
+        if disk.read().map_err(|_|Failure::Unavailable)?.as_deref()!=Some(saved.as_slice()){
+            let _=write;
+            return Err(Failure::Unavailable);
+        }
+        *self.setup_completion_revision.lock().map_err(|_|Failure::Unavailable)? =
+            Some(revision(self.nonce,&saved));
+        Ok(self.view(&saved,&candidate,checked))
+    }
+
     fn view(&self, bytes: &[u8], raw: &Value, checked: Gateway) -> Value {
         let revision = revision(self.nonce, bytes);
+        let setup_staged=self.setup_only && checked.workspace.as_ref().is_some_and(|workspace| !workspace.setup_only());
+        let setup_backend=setup_staged.then(|| checked.agents.first()
+            .and_then(|agent| agent.config["acp"]["defaultBackend"].as_str()).map(str::to_owned)).flatten();
+        let setup_candidates=if self.setup_only && !setup_staged {
+            super::setup_web::candidates(&self.environment,self.nonce)
+        }else{Vec::new()};
         let mut network = checked
             .workspace
             .as_ref()
@@ -1065,7 +1109,7 @@ impl ConfigurationEditor {
                     view["telegramCredentialWriteAllowed"] = json!(self.credential_write_allowed(raw, &agent.id));
                 Some(view)
             }).collect();
-        json!({"setupOnly": self.setup_only, "pendingRestart": revision != self.started, "revision":revision, "agents":agents,
+        json!({"setupOnly": self.setup_only, "setupCompletionStaged":setup_staged,"setupCompletionBackend":setup_backend,"setupCandidates":setup_candidates, "pendingRestart": revision != self.started, "revision":revision, "agents":agents,
             "telegramLiveApplyEnrolled": self.telegram_live_apply && raw["privateWorkspace"]["telegramLiveApply"] == true,
             "agentNetwork":{"supported":cfg!(feature = "agent-network"),"settings":network}})
     }

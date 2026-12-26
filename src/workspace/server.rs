@@ -793,6 +793,10 @@ impl Workspace {
                 get(gateway_live_connector_status),
             )
             .route(
+                "/api/configuration/complete-setup",
+                post(complete_web_setup).layer(DefaultBodyLimit::max(4096)),
+            )
+            .route(
                 "/api/configuration/stage-credentials",
                 post(stage_connector_credentials).layer(DefaultBodyLimit::max(16 * 1024)),
             )
@@ -1476,6 +1480,33 @@ async fn gateway_live_connector_status(State(app): State<App>) -> Api<Json<Value
         })
         .collect();
     Ok(Json(json!({"revision":value["revision"],"agents":agents})))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebSetupCompletion {
+    revision:String,
+    backend:String,
+    selection:String,
+}
+
+async fn complete_web_setup(
+    State(app):State<App>, headers:HeaderMap, Json(input):Json<WebSetupCompletion>,
+)->Api<Json<Value>>{
+    if !credential_owner(&app,&headers){
+        return Err((StatusCode::FORBIDDEN,"Sign in with the enrolled owner account to complete setup."));
+    }
+    if app.stopping.load(Ordering::SeqCst) { return Err(STOPPING); }
+    if !app.config.setup_only() || !app.agents.is_empty() {
+        return Err((StatusCode::UNPROCESSABLE_ENTITY,"This Workspace is already configured."));
+    }
+    let editor=app.editor.clone().ok_or(EDITOR_DISABLED)?;
+    let mut value=tokio::task::spawn_blocking(move ||
+        editor.complete_web_setup(&input.revision,&input.backend,&input.selection))
+        .await.map_err(|_|STORAGE)?.map_err(configuration_failure)?;
+    // The response remains the setup-only view. No active Bridge is added.
+    decorate_credential_owner(&app,&headers,&mut value);
+    Ok(Json(value))
 }
 
 #[derive(serde::Deserialize)]
