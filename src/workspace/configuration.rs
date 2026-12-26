@@ -188,6 +188,14 @@ impl ConfigurationEditor {
                         let mut info = json!({"id":id,"launcherAvailable":valid_backend(&agent.config,id,&environment).is_ok(),
                             "sessionDefaults":defaults});
                         if *id == "soulsteads" {
+                            if let Ok(Some(generated)) = crate::backend::harness_generated::Generated::read(
+                                &agent.config["acp"]["backends"]["soulsteads"]) {
+                                let view = generated.view();
+                                // CLI status retains its write-only/private destination contract.
+                                // Model/protocol and key presence are safe; no endpoint URL or key.
+                                info["generatedNativeProfile"] = json!({"model":view["model"],"kind":view["kind"],
+                                    "credentialConfigured":view["credentialConfigured"],"endpointPinned":true});
+                            }
                             if let Some(catalog) = profile.and_then(|profile| Catalog::read(profile).ok().flatten()) {
                                 info["endpointPresets"] = catalog.view();
                             }
@@ -1725,11 +1733,11 @@ fn configure_offline_impl(
                             .as_object_mut()
                             .context("Invalid backend profile")?
                     };
-                    ensure!(
-                        backend != "soulsteads"
-                            || !profile.contains_key("workspaceHarnessProvider"),
-                        "Select a native Harness endpoint/model preset instead"
-                    );
+                    if backend == "soulsteads" && (profile.contains_key("workspaceHarnessProvider")
+                        || profile.contains_key(crate::backend::harness_generated::FIELD)) {
+                        stage.set("The reviewed native profile pins model and endpoint. Select its enrolled preset when available or create a separate reviewed native profile.");
+                        anyhow::bail!("Native model is pinned");
+                    }
                     SessionDefaults::save(profile, values)?;
                 }
                 acp.insert("defaultBackend".into(), json!(backend));
@@ -1752,11 +1760,19 @@ fn configure_offline_impl(
                 None
             }
             OfflineChange::SelectEndpoint { preset } => {
+                if config["acp"]["backends"]["soulsteads"].get(crate::backend::harness_generated::FIELD).is_some() {
+                    stage.set("The generated native profile pins its reviewed endpoint and model. Use a separate reviewed native profile.");
+                    anyhow::bail!("Generated native model is pinned");
+                }
                 stage.set("Select a host-enrolled native Harness endpoint preset.");
                 Catalog::select(&mut config["acp"]["backends"]["soulsteads"], &preset)?;
                 Some("soulsteads".into())
             }
             OfflineChange::EnrollEndpoint { preset, details } => {
+                if config["acp"]["backends"]["soulsteads"].get(crate::backend::harness_generated::FIELD).is_some() {
+                    stage.set("The generated native profile pins its reviewed endpoint and model. Use a separate reviewed native profile.");
+                    anyhow::bail!("Generated native model is pinned");
+                }
                 stage.set("A dedicated native Harness profile is required. First preset must match the current resolved endpoint and model; check the preset ID, URL and model.");
                 // The host declares that the reviewed Harness profile uses
                 // HARNESS_BASE_URL; the first preset must match its current

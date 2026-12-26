@@ -1509,3 +1509,215 @@ fn guided_headless_native_presets_enroll_and_select_without_revealing_destinatio
     assert_eq!(native["sessionDefaults"]["model"], "next-model");
     assert!(fs::read_dir(home).unwrap().next().is_none());
 }
+
+#[test]
+fn generated_native_headless_setup_is_explicit_pinned_and_secret_free() {
+    for wizard_mode in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        executable(&root.join("soulsteads-harness"));
+        success(run(
+            &root,
+            &[
+                "workspace",
+                "setup",
+                "--prepare",
+                "--setup-only",
+                "--port",
+                "19483",
+            ],
+            None,
+        ));
+        let path = manifest(&root);
+        let initial = fs::read(&path).unwrap();
+        let workspace = path.parent().unwrap().join("workspace");
+        let mut issuer = SetupTerminal::start_args(
+            &root,
+            &[
+                "workspace",
+                "issue-enrollment",
+                "--directory",
+                workspace.to_str().unwrap(),
+            ],
+            &[],
+        );
+        assert!(issuer.finish().success());
+        let owner = workspace.join("workspace-owner.json");
+        let owner_bytes = fs::read(&owner).unwrap();
+        let key = fs::read(path.parent().unwrap().join("login-key")).unwrap();
+        let endpoint = "http://127.0.0.1:19999/v1";
+        let host_key = "synthetic_private_generated";
+        let env = [
+            ("HARNESS_BASE_URL", endpoint),
+            ("HARNESS_API_KEY", host_key),
+        ];
+        let native_cli = |vars: &[(&str, &str)], args: &[&str]| {
+            let out = command(&root)
+                .envs(vars.iter().copied())
+                .args(["workspace", "configure"])
+                .args(args)
+                .output()
+                .unwrap();
+            let all = [out.stdout.as_slice(), out.stderr.as_slice()].concat();
+            for forbidden in [host_key, endpoint, "unexpected-launch"] {
+                assert!(!String::from_utf8_lossy(&all).contains(forbidden));
+            }
+            out
+        };
+        let base = [
+            "native-harness",
+            "--protocol",
+            "openai-compat",
+            "--model",
+            "fixture-model",
+        ];
+        assert!(!native_cli(&[], &base).status.success());
+        assert!(
+            !native_cli(&[("HARNESS_BASE_URL", "http://example.invalid/v1")], &base)
+                .status
+                .success()
+        );
+        let mut wrong = base.to_vec();
+        wrong.extend(["--port", "19484"]);
+        assert!(!native_cli(&env, &wrong).status.success());
+        assert!(
+            !native_cli(
+                &env,
+                &[
+                    "native-harness",
+                    "--protocol",
+                    "openai-responses",
+                    "--model",
+                    "fixture-model"
+                ]
+            )
+            .status
+            .success()
+        );
+        assert!(
+            !native_cli(
+                &env,
+                &[
+                    "native-harness",
+                    "--protocol",
+                    "openai-compat",
+                    "--model",
+                    "invalid model"
+                ]
+            )
+            .status
+            .success()
+        );
+        assert_eq!(fs::read(&path).unwrap(), initial);
+        assert!(!fs::read_dir(path.parent().unwrap()).unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("harness-profile-")
+        }));
+        const WIZARD: &[&str] = &["workspace", "configure", "wizard"];
+        let mut decline = SetupTerminal::start_args(&root, WIZARD, &env);
+        decline.step("Backend ID (blank to finish)", b"soulsteads\n");
+        decline.step("Native Harness profile:", b"new\n");
+        decline.step("Provider protocol", b"openai-compat\n");
+        decline.step("Model ID", b"fixture-model\n");
+        decline.step("Use the explicit host HARNESS_API_KEY", b"n\n");
+        decline.step("Save dedicated reviewed native profile", b"n\n");
+        assert!(decline.finish().success());
+        assert_eq!(fs::read(&path).unwrap(), initial);
+
+        let kind = if wizard_mode {
+            let mut wizard = SetupTerminal::start_args(&root, WIZARD, &env);
+            wizard.step("Backend ID (blank to finish)", b"soulsteads\n");
+            wizard.step("Native Harness profile:", b"new\n");
+            wizard.step("Provider protocol", b"openai-compat\n");
+            wizard.step("Model ID", b"fixture-model\n");
+            wizard.step("Use the explicit host HARNESS_API_KEY", b"n\n");
+            wizard.step("Save dedicated reviewed native profile", b"y\n");
+            wizard.step("Choose a stage", b"2\n");
+            wizard.next("Reviewed endpoint pinned (not shown)");
+            wizard.step("Choose a stage", b"5\n");
+            assert!(wizard.finish().success());
+            let output = String::from_utf8_lossy(&wizard.transcript);
+            assert!(output.contains("1 confirmed stage(s) saved"));
+            assert!(
+                !output.contains(host_key)
+                    && !output.contains(endpoint)
+                    && !output.contains("unexpected-launch")
+            );
+            "openai-compat"
+        } else {
+            success(native_cli(
+                &env,
+                &[
+                    "native-harness",
+                    "--protocol",
+                    "openai-responses",
+                    "--model",
+                    "fixture-model",
+                    "--use-host-key",
+                ],
+            ));
+            "openai-responses"
+        };
+        let frozen = fs::read(&path).unwrap();
+        let raw = read(&path);
+        assert_eq!(raw["privateWorkspace"]["origin"], "http://127.0.0.1:19483");
+        assert_eq!(
+            raw["agents"][0]["config"]["acp"]["defaultBackend"],
+            "soulsteads"
+        );
+        let generated = &raw["agents"][0]["config"]["acp"]["backends"]["soulsteads"];
+        assert_eq!(generated["sessionDefaults"]["model"], "fixture-model");
+        assert_eq!(generated["workspaceHarnessGenerated"]["kind"], kind);
+        if wizard_mode {
+            assert!(generated["env"].get("HARNESS_API_KEY").is_none());
+        } else {
+            assert_eq!(generated["env"]["HARNESS_API_KEY"], "{env:HARNESS_API_KEY}");
+        }
+        let generated_config = Path::new(generated["args"][1].as_str().unwrap());
+        let config_text = fs::read_to_string(generated_config).unwrap();
+        assert!(
+            config_text.contains(endpoint)
+                && config_text.contains("fixture-model")
+                && !config_text.contains(host_key)
+        );
+        assert_eq!(
+            fs::metadata(generated_config).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(!String::from_utf8_lossy(&frozen).contains(host_key));
+        assert_eq!(fs::read(&owner).unwrap(), owner_bytes);
+        assert_eq!(
+            fs::read(path.parent().unwrap().join("login-key")).unwrap(),
+            key
+        );
+
+        let status = native_cli(&env, &["status", "--json"]);
+        assert!(status.status.success());
+        let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+        let native = status["agent"]["backends"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == "soulsteads")
+            .unwrap();
+        assert_eq!(
+            native["generatedNativeProfile"],
+            json!({"model":"fixture-model","kind":kind,"credentialConfigured":!wizard_mode,"endpointPinned":true})
+        );
+        assert_eq!(status["connectionVerified"], false);
+        assert!(
+            !native_cli(&env, &["backend", "soulsteads", "--model", "other-model"])
+                .status
+                .success()
+        );
+        assert!(!native_cli(&env, &["endpoint", "baseline"]).status.success());
+        assert!(
+            !native_cli(&env, &base).status.success(),
+            "Configured Workspace must not be overwritten"
+        );
+        assert_eq!(fs::read(&path).unwrap(), frozen);
+    }
+}
