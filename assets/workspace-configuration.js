@@ -45,6 +45,7 @@
     // A configuration write owns its current form until it settles. Reads
     // can be retired when leaving the panel; writes must not be abandoned.
     back.disabled = saving || state.locked;
+    document.querySelector('#configuration-attention-back').disabled = back.disabled;
     for (const control of container.querySelectorAll('[data-configuration-navigation]')) control.disabled = busy || state.locked;
     for (const update of updateCards) update();
     for (const form of forms) {

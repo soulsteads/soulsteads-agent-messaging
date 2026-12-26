@@ -621,10 +621,18 @@ pre, .message { white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0
 .configuration-kicker { margin: .85rem 0 .25rem; color: var(--brand-strong); font-size: .72rem; font-weight: 750; letter-spacing: .11em; }
 .configuration-intro, .configuration-toolbar p, .configuration-card p, .connector-card p { color: var(--muted); }
 .configuration-intro { margin-top: .4rem; }
+/* Keep the same Back and pending-approval action available while editing
+   deep settings, without pinning the full title or moving keyboard focus. */
+.configuration-navigation { position: sticky; inset-block-start: 0; z-index: 4; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .35rem .65rem; padding-block: .35rem; background: var(--canvas); border-bottom: 1px solid var(--line); }
+.configuration-navigation > button { max-width: 100%; }
+.configuration-view :is(input, select, textarea, summary, button, [tabindex]) { scroll-margin-block-start: calc(var(--control-size) + 1.5rem); }
 .configuration-back { min-height: var(--control-size); padding-inline: .3rem; background: transparent; border-color: transparent; color: var(--brand-strong); }
 .configuration-back:hover { background: var(--brand-soft); }
 .configuration-notice { margin-block: 1rem; padding: .65rem .8rem; border: 1px solid var(--line); border-radius: .6rem; color: var(--brand-strong); background: var(--brand-soft); }
-.configuration-attention { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem 1rem; margin-block: 1rem; padding: .65rem .8rem; border: 1px solid #d8b277; border-inline-start: 4px solid #a26216; border-radius: .6rem; background: #fff9ee; color: #593a1b; }
+.configuration-attention { min-width: 0; max-width: 100%; }
+.configuration-attention button { min-height: var(--control-size); max-width: 100%; white-space: normal; overflow-wrap: anywhere; border-color: #d8b277; border-inline-start: 4px solid #a26216; background: #fff9ee; color: #593a1b; }
+.configuration-attention button:hover:not(:disabled) { background: #fff1d9; }
+.configuration-attention button:focus-visible { outline-offset: .2rem; }
 .configuration-view [role=status]:empty { display: none; }
 .configuration-toolbar { display: flex; justify-content: space-between; align-items: end; gap: 1.25rem; margin-block: 1.25rem .85rem; }
 .configuration-toolbar h3, .configuration-card h3 { font-size: 1.2rem; }

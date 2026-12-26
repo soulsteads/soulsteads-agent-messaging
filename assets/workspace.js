@@ -233,6 +233,10 @@ function drawAttention(terms = searchTerms()) {
   if ($('configuration-attention-text').textContent !== bannerText) {
     $('configuration-attention-text').textContent = bannerText;
   }
+  const reviewLabel = count ? 'Review ' + count + (count === 1 ? ' approval' : ' approvals') : 'Review approvals';
+  if ($('configuration-attention-back').textContent !== reviewLabel) {
+    $('configuration-attention-back').textContent = reviewLabel;
+  }
   $('attention').hidden = !rows.length;
   const rendered = JSON.stringify([rows, state.selected?.id]);
   if (rendered === attention.rendered) return;

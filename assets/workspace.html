@@ -22,9 +22,15 @@
     <p id="status" class="workspace-status" role="status">Loading your workspace…</p>
     <button id="workspace-retry" type="button" hidden>Retry loading workspace</button>
     <section id="workspace-configuration" class="configuration-view" aria-labelledby="configuration-title" hidden>
+      <div class="configuration-navigation">
+        <button class="configuration-back" id="configuration-back" type="button"><span aria-hidden="true">←</span> Back to chats</button>
+        <div id="configuration-attention" class="configuration-attention" hidden>
+          <p id="configuration-attention-text" class="sr-only" role="status"></p>
+          <button id="configuration-attention-back" type="button">Review approvals</button>
+        </div>
+      </div>
       <header class="configuration-header">
         <div>
-          <button class="configuration-back" id="configuration-back" type="button"><span aria-hidden="true">←</span> Back to chats</button>
           <p class="configuration-kicker">WORKSPACE SETTINGS</p>
           <h2 id="configuration-title" tabindex="-1">Configuration</h2>
           <p class="configuration-intro">Choose how each agent connects to your chat apps and which backend it uses.</p>
@@ -32,10 +38,6 @@
         <button id="configuration-refresh" type="button" hidden>Reload configuration</button>
       </header>
       <p id="configuration-status" class="configuration-notice" role="status"></p>
-      <div id="configuration-attention" class="configuration-attention" role="status" hidden>
-        <p id="configuration-attention-text"></p>
-        <button id="configuration-attention-back" type="button">Back to chats to review</button>
-      </div>
       <div id="configuration-fields"></div>
     </section>
     <div class="layout" id="workspace" hidden>
