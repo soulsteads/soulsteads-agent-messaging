@@ -12,10 +12,7 @@ use std::{
     fs, io,
     os::unix::fs::MetadataExt,
     path::Path,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -98,7 +95,7 @@ pub(super) struct Login {
     tickets: Mutex<BTreeMap<TokenDigest, Instant>>,
     owner: Mutex<Result<Option<Record>, ()>>,
     owner_work: Arc<tokio::sync::Semaphore>,
-    owner_waiting: AtomicUsize,
+    owner_waiting: tokio::sync::Semaphore,
 }
 
 pub(super) enum AttemptError {
@@ -114,7 +111,7 @@ impl Login {
             tickets: Mutex::default(),
             owner: Mutex::new(Ok(owner::read(disk)?)),
             owner_work: Arc::new(tokio::sync::Semaphore::new(1)),
-            owner_waiting: AtomicUsize::new(0),
+            owner_waiting: tokio::sync::Semaphore::new(OWNER_QUEUE),
         })
     }
 
@@ -192,17 +189,14 @@ impl Login {
 
     // Password hashing is intentionally bounded and moved off async workers.
     // Callers queue briefly for the single hashing slot instead of being
-    // rejected by a global cooldown, so a flood of bad attempts delays the
-    // owner but cannot lock them out; only a full queue is turned away.
+    // rejected by a global cooldown. A full queue is rejected immediately.
     pub(super) async fn owner_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        if self.owner_waiting.fetch_add(1, Ordering::AcqRel) >= OWNER_QUEUE {
-            self.owner_waiting.fetch_sub(1, Ordering::AcqRel);
-            return None;
-        }
-        let permit =
-            tokio::time::timeout(OWNER_WAIT, self.owner_work.clone().acquire_owned()).await;
-        self.owner_waiting.fetch_sub(1, Ordering::AcqRel);
-        permit.ok()?.ok()
+        // Return queue capacity on grant, timeout, or cancellation of the waiter.
+        let _waiting = self.owner_waiting.try_acquire().ok()?;
+        tokio::time::timeout(OWNER_WAIT, self.owner_work.clone().acquire_owned())
+            .await
+            .ok()?
+            .ok()
     }
 
     pub(super) fn prepare_owner(
@@ -368,7 +362,7 @@ mod manager_tests {
             verifier: [0; 32],
             owner: Mutex::new(Ok(None)),
             owner_work: Arc::new(tokio::sync::Semaphore::new(1)),
-            owner_waiting: AtomicUsize::new(0),
+            owner_waiting: tokio::sync::Semaphore::new(OWNER_QUEUE),
             sessions: Mutex::default(),
             tickets: Mutex::default(),
         });
@@ -389,6 +383,37 @@ mod manager_tests {
         assert!(login.owner_slot().await.is_some());
     }
 
+    #[tokio::test]
+    async fn cancelled_owner_waiter_releases_queue_capacity() {
+        use std::task::Poll;
+
+        let login = Login {
+            verifier: [0; 32],
+            owner: Mutex::new(Ok(None)),
+            owner_work: Arc::new(tokio::sync::Semaphore::new(1)),
+            owner_waiting: tokio::sync::Semaphore::new(OWNER_QUEUE),
+            sessions: Mutex::default(),
+            tickets: Mutex::default(),
+        };
+        let held = login.owner_slot().await.unwrap();
+        let mut waiters = Vec::new();
+        for _ in 0..OWNER_QUEUE {
+            let mut waiter = Box::pin(login.owner_slot());
+            assert!(matches!(futures::poll!(&mut waiter), Poll::Pending));
+            waiters.push(waiter);
+        }
+        assert!(login.owner_slot().await.is_none());
+
+        drop(waiters.pop().unwrap());
+        let mut replacement = Box::pin(login.owner_slot());
+        assert!(matches!(futures::poll!(&mut replacement), Poll::Pending));
+        drop(held);
+        for waiter in waiters {
+            assert!(waiter.await.is_some());
+        }
+        assert!(replacement.await.is_some());
+    }
+
     #[test]
     fn manager_ticket_is_expiring_single_use_and_native_session() {
         let bytes = [7_u8; 32];
@@ -401,7 +426,7 @@ mod manager_tests {
             verifier,
             owner: Mutex::new(Ok(None)),
             owner_work: Arc::new(tokio::sync::Semaphore::new(1)),
-            owner_waiting: AtomicUsize::new(0),
+            owner_waiting: tokio::sync::Semaphore::new(OWNER_QUEUE),
             sessions: Mutex::default(),
             tickets: Mutex::default(),
         };

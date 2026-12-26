@@ -27,6 +27,8 @@ mod native_model;
 enum Case {
     Normal,
     ClaudeResolved,
+    ClaudeDifferentReadback,
+    ClaudeNoReadback,
     Disabled,
     BackendRejected,
     EditRefused,
@@ -164,7 +166,17 @@ async fn claude_model_buttons_show_observed_model_but_select_the_native_alias() 
 }
 
 #[tokio::test]
-async fn native_menu_opt_out_preserves_the_text_only_model_control() -> Result<()> {
+async fn claude_model_receipt_uses_setter_model_instead_of_catalog_suggestion() -> Result<()> {
+    check_model_menu(Case::ClaudeDifferentReadback).await
+}
+
+#[tokio::test]
+async fn claude_model_receipt_does_not_claim_an_unconfirmed_model_id() -> Result<()> {
+    check_model_menu(Case::ClaudeNoReadback).await
+}
+
+#[tokio::test]
+async fn native_menu_opt_out_preserves_text_only_model_control() -> Result<()> {
     check_model_menu(Case::Disabled).await
 }
 
@@ -207,6 +219,10 @@ async fn uncertain_edit_does_not_send_a_second_outcome_or_retry_the_setter() -> 
 }
 
 async fn check_model_menu(case: Case) -> Result<()> {
+    let claude = matches!(
+        case,
+        Case::ClaudeResolved | Case::ClaudeDifferentReadback | Case::ClaudeNoReadback
+    );
     let reject = matches!(
         case,
         Case::BackendRejected | Case::EditRefused | Case::EditUnknown
@@ -227,7 +243,7 @@ async fn check_model_menu(case: Case) -> Result<()> {
     if case == Case::NativeClosed {
         settings["acp"] = native_model::backend(root.path());
     }
-    if case == Case::ClaudeResolved {
+    if claude {
         settings["acp"] = json!({"defaultBackend":"claude","agentHome":root.path(),"backends":{"claude":{
             "command":env!("CARGO_BIN_EXE_claude-acp-rust"),"args":[],"env":{
                 "CLAUDE_CODE_EXECUTABLE":env!("CARGO_BIN_EXE_acp-fixture"),
@@ -235,6 +251,15 @@ async fn check_model_menu(case: Case) -> Result<()> {
                 "CLAUDE_FIXTURE_ACTIVE_MODEL":"claude-sonnet-4-6"
             }
         }}});
+        let readback = match case {
+            Case::ClaudeDifferentReadback => Some("claude-sonnet-5-7"),
+            Case::ClaudeNoReadback => Some(""),
+            _ => None,
+        };
+        if let Some(readback) = readback {
+            settings["acp"]["backends"]["claude"]["env"]["CLAUDE_FIXTURE_SET_MODEL_READBACK"] =
+                json!(readback);
+        }
     }
     if reject {
         settings["acp"]["env"]["ACP_FIXTURE_REJECT_MODEL"] = json!("two");
@@ -302,7 +327,7 @@ async fn check_model_menu(case: Case) -> Result<()> {
             .iter()
             .flat_map(|row| row.as_array().into_iter().flatten())
             .collect();
-        if case == Case::ClaudeResolved {
+        if claude {
             assert_eq!(
                 buttons
                     .iter()
@@ -327,6 +352,12 @@ async fn check_model_menu(case: Case) -> Result<()> {
             })
             .await?;
 
+            let current_sonnet = match case {
+                Case::ClaudeDifferentReadback => "Sonnet · claude-sonnet-5-7",
+                Case::ClaudeNoReadback => "Sonnet",
+                _ => "Sonnet · claude-sonnet-5-6",
+            };
+            let selected_sonnet = format!("Model selected for this chat: {current_sonnet}.");
             let mut after = prompt["message_id"].as_u64().context("initial menu ID")?;
             for (open, click, row, outcome) in [
                 (
@@ -335,12 +366,7 @@ async fn check_model_menu(case: Case) -> Result<()> {
                     0,
                     "Current model: Default (recommended) · claude-sonnet-4-6.",
                 ),
-                (
-                    5,
-                    6,
-                    1,
-                    "Model selected for this chat: Sonnet · claude-sonnet-5-6.",
-                ),
+                (5, 6, 1, selected_sonnet.as_str()),
             ] {
                 peer.enqueue(message(open, "/model")).await;
                 let observed = peer
@@ -380,13 +406,13 @@ async fn check_model_menu(case: Case) -> Result<()> {
                 .wait_for("Claude model readback", |m, b| {
                     m == "sent"
                         && b["text"].as_str().is_some_and(|s| {
-                            s.starts_with("Current model: Sonnet · claude-sonnet-5-6\n")
+                            s.starts_with(&format!("Current model: {current_sonnet}\n"))
                         })
                 })
                 .await?;
             assert_eq!(
                 reopened["reply_markup"]["inline_keyboard"][1][0]["text"],
-                "✓ Sonnet · claude-sonnet-5-6"
+                format!("✓ {current_sonnet}")
             );
             return Ok(());
         }
@@ -623,7 +649,7 @@ async fn check_model_menu(case: Case) -> Result<()> {
         .lines()
         .map(serde_json::from_str::<Value>)
         .collect::<Result<Vec<_>, _>>()?;
-    if case == Case::ClaudeResolved {
+    if claude {
         let models = requests
             .iter()
             .filter(|row| row["request"]["subtype"] == "set_model")

@@ -25,7 +25,6 @@ pub struct ModelMenuReceipt {
 
 struct Choice {
     handle: String,
-    label: String,
     value: String,
 }
 
@@ -60,6 +59,18 @@ fn label(text: &str) -> String {
         .collect::<String>()
         .trim()
         .to_owned()
+}
+
+// Read the label from the current option or setter readback. A label from
+// the offered menu may include a suggested model ID, not the effective one.
+pub(super) fn current_model_label(option: &serde_json::Value, value: &str) -> String {
+    config_choices(&option["options"])
+        .into_iter()
+        .find(|choice| choice["value"] == value)
+        .and_then(|choice| choice["name"].as_str())
+        .map(label)
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| label(value))
 }
 
 pub(super) async fn offer(
@@ -121,13 +132,12 @@ pub(super) async fn offer(
             label: if selected {
                 format!("✓ {name}")
             } else {
-                name.clone()
+                name
             },
             handle: handle.clone(),
         });
         choices.push(Choice {
             handle,
-            label: name,
             value: value.into(),
         });
     }
@@ -322,7 +332,6 @@ impl Bridge {
         let option = menu.option.clone();
         let session = menu.session.clone();
         let value = choice.value.clone();
-        let name = choice.label.clone();
         let client = client.clone();
         // Consume before dispatch. An uncertain outcome must not allow another click to retry.
         state.model_menu = None;
@@ -351,10 +360,12 @@ impl Bridge {
             return gone();
         }
         if model["currentValue"] == value {
+            let name = current_model_label(model, &value);
             return ModelSelection::Finished(format!("Current model: {name}."));
         }
         match client.set_option(&option, &value).await {
-            Ok(confirmed) if confirmed["currentValue"] == value => {
+            Ok(confirmed) if confirmed["id"] == option && confirmed["currentValue"] == value => {
+                let name = current_model_label(&confirmed, &value);
                 ModelSelection::Finished(format!("Model selected for this chat: {name}."))
             }
             _ => ModelSelection::Finished(format!(

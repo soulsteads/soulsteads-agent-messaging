@@ -1,5 +1,7 @@
 //! Model controls for an existing Mattermost conversation, never a chat turn.
-use super::super::{Bridge, ConversationSlot, Event, controls::config_choices};
+use super::super::{
+    Bridge, ConversationSlot, Event, controls::config_choices, model_menu::current_model_label,
+};
 use crate::connectors::mattermost_native::{Choice, ModelOffer, ModelTarget};
 use serde_json::Value;
 use std::{collections::HashSet, sync::Arc};
@@ -175,7 +177,10 @@ impl Bridge {
             {
                 format!(
                     "Model selected for this Mattermost thread: {}.",
-                    crate::connectors::mattermost_native::literal(&choice.label)
+                    crate::connectors::mattermost_native::literal(&current_model_label(
+                        &confirmed,
+                        &choice.value,
+                    ))
                 )
             }
             _ => "Model change not confirmed. Run /messaging_model to check.".into(),
