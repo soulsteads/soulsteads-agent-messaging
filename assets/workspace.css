@@ -700,6 +700,37 @@ pre, .message { white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0
 .connector-detail .connector-instructions { margin-block: .85rem 1rem; border-radius: .5rem; padding: .55rem .7rem; background: var(--tint); }
 .configuration-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem 1rem; margin-top: .4rem; }
 .configuration-actions p { flex-basis: 100%; }
+/* First-run has its own refresh action. Keep the two essential actions in
+   the opening screen even when the system font wraps their labels. Retain
+   the generic reload control when no setup form is available (load failure)
+   or when completion is already staged. */
+.configuration-view:has(#setup-only-backend) .configuration-header {
+  padding-block-end: .6rem;
+}
+.configuration-view:has(#setup-only-backend) .configuration-intro,
+.configuration-view:has(#setup-only-backend) #configuration-refresh {
+  display: none;
+}
+.configuration-view:has(#setup-only-backend) .configuration-guide .configuration-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: stretch;
+  gap: .55rem;
+}
+.configuration-view:has(#setup-only-backend) .configuration-guide .configuration-actions button {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.configuration-view:has(#setup-only-backend) .configuration-guide .configuration-actions p {
+  grid-column: 1 / -1;
+}
+@media (min-width: 45rem) {
+  .configuration-view:has(#setup-only-backend) .configuration-guide .configuration-actions {
+    grid-template-columns: repeat(2, minmax(0, 15rem));
+  }
+}
+
 .connector-credential-setup { margin-block: 1rem; padding: .9rem; border: 1px solid var(--line); border-radius: .7rem; background: var(--tint); }
 .connector-credential-setup h4 { margin-block-end: .35rem; }
 .connector-credential-setup form { margin-block-start: .65rem; }
