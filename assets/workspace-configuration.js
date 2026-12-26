@@ -17,6 +17,7 @@
   let forms = [], updateCards = [], selectedAgent, selectedConnector, selectedProfile;
   const connectorDisclosure = new Map();
   let requiredTarget, activeLoad, liveRead, liveFailures = 0;
+  let returnComposer;
   let liveReceivedAt = performance.now();
   function retireLoad() {
     if (!activeLoad) return;
@@ -1207,7 +1208,8 @@
     }
   }
   if (entry) {
-    function openPanel() {
+    function openPanel(composerScope) {
+      returnComposer = composerScope;
       panel.hidden = false;
       entry.setAttribute('aria-pressed', 'true');
       chats.inert = true;
@@ -1231,7 +1233,7 @@
       else void refreshConnectorHealth();
     });
     document.addEventListener('workspace-configuration-request', async event => {
-      const {agent, backend, option} = event.detail ?? {};
+      const {agent, backend, option, invoker} = event.detail ?? {};
       if (state.locked || entry.hidden || !state.agents.includes(agent)) return;
       // Capture unsaved edits before changing the scoped selection. The same
       // authenticated, revision-checked editor performs all writes separately.
@@ -1249,7 +1251,7 @@
       selectedAgent = agent;
       selectedConnector = undefined;
       selectedProfile = backend;
-      openPanel();
+      openPanel(invoker === 'composer' && draftAgent() === agent ? composerFocusScope() : undefined);
       // Fetch a fresh revision before allowing configuration edits for the
       // selected chat agent, even if another agent's editor was already open.
       if (!(await load()) || state.locked || !model) return;
@@ -1281,7 +1283,9 @@
       chats.inert = false;
       entry.setAttribute('aria-pressed', 'false');
       window.scrollTo(0, 0);
-      entry.focus();
+      const scope = returnComposer;
+      returnComposer = undefined;
+      if (!restoreComposerFocus(scope)) entry.focus();
     });
     refresh.addEventListener('click', () => { if (!panel.hidden) void load(); });
     setInterval(() => { if (!panel.hidden && !state.locked && !busy && model) for (const update of updateCards) update(); },1000);
@@ -1292,6 +1296,7 @@
       liveRead=undefined;
       model = undefined;
       requiredTarget = undefined;
+      returnComposer = undefined;
       selectedConnector = selectedAgent = selectedProfile = undefined;
       forms = [];
       updateCards = [];
