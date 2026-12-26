@@ -107,6 +107,16 @@ impl ConfigurationEditor {
     /// Read only the saved connector setup metadata for a locally owned gateway.
     /// Never acquires the editor writer lock, creates clients, or returns secrets.
     pub fn inspect_connectors(path: &Path, environment: BTreeMap<String, String>) -> Result<Value> {
+        Self::inspect_saved(path, environment, false)
+    }
+
+    /// Saved first-run readiness only. Backend launcher availability is not
+    /// provider authentication, and preset IDs never expose endpoint URLs.
+    pub fn inspect_setup(path: &Path, environment: BTreeMap<String, String>) -> Result<Value> {
+        Self::inspect_saved(path, environment, true)
+    }
+
+    fn inspect_saved(path: &Path, environment: BTreeMap<String, String>, setup: bool) -> Result<Value> {
         Self::validate_manifest_path(path)?;
         let parent = path
             .parent()
@@ -138,7 +148,29 @@ impl ConfigurationEditor {
                     }
                     result
                 }).collect();
-                Some(json!({"id":agent.id,"connectors":connectors}))
+                let mut result = json!({"id":agent.id,"connectors":connectors});
+                if setup {
+                    let selected = agent.config["acp"]["defaultBackend"].as_str()
+                        .filter(|id| BACKENDS.iter().any(|(candidate, _)| candidate == id));
+                    let backends: Vec<_> = BACKENDS.iter().map(|(id, _)| {
+                        let raw_acp = &row["config"]["acp"];
+                        let profile = raw_acp["backends"].get(*id)
+                            .or_else(|| (*id == "opencode").then_some(raw_acp));
+                        let defaults = profile.and_then(|profile| SessionDefaults::read(profile).ok())
+                            .unwrap_or_default();
+                        let mut info = json!({"id":id,"launcherAvailable":valid_backend(&agent.config,id,&environment).is_ok(),
+                            "sessionDefaults":defaults});
+                        if *id == "soulsteads" {
+                            if let Some(catalog) = profile.and_then(|profile| Catalog::read(profile).ok().flatten()) {
+                                info["endpointPresets"] = catalog.view();
+                            }
+                        }
+                        info
+                    }).collect();
+                    result["defaultBackend"] = json!(selected);
+                    result["backends"] = json!(backends);
+                }
+                Some(result)
             }).collect();
         Ok(
             json!({"source":"saved_manifest","connectionVerified":false,"liveApplySupported":false,"agents":agents}),
@@ -1055,6 +1087,226 @@ impl ConfigurationEditor {
             .map_err(|_| Failure::Unavailable)?;
         Ok(self.view(&saved, &raw, checked))
     }
+}
+
+/// Host-only typed setup, never dispatched over HTTP. Edits require the same
+/// stopped gateway state lock and private manifest publication as the service.
+pub enum OfflineChange {
+    Connector {
+        connector: String,
+        values: Map<String, Value>,
+        details: Map<String, Value>,
+    },
+    Backend {
+        backend: String,
+        values: Map<String, Value>,
+    },
+    SelectEndpoint {
+        preset: String,
+    },
+    EnrollEndpoint {
+        preset: String,
+        details: Map<String, Value>,
+    },
+}
+
+/// Parse bounded, duplicate-free private setup input without including user
+/// fields or values in any error.
+pub fn parse_setup_details(input: &str) -> Result<Map<String, Value>> {
+    ensure!(input.len() <= 65536, "Private JSON input exceeds 64 KiB");
+    crate::settings::parse_object(input)
+        .ok()
+        .and_then(|value| value.as_object().cloned())
+        .context("Expected one duplicate-free JSON object on private input")
+}
+
+/// Return only a safe operation result, never a provider URL or credential.
+pub fn configure_offline(
+    path: &Path,
+    ambient: BTreeMap<String, String>,
+    agent: &str,
+    edit: OfflineChange,
+) -> Result<()> {
+    let stage = std::cell::Cell::new(
+        "Check the owner-only Workspace manifest (0600) and private parent directory (0700).",
+    );
+    let operation = || -> Result<()> {
+        ConfigurationEditor::validate_manifest_path(path)?;
+        let parent = path.parent().context("Missing manifest directory")?;
+        let name = path
+            .file_name()
+            .and_then(|v| v.to_str())
+            .context("Invalid manifest name")?;
+        let bytes = Disk::read_snapshot(parent, name, LIMIT)?.context("Missing manifest")?;
+        let mut raw = crate::settings::parse_object(std::str::from_utf8(&bytes)?)?;
+        let environment = crate::config::settings_environment(&std::env::current_dir()?, ambient)?;
+        stage.set("Check the saved gateway configuration, selected agent and environment.");
+        let initial = Gateway::load(raw.clone(), &environment)?;
+        let before = raw.clone();
+        let workspace = initial
+            .workspace
+            .as_ref()
+            .context("Private Workspace is not configured")?;
+        ensure!(
+            workspace.includes(agent),
+            "Choose an agent belonging to the Private Workspace"
+        );
+        // The gateway acquires this directory lock before starting an editor or
+        // provider; keeping it until publication prevents a concurrent start.
+        stage.set("Stop Messaging before editing saved setup.");
+        let _state = Disk::open(&initial.state, "sessions.json", LIMIT)
+            .map_err(|_| anyhow::anyhow!("Stop the gateway before editing saved setup"))?;
+        let disk = Disk::open(parent, name, LIMIT)
+            .map_err(|_| anyhow::anyhow!("Stop the gateway before editing saved setup"))?;
+        stage.set("The saved manifest changed. Inspect it and retry.");
+        ensure!(
+            disk.read()?.as_deref() == Some(bytes.as_slice()),
+            "Manifest changed; retry"
+        );
+        let initial_agent = initial
+            .agents
+            .iter()
+            .find(|entry| entry.id == agent)
+            .context("Unknown Workspace agent")?;
+        let row = raw["agents"]
+            .as_array_mut()
+            .context("Invalid agents")?
+            .iter_mut()
+            .find(|row| row["id"].as_str() == Some(agent))
+            .context("Unknown Workspace agent")?;
+        let config = &mut row["config"];
+        let selected = match edit {
+            OfflineChange::Connector {
+                connector,
+                values,
+                details,
+            } => {
+                stage.set("Check the connector name, allowed users and typed fields; use private input for its credential and server URL.");
+                if !values.is_empty() {
+                    configuration_fields::update_connector(config, &connector, values)?;
+                }
+                if !details.is_empty() {
+                    configuration_fields::update_host_connector(config, &connector, details, true)?;
+                }
+                None
+            }
+            OfflineChange::Backend { backend, values } => {
+                stage.set("Choose an installed backend and valid new-session option IDs.");
+                ensure!(
+                    BACKENDS.iter().any(|(id, _)| *id == backend),
+                    "Unknown backend"
+                );
+                let acp = config
+                    .as_object_mut()
+                    .context("Invalid agent")?
+                    .entry("acp")
+                    .or_insert_with(|| json!({}))
+                    .as_object_mut()
+                    .context("Invalid ACP configuration")?;
+                if !values.is_empty() {
+                    let explicit_opencode = acp
+                        .get("backends")
+                        .and_then(|p| p.get("opencode"))
+                        .is_some_and(Value::is_object);
+                    let profile = if backend == "opencode" && !explicit_opencode {
+                        &mut *acp
+                    } else {
+                        acp.entry("backends")
+                            .or_insert_with(|| json!({}))
+                            .as_object_mut()
+                            .context("Invalid backend profiles")?
+                            .entry(backend.clone())
+                            .or_insert_with(|| json!({}))
+                            .as_object_mut()
+                            .context("Invalid backend profile")?
+                    };
+                    ensure!(
+                        backend != "soulsteads"
+                            || !profile.contains_key("workspaceHarnessProvider"),
+                        "Select a native Harness endpoint/model preset instead"
+                    );
+                    SessionDefaults::save(profile, values)?;
+                }
+                acp.insert("defaultBackend".into(), json!(backend));
+                Some(backend)
+            }
+            OfflineChange::SelectEndpoint { preset } => {
+                stage.set("Select a host-enrolled native Harness endpoint preset.");
+                Catalog::select(&mut config["acp"]["backends"]["soulsteads"], &preset)?;
+                Some("soulsteads".into())
+            }
+            OfflineChange::EnrollEndpoint { preset, details } => {
+                stage.set("A dedicated native Harness profile is required. First preset must match the current resolved endpoint and model; check the preset ID, URL and model.");
+                // The host declares that the reviewed Harness profile uses
+                // HARNESS_BASE_URL; the first preset must match its current
+                // resolved value so existing native session identity stays valid.
+                ensure!(details.len() == 2, "Supply only baseUrl and model");
+                let endpoint = details
+                    .get("baseUrl")
+                    .and_then(Value::as_str)
+                    .context("Supply only baseUrl and model")?;
+                let model = details
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .context("Supply only baseUrl and model")?;
+                let profile = &mut config["acp"]["backends"]["soulsteads"];
+                if Catalog::read(profile)?.is_none() {
+                    ensure!(initial_agent.config["acp"]["backends"]["soulsteads"]["env"]["HARNESS_BASE_URL"].as_str() == Some(endpoint),
+                        "First preset must match the current resolved native Harness endpoint");
+                    if let Some(old_model) = profile["sessionDefaults"]["model"].as_str() {
+                        ensure!(
+                            old_model == model,
+                            "First preset must match the current session default model"
+                        );
+                    }
+                    ensure!(
+                        profile.is_object(),
+                        "Native Harness launch profile is not configured"
+                    );
+                    profile["env"]["HARNESS_BASE_URL"] = json!(endpoint);
+                    profile["sessionDefaults"]["model"] = json!(model);
+                    profile["workspaceHarnessProvider"] = json!({"baseline":preset,"selected":preset,
+                        "presets":[{"id":preset,"baseUrl":endpoint,"model":model}]});
+                } else {
+                    profile["workspaceHarnessProvider"]["presets"]
+                        .as_array_mut()
+                        .context("Invalid preset catalog")?
+                        .push(json!({"id":preset,"baseUrl":endpoint,"model":model}));
+                }
+                Catalog::read(profile)?
+                    .context("Invalid native Harness provider preset enrollment")?;
+                Some("soulsteads".into())
+            }
+        };
+        stage.set("The resulting gateway configuration is invalid. Check connector credentials, allowed users and backend compatibility.");
+        let checked = Gateway::load(raw.clone(), &environment)?;
+        if let Some(backend) = selected {
+            stage.set("The selected backend is unavailable in the current gateway environment.");
+            let checked_agent = checked
+                .agents
+                .iter()
+                .find(|entry| entry.id == agent)
+                .context("Unknown Workspace agent")?;
+            valid_backend(&checked_agent.config, &backend, &environment)?;
+        }
+        if raw == before {
+            return Ok(());
+        }
+        stage.set("Could not serialize the resulting configuration.");
+        let mut saved = serde_json::to_vec_pretty(&raw)?;
+        saved.push(b'\n');
+        stage.set("The saved manifest changed. Inspect it and retry.");
+        ensure!(
+            disk.read()?.as_deref() == Some(bytes.as_slice()),
+            "Manifest changed; retry"
+        );
+        stage.set("Save outcome uncertain. Inspect the saved configuration before retrying.");
+        disk.write(&saved, false)?;
+        Ok(())
+    };
+    // Inner parse/validation and filesystem errors may include private input.
+    // Keep the CLI failure categorical and never emit raw error chains.
+    operation().map_err(|_| anyhow::anyhow!("{}", stage.get()))
 }
 
 fn revision(nonce: Uuid, bytes: &[u8]) -> String {

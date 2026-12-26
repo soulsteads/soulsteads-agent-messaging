@@ -529,7 +529,7 @@ mod configuration_fields;
 #[cfg(unix)]
 pub(crate) mod directory_choices;
 #[cfg(unix)]
-pub use configuration::ConfigurationEditor;
+pub use configuration::{ConfigurationEditor, OfflineChange, configure_offline, parse_setup_details};
 #[cfg(unix)]
 mod login;
 #[cfg(unix)]

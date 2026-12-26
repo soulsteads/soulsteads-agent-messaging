@@ -3,7 +3,7 @@
 **[Agent Messaging](../README.md)**  /  [All guides](guide.md)
 
 Install and sign in to the agent you want to use, then choose a connector below.
-Telegram has a guided installer; the other connectors use manual configuration.
+Telegram has a guided installer. Configure other connectors from the private Workspace, the headless CLI, or a manual manifest.
 For your first reply, use a private chat or test channel, allow only intended
 users, and keep tokens out of version control.
 
@@ -25,6 +25,94 @@ users, and keep tokens out of version control.
 For manual setup, [build the binary](#before-you-start), then
 [configure a backend and connector](#how-manual-configuration-works). If you
 prefer Docker or Podman, use the [container guide](containers.md).
+
+## Set up without the browser
+
+If the Messaging binary and your chosen backend are already installed, create a
+private standalone Workspace without starting a service. This also creates the
+`local` agent and its private manifest; no browser enrollment is needed to
+configure it from the local terminal.
+
+```sh
+soulsteads-messaging workspace setup --prepare --backend codex
+soulsteads-messaging workspace configure --help
+soulsteads-messaging workspace configure status
+```
+
+By default the configuration lives at
+`~/.soulsteads/messaging/workspace/workspace.json`. Use `--config PATH` for a
+different private gateway manifest and `--agent ID` for a different agent.
+Run setup edits while Messaging is stopped and from its service working
+directory if you rely on a local `.env` file. Edits validate and save the
+configuration atomically; they do not start clients, authenticate against a
+provider, or change a running conversation.
+
+**Connect a chat app.** For Telegram, prepare a private mode-0600 input JSON
+file with `{"token":"{env:TELEGRAM_BOT_TOKEN}"}`, and supply the named token in
+the service environment (never in command arguments or a checked-in file).
+Replace the sample user ID below with the user you intend to admit.
+
+```sh
+soulsteads-messaging workspace configure connector telegram     --enable --allow-user 123456789 --details-stdin < private-telegram.json
+soulsteads-messaging workspace connectors
+```
+
+The corresponding private JSON keys are `accessToken` and `homeserver` for
+Matrix, `token` and `url` for Mattermost, `botToken` and `appToken` for Slack,
+and `botToken` for Discord. WhatsApp uses host-side pairing instead of
+credentials in this file. See the relevant platform guide above for creating
+the bot and obtaining user IDs. The same JSON input may also contain typed
+advanced connector settings, for example `{"threadIsolation":true}` or
+`{"attachments.maxFilesPerMessage":2}` where supported. Use `--disable` to
+turn a connector off. Saved settings are not proof of a live connection.
+
+**Choose a backend and defaults.** Install and configure the backend first;
+Messaging selects its launcher and stages options for future sessions, not
+provider sign-in. For example:
+
+```sh
+soulsteads-messaging workspace configure backend pi --model your-model-id
+```
+
+For Codex, Claude Code, OpenCode, Pi and Copilot, configure the model provider
+and its credentials using that backend's native configuration. For the
+dedicated native Soulsteads Harness backend, first prepare its reviewed
+provider TOML and state directory as described in
+[Native Harness Workspace setup](PRIVATE-WORKSPACE.md#native-harness-endpoint-and-model-presets-host-enrollment).
+The TOML must use `provider.base_url_env = "HARNESS_BASE_URL"` and the main
+model must be advertised by the backend. In a fresh dedicated profile, enroll
+the current endpoint and model as the baseline using a private JSON object
+with `baseUrl` and `model` (no credentials in the URL). Then enroll other
+approved endpoint/model pairs under distinct preset IDs. Enrolling an
+additional pair does not select it. Review ownership and access for each
+destination: selecting a different endpoint can send the existing provider
+credential and prompt data there.
+
+```sh
+soulsteads-messaging workspace configure endpoint baseline --enroll-stdin < baseline.json
+soulsteads-messaging workspace configure endpoint another --enroll-stdin < another.json
+soulsteads-messaging workspace configure endpoint another
+```
+
+Run `workspace configure status` to list saved endpoint-preset IDs and see the selected choice without showing URLs.
+The first baseline must match the resolved existing Harness endpoint and
+current session-default model if set. The same existing Workspace-only,
+non-linked agent restriction and endpoint identity checks apply. TLS URLs and
+literal loopback HTTP URLs are supported; URLs with embedded credentials,
+queries, or fragments are refused. Endpoint changes do not silently resume
+old sessions at a different destination.
+
+**Check and start.** Validate your edited manifest and run in the foreground:
+
+```sh
+soulsteads-messaging --config "$HOME/.soulsteads/messaging/workspace/workspace.json" --check-config
+soulsteads-messaging --config "$HOME/.soulsteads/messaging/workspace/workspace.json" --serve
+```
+
+Alternatively restart an already installed service using its normal service
+manager. Check a real reply on your intended chat app before calling its
+connection ready. The browser login remains separate if you decide to use it
+later.
 
 ## Before you start
 
