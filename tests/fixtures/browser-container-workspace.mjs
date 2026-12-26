@@ -9,8 +9,8 @@ import {resolve} from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 
 const [engine, image, mode] = process.argv.slice(2);
-assert(['docker','podman'].includes(engine) && image && (!mode || mode==='--quickstart'));
-const quickstart=mode==='--quickstart';
+assert(['docker','podman'].includes(engine) && image && (!mode || ['--quickstart','--recovery'].includes(mode)));
+const quickstart=mode==='--quickstart', recovery=mode==='--recovery';
 const id = 'messaging-workspace-' + randomBytes(8).toString('hex');
 const compose = engine === 'docker';
 const volume = compose ? id + '_data' : id;
@@ -171,7 +171,46 @@ try{
   assert.deepEqual(initial,{source:'saved_manifest',setupOnly:true,connectionVerified:false,agent:null});
   oneshot(['-ec','test "$(stat -c "%u:%a" "$1")" = 10001:600; test "$(stat -c "%u:%a" "$2")" = 10001:700','sh',manifest,root+'/workspace'],
     {entrypoint:'sh',label:'Private manifest and state modes'});
-  if(quickstart){
+  if(recovery){
+    // Model a genuine interruption: preparation and code issuance finished,
+    // but the service was never started. Keep the same named data volume/port.
+    const recoverCode=()=>invoke('python3',['tests/fixtures/container-enrollment-pty.py',engine,
+      'run','--rm','-it','--pull=never','--log-driver','none','--network','none',...common,image,
+      'workspace','issue-enrollment','--directory',root+'/workspace'],{label:'Private recovery enrollment'}).trim();
+    const interruptedCode=recoverCode();
+    assert(/^swe_[A-Za-z0-9_-]{43}$/.test(interruptedCode));
+    cli(['volume','inspect',volume],{label:'Inspect original data volume'});
+    const pendingBefore=oneshot(['-ec','sha256sum "$1"','sh',root+'/workspace/workspace-owner.json'],{entrypoint:'sh',label:'Pending owner verifier digest'});
+    assert.throws(()=>invoke('python3',['tests/fixtures/container-enrollment-pty.py','sh',...helper],{label:'Reject helper over interrupted volume'}));
+    assert.equal(oneshot(['-ec','sha256sum "$1"','sh',root+'/workspace/workspace-owner.json'],{entrypoint:'sh',label:'Pending verifier unchanged by refused helper'}),pendingBefore);
+    // Exact documented read-only startup check and saved-origin inspection.
+    const offline=['run','--rm','--pull=never','--network','none',...common];
+    cli([...offline,image,'--check-startup','--config',manifest],{label:'Validate retained setup manifest'});
+    const savedOrigin=cli([...offline,'--entrypoint','node',image,'-e',
+      'const u=JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8")).privateWorkspace.origin; if(!/^http:\\/\\/127\\.0\\.0\\.1:[0-9]+$/.test(u))process.exit(1); console.log(u+"/");',
+      manifest],{label:'Read only saved local URL'}).trim();
+    assert.equal(savedOrigin,origin+'/');
+    const replacementCode=recoverCode();
+    assert.notEqual(replacementCode,interruptedCode);
+    assert.equal(oneshot(['-ec','sha256sum "$1"','sh',manifest],{entrypoint:'sh',label:'Retained original manifest after code reissue'}),initialManifest);
+    // Start the absent service by its original project/container name.
+    const created=start();
+    assert(created);await ready();
+    // A second lost-code interruption may happen after creating the service.
+    // Stop (do not remove) that exact container, reissue and restart it.
+    if(compose)cli([...project,'stop','messaging'],{label:'Stop existing recovery service'});
+    else cli(['stop','--time','30',id],{label:'Stop existing Podman recovery service'});
+    code=recoverCode();
+    assert.notEqual(code,replacementCode);
+    if(compose)cli([...project,'start','messaging'],{label:'Resume existing Compose service'});
+    else cli(['start',id],{label:'Resume existing Podman service'});
+    setupId=currentContainer();
+    assert.equal(setupId,created,'Recovery of stopped service must retain its container');
+    await ready();
+    assert(!cli(['logs',setupId],{label:'Serving logs contain no pending enrollment code'}).includes(code));
+    assert.equal(oneshot(['-ec','sha256sum "$1"','sh',manifest],{entrypoint:'sh',label:'Same manifest after interrupted recovery'}),initialManifest);
+    console.log(engine+': interrupted preparation/code recovery retained original volume and custom loopback URL, replaced unused code privately, started absent then same stopped service; serving log contains no code.');
+  }else if(quickstart){
     // The existing-volume guard runs before any preparation, enrollment or
     // container start. Repeating the helper cannot rotate the enrollment.
     assert.throws(()=>invoke('python3',['tests/fixtures/container-enrollment-pty.py','sh',...helper],{label:'Reject repeated quickstart'}));
@@ -469,6 +508,12 @@ try{
   assert.equal(oneshot(['-e',launcherProbe,manifest,root],{entrypoint:'node',label:'Retained reviewed Pi launcher fingerprint'}).trim(),installedLauncher);
   assert.deepEqual(errors,[]);
   assert.throws(()=>oneshot(['workspace','issue-enrollment','--directory',root+'/workspace'],{tty:true,label:'Second enrollment'}),'Enrolled owner must not be replaced');
+  if(recovery){
+    const enrolledDigest=oneshot(['-ec','sha256sum "$1"','sh',root+'/workspace/workspace-owner.json'],{entrypoint:'sh',label:'Enrolled owner verifier before refused recovery code'});
+    assert.throws(()=>invoke('python3',['tests/fixtures/container-enrollment-pty.py',engine,'run','--rm','-it','--pull=never','--log-driver','none','--network','none',...common,image,'workspace','issue-enrollment','--directory',root+'/workspace'],{label:'Refuse recovery code for enrolled owner'}));
+    assert.equal(oneshot(['-ec','sha256sum "$1"','sh',root+'/workspace/workspace-owner.json'],{entrypoint:'sh',label:'Enrolled owner verifier unchanged'}),enrolledDigest);
+    console.log(engine+': existing owner refused recovery code and verifier stayed unchanged.');
+  }
   console.log(engine+': fresh private volume, setup-only owner and reviewed installed Pi web staging, Chromium owner enrollment, actual bundled Pi local reply, disabled CLI/browser connector setup, approved staged endpoint and backend selection, logout, container replacement, retained transcript/owner/settings, no replay or native fixture launch passed.');
 }finally{
   if(browser)await browser.close();

@@ -41,28 +41,34 @@ The helper is **fresh-install only**. Its default project/volume name is
 `soulsteads-messaging-workspace_data`). If you already have an installation,
 keep its existing project and volume instead. The helper refuses an existing
 project or named volume and never uses volume deletion or credential reset.
-If first setup fails partway through, keep the volume and follow the manual
-commands below; do not run the helper again on that volume.
+If first setup fails partway through, keep the volume and follow
+[Resume an interrupted first run](#resume-an-interrupted-first-run); do not run
+the helper again on that volume.
 
 Optional: choose `--name my-workspace --port 8788` for a separate fresh
 installation, or use `--skip-build` after building the required local bundled
 image yourself. For a helper-created Compose installation, use the
 same project name in later Compose commands (for the default:
 `docker compose -p soulsteads-messaging-workspace ps`, `stop`, `start`,
-or `down` without `-v`). Do not mix it with the default project name in
-the manual alternative below.
+or `down` without `-v`). Keep the same project name in the manual commands below.
 
 ### Manual Compose alternative
 
 Use this instead of the helper if you want to perform every step yourself.
-The following commands use the current checkout's default Compose project;
-for a helper-created installation, include its `-p` project name.
+The example uses the helper's explicit project name. For a fresh installation
+choose a name that does not exist. For an existing installation, follow the
+recovery or restart steps with the original project name instead.
 
 ```sh
-docker compose build
-docker compose run --rm --no-deps messaging workspace setup --setup-only --prepare
-docker compose run --rm --no-deps messaging workspace issue-enrollment --directory /data/home/.soulsteads/messaging/workspace/workspace
-docker compose up -d --no-build
+name=soulsteads-messaging-workspace
+image=${MESSAGING_IMAGE:-localhost/soulsteads-agent-messaging:harnesses}
+export MESSAGING_IMAGE="$image"
+docker compose -p "$name" build
+docker compose -p "$name" run --rm --no-deps messaging workspace setup --setup-only --prepare
+docker run --rm -it --pull=never --log-driver none --network none --read-only --tmpfs /tmp \
+  -v "${name}_data:/data" "$image" workspace issue-enrollment \
+  --directory /data/home/.soulsteads/messaging/workspace/workspace
+docker compose -p "$name" up -d --no-build
 ```
 
 1. Preparation creates the empty, private Workspace in a named volume and
@@ -73,18 +79,18 @@ docker compose up -d --no-build
    Workspace access key privately as a recovery/integration credential; it
    lives in the named volume at
    `/data/home/.soulsteads/messaging/workspace/login-key`. In a private terminal,
-   retrieve it with `docker compose run --rm --no-deps --entrypoint cat messaging /data/home/.soulsteads/messaging/workspace/login-key`.
+   retrieve it with `docker run --rm -it --pull=never --log-driver none --network none --read-only -v "${name}_data:/data" --entrypoint cat "$image" /data/home/.soulsteads/messaging/workspace/login-key`.
    Do not send it to chat or logs; remove the key file only after safely storing it,
    as the setup CLI instructs.
 3. Choose **Continue setup**, select an installed backend, and save it in the
    owner guide. The service asks you to restart before that backend can run.
-   Run `docker compose stop` followed by `docker compose start`, reopen the
+   Run `docker compose -p "$name" stop` followed by `docker compose -p "$name" start`, reopen the
    same URL, and configure the chosen native client's account/provider inside
    the container under its persistent runtime HOME, not on the host. Open
    **Configuration** to review available backends and connectors. A saved
    backend or installed launcher does not establish that a model is connected.
-4. Check status with `docker compose ps` and
-   `docker compose logs messaging`. Send a short message only after your
+4. Check status with `docker compose -p "$name" ps` and
+   `docker compose -p "$name" logs messaging`. Send a short message only after your
    chosen backend is configured; a real reply is the readiness check.
 
 This recipe intentionally runs the container with the Linux host network:
@@ -108,12 +114,12 @@ reinitializing the volume.
 **Restart and upgrade without redoing onboarding:**
 
 ```sh
-docker compose stop
-docker compose start
+docker compose -p "$name" stop
+docker compose -p "$name" start
 # To rebuild and replace the container, keeping the same project and data volume:
-docker compose down
-docker compose build
-docker compose up -d --no-build
+docker compose -p "$name" down
+docker compose -p "$name" build
+docker compose -p "$name" up -d --no-build
 ```
 
 Do not run setup again on an edited manifest; start with the saved manifest.
@@ -137,7 +143,7 @@ volume=soulsteads-messaging-workspace
 "$engine" volume create "$volume"
 "$engine" run --rm --network none --read-only --tmpfs /tmp -v "$volume:/data" "$image" \
   workspace setup --setup-only --prepare
-"$engine" run --rm -it --network none --read-only --tmpfs /tmp -v "$volume:/data" "$image" \
+"$engine" run --rm -it --pull=never --log-driver none --network none --read-only --tmpfs /tmp -v "$volume:/data" "$image" \
   workspace issue-enrollment --directory /data/home/.soulsteads/messaging/workspace/workspace
 "$engine" run -d --name soulsteads-messaging-workspace --init --network host \
   --read-only --tmpfs /tmp -v "$volume:/data" "$image" \
@@ -149,6 +155,84 @@ in the owner guide, then stop and remove the container (not the named volume)
 and recreate it with the same final `run` command. Configure the selected
 client in the persistent runtime HOME as above. For other host ports, pass
 `--port` at first preparation; the saved manifest controls the listener.
+
+### Resume an interrupted first run
+
+Use the **same engine, name, image and named volume** from your first attempt.
+If no data volume or container was created, run the fresh quickstart again.
+If the volume exists, do not rerun preparation, recreate the volume, delete
+owner files or use `down -v`.
+
+First check the original installation. Use the original project/container
+name (including any custom `--name`) and image override:
+
+```sh
+engine=docker                 # or podman
+name=soulsteads-messaging-workspace
+image=${MESSAGING_IMAGE:-localhost/soulsteads-agent-messaging:harnesses}
+export MESSAGING_IMAGE="$image"
+volume=${name}_data           # for Compose; for Podman set volume=$name
+"$engine" volume inspect "$volume" >/dev/null
+```
+
+If the volume is missing, check the name and engine before doing anything
+else. If the service is already running and you still have a valid enrollment
+code or an enrolled owner, open the original URL; no restart or reissue is
+needed. For a lost or expired code, stop the same service first:
+`docker compose -p "$name" stop` or `podman stop "$name"` (only if its
+container exists).
+
+With the original service stopped or absent, verify the saved manifest and
+print just its original loopback URL (including the configured port). This
+checks the existing volume without displaying the manifest's contents:
+
+```sh
+manifest=/data/home/.soulsteads/messaging/workspace/workspace.json
+"$engine" run --rm --pull=never --network none --read-only --tmpfs /tmp \
+  -v "$volume:/data" "$image" --check-startup --config "$manifest"
+"$engine" run --rm --pull=never --network none --read-only --tmpfs /tmp \
+  -v "$volume:/data" --entrypoint node "$image" -e \
+  'const u=JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8")).privateWorkspace.origin;
+   if(!/^http:\/\/127\.0\.0\.1:[0-9]+$/.test(u))process.exit(1); console.log(u+"/");' "$manifest"
+```
+
+If the manifest is missing, incomplete or fails validation, preserve the volume
+and investigate the previous error; do not assume it is safe to prepare over it.
+A new independent setup needs a different unused name and port.
+
+- **Already enrolled:** do not issue a new code; use the existing owner login.
+- **Not yet enrolled:** if your existing one-time code is still valid, use it.
+  If it is lost or expired, issue a new code while the service is stopped.
+  It expires in 30 minutes and the CLI refuses to replace an enrolled owner.
+  Run this command only in your private interactive terminal, with engine
+  logging disabled for the transient container:
+
+  ```sh
+  "$engine" run --rm -it --pull=never --log-driver none --network none --read-only --tmpfs /tmp \
+    -v "$volume:/data" "$image" workspace issue-enrollment \
+    --directory /data/home/.soulsteads/messaging/workspace/workspace
+  ```
+
+Start the **same** installation. For a stopped Compose container, use
+`docker compose -p "$name" start`. If the service was never created (or was
+removed without deleting the volume), use:
+
+```sh
+docker compose -p "$name" up -d --no-build
+```
+
+With Podman, use `podman start "$name"` if the stopped container exists;
+if it was never created, run the following with the same volume:
+
+```sh
+podman run -d --pull=never --name "$name" --init --network host \
+  --read-only --tmpfs /tmp -v "$volume:/data" "$image" --serve --config "$manifest"
+```
+
+Open the saved URL printed above, enroll or sign in as appropriate and finish
+the guide. This recovery changes neither the port nor the original owner
+credentials, connections or backend choices. Reissuing an unconsumed
+enrollment code invalidates the previous code.
 
 ## Build the minimal image for connector-only use
 
@@ -254,9 +338,10 @@ To use this variant with the same Compose service, build it explicitly, then
 keep its image environment override for subsequent Compose commands:
 
 ```sh
+name=soulsteads-messaging-workspace  # choose an unused project for fresh setup
 export MESSAGING_IMAGE=localhost/soulsteads-agent-messaging:harnesses-with-soulsteads
 docker build --target harnesses-with-soulsteads --tag "$MESSAGING_IMAGE" .
-docker compose run --rm --no-deps --entrypoint sh messaging -i
+docker compose -p "$name" run --rm --no-deps --entrypoint sh messaging -i
 ```
 
 Inside the private container shell, create Harness's config and data home
@@ -296,11 +381,13 @@ into the image. See the
 Prepare a **fresh** Workspace using the reviewed native Harness config:
 
 ```sh
-docker compose run --rm --no-deps messaging workspace setup --prepare --backend soulsteads \
+docker compose -p "$name" run --rm --no-deps messaging workspace setup --prepare --backend soulsteads \
   --harness-config /data/home/.soulsteads/harness/agent.toml \
   --harness-home /data/home/.soulsteads/harness/state
-docker compose run --rm --no-deps messaging workspace issue-enrollment --directory /data/home/.soulsteads/messaging/workspace/workspace
-docker compose up -d --no-build
+docker run --rm -it --pull=never --log-driver none --network none --read-only --tmpfs /tmp \
+  -v "${name}_data:/data" "$MESSAGING_IMAGE" workspace issue-enrollment \
+  --directory /data/home/.soulsteads/messaging/workspace/workspace
+docker compose -p "$name" up -d --no-build
 ```
 
 Open the printed loopback URL, enroll, sign in and send a benign message.
