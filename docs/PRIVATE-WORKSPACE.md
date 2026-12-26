@@ -28,8 +28,11 @@ New user setup in the current source uses the following private paths:
 | Separate Telegram gateway helper state | `~/.soulsteads/messaging/telegram-gateway/` |
 | Downloaded commands | `~/.soulsteads/bin/` |
 
-Both setup roots live below `~/.soulsteads/messaging/`. Pass `--directory` to
-select another private setup root. Earlier directories are left untouched.
+Both setup roots live below `~/.soulsteads/messaging/`. To choose another
+Workspace setup root, use `soulsteads-messaging workspace setup --directory PATH`
+(or pass `--directory PATH` to the Workspace installer). The Telegram gateway
+helper uses `--root PATH` instead: use the same root for its `prepare` and
+`install-service` commands. Earlier directories are left untouched.
 
 **Using the published v0.5.0 binary?** To resume an agent conversation after
 restoring the Workspace, separately back up and restore the backend's native
