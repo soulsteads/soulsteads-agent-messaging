@@ -221,7 +221,7 @@ try{
   // A configuration save must survive container replacement without repeating setup.
   await first.page.getByRole('button',{name:'Configuration',exact:true}).click();
   const panel=first.page.locator('#workspace-configuration');
-  const backend=panel.getByLabel('Default backend',{exact:true});
+  const backend=panel.getByRole('combobox',{name:'Default backend',exact:true});
   try{
     assert.equal(await backend.inputValue(),'pi');
   }catch(error){
@@ -241,7 +241,7 @@ try{
   }
   await backend.selectOption('codex');
   const saved=first.page.waitForResponse(r=>r.request().method()==='PATCH'&&new URL(r.url()).pathname==='/api/configuration');
-  await panel.locator('form').filter({has:backend}).getByRole('button',{name:'Save changes',exact:true}).click();
+  await panel.locator('section').filter({has:first.page.getByRole('heading',{name:'Agent backend',exact:true})}).getByRole('button',{name:'Save changes',exact:true}).click();
   assert.equal((await saved).status(),200);
   await first.page.getByRole('button',{name:'Sign out',exact:true}).click();
   await first.page.getByRole('heading',{name:'Sign in',exact:true}).waitFor();
@@ -256,7 +256,7 @@ try{
   await selectLocal(second);
   await second.page.getByText(expectedReply,{exact:true}).waitFor();
   await second.page.getByRole('button',{name:'Configuration',exact:true}).click();
-  const retained=second.page.locator('#workspace-configuration').getByLabel('Default backend',{exact:true});
+  const retained=second.page.locator('#workspace-configuration').getByRole('combobox',{name:'Default backend',exact:true});
   assert.equal(await retained.inputValue(),'codex');
   assert.equal(providerRequests,1,'Recreation must not replay a prompt');
   await second.context.close();
