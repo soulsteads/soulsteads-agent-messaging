@@ -536,6 +536,10 @@ pub(crate) fn normalize(mut supplied: Value, env: &BTreeMap<String, String>) -> 
     if let Some(profiles) = value["acp"]["backends"].as_object() {
         for (id, profile) in profiles {
             crate::backend::session_defaults::SessionDefaults::read(profile)?;
+            if profile.get(crate::backend::harness_generated::FIELD).is_some() {
+                ensure!(id == "soulsteads", "Generated profiles are only supported for native Harness");
+                crate::backend::harness_generated::Generated::read(profile)?;
+            }
             if profile.get("workspaceHarnessProvider").is_some() {
                 ensure!(id == "soulsteads", "Provider presets are only supported for native Harness");
                 crate::backend::harness_provider::Catalog::read(profile)?;

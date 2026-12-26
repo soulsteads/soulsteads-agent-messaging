@@ -794,8 +794,9 @@ impl Workspace {
             )
             .route(
                 "/api/configuration/complete-setup",
-                post(complete_web_setup).layer(DefaultBodyLimit::max(4096)),
+                post(complete_web_setup).layer(DefaultBodyLimit::max(8 * 1024)),
             )
+            .route("/api/configuration/discard-setup",post(discard_web_setup).layer(DefaultBodyLimit::max(1024)))
             .route(
                 "/api/configuration/stage-credentials",
                 post(stage_connector_credentials).layer(DefaultBodyLimit::max(16 * 1024)),
@@ -1477,10 +1478,11 @@ struct WebSetupCompletion {
     revision:String,
     backend:String,
     selection:String,
+    harness:Option<super::setup_web::HarnessInput>,
 }
 
 async fn complete_web_setup(
-    State(app):State<App>, headers:HeaderMap, Json(input):Json<WebSetupCompletion>,
+    State(app):State<App>, headers:HeaderMap, input:std::result::Result<Json<WebSetupCompletion>,axum::extract::rejection::JsonRejection>,
 )->Api<Json<Value>>{
     if !credential_owner(&app,&headers){
         return Err((StatusCode::FORBIDDEN,"Sign in with the enrolled owner account to complete setup."));
@@ -1489,13 +1491,26 @@ async fn complete_web_setup(
     if !app.config.setup_only() || !app.agents.is_empty() {
         return Err((StatusCode::UNPROCESSABLE_ENTITY,"This Workspace is already configured."));
     }
+    let Json(input)=input.map_err(|_|(StatusCode::UNPROCESSABLE_ENTITY,"Invalid backend setup settings."))?;
     let editor=app.editor.clone().ok_or(EDITOR_DISABLED)?;
     let mut value=tokio::task::spawn_blocking(move ||
-        editor.complete_web_setup(&input.revision,&input.backend,&input.selection))
+        editor.complete_web_setup(&input.revision,&input.backend,&input.selection,input.harness))
         .await.map_err(|_|STORAGE)?.map_err(configuration_failure)?;
     // The response remains the setup-only view. No active Bridge is added.
     decorate_credential_owner(&app,&headers,&mut value);
     Ok(Json(value))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebSetupDiscard {revision:String}
+async fn discard_web_setup(State(app):State<App>, headers:HeaderMap, Json(input):Json<WebSetupDiscard>)->Api<Json<Value>> {
+    if !credential_owner(&app,&headers){return Err((StatusCode::FORBIDDEN,"Sign in with the enrolled owner account to discard setup."));}
+    if app.stopping.load(Ordering::SeqCst){return Err(STOPPING);}
+    if !app.config.setup_only() || !app.agents.is_empty(){return Err((StatusCode::UNPROCESSABLE_ENTITY,"This Workspace is already configured."));}
+    let editor=app.editor.clone().ok_or(EDITOR_DISABLED)?;
+    let mut value=tokio::task::spawn_blocking(move||editor.discard_web_setup(&input.revision)).await.map_err(|_|STORAGE)?.map_err(configuration_failure)?;
+    decorate_credential_owner(&app,&headers,&mut value);Ok(Json(value))
 }
 
 #[derive(serde::Deserialize)]

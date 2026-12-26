@@ -219,6 +219,15 @@ impl Gateway {
         // a dedicated enrolled agent must not acquire chat connector or Agent
         // Network access while retaining its Workspace-only provider choices.
         for agent in &result {
+            if agent.config["acp"]["backends"]["soulsteads"].get(crate::backend::harness_generated::FIELD).is_some() {
+                let workspace = private_workspace.as_ref().filter(|workspace| workspace.includes(&agent.id))
+                    .context("Generated native Harness requires a dedicated Workspace agent")?;
+                let network = workspace.agent_network();
+                ensure!(agent.home_link.is_none()
+                    && agent.config["agentMessaging"]["tools"]["enabled"] != true
+                    && !(network.enabled && network.peers.iter().any(|peer| peer.agent == agent.id)),
+                    "Generated native Harness does not grant linked profiles or agent collaboration tools");
+            }
             if agent.config["acp"]["backends"]["soulsteads"]
                 .get("workspaceHarnessProvider")
                 .is_some()

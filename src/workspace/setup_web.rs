@@ -1,6 +1,10 @@
 //! Offline, bounded backend selection in an authenticated setup-only Workspace.
 //! The browser can choose a fixed backend ID and an opaque observed identity,
 //! not a command, directory path, environment value or provider destination.
+use crate::backend::{
+    harness_generated::{self, ProviderKind},
+    harness_provider,
+};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -18,6 +22,7 @@ const BACKENDS: &[(&str, &str, &str)] = &[
     ("claude", "Claude Code", "CLAUDE_CODE_EXECUTABLE"),
     ("opencode", "OpenCode", "OPENCODE_PATH"),
     ("pi", "Pi", "PI_PATH"),
+    ("soulsteads", "Soulsteads Agent Harness", ""),
 ];
 
 struct Launcher {
@@ -57,7 +62,12 @@ fn safe_entries(environment: &BTreeMap<String, String>) -> Vec<PathBuf> {
 }
 
 fn trusted_launcher(entry: &Path, backend: &str, search: &str, nonce: Uuid) -> Option<Launcher> {
-    let named = entry.join(backend);
+    let name = if backend == "soulsteads" {
+        "soulsteads-harness"
+    } else {
+        backend
+    };
+    let named = entry.join(name);
     let link = fs::symlink_metadata(&named).ok()?;
     if !owner_controlled(&link)
         || (!link.file_type().is_symlink() && (!link.is_file() || link.mode() & 0o022 != 0))
@@ -117,15 +127,63 @@ fn find(backend: &str, environment: &BTreeMap<String, String>, nonce: Uuid) -> O
         .find_map(|entry| trusted_launcher(entry, backend, &search, nonce))
 }
 
+fn endpoint(environment: &BTreeMap<String, String>) -> Option<&str> {
+    environment
+        .get(harness_generated::ENDPOINT_ENV)
+        .map(String::as_str)
+        .filter(|endpoint| harness_provider::valid_endpoint(endpoint))
+}
+fn host_key(environment: &BTreeMap<String, String>) -> Option<&str> {
+    environment
+        .get(harness_generated::KEY_ENV)
+        .map(String::as_str)
+        .filter(|value| harness_generated::valid_key(value))
+}
+fn harness_selection(launcher: &Launcher, endpoint: &str, host_key_available: bool) -> String {
+    // The host explicitly admitted this exact destination through its startup
+    // environment. The browser can choose the observed admission, not a URL.
+    let mut hash = Sha256::new();
+    hash.update(launcher.selection.as_bytes());
+    hash.update((endpoint.len() as u64).to_le_bytes());
+    hash.update(endpoint.as_bytes());
+    hash.update([u8::from(host_key_available)]);
+    format!("{:x}", hash.finalize())
+}
+
 pub(super) fn candidates(environment: &BTreeMap<String, String>, nonce: Uuid) -> Vec<Value> {
-    BACKENDS
-        .iter()
-        .map(|(backend, label, _)| {
-            let launcher = find(backend, environment, nonce);
-            json!({"id":backend,"label":label,"available":launcher.is_some(),
-            "selection":launcher.map(|item|item.selection)})
-        })
-        .collect()
+    BACKENDS.iter().map(|(backend,label,_)|{
+        let launcher=find(backend,environment,nonce);
+        if *backend=="soulsteads" {
+            let admitted=endpoint(environment);
+            let host_key_available=host_key(environment).is_some();
+            let selection=launcher.as_ref().zip(admitted).map(|(launcher,endpoint)|harness_selection(launcher,endpoint,host_key_available));
+            json!({"id":backend,"label":label,"available":selection.is_some(),"selection":selection,
+                "launcherAvailable":launcher.is_some(),"providerEndpoint":admitted,"hostCredentialAvailable":host_key_available})
+        } else {
+            json!({"id":backend,"label":label,"available":launcher.is_some(),"selection":launcher.map(|item|item.selection)})
+        }
+    }).collect()
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct HarnessInput {
+    kind: ProviderKind,
+    model: String,
+    authentication: Authentication,
+    api_key: Option<String>,
+}
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Authentication {
+    None,
+    Host,
+    Provided,
+}
+
+pub(super) struct Completion {
+    pub(super) manifest: Value,
+    pub(super) generated: Option<tempfile::TempDir>,
 }
 
 pub(super) fn complete(
@@ -134,9 +192,10 @@ pub(super) fn complete(
     raw: &Value,
     backend: &str,
     selection: &str,
+    harness: Option<HarnessInput>,
     environment: &BTreeMap<String, String>,
     nonce: Uuid,
-) -> Result<Value> {
+) -> Result<Completion> {
     // Browser completion never creates arbitrary directories, changes a
     // configured Workspace, or turns on a running backend.
     for directory in [
@@ -158,30 +217,120 @@ pub(super) fn complete(
         .context("Unsupported setup backend")?;
     let launcher = find(backend, environment, nonce)
         .context("Backend is not installed at a trusted location")?;
-    ensure!(
-        launcher.selection == selection,
-        "Backend launcher changed since it was reviewed"
-    );
-    let mut profile_env = serde_json::Map::new();
-    profile_env.insert(
-        (*key).into(),
-        json!(
-            launcher
-                .path
-                .to_str()
-                .context("Launcher must use a UTF-8 path")?
-        ),
-    );
-    profile_env.insert("PATH".into(), json!(launcher.search));
     let mut profiles = serde_json::Map::new();
-    profiles.insert(
-        backend.into(),
-        json!({"command":format!("builtin:{backend}"),"args":[],"env":profile_env}),
-    );
+    let mut generated = None;
+    if backend == "soulsteads" {
+        let input = harness.context("Supply the native Harness model settings")?;
+        let endpoint = endpoint(environment).context("No host-approved Harness endpoint")?;
+        let host_key = host_key(environment);
+        ensure!(
+            harness_selection(&launcher, endpoint, host_key.is_some()) == selection,
+            "Backend or endpoint changed since it was reviewed"
+        );
+        let key = match (input.authentication, input.api_key.as_deref()) {
+            (Authentication::None, None) => None,
+            (Authentication::Host, None) => {
+                host_key.context("Host model credential is not available")?;
+                Some("{env:HARNESS_API_KEY}")
+            }
+            (Authentication::Provided, Some(value)) if harness_generated::valid_key(value) => {
+                Some(value)
+            }
+            _ => anyhow::bail!("Invalid model credential selection"),
+        };
+        // A key must not be repeated in model metadata that is shown to the owner.
+        let actual_key = match key {
+            Some("{env:HARNESS_API_KEY}") => host_key,
+            other => other,
+        };
+        ensure!(
+            !actual_key.is_some_and(|key| input.model.contains(key) || endpoint.contains(key)),
+            "Credential cannot be part of model metadata"
+        );
+        let prepared = harness_generated::prepare(
+            root,
+            &launcher.path,
+            &launcher.search,
+            endpoint,
+            &input.model,
+            input.kind,
+            key,
+        )?;
+        profiles.insert(backend.into(), prepared.profile);
+        generated = Some(prepared.directory);
+    } else {
+        ensure!(harness.is_none(), "Model settings require native Harness");
+        ensure!(
+            launcher.selection == selection,
+            "Backend launcher changed since it was reviewed"
+        );
+        let mut profile_env = serde_json::Map::new();
+        profile_env.insert(
+            (*key).into(),
+            json!(
+                launcher
+                    .path
+                    .to_str()
+                    .context("Launcher must use a UTF-8 path")?
+            ),
+        );
+        profile_env.insert("PATH".into(), json!(launcher.search));
+        profiles.insert(
+            backend.into(),
+            json!({"command":format!("builtin:{backend}"),"args":[],"env":profile_env}),
+        );
+    }
     let acp = json!({"defaultBackend":backend,"agentHome":root.join("files"),"backends":profiles});
     let mut candidate = super::setup::manifest(root, Some(acp), port, None)?;
     candidate["privateWorkspace"]["configurationEditor"] = true.into();
-    // Validate the full existing gateway contract and trusted descriptors.
     crate::gateway::Gateway::load(candidate.clone(), environment)?;
-    Ok(candidate)
+    Ok(Completion {
+        manifest: candidate,
+        generated,
+    })
+}
+
+/// Stopped-host equivalent uses the same fixed destination and model schema.
+/// The CLI never accepts a raw key argument: only the explicitly selected
+/// host HARNESS_API_KEY reference, or no credential.
+pub(super) fn complete_host_harness(
+    root: &Path,
+    port: u16,
+    raw: &Value,
+    protocol: &str,
+    model: &str,
+    use_host_key: bool,
+    environment: &BTreeMap<String, String>,
+) -> Result<Completion> {
+    let kind = match protocol {
+        "openai-compat" => ProviderKind::OpenAiCompat,
+        "openai-responses" => ProviderKind::OpenAiResponses,
+        _ => anyhow::bail!("Unsupported provider protocol"),
+    };
+    let nonce = Uuid::new_v4();
+    let launcher = find("soulsteads", environment, nonce)
+        .context("Native Harness is not installed at a trusted location")?;
+    let endpoint = endpoint(environment)
+        .context("Set an explicit safe HARNESS_BASE_URL in the host environment")?;
+    let identity = harness_selection(&launcher, endpoint, host_key(environment).is_some());
+    let input = HarnessInput {
+        kind,
+        model: model.to_owned(),
+        authentication: if use_host_key {
+            Authentication::Host
+        } else {
+            Authentication::None
+        },
+        api_key: None,
+    };
+    complete(
+        root,
+        port,
+        raw,
+        "soulsteads",
+        &identity,
+        Some(input),
+        environment,
+        nonce,
+    )
 }

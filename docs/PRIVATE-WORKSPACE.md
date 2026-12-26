@@ -304,8 +304,9 @@ launcher invalidate the selection; refresh detected backends and choose again.
 If no supported launcher is available, install and sign in to your chosen
 backend on the host and refresh. The browser neither installs software nor runs
 arbitrary commands. If the launcher is not visible on the service PATH, restart
-the service or use the stopped CLI completion below. Native Soulsteads Agent
-Harness still requires the host-reviewed configuration and Harness home.
+the service or use the stopped CLI completion below. Native Soulsteads Agent Harness supports a dedicated first-run profile if
+`HARNESS_BASE_URL` is explicitly set in the service environment. Existing
+reviewed Harness profiles still use their host-managed configuration and home.
 
 For a completely headless setup, stop the setup-only service and complete the
 same Workspace through the CLI (for example, Codex):
@@ -335,6 +336,51 @@ continues to use the workspace from its reviewed configuration.
 Published releases may not include these source-build commands yet.
 
 ## Guided Soulsteads Agent Harness setup (source builds)
+
+### Start a new ordinary-chat Harness profile from the web
+
+An empty setup-only Workspace can detect a separately installed release of
+Soulsteads Agent Harness and use a destination that the host has explicitly
+approved. It does not automatically install anything or discover arbitrary
+network endpoints. Set `HARNESS_BASE_URL` to your exact HTTPS or literal HTTP
+loopback model base URL in the **Messaging service environment**. For example,
+for a foreground setup using a local model server (replace the URL with your
+actual approved server):
+
+```bash
+HARNESS_BASE_URL=http://127.0.0.1:8000/v1 soulsteads-messaging --serve --config ~/.soulsteads/messaging/workspace/workspace.json
+```
+
+For a user service or container, supply the same variable in its host-managed
+launch environment and restart the setup-only process. If already installed,
+Harness must be visible on its trusted service PATH. Sign in as the enrolled
+owner, select **Soulsteads Agent Harness**, review the displayed destination,
+choose the provider protocol and enter the exact model ID. Use no key, the
+explicit `HARNESS_API_KEY` host environment credential, or enter a dedicated
+API key in the write-only field. The Responses protocol requires a key.
+A browser-entered key is stored only in the private mode-0600 Messaging
+manifest and is never shown again; the generated TOML names the credential
+environment variable, not its value. Back up this private configuration as
+sensitive data. Use a dedicated key for this exact approved destination.
+
+Choose **Save backend and continue**, then restart Messaging from the host. Before restart,
+**Discard saved setup** removes the staged backend and credential from the
+manifest and requires a freshly reviewed selection. Unused generated TOML
+contains no key and remains private. This action never affects a running
+agent. The generated native profile and session home are separate private directories; they grant no
+tools, commands, MCP servers, linked profiles or peer delegation, and use the
+private files directory as the working directory. Save confirms the exact
+configuration, **not** provider authentication, model availability or a
+successful reply. Send your first ordinary chat message after restart to
+verify it with your chosen provider. Changes to the ambient endpoint cannot
+redirect a saved profile, and edits to the generated TOML or model binding
+are rejected. For another endpoint or model, prepare a separate reviewed
+profile; existing chats are not silently rebound. To withdraw the pending
+host endpoint approval before saving, remove `HARNESS_BASE_URL` from the
+service environment and restart the setup-only process. No browser-provided
+URL or key is used to probe a server during setup.
+
+### Use an existing reviewed Harness profile
 
 If your Messaging build lists `soulsteads` in `workspace setup --help`,
 you can select a separately installed native Harness. The published v0.7.0

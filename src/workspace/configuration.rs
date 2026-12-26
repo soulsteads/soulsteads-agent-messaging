@@ -26,6 +26,7 @@ pub struct ConfigurationEditor {
     disk: Mutex<Disk>,
     manifest_root: std::path::PathBuf,
     setup_completion_revision: Mutex<Option<String>>,
+    setup_selection_nonce: Mutex<Uuid>,
     owner: String,
     origin: String,
     setup_only: bool,
@@ -709,6 +710,7 @@ impl ConfigurationEditor {
             disk: Mutex::new(disk),
             manifest_root: parent.to_owned(),
             setup_completion_revision: Mutex::default(),
+            setup_selection_nonce: Mutex::new(Uuid::new_v4()),
             owner: workspace.owner.clone(),
             origin: workspace.origin.clone(),
             setup_only: workspace.setup_only(),
@@ -921,20 +923,25 @@ impl ConfigurationEditor {
     /// Complete only an unchanged setup-only manifest. Its running listener
     /// remains setup-only with no Bridge bindings, even after durable save.
     pub(super) fn complete_web_setup(
-        &self, expected:&str, backend:&str, selection:&str,
+        &self, expected:&str, backend:&str, selection:&str, harness:Option<super::setup_web::HarnessInput>,
     )->std::result::Result<Value,Failure>{
         if !self.setup_only { return Err(Failure::InvalidField); }
         let disk=self.disk.lock().map_err(|_|Failure::Unavailable)?;
         let (bytes,raw)=self.read(&disk)?;
         if revision(self.nonce,&bytes)!=expected { return Err(Failure::Changed); }
-        let port=url::Url::parse(&self.origin).ok().and_then(|url|url.port()).ok_or(Failure::InvalidGateway)?;
-        let candidate=super::setup_web::complete(&self.manifest_root,port,&raw,backend,selection,&self.environment,self.nonce)
+        let port=url::Url::parse(&self.origin).ok().and_then(|url|url.port_or_known_default()).ok_or(Failure::InvalidGateway)?;
+        let selection_nonce=*self.setup_selection_nonce.lock().map_err(|_|Failure::Unavailable)?;
+        let completion=super::setup_web::complete(&self.manifest_root,port,&raw,backend,selection,harness,&self.environment,selection_nonce)
             .map_err(|_|Failure::InvalidField)?;
+        let candidate=completion.manifest;
         let checked=Gateway::load(candidate.clone(),&self.environment).map_err(|_|Failure::InvalidGateway)?;
         if disk.read().map_err(|_|Failure::Unavailable)?.as_deref()!=Some(bytes.as_slice()) {
             return Err(Failure::Changed);
         }
         let saved=serde_json::to_vec_pretty(&candidate).map_err(|_|Failure::InvalidField)?;
+        // Keep the new profile before manifest publication; a failed fsync
+        // can follow a successful rename. Never delete a referenced profile.
+        if let Some(generated)=completion.generated { let _ = generated.keep(); }
         let write=disk.write(&saved,false);
         disk.confirm_pending_publication().map_err(|_|Failure::Unavailable)?;
         if disk.read().map_err(|_|Failure::Unavailable)?.as_deref()!=Some(saved.as_slice()){
@@ -946,13 +953,43 @@ impl ConfigurationEditor {
         Ok(self.view(&saved,&candidate,checked))
     }
 
+    /// Discard only a future-agent manifest staged by this exact, still-empty
+    /// process. Never edit a running agent or reuse its prior selection token.
+    pub(super) fn discard_web_setup(&self, expected:&str)->std::result::Result<Value,Failure>{
+        if !self.setup_only{return Err(Failure::InvalidField);}
+        let disk=self.disk.lock().map_err(|_|Failure::Unavailable)?;
+        let (bytes,_raw)=self.read(&disk)?;
+        if revision(self.nonce,&bytes)!=expected{return Err(Failure::Changed);}
+        let mut staged=self.setup_completion_revision.lock().map_err(|_|Failure::Unavailable)?;
+        if staged.as_deref()!=Some(expected){return Err(Failure::InvalidField);}
+        let port=url::Url::parse(&self.origin).ok().and_then(|url|url.port_or_known_default()).ok_or(Failure::InvalidGateway)?;
+        let candidate=super::setup::manifest(&self.manifest_root,None,port,None).map_err(|_|Failure::InvalidGateway)?;
+        let checked=Gateway::load(candidate.clone(),&self.environment).map_err(|_|Failure::InvalidGateway)?;
+        if disk.read().map_err(|_|Failure::Unavailable)?.as_deref()!=Some(bytes.as_slice()){return Err(Failure::Changed);}
+        // Rotate even if the subsequent write outcome is uncertain. Old
+        // selections must not become valid again when the old manifest returns.
+        *self.setup_selection_nonce.lock().map_err(|_|Failure::Unavailable)?=Uuid::new_v4();
+        let saved=serde_json::to_vec_pretty(&candidate).map_err(|_|Failure::InvalidField)?;
+        let write=disk.write(&saved,false);
+        disk.confirm_pending_publication().map_err(|_|Failure::Unavailable)?;
+        if disk.read().map_err(|_|Failure::Unavailable)?.as_deref()!=Some(saved.as_slice()){
+            let _=write;return Err(Failure::Unavailable);
+        }
+        *staged=None;
+        // Generated profile fragments contain no key. Keep them private rather
+        // than risk deleting a directory referenced by an uncertain manifest.
+        Ok(self.view(&saved,&candidate,checked))
+    }
+
     fn view(&self, bytes: &[u8], raw: &Value, checked: Gateway) -> Value {
         let revision = revision(self.nonce, bytes);
         let setup_staged=self.setup_only && checked.workspace.as_ref().is_some_and(|workspace| !workspace.setup_only());
         let setup_backend=setup_staged.then(|| checked.agents.first()
             .and_then(|agent| agent.config["acp"]["defaultBackend"].as_str()).map(str::to_owned)).flatten();
+        let setup_provider=setup_staged.then(||checked.agents.first().and_then(|agent|
+            crate::backend::harness_generated::Generated::read(&agent.config["acp"]["backends"]["soulsteads"]).ok().flatten()).map(|generated|generated.view())).flatten();
         let setup_candidates=if self.setup_only && !setup_staged {
-            super::setup_web::candidates(&self.environment,self.nonce)
+            self.setup_selection_nonce.lock().map(|nonce|super::setup_web::candidates(&self.environment,*nonce)).unwrap_or_default()
         }else{Vec::new()};
         let mut network = checked
             .workspace
@@ -977,6 +1014,11 @@ impl ConfigurationEditor {
                     let defaults = profile.and_then(|profile| SessionDefaults::read(profile).ok()).unwrap_or_default();
                     let mut info = json!({"id":id, "label":label, "available": valid_backend(&agent.config, id, &self.environment).is_ok(),
                         "sessionDefaults":defaults});
+                    if *id == "soulsteads" {
+                        if let Ok(Some(generated))=crate::backend::harness_generated::Generated::read(&acp["backends"]["soulsteads"]) {
+                            info["harnessGenerated"]=generated.view();
+                        }
+                    }
                     if *id == "soulsteads" && profile.is_some_and(|p| p.get("workspaceHarnessProvider").is_some()) {
                         info["harnessProviderEnrolled"] = true.into();
                         if let Some(catalog) = self.harness_catalog(raw_agent, &agent) {
@@ -1007,7 +1049,7 @@ impl ConfigurationEditor {
                     view["telegramCredentialWriteAllowed"] = json!(self.credential_write_allowed(raw, &agent.id));
                 Some(view)
             }).collect();
-        json!({"setupOnly": self.setup_only, "setupCompletionStaged":setup_staged,"setupCompletionBackend":setup_backend,"setupCandidates":setup_candidates, "pendingRestart": revision != self.started, "revision":revision, "agents":agents,
+        json!({"setupOnly": self.setup_only, "setupCompletionStaged":setup_staged,"setupCompletionBackend":setup_backend,"setupCompletionProvider":setup_provider,"setupCandidates":setup_candidates, "pendingRestart": revision != self.started, "revision":revision, "agents":agents,
             "telegramLiveApplyEnrolled": self.telegram_live_apply && raw["privateWorkspace"]["telegramLiveApply"] == true,
             "agentNetwork":{"supported":cfg!(feature = "agent-network"),"settings":network}})
     }
@@ -1188,7 +1230,7 @@ impl ConfigurationEditor {
                         .as_object_mut()
                         .ok_or(Failure::InvalidGateway)?
                 };
-                if backend == "soulsteads" && profile.contains_key("workspaceHarnessProvider") {
+                if backend == "soulsteads" && (profile.contains_key("workspaceHarnessProvider") || profile.contains_key(crate::backend::harness_generated::FIELD)) {
                     return Err(Failure::InvalidField);
                 }
                 SessionDefaults::save(profile, values).map_err(|_| Failure::InvalidField)?;
