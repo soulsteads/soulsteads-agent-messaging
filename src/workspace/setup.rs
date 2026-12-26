@@ -830,8 +830,8 @@ pub async fn run(request: Request) -> Result<()> {
         "Run setup as your normal user, not root."
     );
     let mode = request.mode;
-    let root = match request.directory {
-        Some(path) => path,
+    let root = match request.directory.as_ref() {
+        Some(path) => path.clone(),
         None => {
             let home = PathBuf::from(env::var_os("HOME").context("HOME is not set.")?);
             ensure!(home.is_absolute() && home.canonicalize()? == home,
