@@ -53,6 +53,9 @@ pub struct Config {
         deserialize_with = "optional_configuration_editor"
     )]
     configuration_editor: Option<bool>,
+    #[cfg(unix)]
+    #[serde(default, rename = "connectorCredentialSetup")]
+    connector_credential_setup: connector_enrollment::Enrollment,
     #[serde(default, rename = "telegramLiveApply")]
     telegram_live_apply: bool,
     #[serde(default, rename = "telegramCredentialWrite")]
@@ -389,6 +392,9 @@ impl Config {
             );
             #[cfg(unix)]
             ensure!(self.directory_choices.is_empty(), "setupOnly cannot enroll agent directories");
+            #[cfg(unix)]
+            ensure!(self.connector_credential_setup.is_empty(), "setupOnly cannot enroll connector credentials");
+
             return Ok(http_port);
         }
         ensure!(
@@ -402,6 +408,23 @@ impl Config {
                         && agents.iter().any(|agent| &agent.id == id)),
             "privateWorkspace.agents must list distinct configured gateway agents"
         );
+        #[cfg(unix)]
+        if !self.connector_credential_setup.is_empty() {
+            ensure!(
+                self.configuration_editor_enabled()? && self.browser_login && http_port.is_some(),
+                "Connector credential setup requires the authenticated direct-loopback configuration editor"
+            );
+            for (id, connectors) in &self.connector_credential_setup {
+                ensure!(
+                    self.includes(id) && agents.iter().any(|agent| &agent.id == id && agent.home_link.is_none())
+                        && !self.network.peers.iter().any(|peer| &peer.agent == id)
+                        && !connectors.is_empty()
+                        && connectors.iter().enumerate().all(|(index, connector)|
+                            connector_enrollment::supported(connector) && !connectors[..index].contains(connector)),
+                    "Connector credential setup requires distinct supported connector IDs for a direct Workspace agent"
+                );
+            }
+        }
         for agent in agents.iter().filter(|agent| self.includes(&agent.id)) {
             let allowed = crate::config::strings(&agent.config["web"], "allowedUsers");
             let denied = crate::config::strings(&agent.config["web"], "ignoreUsers");
@@ -555,6 +578,8 @@ fn validate_private_ancestry(path: &Path) -> Result<()> {
 mod configuration;
 #[cfg(unix)]
 mod configuration_fields;
+#[cfg(unix)]
+mod connector_enrollment;
 #[cfg(unix)]
 pub(crate) mod directory_choices;
 #[cfg(unix)]

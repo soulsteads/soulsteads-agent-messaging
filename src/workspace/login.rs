@@ -89,9 +89,14 @@ pub fn issue_access_key(directory: &Path, rotate: bool) -> Result<String> {
     ))
 }
 
+struct Session {
+    expires: Instant,
+    owner_authenticated: bool,
+}
+
 pub(super) struct Login {
     verifier: TokenDigest,
-    sessions: Mutex<BTreeMap<TokenDigest, Instant>>,
+    sessions: Mutex<BTreeMap<TokenDigest, Session>>,
     tickets: Mutex<BTreeMap<TokenDigest, Instant>>,
     owner: Mutex<Result<Option<Record>, ()>>,
     owner_work: Arc<tokio::sync::Semaphore>,
@@ -121,7 +126,7 @@ impl Login {
         headers: &HeaderMap,
     ) -> std::result::Result<HeaderValue, AttemptError> {
         self.verify_access_key(access_key)?;
-        self.start_session(headers)
+        self.start_session(headers, false)
     }
 
     fn verify_access_key(&self, access_key: &str) -> std::result::Result<(), AttemptError> {
@@ -171,7 +176,7 @@ impl Login {
         if deadline <= Instant::now() {
             return Err(AttemptError::Invalid);
         }
-        self.start_session(headers)
+        self.start_session(headers, false)
     }
 
     pub(super) fn owner_mode(&self) -> Mode {
@@ -263,10 +268,10 @@ impl Login {
         if !owner::verify(record.as_ref(), username, password) {
             return Err(AttemptError::Invalid);
         }
-        self.start_session(headers)
+        self.start_session(headers, true)
     }
 
-    fn start_session(&self, headers: &HeaderMap) -> std::result::Result<HeaderValue, AttemptError> {
+    fn start_session(&self, headers: &HeaderMap, owner_authenticated: bool) -> std::result::Result<HeaderValue, AttemptError> {
         let mut token = [0_u8; 32];
         SystemRandom::new()
             .fill(&mut token)
@@ -276,16 +281,16 @@ impl Login {
             .lock()
             .map_err(|_| AttemptError::Unavailable)?;
         let now = Instant::now();
-        sessions.retain(|_, until| *until > now);
+        sessions.retain(|_, session| session.expires > now);
         if let Some(old) = cookie_digest(headers) {
             sessions.remove(&old);
         }
         if sessions.len() >= MAX_SESSIONS
-            && let Some((&oldest, _)) = sessions.iter().min_by_key(|(_, expiry)| *expiry)
+            && let Some((&oldest, _)) = sessions.iter().min_by_key(|(_, session)| session.expires)
         {
             sessions.remove(&oldest);
         }
-        sessions.insert(token_digest(&token), now + LIFETIME);
+        sessions.insert(token_digest(&token), Session { expires: now + LIFETIME, owner_authenticated });
         Ok(cookie(&URL_SAFE_NO_PAD.encode(token), LIFETIME.as_secs()))
     }
 
@@ -296,7 +301,17 @@ impl Login {
         self.sessions.lock().is_ok_and(|sessions| {
             sessions
                 .get(&key)
-                .is_some_and(|until| *until > Instant::now())
+                .is_some_and(|session| session.expires > Instant::now())
+        })
+    }
+
+    // Legacy access keys and Manager tickets retain ordinary Workspace access,
+    // but must never acquire new credential write or verification authority.
+    pub(super) fn owner_admitted(&self, headers: &HeaderMap) -> bool {
+        let Some(key) = cookie_digest(headers) else { return false; };
+        self.sessions.lock().is_ok_and(|sessions| {
+            sessions.get(&key).is_some_and(|session|
+                session.owner_authenticated && session.expires > Instant::now())
         })
     }
 
@@ -446,6 +461,7 @@ mod manager_tests {
             HeaderValue::from_str(cookie.split(';').next().unwrap()).unwrap(),
         );
         assert!(login.admitted(&browser));
+        assert!(!login.owner_admitted(&browser));
         assert!(matches!(
             login.redeem_manager_ticket(&ticket, &headers),
             Err(AttemptError::Invalid)

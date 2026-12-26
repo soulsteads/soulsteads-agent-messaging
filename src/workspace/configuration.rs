@@ -1,5 +1,5 @@
 //! Host-enrolled gateway configuration. Only typed, non-secret edits are exposed.
-use super::{Config, configuration_fields, directory_choices, validate_private_directory};
+use super::{Config, configuration_fields, connector_enrollment::{Authentication, Enrollment, Grant, Probe}, directory_choices, validate_private_directory};
 use crate::{
     backend::{Transport, harness_provider::Catalog, session_defaults::SessionDefaults},
     gateway::{Agent, Gateway, PLATFORMS},
@@ -27,6 +27,10 @@ pub struct ConfigurationEditor {
     owner: String,
     origin: String,
     setup_only: bool,
+    credential_setup: Enrollment,
+    credential_grants: BTreeMap<(String, String), Grant>,
+    credential_authentication: Mutex<BTreeMap<(String, String), (String, Authentication)>>,
+    credential_slots: tokio::sync::Semaphore,
     telegram_live_apply: bool,
     telegram_credential_write: bool,
     agents: Vec<String>,
@@ -688,11 +692,26 @@ impl ConfigurationEditor {
                 harness_provider_scopes.insert(id.to_owned(), scope);
             }
         }
+        let mut credential_grants = BTreeMap::new();
+        let checked = Gateway::load(raw.clone(), &environment)?;
+        for agent in &checked.agents {
+            let Some(enrolled) = workspace.connector_credential_setup.get(&agent.id) else { continue; };
+            let Some(row) = raw["agents"].as_array().and_then(|rows| rows.iter().find(|row| row["id"].as_str() == Some(&agent.id))) else { continue; };
+            for connector in enrolled {
+                if let Some(grant) = Grant::from_config(connector, &row["config"], &agent.config) {
+                    credential_grants.insert((agent.id.clone(),connector.clone()),grant);
+                }
+            }
+        }
         Ok(Self {
             disk: Mutex::new(disk),
             owner: workspace.owner.clone(),
             origin: workspace.origin.clone(),
             setup_only: workspace.setup_only(),
+            credential_setup: workspace.connector_credential_setup.clone(),
+            credential_grants,
+            credential_authentication: Mutex::default(),
+            credential_slots: tokio::sync::Semaphore::new(2),
             telegram_live_apply: workspace.telegram_live_apply_enabled()?,
             telegram_credential_write: workspace.telegram_credential_write_enabled()?,
             agents: workspace.agents.clone(),
@@ -775,6 +794,120 @@ impl ConfigurationEditor {
         Some(json!({"selected": selected, "choices": options}))
     }
 
+    fn credential_grant_for_agent(&self, raw: &Value, effective: &Agent, connector: &str) -> Option<Grant> {
+        let agent = effective.id.as_str();
+        let current: Enrollment = serde_json::from_value(raw["privateWorkspace"]["connectorCredentialSetup"].clone()).ok()?;
+        if current != self.credential_setup {
+            return None;
+        }
+        let enrolled = self.credential_grants.get(&(agent.to_owned(),connector.to_owned()))?;
+        let source = raw["agents"].as_array()?.iter().find(|row| row["id"].as_str() == Some(agent))?;
+        let grant = Grant::from_config(connector,&source["config"],&effective.config)?;
+        (*enrolled == grant).then_some(grant)
+    }
+
+    fn credential_grant(&self, raw: &Value, checked: &Gateway, agent: &str, connector: &str) -> Option<Grant> {
+        self.credential_grant_for_agent(raw,checked.agents.iter().find(|row| row.id == agent)?,connector)
+    }
+
+    fn authentication_for(&self, agent: &str, connector: &str, revision: &str) -> Authentication {
+        self.credential_authentication.lock().ok().and_then(|values| {
+            values.get(&(agent.to_owned(),connector.to_owned()))
+                .filter(|(saved, _)| saved == revision).map(|(_,result)| *result)
+        }).unwrap_or(Authentication::NotVerified)
+    }
+
+    pub(super) fn credential_enrolled(&self, agent: &str, connector: &str) -> bool {
+        self.credential_grants.contains_key(&(agent.to_owned(),connector.to_owned()))
+    }
+
+    pub(super) fn credential_slot(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        self.credential_slots.try_acquire().ok()
+    }
+
+    pub(super) fn stage_connector_credentials(
+        &self, agent: &str, connector: &str, expected: &str, values: Map<String,Value>,
+    ) -> std::result::Result<Value,Failure> {
+        let disk = self.disk.lock().map_err(|_| Failure::Unavailable)?;
+        let (bytes,mut raw) = self.read(&disk)?;
+        if revision(self.nonce,&bytes) != expected {
+            return Err(Failure::Changed);
+        }
+        let checked = Gateway::load(raw.clone(),&self.environment).map_err(|_| Failure::InvalidGateway)?;
+        let grant = self.credential_grant(&raw,&checked,agent,connector).ok_or(Failure::InvalidField)?;
+        let row = raw["agents"].as_array_mut().and_then(|rows| rows.iter_mut().find(|row| row["id"].as_str()==Some(agent))).ok_or(Failure::UnknownAgent)?;
+        grant.stage(&mut row["config"],values).map_err(|_| Failure::InvalidField)?;
+        let checked = Gateway::load(raw.clone(),&self.environment).map_err(|_| Failure::InvalidGateway)?;
+        if disk.read().map_err(|_| Failure::Unavailable)?.as_deref() != Some(bytes.as_slice()) {
+            return Err(Failure::Changed);
+        }
+        let mut saved = serde_json::to_vec_pretty(&raw).map_err(|_| Failure::InvalidField)?;
+        saved.push(b'\n');
+        let write = disk.write(&saved,false);
+        // A failed sync may follow a rename; confirm exact durable publication
+        // rather than retrying a credential write on an uncertain outcome.
+        disk.confirm_pending_publication().map_err(|_| Failure::Unavailable)?;
+        if disk.read().map_err(|_| Failure::Unavailable)?.as_deref() != Some(saved.as_slice()) {
+            let _ = write;
+            return Err(Failure::Unavailable);
+        }
+        Ok(self.view(&saved,&raw,checked))
+    }
+
+    /// Local host-only authentication check for a saved, disabled connector.
+    /// The same bounded identity probe is used by the enrolled browser route.
+    pub async fn test_saved_connector(
+        path: &Path, environment: BTreeMap<String,String>, agent: &str, connector: &str,
+    ) -> Result<Value> {
+        Self::validate_manifest_path(path)?;
+        let parent = path.parent().context("Missing manifest directory")?;
+        let name = path.file_name().and_then(|s| s.to_str()).context("Invalid manifest filename")?;
+        let bytes = Disk::read_snapshot(parent,name,LIMIT)?.context("Gateway manifest is missing")?;
+        let raw = crate::settings::parse_object(std::str::from_utf8(&bytes)?)
+            .map_err(|_| anyhow::anyhow!("Invalid gateway manifest"))?;
+        let environment = crate::config::settings_environment(&std::env::current_dir()?,environment)?;
+        let checked = Gateway::load(raw.clone(),&environment)
+            .map_err(|_| anyhow::anyhow!("Invalid gateway manifest; run --check-config"))?;
+        ensure!(checked.workspace.as_ref().is_some_and(|workspace| workspace.includes(agent)),
+            "Agent is not in this Workspace");
+        let effective = checked.agents.iter().find(|row| row.id == agent).context("Unknown Workspace agent")?;
+        let source = raw["agents"].as_array().and_then(|rows| rows.iter().find(|row| row["id"].as_str()==Some(agent)))
+            .context("Unknown Workspace agent")?;
+        let grant = Grant::from_config(connector,&source["config"],&effective.config)
+            .context("Check the disabled connector and its explicit host-reviewed credential destination")?;
+        let result = grant.probe(&effective.config).verify().await;
+        ensure!(Disk::read_snapshot(parent,name,LIMIT)?.as_deref()==Some(bytes.as_slice()),
+            "Gateway manifest changed during test. Reload and retry.");
+        Ok(json!({"source":"saved_manifest","status":result,"consumerStarted":false,"readyToEnable":result.can_enable()}))
+    }
+
+    pub(super) fn connector_probe(&self, agent: &str, connector: &str, expected: &str) -> std::result::Result<Probe, Failure> {
+        let disk = self.disk.lock().map_err(|_| Failure::Unavailable)?;
+        let (bytes,raw) = self.read(&disk)?;
+        if revision(self.nonce,&bytes) != expected {
+            return Err(Failure::Changed);
+        }
+        let checked = Gateway::load(raw.clone(),&self.environment).map_err(|_| Failure::InvalidGateway)?;
+        let grant = self.credential_grant(&raw,&checked,agent,connector).ok_or(Failure::InvalidField)?;
+        let effective = checked.agents.iter().find(|row| row.id == agent).ok_or(Failure::UnknownAgent)?;
+        Ok(grant.probe(&effective.config))
+    }
+
+    pub(super) fn record_connector_authentication(
+        &self, agent: &str, connector: &str, expected: &str, result: Authentication,
+    ) -> std::result::Result<(),Failure> {
+        let disk = self.disk.lock().map_err(|_| Failure::Unavailable)?;
+        let (bytes,raw) = self.read(&disk)?;
+        if revision(self.nonce,&bytes) != expected {
+            return Err(Failure::Changed);
+        }
+        let checked = Gateway::load(raw.clone(),&self.environment).map_err(|_| Failure::InvalidGateway)?;
+        self.credential_grant(&raw,&checked,agent,connector).ok_or(Failure::InvalidField)?;
+        self.credential_authentication.lock().map_err(|_| Failure::Unavailable)?
+            .insert((agent.to_owned(),connector.to_owned()),(expected.to_owned(),result));
+        Ok(())
+    }
+
     fn view(&self, bytes: &[u8], raw: &Value, checked: Gateway) -> Value {
         let revision = revision(self.nonce, bytes);
         let mut network = checked
@@ -810,7 +943,19 @@ impl ConfigurationEditor {
                 }).collect();
                 let selected = acp["defaultBackend"].as_str().unwrap_or("opencode");
                 let selected = BACKENDS.iter().any(|(id, _)| *id == selected).then_some(selected);
-                let mut view = json!({"id":agent.id, "connectors":configuration_fields::connector_cards(&raw_agent["config"], &agent.config),
+                let mut connectors = configuration_fields::connector_cards(&raw_agent["config"], &agent.config);
+                for card in connectors.as_array_mut().into_iter().flatten() {
+                    let Some(id) = card["id"].as_str().map(str::to_owned) else { continue; };
+                    if self.credential_setup.get(&agent.id).is_some_and(|ids| ids.contains(&id)) {
+                        card["credentialSetupEnrolled"] = true.into();
+                    }
+                    if self.credential_grant_for_agent(raw,&agent,&id).is_some() {
+                        let status = self.authentication_for(&agent.id,&id,&revision);
+                        card["credentialSetupAllowed"] = true.into();
+                        card["credentialAuthentication"] = json!(status);
+                    }
+                }
+                let mut view = json!({"id":agent.id, "connectors":connectors,
                     "backends":backends, "defaultBackend":selected});
                 if let Some(directory) = self.directory_view(raw, &agent) {
                     view["directory"] = directory;
@@ -874,6 +1019,18 @@ impl ConfigurationEditor {
         }
         if !self.agents.contains(agent) {
             return Err(Failure::UnknownAgent);
+        }
+        if let Change::Connector { connector, values, .. } = &change {
+            if values.get("enabled") == Some(&Value::Bool(true)) && self.credential_enrolled(agent,connector) {
+                let checked = Gateway::load(raw.clone(),&self.environment).map_err(|_| Failure::InvalidGateway)?;
+                let effective = checked.agents.iter().find(|row| row.id == *agent).ok_or(Failure::UnknownAgent)?;
+                if effective.config[connector]["enabled"] != true
+                    && (self.credential_grant(&raw,&checked,agent,connector).is_none()
+                        || !self.authentication_for(agent,connector,expected).can_enable())
+                {
+                    return Err(Failure::InvalidField);
+                }
+            }
         }
         let directory = match &change {
             Change::AgentDirectory {

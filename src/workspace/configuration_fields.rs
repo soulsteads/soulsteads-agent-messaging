@@ -127,11 +127,25 @@ fn endpoint_configured(value: &Value) -> bool {
                     && url.host().is_some()
                     && url.username().is_empty()
                     && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none()
             })
         })
 }
 
-fn setup_requirements(id: &str, effective: &Value) -> Vec<Value> {
+/// A credential destination must be explicitly declared by the host, not
+/// inferred from an effective default (notably Matrix's matrix.org default).
+pub(super) fn explicitly_configured_server(raw: &Value, effective: &Value, id: &str) -> bool {
+    let key = match id {
+        "matrix" => "homeserver",
+        "mattermost" => "url",
+        _ => return false,
+    };
+    raw[id][key].as_str().is_some_and(|value| !value.trim().is_empty())
+        && endpoint_configured(&effective[id][key])
+}
+
+fn setup_requirements(id: &str, raw: &Value, effective: &Value) -> Vec<Value> {
     if id == "web" {
         return Vec::new();
     }
@@ -143,8 +157,8 @@ fn setup_requirements(id: &str, effective: &Value) -> Vec<Value> {
         "hostManaged": connector["allowAllUsers"] == true
     })];
     match id {
-        "matrix" => requirements.push(json!({"key":"homeserver","label":"Homeserver URL","configured":endpoint_configured(&connector["homeserver"]),"hostManaged":true})),
-        "mattermost" => requirements.push(json!({"key":"url","label":"Mattermost server URL","configured":endpoint_configured(&connector["url"]),"hostManaged":true})),
+        "matrix" => requirements.push(json!({"key":"homeserver","label":"Homeserver URL","configured":explicitly_configured_server(raw, effective, id),"hostManaged":true})),
+        "mattermost" => requirements.push(json!({"key":"url","label":"Mattermost server URL","configured":explicitly_configured_server(raw, effective, id),"hostManaged":true})),
         _ => {}
     }
     requirements
@@ -245,7 +259,7 @@ pub(super) fn connector_cards(raw: &Value, effective: &Value) -> Value {
         let settings: Vec<_> = fields
             .iter()
             .map(|&(key, label, kind)| {
-                if host_managed_list(&raw[id], key, kind) {
+                if host_managed_list(&raw[id], key, kind) || key == "allowedUsers" && effective[id]["allowAllUsers"] == true {
                     return json!({"key":key,"label":label,"kind":kind,"hostManaged":true});
                 }
                 let value = at(&raw[id], key)
@@ -279,12 +293,15 @@ pub(super) fn connector_cards(raw: &Value, effective: &Value) -> Value {
                 json!(requirements.iter().all(|item| item["configured"] == true));
             card["credentialRequirements"] = json!(requirements);
         }
-        let requirements = setup_requirements(id, effective);
+        let requirements = setup_requirements(id, raw, effective);
         let prerequisites = requirements.iter().all(|row| row["configured"] == true);
         card["setupRequirements"] = json!(requirements);
         card["setupConfigured"] =
             json!(prerequisites && card["credentialConfigured"].as_bool().unwrap_or(true));
         card["usesPairing"] = json!(id == "whatsapp");
+        if id == "matrix" && !cfg!(feature = "platform-sdks") {
+            card["unavailable"] = json!("This build does not include Matrix support.");
+        }
         // Inspecting a manifest alone must never claim a live connection.
         card["liveStatus"] = json!({"state":"not_checked","connectionVerified":false});
         result.push(card);
@@ -301,6 +318,10 @@ pub(super) fn update_connector(
         bail!("Unsupported Workspace connector");
     };
     ensure!(!values.is_empty(), "No connector settings supplied");
+    ensure!(
+        !values.contains_key("allowedUsers") || raw[connector]["allowAllUsers"] != true,
+        "The host explicitly admits all users; change that host policy before setting a restricted list"
+    );
     for (key, value) in &values {
         let Some((_, label, kind)) = fields.iter().find(|(field, _, _)| *field == key.as_str())
         else {
@@ -333,6 +354,61 @@ pub(super) fn update_connector(
             .insert(leaf.to_owned(), value);
     }
     root.insert(connector.to_owned(), changed);
+    Ok(())
+}
+
+/// Local host-managed fields; an explicitly enrolled browser credential
+/// editor may reuse the same validator with allow_server_urls=false, which
+/// never grants endpoint, path or policy authority.
+pub(super) fn update_host_connector(
+    config: &mut Value,
+    connector: &str,
+    details: Map<String, Value>,
+    allow_server_urls: bool,
+) -> Result<()> {
+    let (_, credentials) = fields(connector).ok_or_else(|| anyhow::anyhow!("Unknown connector"))?;
+    ensure!(!details.is_empty(), "No host fields supplied");
+    let mut section = config.get(connector).cloned().unwrap_or_else(|| json!({}));
+    let object = section
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("Invalid connector"))?;
+    for (key, value) in details {
+        let is_server_url = matches!(
+            (connector, key.as_str()),
+            ("matrix", "homeserver") | ("mattermost", "url")
+        );
+        ensure!(
+            credentials.contains(&key.as_str()) || allow_server_urls && is_server_url,
+            "Unknown host-managed connector field"
+        );
+        let text = value
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("Connector fields must be strings"))?;
+        ensure!(
+            !text.is_empty()
+                && text.len() <= 4096
+                && !text.chars().any(|c| c.is_whitespace() || c.is_control()),
+            "Connector field is empty or invalid"
+        );
+        if is_server_url {
+            let url =
+                url::Url::parse(text).map_err(|_| anyhow::anyhow!("Invalid connector URL"))?;
+            ensure!(
+                matches!(url.scheme(), "http" | "https")
+                    && url.host().is_some()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none(),
+                "Use an HTTP(S) server URL without credentials, query, or fragment"
+            );
+        }
+        object.insert(key, value);
+    }
+    config
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("Invalid agent"))?
+        .insert(connector.to_owned(), section);
     Ok(())
 }
 

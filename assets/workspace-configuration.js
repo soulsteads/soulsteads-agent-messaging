@@ -29,7 +29,14 @@
   };
   const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   const statusText = (message) => { notice.textContent = message; };
-  const clearCredentialInput = () => { const input=container.querySelector('#telegram-replacement-token'); if (input) input.value=''; const submit=container.querySelector('#telegram-rotate-token'); if (submit) submit.disabled=true; };
+  const clearCredentialInput = () => {
+    const input=container.querySelector('#telegram-replacement-token');
+    if (input) input.value='';
+    const submit=container.querySelector('#telegram-rotate-token');
+    if (submit) submit.disabled=true;
+    for (const secret of container.querySelectorAll('[data-connector-secret]')) secret.value='';
+    for (const action of container.querySelectorAll('[data-credential-submit]')) action.disabled=true;
+  };
   function sync() {
     container.setAttribute('aria-busy', String(busy));
     refresh.disabled = busy || state.locked;
@@ -195,7 +202,9 @@
     if (connector.id === 'web') return ['Built in', 'ready'];
     if (!connector.setupConfigured) return ['Needs setup', 'attention'];
     if (connector.usesPairing && !observedLive(connector).connectionVerified) return ['Pairing check', 'muted'];
-    return ['Configured', 'ready'];
+    if (!stale && connector.credentialAuthentication === 'authenticated') return ['Authenticated', 'ready'];
+    if (observedLive(connector).connectionVerified) return ['Configured · running', 'muted'];
+    return ['Configured · unverified', 'muted'];
   }
   function connectionStatus(connector) {
     const live = observedLive(connector);
@@ -249,6 +258,140 @@
     link.rel = 'noopener noreferrer';
     note.append(link, '.');
     return note;
+  }
+  function credentialAuthenticationLabel(status) {
+    return ({
+      missing:'Not configured',
+      not_verified:'Saved settings are unverified',
+      invalid_or_unreachable:'Authentication failed or service unreachable',
+      authenticated:'Authenticated · saved credential verified',
+      authenticated_webhook_conflict:'Credential authenticated, but a webhook prevents polling',
+      bot_authenticated_app_pending:'Bot token authenticated; app-level token checked on Socket Mode startup',
+    })[status] || 'Not configured';
+  }
+  function credentialCanEnable(status) {
+    return ['authenticated','bot_authenticated_app_pending'].includes(status);
+  }
+  const credentialHelp = {
+    telegram:'Create a dedicated bot with BotFather and obtain its bot token.',
+    slack:'Create a Slack app, install it in your workspace, enable Socket Mode, and obtain its bot token and app-level token with connections:write.',
+    discord:'Create a Discord application bot, enable Message Content intent, and invite the bot to the intended channel.',
+    matrix:'Use a dedicated Matrix account on the host-approved homeserver and obtain its access token.',
+    mattermost:'Create a bot account on the host-approved Mattermost server and obtain its token.',
+  };
+  function addCredentialSetup(agent, connector, card) {
+    if (!connector.credentialSetupEnrolled) return;
+    const section = node('section');
+    section.className = 'connector-credential-setup';
+    if (!connector.credentialSetupAllowed) {
+      const enabled=connector.fields?.some(field=>field.key==='enabled'&&field.value);
+      section.append(node('h4','Connect your account'),
+        node('p',enabled
+          ? 'The connector is enabled. Disable it and restart before staging a new credential. Use the dedicated live rotation flow where supported.'
+          : ['matrix','mattermost'].includes(connector.id)
+          ? 'The host must explicitly enroll a reviewed server URL before credential entry is available. Use local workspace configure, then restart. A default or unreviewed destination is not used.'
+          : 'The running host has not admitted credential entry for this connection, or its credentials are managed by the host. Use local workspace configure.'));
+      card.append(section);
+      return;
+    }
+    section.append(node('h4','Connect your account'),
+      node('p',credentialHelp[connector.id] || 'Use a dedicated account for this connection.'),
+      node('p','Set the allowed users, enter the app credentials, and check authentication before enabling. Saved credentials are never displayed again. A running connection is checked separately.'));
+    const current = () => model.agents.find(a=>a.id===agent.id)?.connectors.find(c=>c.id===connector.id);
+    if (!model.credentialOwnerSession) {
+      section.append(node('p','Sign in using the normal owner username and password to enter app credentials. If no owner account exists, stop Messaging and have the host issue a one-time enrollment code before restarting. Integration access keys cannot write credentials.'));
+      card.append(section);
+      return;
+    }
+    const form = node('form');
+    const fieldset = node('fieldset');
+    const secrets = new Map();
+    for (const requirement of connector.credentialRequirements) {
+      const label = node('label');
+      const input = node('input');
+      input.type='password';
+      input.autocomplete='off';
+      input.maxLength=4096;
+      input.required=true;
+      input.dataset.connectorSecret='';
+      label.append(node('span',requirement.label),input);
+      secrets.set(requirement.key,input);
+      fieldset.append(label);
+    }
+    const actions = node('div');
+    actions.className='configuration-actions';
+    const save = node('button','Save credentials');
+    save.type='submit';
+    save.className='primary';
+    save.dataset.credentialSubmit='';
+    const test = node('button','Check saved authentication');
+    test.type='button';
+    test.dataset.configurationNavigation='';
+    const authentication = node('p');
+    authentication.setAttribute('role','status');
+    authentication.className='connector-authentication';
+    actions.append(save,test,authentication);
+    fieldset.append(actions);
+    form.append(fieldset);
+    section.append(form);
+    card.append(section);
+    let verifying=false;
+    function syncCredential() {
+      const item=current();
+      const blocked=busy||stale||state.locked||!model.credentialOwnerSession||!item?.credentialSetupAllowed;
+      fieldset.disabled=blocked;
+      save.disabled=blocked||[...secrets.values()].some(input=>!input.value);
+      test.disabled=blocked||!item?.credentialConfigured;
+      const status=stale?'not_verified':item?.credentialAuthentication;
+      const text=verifying?'Verifying saved credentials…':!item?.credentialConfigured?'Not configured':credentialAuthenticationLabel(status);
+      if(authentication.textContent!==text)authentication.textContent=text;
+      authentication.dataset.tone=!verifying&&!stale&&status==='authenticated'?'ready':'muted';
+    }
+    updateCards.push(syncCredential);
+    form.addEventListener('input',syncCredential);
+    form.addEventListener('submit',async event=>{
+      event.preventDefault();
+      if(save.disabled||!form.reportValidity())return;
+      const values=Object.fromEntries([...secrets].map(([key,input])=>[key,input.value]));
+      // Never keep credential values in retained settings drafts or retry them automatically.
+      for(const input of secrets.values())input.value='';
+      busy=saving=true;
+      statusText('Saving credential fields to the private host…');
+      sync();
+      try{
+        const next=await api(endpoint+'/stage-credentials','POST',{agent:agent.id,connector:connector.id,revision:model.revision,values});
+        if(state.locked)return;
+        const drafts=captureDrafts();
+        model=next;
+        liveReceivedAt=performance.now();
+        render(drafts);
+        statusText('Credentials saved. Check authentication before enabling the connector.');
+      }catch(error){
+        if(state.locked)return;
+        if(error.httpStatus===409)stale=true;
+        statusText('Credential save was not confirmed. Reload configuration before entering credentials again.');
+      }finally{
+        busy=saving=false;
+        sync();
+      }
+    });
+    test.addEventListener('click',async()=>{
+      if(test.disabled)return;
+      busy=saving=verifying=true;
+      sync();
+      try{
+        const checked=await api(endpoint+'/test-credentials','POST',{agent:agent.id,connector:connector.id,revision:model.revision});
+        if(state.locked)return;
+        current().credentialAuthentication=checked.status;
+      }catch(error){
+        if(state.locked)return;
+        if(error.httpStatus===409)stale=true;
+        if(current())current().credentialAuthentication='invalid_or_unreachable';
+      }finally{
+        busy=saving=verifying=false;
+        sync();
+      }
+    });
   }
   function addConnectorCards(agent, parent) {
     const cards = node('div');
@@ -678,14 +821,15 @@
         info.className = 'connector-instructions';
         card.append(info);
       }
-      if (typeof current.credentialConfigured === 'boolean') {
+      if (typeof current.credentialConfigured === 'boolean' && !current.credentialSetupAllowed) {
         const info = node('p', current.credentialConfigured
           ? (current.id === 'telegram' ? 'Credentials are configured on the host. Use the test below to verify the saved connection.' : 'Credentials are configured on the host. See the live connection status above.')
           : 'Add credentials on the host before enabling this connector.');
         info.className = 'connector-instructions';
         card.append(info);
       }
-      if (current.id === 'telegram') {
+      addCredentialSetup(agent,current,card);
+      if (current.id === 'telegram' && !current.credentialSetupAllowed) {
         const test = node('button', 'Test saved Telegram connection');
         test.type = 'button';
         test.dataset.configurationNavigation = '';
@@ -837,7 +981,7 @@
           });
         }
       }
-      if (current.setupGuidance) {
+      if (current.setupGuidance && !current.credentialSetupAllowed) {
         const guidance = node('p', current.setupGuidance);
         guidance.className = 'connector-instructions';
         card.append(guidance);
@@ -857,7 +1001,12 @@
       }
       addForm(card, JSON.stringify([agent.id, 'connector', current.id]),
         current.fields.filter(field => !field.hostManaged).map(field => ({...control(field), label: field.label})),
-        values => ({kind: 'connector', agent: agent.id, connector: current.id, values}));
+        values => ({kind: 'connector', agent: agent.id, connector: current.id, values}),
+        edits => {
+          if (edits.enabled !== true || !current.credentialSetupAllowed) return true;
+          const latest=model.agents.find(a=>a.id===agent.id)?.connectors.find(c=>c.id===current.id);
+          return model.credentialOwnerSession && credentialCanEnable(latest?.credentialAuthentication);
+        });
       container.append(card, connectorAttribution());
     } else {
       selectedConnector = undefined;

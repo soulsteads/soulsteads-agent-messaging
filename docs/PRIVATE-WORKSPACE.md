@@ -619,9 +619,49 @@ The editor validates and saves changes without starting connectors or
 restarting the service. Use the normal host restart when ready. Reload and
 review your edits if the manifest changed on the host.
 
-Credentials, executable paths, unrestricted access policies, and listener
-addresses stay on the host. See [gateway bindings](SETUP.md#run-multiple-agents-in-one-gateway)
+Executable paths, unrestricted access policies, listener addresses, and
+unenrolled credential settings stay on the host. See [gateway bindings](SETUP.md#run-multiple-agents-in-one-gateway)
 for Slack/Discord token references and host-side WhatsApp pairing.
+
+### Enter chat-app credentials from the private Workspace (source builds)
+
+In a new local Workspace, sign in with your **owner username and password**;
+an integration access key or Manager launch session cannot grant access to
+initial credential enrollment. Open a chat-app card. Start with allowed
+users/channels, enter the write-only app credentials, save, and choose
+**Check saved authentication**. A successful check applies to the exact saved
+revision. Green **Authenticated** means the identity response was accepted,
+not that a consumer has started or that a message was delivered. Failed,
+expired, incomplete or stale checks do not enable a connector. Restart after
+saving the enabled configuration.
+
+- **Telegram:** a dedicated bot token; identity and polling-readiness checks
+  do not delete existing webhooks or read messages.
+- **Discord:** the dedicated bot token; verifies the current bot identity.
+- **Slack:** both bot and app-level tokens. The bot token identity can be
+  verified independently; the app-level token is checked by Socket Mode
+  startup. The interim label is explicitly partial, not fully connected.
+- **Matrix and Mattermost:** the host must explicitly enroll a reviewed
+  HTTPS server (literal loopback HTTP is also accepted for local testing) using
+  local configuration, then restart. Credential entry uses that exact
+  admitted destination; it never implicitly sends a token to matrix.org or
+  accepts a browser-entered URL. Verify the account identity only.
+- **WhatsApp:** uses host-side linked-device pairing, not a token field.
+
+This is staged initial setup for disabled connectors. It does not rotate a
+running account or bind new credentials to an existing live consumer. Disable
+and restart before staging another credential, or use the dedicated live
+Telegram rotation flow when appropriate. Secrets are written only to the
+private owner-controlled manifest, never returned by credential status or
+filled back into browser fields. Existing environment-managed credential
+references remain on the host; credential entry cannot overwrite them.
+Existing deployments can opt in explicitly by adding
+`"connectorCredentialSetup":{"local":["telegram","slack","discord","matrix","mattermost"]}`
+inside the reviewed `privateWorkspace` manifest for the relevant agent, after
+reviewing server destinations. New native local setup enrolls those connector
+types but Matrix/Mattermost still require explicit server configuration.
+The opt-in requires a direct-loopback owner configuration editor, not a public
+or proxied Workspace. It is separate from Telegram live rotation.
 
 ### Agent directory (host enrollment)
 
