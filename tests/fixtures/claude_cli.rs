@@ -122,7 +122,11 @@ pub fn run() {
                             }
                             .into(),
                         );
-                        control(id, json!({"model":model}));
+                        match std::env::var("CLAUDE_FIXTURE_SET_MODEL_READBACK").as_deref() {
+                            Ok("") => control(id, json!({})),
+                            Ok(id_override) => control(id, json!({"model":id_override})),
+                            Err(_) => control(id, json!({"model":model})),
+                        }
                     }
                     "set_model" | "set_permission_mode" | "apply_flag_settings" => {
                         control(id, json!({}))
@@ -132,8 +136,10 @@ pub fn run() {
                         control(id, json!({"cancelled":[],"still_queued":[]}));
                         if !active.is_empty() {
                             if late_model_init {
-                                send(json!({"type":"system","subtype":"init","session_id":session,
-                                    "model":"stale-after-cancel","user_message_uuids":[active]}));
+                                send(
+                                    json!({"type":"system","subtype":"init","session_id":session,
+                                    "model":"stale-after-cancel","user_message_uuids":[active]}),
+                                );
                             }
                             result(&session, &active, "", false);
                             active.clear();
@@ -150,8 +156,10 @@ pub fn run() {
                     .unwrap_or("image");
                 late_model_init = prompt == "hold-model-init";
                 if prompt == "uncorrelated-model-init" {
-                    send(json!({"type":"system","subtype":"init","session_id":session,
-                        "model":"stale-uncorrelated"}));
+                    send(
+                        json!({"type":"system","subtype":"init","session_id":session,
+                        "model":"stale-uncorrelated"}),
+                    );
                 } else if let Some(model) = &model {
                     send(
                         json!({"type":"system","subtype":"init","session_id":session,"model":model,
