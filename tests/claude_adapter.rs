@@ -143,6 +143,7 @@ async fn claude_settings_apply_native_controls_and_busy_turns_reject_mutations()
     let root = tempfile::tempdir().unwrap();
     let client = Client::connect(options(root.path())).await.unwrap();
     client.new_session().await.unwrap();
+    assert!(client.set_mode("auto").await.is_err());
     assert!(
         client
             .config_options()
@@ -188,6 +189,14 @@ async fn claude_settings_apply_native_controls_and_busy_turns_reject_mutations()
             .filter(|event| event["type"] == "user")
             .count(),
         1
+    );
+    assert_eq!(
+        audit(root.path())
+            .iter()
+            .filter(|event| event["request"]["subtype"] == "set_permission_mode")
+            .map(|event| event["request"]["mode"].clone())
+            .collect::<Vec<_>>(),
+        vec![json!("plan")]
     );
     client.shutdown().await.unwrap();
 }
@@ -488,9 +497,26 @@ async fn installed_claude_initializes_and_lists_models_without_login() {
 
 #[tokio::test]
 async fn configured_builtin_claude_runs_from_bridge_and_resumes_native_uuid() {
+    check_configured_claude_permission_mode(None, "manual").await;
+}
+
+#[tokio::test]
+async fn configured_builtin_claude_starts_and_resumes_in_scoped_auto_mode() {
+    check_configured_claude_permission_mode(Some("auto"), "auto").await;
+}
+
+async fn check_configured_claude_permission_mode(start_mode: Option<&str>, expected: &str) {
     let root = tempfile::tempdir().unwrap();
     let config = root.path().join("bridge.json");
-    std::fs::write(&config,json!({"acp":{"defaultBackend":"claude","backends":{"claude":{"env":environment(root.path())}}}}).to_string()).unwrap();
+    let mut env = environment(root.path());
+    if let Some(mode) = start_mode {
+        env.insert("CLAUDE_PERMISSION_MODE".into(), mode.into());
+    }
+    std::fs::write(
+        &config,
+        json!({"acp":{"defaultBackend":"claude","backends":{"claude":{"env":env}}}}).to_string(),
+    )
+    .unwrap();
     for _ in 0..2 {
         let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_soulsteads-messaging"))
             .current_dir(root.path())
@@ -512,8 +538,89 @@ async fn configured_builtin_claude_runs_from_bridge_and_resumes_native_uuid() {
         .map(|event| event["args"].as_array().unwrap())
         .collect::<Vec<_>>();
     assert_eq!(args.len(), 2);
-    assert!(args[0].iter().any(|arg| arg == "--session-id"));
-    assert!(args[1].iter().any(|arg| arg == "--resume"));
+    let new = args[0]
+        .windows(2)
+        .find(|pair| pair[0] == "--session-id")
+        .unwrap();
+    let resume = args[1]
+        .windows(2)
+        .find(|pair| pair[0] == "--resume")
+        .unwrap();
+    assert_eq!(new[1], resume[1]);
+    for args in args {
+        let flags: Vec<_> = args
+            .windows(2)
+            .filter(|pair| pair[0] == "--permission-mode")
+            .collect();
+        assert_eq!(flags.len(), 1);
+        assert_eq!(flags[0][1], expected);
+    }
+}
+
+#[tokio::test]
+async fn claude_auto_mode_is_advertised_when_native_startup_confirms_it() {
+    let root = tempfile::tempdir().unwrap();
+    let mut opts = options(root.path());
+    opts.env
+        .insert("CLAUDE_PERMISSION_MODE".into(), "auto".into());
+    let client = Client::connect(opts).await.unwrap();
+    client.new_session().await.unwrap();
+    assert_eq!(client.modes().await["currentModeId"], "auto");
+    let configs = client.config_options().await;
+    let mode = configs
+        .iter()
+        .find(|option| option["id"] == "mode")
+        .unwrap();
+    assert_eq!(mode["currentValue"], "auto");
+    assert!(
+        mode["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|option| option["value"] == "auto")
+    );
+    client.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn claude_new_session_refuses_unconfirmed_auto_mode() {
+    let root = tempfile::tempdir().unwrap();
+    let mut opts = options(root.path());
+    opts.env
+        .insert("CLAUDE_PERMISSION_MODE".into(), "auto".into());
+    opts.env
+        .insert("CLAUDE_FIXTURE_REPORTED_MODE".into(), "default".into());
+    let client = Client::connect(opts).await.unwrap();
+    let error = client.new_session().await.unwrap_err().to_string();
+    assert!(
+        error.contains("did not confirm Auto permission mode"),
+        "{error}"
+    );
+    client.shutdown().await.unwrap();
+    assert!(
+        !audit(root.path())
+            .iter()
+            .any(|event| event["type"] == "user")
+    );
+}
+
+#[tokio::test]
+async fn claude_rejects_unknown_startup_mode_before_native_spawn() {
+    let root = tempfile::tempdir().unwrap();
+    let mut opts = options(root.path());
+    opts.env
+        .insert("CLAUDE_PERMISSION_MODE".into(), "typo".into());
+    let client = Client::connect(opts).await.unwrap();
+    assert!(
+        client
+            .new_session()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("CLAUDE_PERMISSION_MODE")
+    );
+    client.shutdown().await.unwrap();
+    assert!(!root.path().join("native.jsonl").exists());
 }
 #[tokio::test]
 async fn claude_delete_removes_only_verified_native_transcripts() {

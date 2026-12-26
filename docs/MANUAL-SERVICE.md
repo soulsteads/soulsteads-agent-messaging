@@ -138,6 +138,17 @@ contract. Only use Home preparation instructions that match your installed Home
 and harness versions. Do not substitute an extra chat prompt for actual harness
 configuration, or silently fall back to another identity when preparation fails.
 
+### Claude Code Auto permission mode
+
+To start the built-in Claude adapter in native Auto permission mode, add
+`"CLAUDE_PERMISSION_MODE": "auto"` to the agent's `acp.backends.claude.env`
+map. Unset or `manual` keeps the normal approval prompts. The setting applies
+to new or resumed Claude processes for that backend, across the agent's
+connectors. If Claude does not confirm Auto at startup, the session fails to
+open instead of silently using another mode. Auto uses Claude's permission
+classifier; it is not permission bypass. Chat commands cannot turn Auto on for
+a session that started in another mode.
+
 ## 3. Create private directories
 
 Choose one instance name for the private state and configuration directories. Use
