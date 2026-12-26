@@ -798,15 +798,33 @@ try {
   const attachment = {name: 'pixel.png', mimeType: 'image/png', buffer: Buffer.from(data, 'base64')};
   const chooser = page.waitForEvent('filechooser');
   await page.getByLabel('Attach images').click();
-  await (await chooser).setFiles([attachment, {...attachment, name:'extra.png'}]);
+  await (await chooser).setFiles(attachment);
   await says(page, '#image-selection', 'pixel.png');
   const previews = page.getByRole('list', {name:'Selected images'});
-  await previews.getByRole('button', {name:'Remove extra.png', exact:true}).click();
+  assert.equal(await previews.getByRole('listitem').count(),1);
+  const size = `${attachment.buffer.length} bytes`; // one-pixel PNG is below 1 KiB
+  assert.ok(attachment.buffer.length < 1024);
+  const pixel = previews.getByRole('button', {name:`Remove pixel.png (${size})`, exact:true});
+  const extra = previews.getByRole('button', {name:`Remove extra.png (${size})`, exact:true});
+  // A second picker action appends rather than replacing the first file.
+  await page.getByLabel('Attach images').setInputFiles({...attachment, name:'extra.png'});
+  await says(page, '#image-selection', '2 images attached');
+  assert.equal(await previews.getByRole('listitem').count(),2);
+  assert.equal(await pixel.isVisible(),true);
+  assert.equal(await extra.isVisible(),true);
+  // The agent allows PNG only. An unsupported selection is rejected now,
+  // preserving both accepted attachments and the prompt rather than failing at send.
+  await page.getByLabel('Attach images').setInputFiles({name:'unsupported.txt', mimeType:'text/plain', buffer:Buffer.from('fixture')});
+  await says(page, '#image-error', 'unsupported.txt: format not supported for this agent');
+  assert.equal(await previews.getByRole('listitem').count(),2);
+  assert.equal(await message.inputValue(),firstMessage);
+  assert.equal(await previews.getByText('unsupported.txt',{exact:true}).count(),0);
+  await extra.click();
   assert.equal(await previews.getByRole('listitem').count(),1);
   assert.equal(await message.inputValue(),firstMessage);
   assert.equal(await commandLauncher.isEnabled(),false);
   await page.waitForFunction(() => document.querySelector('#image-previews img')?.naturalWidth === 1);
-  assert.equal(await previews.getByRole('button', {name:'Remove pixel.png', exact:true}).isVisible(),true);
+  assert.equal(await pixel.isVisible(),true);
   assert.equal(await previews.getByText('extra.png',{exact:true}).count(),0);
   if (polishScreenshots) {
     await mkdir(polishScreenshots,{recursive:true});
