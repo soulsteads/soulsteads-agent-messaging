@@ -62,6 +62,10 @@ jobs:
     - uses: actions/setup-node@v4
       with:
         node-version: '22'
+    - name: Verify Workspace urgent action ordering
+      run: |
+        node tests/fixtures/workspace-urgent-ordering.mjs
+        node tests/fixtures/workspace-command-dispatch.mjs
     - name: Private workspace loopback and Chromium journeys
       env:
         SOULSTEADS_CHAT_POLISH_CAPTURE_DIR: ${{ runner.temp }}/workspace-polish

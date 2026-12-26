@@ -280,14 +280,14 @@ try {
   assert.equal(await desktop.page.getByLabel('Message',{exact:true}).inputValue(),'unsent chat draft');
   await desktop.entry.click();
   const saveDesktop = desktop.page.waitForResponse(r => r.request().method() === 'PATCH' && new URL(r.url()).pathname === api);
-  await desktop.telegram.getByRole('button',{name:'Save changes'}).click();
+  await desktop.telegram.getByRole('button',{name:'Save Telegram changes for research',exact:true}).click();
   assert.equal((await saveDesktop).status(),200);
   assert.equal((await persisted()).agents[0].config.telegram.nativeCommands,false);
   assert.equal((await stat(manifest)).mode & 0o777,0o600);
 
   const mobileToggle = mobile.telegram.getByLabel('Respond to mentions');
   await mobileToggle.uncheck();
-  const mobileSave = mobile.telegram.getByRole('button',{name:'Save changes'});
+  const mobileSave = mobile.telegram.getByRole('button',{name:'Save Telegram changes for research',exact:true});
   if (await mobileSave.isEnabled()) {
     const saveMobile = mobile.page.waitForResponse(r => r.request().method() === 'PATCH' && new URL(r.url()).pathname === api);
     await mobileSave.click();
@@ -300,7 +300,7 @@ try {
   await mobile.panel.getByText(/Review your retained edits/).waitFor();
   assert.equal(await mobileToggle.isChecked(),false);
   const retry = mobile.page.waitForResponse(r => r.request().method() === 'PATCH' && new URL(r.url()).pathname === api);
-  await mobile.telegram.getByRole('button',{name:'Save changes'}).click();
+  await mobile.telegram.getByRole('button',{name:'Save Telegram changes for research',exact:true}).click();
   assert.equal((await retry).status(),200);
   const config = (await persisted()).agents[0].config;
   assert.equal(config.telegram.nativeCommands,false);
@@ -311,7 +311,7 @@ try {
   await mobile.panel.getByRole('button',{name:/All connectors/}).click();
   const backend = mobile.panel.getByLabel('Default backend');
   await backend.selectOption('copilot');
-  const saveBackend = mobile.panel.locator('form').filter({has:mobile.page.locator('select')}).getByRole('button',{name:'Save changes'});
+  const saveBackend = mobile.panel.locator('form').filter({has:mobile.page.locator('select')}).getByRole('button',{name:'Save default backend for research',exact:true});
   assert.equal(await saveBackend.count(), 1, 'Exactly one backend save button');
   assert.equal(await saveBackend.isEnabled(), true, 'Backend save is enabled after choosing a different preset');
   const [backendResponse] = await Promise.all([
@@ -327,7 +327,7 @@ try {
   await mobile.panel.getByLabel('Reasoning effort ID',{exact:true}).fill('high');
   const [savedProfile] = await Promise.all([
     mobile.page.waitForResponse(r=>r.request().method()==='PATCH' && new URL(r.url()).pathname===api),
-    mobile.panel.locator('form').filter({has:mobile.page.getByLabel('Model ID',{exact:true})}).getByRole('button',{name:'Save changes'}).click(),
+    mobile.panel.locator('form').filter({has:mobile.page.getByLabel('Model ID',{exact:true})}).getByRole('button',{name:/^Save .+ session defaults for research$/}).click(),
   ]);
   assert.equal(savedProfile.status(),200);
   let rawBackend = (await persisted()).agents[0].config.acp.backends.copilot;
@@ -553,7 +553,7 @@ try {
   const oldProvider = (await persisted()).agents[1].config.acp.backends.soulsteads;
   assert.equal(oldProvider.env.HARNESS_BASE_URL,localUrl);
   const savePreset = mobile.panel.locator('form').filter({has:presetField})
-    .getByRole('button',{name:'Save changes',exact:true});
+    .getByRole('button',{name:'Save endpoint and model preset for build',exact:true});
   assert.equal(await savePreset.count(),1,'Expected one Save button in the provider preset form');
   // A scoped save must retain ownership of its form until the write settles.
   // Unlike a GET, the PATCH cannot be retired or abandoned by Back to chats.

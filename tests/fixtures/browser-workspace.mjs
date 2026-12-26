@@ -217,7 +217,7 @@ try {
   await writeFile(manifest, JSON.stringify({
     stateDir: join(root, 'agents'),
     agents: [
-      {id: 'research', config: {...agent, web: {attachments: {enabled: true, allowedMimeTypes: ['image/png']}}}},
+      {id: 'research', config: {...agent, web: {attachments: {enabled: true, maxFilesPerMessage: 2, allowedMimeTypes: ['image/png']}}}},
       {id: 'build', config: agent},
       {id: 'history', config: agent},
       {id: 'operations', config: {rateLimitSeconds: 0, acp: {command: backend, args: []},
@@ -510,7 +510,7 @@ try {
   const message = page.getByLabel('Message', {exact: true});
   const send = page.getByRole('button', {name: 'Send message'});
   assert.equal(await message.getAttribute('placeholder'), 'Message your agent…');
-  await says(page, '#image-limits', '1 image');
+  await says(page, '#image-limits', 'Up to 2 images');
   assert.equal(await page.locator('#turn-state').textContent(), '');
   await assertTurnStatusExposed(page, 'before the first send');
 
@@ -798,15 +798,41 @@ try {
   const attachment = {name: 'pixel.png', mimeType: 'image/png', buffer: Buffer.from(data, 'base64')};
   const chooser = page.waitForEvent('filechooser');
   await page.getByLabel('Attach images').click();
-  await (await chooser).setFiles([attachment, {...attachment, name:'extra.png'}]);
+  await (await chooser).setFiles(attachment);
   await says(page, '#image-selection', 'pixel.png');
   const previews = page.getByRole('list', {name:'Selected images'});
-  await previews.getByRole('button', {name:'Remove extra.png', exact:true}).click();
+  assert.equal(await previews.getByRole('listitem').count(),1);
+  const size = `${attachment.buffer.length} bytes`; // one-pixel PNG is below 1 KiB
+  assert.ok(attachment.buffer.length < 1024);
+  const pixel = previews.getByRole('button', {name:`Remove pixel.png (${size})`, exact:true});
+  const extra = previews.getByRole('button', {name:`Remove extra.png (${size})`, exact:true});
+  // A second picker action appends rather than replacing the first file.
+  await page.getByLabel('Attach images').setInputFiles({...attachment, name:'extra.png'});
+  await says(page, '#image-selection', '2 images attached');
+  assert.equal(await previews.getByRole('listitem').count(),2);
+  assert.equal(await pixel.isVisible(),true);
+  assert.equal(await extra.isVisible(),true);
+  // The configured count cap is still enforced during subsequent picks.
+  await page.getByLabel('Attach images').setInputFiles({...attachment, name:'third.png'});
+  await says(page, '#image-error', 'third.png: at most 2 images per message');
+  assert.equal(await previews.getByRole('listitem').count(),2);
+  assert.equal(await pixel.isVisible(),true);
+  assert.equal(await extra.isVisible(),true);
+  assert.equal(await message.inputValue(),firstMessage);
+  assert.equal(await previews.getByText('third.png',{exact:true}).count(),0);
+  // The agent allows PNG only. An unsupported selection is rejected now,
+  // preserving both accepted attachments and the prompt rather than failing at send.
+  await page.getByLabel('Attach images').setInputFiles({name:'unsupported.txt', mimeType:'text/plain', buffer:Buffer.from('fixture')});
+  await says(page, '#image-error', 'unsupported.txt: format not supported for this agent');
+  assert.equal(await previews.getByRole('listitem').count(),2);
+  assert.equal(await message.inputValue(),firstMessage);
+  assert.equal(await previews.getByText('unsupported.txt',{exact:true}).count(),0);
+  await extra.click();
   assert.equal(await previews.getByRole('listitem').count(),1);
   assert.equal(await message.inputValue(),firstMessage);
   assert.equal(await commandLauncher.isEnabled(),false);
   await page.waitForFunction(() => document.querySelector('#image-previews img')?.naturalWidth === 1);
-  assert.equal(await previews.getByRole('button', {name:'Remove pixel.png', exact:true}).isVisible(),true);
+  assert.equal(await pixel.isVisible(),true);
   assert.equal(await previews.getByText('extra.png',{exact:true}).count(),0);
   if (polishScreenshots) {
     await mkdir(polishScreenshots,{recursive:true});
@@ -1556,17 +1582,17 @@ try {
     if (route.request().method() === 'GET') await heldRead?.promise;
     await route.continue();
   });
-  async function verifyBlockedUntilRead(action, url, respond, check) {
+  async function verifyBlockedUntilRead(action, url, respond, check, retireOlderRead) {
     await mobile.route(url, async route => {
       heldRead = Promise.withResolvers();
       await respond(route);
     }, {times: 1});
     try {
-      await Promise.all([
-        mobile.waitForRequest(request => Boolean(heldRead) && request.method() === 'GET' && request.url() === approvalDetail),
-        action.click(),
-      ]);
+      const freshRead = mobile.waitForRequest(request => Boolean(heldRead) && request.method() === 'GET' && request.url() === approvalDetail);
+      await action.click();
       await says(mobile, '#status', 'Decision could not be confirmed.');
+      if (retireOlderRead) await retireOlderRead();
+      await freshRead;
       check(await getApprovalDetail());
       assert.equal(await approve.isDisabled(), true, 'No retry before an authoritative read');
       assert.equal(await deny.isDisabled(), true, 'No alternative decision before an authoritative read');
@@ -1575,9 +1601,42 @@ try {
       heldRead = undefined;
     }
   }
-  // Never send the first attempt to the gateway.
-  await verifyBlockedUntilRead(approve, firstApproval, route => route.fulfill({status: 503}),
-    detail => assert.equal(approvalUrl(detail), firstApproval));
+  // Hold the manual refresh's earlier real gateway snapshot, then attempt an
+  // approval through the urgent lane. It stays locked after the failed POST
+  // even when this old snapshot is released; only a newer GET may recover it.
+  const staleCaptured = Promise.withResolvers(), releaseStale = Promise.withResolvers();
+  let capturedStale = false;
+  const staleRoute = async route => {
+    if (!capturedStale && route.request().method() === 'GET'
+      && !route.request().headers()['if-none-match']) {
+      capturedStale = true;
+      staleCaptured.resolve();
+      await releaseStale.promise;
+      await route.fulfill({status: 200, json: approvalSnapshot});
+    } else await route.fallback();
+  };
+  await mobile.route(approvalDetail, staleRoute);
+  try {
+    await mobile.locator('summary[aria-label="Chat options"]').click();
+    await mobile.getByRole('button', {name: 'Refresh chat', exact: true}).click();
+    await Promise.race([staleCaptured.promise, new Promise((_, reject) =>
+      setTimeout(() => reject(new Error('Manual refresh was not intercepted')), 7500))]);
+    assert.equal(await mobile.locator('#reload').isDisabled(), true, 'Manual refresh owns the ordinary busy lock');
+    assert.equal(await approve.isEnabled(), true, 'Approval remains available while refresh is waiting');
+    assert.equal(await deny.isEnabled(), true);
+    // Never send the first attempt to the fixture gateway.
+    await verifyBlockedUntilRead(approve, firstApproval, route => route.fulfill({status: 503}),
+      detail => assert.equal(approvalUrl(detail), firstApproval), async () => {
+        releaseStale.resolve();
+        await mobile.waitForFunction(() => !document.querySelector('#reload').disabled);
+        await says(mobile, '#status', 'Decision could not be confirmed.');
+        assert.equal(await approve.isDisabled(), true, 'Older manual refresh cannot reopen an unconfirmed approval');
+        assert.equal(await deny.isDisabled(), true);
+      });
+  } finally {
+    releaseStale.resolve();
+    await mobile.unroute(approvalDetail, staleRoute);
+  }
   await mobile.waitForFunction(() => [...document.querySelectorAll('#approval-items button')].filter(button => !button.disabled).length === 2,
     undefined, {timeout: 7500}).catch(error => assert.fail(`Both controls must recover for the same pending approval: ${error.message}`));
   await says(mobile, '#status', 'Approval is still pending. You can choose again.');

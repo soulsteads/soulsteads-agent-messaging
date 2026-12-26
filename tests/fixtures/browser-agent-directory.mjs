@@ -127,7 +127,7 @@ try {
     await picker.selectOption(choice);
     await card.getByText(`Detected: ${type}`, {exact: true}).waitFor();
   }
-  const save = card.getByRole('button', {name: 'Save changes'});
+  const save = card.getByRole('button', {name: 'Save agent directory for alpha', exact: true});
   assert.equal(await save.isEnabled(), false, 'Unconfirmed detection needs explicit confirmation');
   await card.getByRole('checkbox', {name: 'Use this directory without a confirmed type'}).check();
   assert.equal(await save.isEnabled(), true);
@@ -196,7 +196,7 @@ try {
   await rollback.selectOption('original');
   const rollbackResponse = restarted.page.waitForResponse(r => r.request().method() === 'PATCH' && new URL(r.url()).pathname === api);
   await restarted.page.locator('section.configuration-card').filter({has: rollback})
-    .getByRole('button', {name: 'Save changes'}).click();
+    .getByRole('button', {name: 'Save agent directory for alpha', exact: true}).click();
   assert.equal((await rollbackResponse).status(), 200);
   assert.deepEqual(JSON.parse(await readFile(manifest, 'utf8')), source);
   await stop();
