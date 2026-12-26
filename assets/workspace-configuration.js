@@ -382,7 +382,7 @@
     }
     section.append(node('h4','Connect your account'),
       node('p',credentialHelp[connector.id] || 'Use a dedicated account for this connection.'),
-      node('p','Set the allowed users, enter the app credentials, and check authentication before enabling. Saved credentials are never displayed again. A running connection is checked separately.'));
+      node('p','Keep the app disabled until you have a successful Workspace reply. Set the allowed users, enter the app credentials, and check authentication before enabling. Saved credentials are never displayed again. Authentication does not start the connection or prove message delivery.'));
     const current = () => model.agents.find(a=>a.id===agent.id)?.connectors.find(c=>c.id===connector.id);
     if (!model.credentialOwnerSession) {
       section.append(node('p','Sign in using the normal owner username and password to enter app credentials. If no owner account exists, stop Messaging and have the host issue a one-time enrollment code before restarting. Integration access keys cannot write credentials.'));
@@ -451,7 +451,7 @@
         model=next;
         liveReceivedAt=performance.now();
         render(drafts);
-        statusText('Credentials saved. Check authentication before enabling the connector.');
+        statusText('Credentials saved. Check authentication while the app is off, then enable it after a successful Workspace reply.');
       }catch(error){
         if(state.locked)return;
         if(error.httpStatus===409)stale=true;
@@ -584,7 +584,7 @@
     section.setAttribute('aria-labelledby','setup-guide-title');
     const title = node('h3','Set up this agent');
     title.id = 'setup-guide-title';
-    section.append(title,node('p','Choose the backend, model and working directory, then connect any chat apps you want. Browser chat is built in.'));
+    section.append(title,node('p','Choose the backend, model and working directory. Get a successful reply in this Workspace, then enable optional chat apps. Browser chat is built in.'));
     const steps = node('ol');
     steps.className = 'configuration-steps';
     const step = (label, action, activate) => {
@@ -616,8 +616,8 @@
       focusSection('setup-profile-title');
     });
     const directory = step('Choose working directory','Review directory',() => focusSection('setup-directory-title'));
-    const connectors = step('Connect your chat apps (optional)','Choose chat apps',() => focusSection('setup-connectors-title'));
-    const finish = step('Try your first message','Return to chat',() => back.click());
+    const finish = step('Get your first Workspace reply','Return to chat',() => back.click());
+    const connectors = step('Enable chat apps after your first reply (optional)','Choose chat apps',() => focusSection('setup-connectors-title'));
     section.append(steps);
     parent.append(section);
     updateCards.push(() => {
@@ -626,7 +626,9 @@
       const chosen = current.backends.find(b => b.id === current.defaultBackend);
       const describe = (node, text) => { if (node.textContent !== text) node.textContent = text; };
       describe(backend.detail, chosen?.available
-        ? chosen.label + ' is configured. Account and model availability are not verified.'
+        ? chosen.harnessGenerated && !stale && chosen.modelReplyVerifiedThisRun
+          ? chosen.label + ' is configured. A Workspace reply succeeded this run.'
+          : chosen.label + ' is configured. Account and model availability are not verified.'
         : 'No usable saved backend. Install and configure the backend on the Messaging host first.');
       const provider = chosen?.harnessProvider;
       const preset = provider?.presets.find(p => p.id === provider.selected);
@@ -650,14 +652,19 @@
         : 'Current directory is host-managed. Review the default or ask the host to approve another directory.');
       const apps = current.connectors.filter(c => c.id !== 'web' && c.fields?.some(f => f.key === 'enabled' && f.value));
       const connected = apps.filter(c => observedLive(c).connectionVerified).length;
+      const authenticated=current.connectors.filter(c=>c.id!=='web'&&!stale&&c.credentialAuthentication==='authenticated').length;
       describe(connectors.detail, apps.length
-        ? apps.length + ' enabled in saved settings; ' + connected + ' have a recent connection observation. Delivery is checked separately.'
-        : 'No external apps enabled. Skip this step if you only use browser chat.');
+        ? apps.length + ' enabled in saved settings; ' + connected + ' have a recent connection observation. ' + authenticated + ' have saved credential identity verified this run. Send a test message in each app to check delivery.'
+        : chosen?.harnessGenerated && !chosen.modelReplyVerifiedThisRun
+        ? 'Keep chat apps off until your Workspace model replies. You can save and check app credentials now without starting a connection. Skip this step if you only use browser chat.'
+        : 'No external apps enabled. After a successful Workspace reply, enable only the apps you need. Check credentials, connection and delivery separately. Skip this step if you only use browser chat.');
       describe(finish.detail, stale
         ? 'Saved settings changed. Reload configuration to confirm what needs to be applied.'
         : model.pendingRestart
         ? 'Saved configuration needs a restart. Restart Messaging or its container from the host, reopen this page, then send a message.'
-        : 'Send a short message when ready. A saved configuration does not prove that the backend can reply.');
+        : chosen?.harnessGenerated && chosen.modelReplyVerifiedThisRun
+        ? 'A Workspace model reply succeeded this run. This verifies the current model reply, not any chat app or its message delivery.'
+        : 'Send a short message and check that the model replies before enabling chat apps. A saved configuration does not prove that the backend can reply.');
     });
   }
   function addBackend(agent, parent) {
@@ -706,7 +713,7 @@
       });return;
     }
     if(!offer.available){
-      section.append(node('p',offer.reason==='hostApprovalRequired'?'To replace this model profile, restore the same host-approved HARNESS_BASE_URL and trusted Harness launcher in the service environment, then restart.':'Model replacement is available for the dedicated local generated profile when external chat apps, linked profiles and peer tools are not enabled.'));
+      section.append(node('p',offer.reason==='hostApprovalRequired'?'To replace this model profile, restore the same host-approved HARNESS_BASE_URL and trusted Harness launcher in the service environment, then restart.':'Model replacement is host-managed while external chat apps, Agent Network, linked profiles or peer tools are enabled. For a dedicated local profile, disable the chat apps and Agent Network in Configuration if your host allows it, restart Messaging, then review model correction again. Ask the host to review shared or linked profiles and peer tools.'));
       return;
     }
     const open=node('button','Correct model or API key');open.type='button';open.dataset.configurationNavigation='';
@@ -911,7 +918,7 @@
     if(model.setupCompletionStaged){
       const label=new Map([['codex','Codex'],['claude','Claude Code'],['opencode','OpenCode'],['pi','Pi'],['soulsteads','Soulsteads Agent Harness']]).get(model.setupCompletionBackend);
       section.append(node('p',(label||'The reviewed backend')+' is saved with the dedicated private files directory. No agent or connector is running in this setup-only process.'),
-        node('p','Restart Messaging or its container from the host, then sign in with your existing owner account. Continue model and chat-app setup before sending your first message.'));
+        node('p','Restart Messaging or its container from the host, then sign in with your existing owner account. Get a successful Workspace reply before enabling optional chat apps.'));
       if(model.setupCompletionProvider) section.append(node('p','Model: '+model.setupCompletionProvider.model+' · '+model.setupCompletionProvider.kind),node('p','Model API key: '+(model.setupCompletionProvider.credentialConfigured?'configured, not verified':'none')));
       const discard=node('button','Discard saved setup');discard.type='button';
       const discardHelp=node('p','Made a mistake? Discard the saved backend and its setup credential before restarting. No agent has run yet.');
@@ -1112,6 +1119,11 @@
       const live = node('p', liveDetail(current));
       live.className = 'connector-instructions connector-live-status';
       card.append(live);
+      if(current.id!=='web'){
+        const guidance=node('p','First get a successful reply in this Workspace. App credentials, a running connection, and message delivery are separate checks.');
+        guidance.className='connector-instructions';
+        card.append(guidance);
+      }
       updateCards.push(() => {
         const latest = model.agents.find(a=>a.id===agent.id)?.connectors.find(c=>c.id===current.id) || current;
         live.textContent = liveDetail(latest);
@@ -1358,7 +1370,7 @@
       const connectorsTitle = node('h3','Connectors');
       connectorsTitle.id = 'setup-connectors-title';
       connectorsTitle.tabIndex = -1;
-      connectors.append(connectorsTitle,node('p','Add only the chat apps this agent needs. Leave the others off.'));
+      connectors.append(connectorsTitle,node('p','Get a successful Workspace reply first, then enable only the chat apps this agent needs. You can save and check credentials while an app is off. A running connection and message delivery must be checked separately.'));
       addConnectorCards(agent, connectors);
       container.append(connectors);
       addAgentCooldown(agent, container);
@@ -1434,7 +1446,10 @@
     entry.addEventListener('click', () => {
       if (state.locked) return;
       openPanel();
-      if (!attempted) void load();
+      // A generated profile's first-reply observation can change in chat
+      // without a manifest revision. Refresh the exact redacted model status
+      // on explicit re-entry; load() retains ordinary field drafts.
+      if (!attempted || model?.agents?.some(agent=>agent.backends?.some(backend=>backend.harnessGenerated))) void load();
       else void refreshConnectorHealth();
     });
     document.addEventListener('workspace-configuration-request', async event => {
