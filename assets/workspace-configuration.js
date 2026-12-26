@@ -293,10 +293,17 @@
   }
   function addAgentDirectory(agent, parent) {
     const directory = agent.directory;
-    if (!directory) return;
     const section = node('section');
     section.className = 'panel configuration-card configuration-backend';
-    section.append(node('h3', 'Agent directory'), node('p', 'Choose a host-approved working directory. Changes apply after a service restart. Backend overrides still take precedence. Restore the previous directory if an existing chat cannot resume.'));
+    const title = node('h3','Agent directory');
+    title.id = 'setup-directory-title';
+    title.tabIndex = -1;
+    section.append(title,node('p','Choose a host-approved working directory. Changes apply after a service restart. Backend overrides still take precedence. Restore the previous directory if an existing chat cannot resume.'));
+    if (!directory) {
+      section.append(node('p','The current working directory is host-managed. Newly prepared local workspaces use a dedicated files directory unless the native backend has its own reviewed working directory. Ask the host to enroll additional directory choices; this page does not browse the host filesystem.'));
+      parent.append(section);
+      return;
+    }
     const kinds = new Map([
       ['soulsteads', 'Soulsteads Agent Home'], ['hermes', 'Hermes profile'],
       ['openclaw', 'OpenClaw'], ['custom', 'Custom'], ['unconfirmed', 'Unconfirmed'],
@@ -340,10 +347,95 @@
     });
     parent.append(section);
   }
+  // The first-run guide navigates the existing authenticated, revision-checked
+  // editor. It neither grants new host authority nor starts a backend.
+  function addSetupGuide(agent, parent) {
+    const section = node('section');
+    section.className = 'panel configuration-card configuration-guide';
+    section.setAttribute('aria-labelledby','setup-guide-title');
+    const title = node('h3','Set up this agent');
+    title.id = 'setup-guide-title';
+    section.append(title,node('p','Choose the backend, model and working directory, then connect any chat apps you want. Browser chat is built in.'));
+    const steps = node('ol');
+    steps.className = 'configuration-steps';
+    const step = (label, action, activate) => {
+      const item = node('li');
+      const name = node('h4',label);
+      const detail = node('p');
+      const button = node('button',action);
+      button.type = 'button';
+      button.dataset.configurationNavigation = '';
+      button.addEventListener('click',activate);
+      item.append(name,detail,button);
+      steps.append(item);
+      return {detail,button};
+    };
+    const focusSection = id => {
+      const target = document.getElementById(id);
+      target?.focus();
+      target?.scrollIntoView({block:'start'});
+    };
+    const backend = step('Choose a backend','Review backend',() => focusSection('setup-backend-title'));
+    const profile = step('Review model and endpoint','Review model and endpoint',() => {
+      const current = model.agents.find(a => a.id === agent.id);
+      if (!current) return;
+      if (selectedProfile !== current.defaultBackend && current.backends.some(b => b.id === current.defaultBackend && b.available)) {
+        const drafts = captureDrafts();
+        selectedProfile = current.defaultBackend;
+        render(drafts);
+      }
+      focusSection('setup-profile-title');
+    });
+    const directory = step('Choose working directory','Review directory',() => focusSection('setup-directory-title'));
+    const connectors = step('Connect your chat apps (optional)','Choose chat apps',() => focusSection('setup-connectors-title'));
+    const finish = step('Try your first message','Return to chat',() => back.click());
+    section.append(steps);
+    parent.append(section);
+    updateCards.push(() => {
+      const current = model.agents.find(a => a.id === agent.id);
+      if (!current) return;
+      const chosen = current.backends.find(b => b.id === current.defaultBackend);
+      const describe = (node, text) => { if (node.textContent !== text) node.textContent = text; };
+      describe(backend.detail, chosen?.available
+        ? chosen.label + ' is configured. Account and model availability are not verified.'
+        : 'No usable saved backend. Install and configure the backend on the Messaging host first.');
+      const provider = chosen?.harnessProvider;
+      const preset = provider?.presets.find(p => p.id === provider.selected);
+      if (!chosen?.available) {
+        describe(profile.detail,'Choose a usable backend first.');
+      } else if (preset) {
+        describe(profile.detail,'Saved preset: ' + preset.id + ' · ' + preset.model + '. The endpoint is not contacted here.');
+      } else if (chosen.id === 'soulsteads') {
+        describe(profile.detail,'Native Harness endpoint and model are host-managed until an approved preset is enrolled.');
+      } else {
+        describe(profile.detail,'Configure the optional model ID here. Provider sign-in and endpoint are managed by ' + chosen.label + ' on the host.');
+      }
+      profile.button.disabled = busy || state.locked || !current.backends.some(b => b.available);
+      const selected = current.directory?.selected;
+      describe(directory.detail, selected === '@default'
+        ? 'Messaging default session directory.'
+        : selected
+        ? 'Saved choice: ' + selected + '. Backend-specific directory settings still take precedence.'
+        : 'Current directory is host-managed. Review the default or ask the host to approve another directory.');
+      const apps = current.connectors.filter(c => c.id !== 'web' && c.fields?.some(f => f.key === 'enabled' && f.value));
+      const connected = apps.filter(c => observedLive(c).connectionVerified).length;
+      describe(connectors.detail, apps.length
+        ? apps.length + ' enabled in saved settings; ' + connected + ' have a recent connection observation. Delivery is checked separately.'
+        : 'No external apps enabled. Skip this step if you only use browser chat.');
+      describe(finish.detail, stale
+        ? 'Saved settings changed. Reload configuration to confirm what needs to be applied.'
+        : model.pendingRestart
+        ? 'Saved configuration needs a restart. Restart Messaging or its container from the host, reopen this page, then send a message.'
+        : 'Send a short message when ready. A saved configuration does not prove that the backend can reply.');
+    });
+  }
   function addBackend(agent, parent) {
     const section = node('section');
     section.className = 'panel configuration-card configuration-backend';
-    section.append(node('h3', 'Agent backend'), node('p', 'The default for new sessions. Existing chats keep their selected backend.'));
+    const title = node('h3', 'Agent backend');
+    title.id = 'setup-backend-title';
+    title.tabIndex = -1;
+    section.append(title, node('p', 'Choose the default for new sessions. Host setup required means the backend is unavailable here. Existing chats keep their selected backend.'));
     const input = node('select');
     input.id = 'configuration-default-backend';
     for (const backend of agent.backends) {
@@ -367,7 +459,10 @@
     selectedProfile = current.id;
     const section = node('section');
     section.className = 'panel configuration-card configuration-backend';
-    section.append(node('h3','Backend session defaults'),
+    const title = node('h3','Backend session defaults');
+    title.id = 'setup-profile-title';
+    title.tabIndex = -1;
+    section.append(title,
       node('p','Optional model and effort IDs for new sessions. Obtain the available IDs from the native client or a connector that supports /model and /effort. Existing sessions keep their settings.'));
     const picker = node('div');
     picker.className = 'configuration-agent';
@@ -743,9 +838,9 @@
       const toolbar = node('div');
       toolbar.className = 'configuration-toolbar';
       const group = node('div');
-      const title = node('h3', 'Connectors');
+      const title = node('h3', 'Agent setup');
       title.tabIndex = -1;
-      group.append(title, node('p', 'Set up only the chat apps this agent needs.'));
+      group.append(title, node('p', 'Choose the agent you want to configure.'));
       const picker = node('div');
       picker.className = 'configuration-agent';
       const label = node('label', 'Agent');
@@ -770,10 +865,18 @@
       picker.append(label, selector);
       toolbar.append(group, picker);
       container.append(toolbar);
-      addConnectorCards(agent, container);
-      addAgentDirectory(agent, container);
+      addSetupGuide(agent, container);
       addBackend(agent, container);
       addBackendProfile(agent, container);
+      addAgentDirectory(agent, container);
+      const connectors = node('section');
+      connectors.className = 'configuration-connectors';
+      const connectorsTitle = node('h3','Connectors');
+      connectorsTitle.id = 'setup-connectors-title';
+      connectorsTitle.tabIndex = -1;
+      connectors.append(connectorsTitle,node('p','Add only the chat apps this agent needs. Leave the others off.'));
+      addConnectorCards(agent, connectors);
+      container.append(connectors);
       addAgentNetwork(container);
     }
     for (const form of forms) {
@@ -833,6 +936,15 @@
       heading.focus();
       window.scrollTo(0, 0);
     }
+    const setupButton = node('button','Set up this agent');
+    setupButton.type = 'button';
+    setupButton.className = 'welcome-setup';
+    const welcome = document.getElementById('welcome');
+    welcome.append(setupButton);
+    setupButton.addEventListener('click', () => {
+      if (state.locked || entry.hidden || !state.selected?.agent) return;
+      document.dispatchEvent(new CustomEvent('workspace-configuration-request',{detail:{agent:state.selected.agent,option:'setup'}}));
+    });
     entry.addEventListener('click', () => {
       if (state.locked) return;
       openPanel();
@@ -864,6 +976,7 @@
       if (!(await load()) || state.locked || !model) return;
       // Only focus the enrolled preset selector if the owner requested the
       // model/endpoint shortcut and the reviewed target actually exposes it.
+      if (option === 'setup') { heading.focus(); return; }
       const target = option === 'backend' ? container.querySelector('#configuration-default-backend')
         : ['model', 'endpoint'].includes(option) && backend === 'soulsteads'
         ? container.querySelector('select[aria-label="Endpoint and model preset"]')
@@ -906,6 +1019,7 @@
       retained.clear();
       chats.inert = false;
       entry.hidden = panel.hidden = true;
+      setupButton.hidden = true;
       container.replaceChildren();
       statusText('');
     });

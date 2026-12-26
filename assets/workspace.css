@@ -636,6 +636,21 @@ pre, .message { white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0
 .connector-chip { border-radius: 1rem; background: #eef1f4; color: #485a6d; padding: .22rem .48rem; font-size: .72rem; font-weight: 700; white-space: nowrap; }
 .connector-chip[data-tone=ready] { background: var(--brand-soft); color: var(--brand-strong); }
 .connector-chip[data-tone=attention] { background: #fff2d9; color: #775000; }
+.welcome-setup { margin-block-start: .85rem; color: var(--brand-strong); border-color: var(--line); }
+.configuration-guide { background: var(--surface); border-block-start: 3px solid var(--brand); }
+.configuration-steps { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%, 13rem),1fr)); gap: .65rem; list-style: none; padding: 0; margin-block: .95rem 0; counter-reset: setup; }
+.configuration-steps li { display: grid; grid-template-rows: auto 1fr auto; gap: .5rem; padding: .75rem; border: 1px solid var(--line); border-radius: .7rem; counter-increment: setup; min-width: 0; }
+.configuration-steps h4 { font-size: .95rem; line-height: 1.35; }
+.configuration-steps h4::before { content: counter(setup); display: inline-grid; place-items: center; width: 1.55rem; height: 1.55rem; margin-inline-end: .4rem; border-radius: 50%; background: var(--brand-soft); color: var(--brand-strong); font-size: .8rem; font-weight: 750; }
+.configuration-steps p { font-size: .83rem; margin: 0; }
+@media (min-width: 24rem) and (max-width: 40rem) {
+  .configuration-steps { grid-template-columns: repeat(2,minmax(0,1fr)); }
+}
+.configuration-steps button { justify-self: start; max-width: 100%; white-space: normal; }
+.configuration-connectors { margin-block-start: 1.4rem; }
+.configuration-connectors > h3 { font-size: 1.2rem; }
+.configuration-connectors > p { color: var(--muted); margin-block: .3rem .8rem; }
+.configuration-card h3:focus, .configuration-connectors h3:focus { outline-offset: .25rem; }
 .configuration-card { margin-block-start: 1rem; padding: clamp(.9rem, 3vw, 1.4rem); }
 .configuration-card > p { margin-top: .32rem; }
 .configuration-card form { margin-top: .8rem; }

@@ -552,10 +552,20 @@ To turn the panel and its API off, set `"configurationEditor": false` inside
 `privateWorkspace` and restart the service. An explicit `true` is optional and
 makes startup fail if the editor cannot initialize instead of continuing without it.
 
-Open **Configuration** in the Workspace header and select an agent. Open a
-connector card to edit Telegram, Matrix, Mattermost, Slack, Discord, WhatsApp, or
-Workspace chat attachment settings. Use **Agent backend** to choose a
-host-provisioned default for new sessions. **Backend session defaults** can
+Open **Set up this agent** in a new, empty chat or **Configuration** in the
+Workspace header. The setup guide leads through a host-provisioned backend,
+model and endpoint settings, an approved working directory, optional chat
+apps, and your first message. The browser is available without an external
+chat app. A saved backend or connector setting is not proof of authentication,
+a running connection, or message delivery.
+
+Choose **Review backend** to select the default for new sessions, then
+**Review model and endpoint**. For native Harness, only the host-enrolled
+provider presets may be selected here. Other provider endpoints and accounts
+remain managed by their respective native clients. Use **Review directory**
+to check the current directory or select a host-approved choice.
+Open a connector card to edit Telegram, Matrix, Mattermost, Slack, Discord,
+WhatsApp, or Workspace chat attachment settings. **Backend session defaults** can
 also select a model or reasoning effort by ID. Find the IDs with `/model` or
 `/effort` in a chat. The harness must advertise the setting when a new
 session opens; unsupported values fail before a prompt is sent. Leave a field

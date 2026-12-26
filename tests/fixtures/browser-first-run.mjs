@@ -1,9 +1,9 @@
 // First-run UI qualification on the real Messaging process. Only a disposable
-// native Codex fixture is launched; no external connector or provider is used.
+// native adapter fixture is launched; no external connector or provider is used.
 import assert from 'node:assert/strict';
 import {execFileSync, spawn} from 'node:child_process';
 import {once} from 'node:events';
-import {chmod, copyFile, mkdtemp, mkdir, readFile, realpath, rm} from 'node:fs/promises';
+import {chmod, copyFile, mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile} from 'node:fs/promises';
 import {createServer} from 'node:net';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
@@ -13,10 +13,15 @@ const fixtures = fileURLToPath(new URL('.',import.meta.url));
 const modulePath = process.env.SOULSTEADS_PLAYWRIGHT_MODULE;
 const {chromium} = await import(modulePath ? pathToFileURL(resolve(modulePath)).href : 'playwright');
 const binary = await realpath(process.argv[2] ?? 'target/debug/soulsteads-messaging');
+const fixture = await realpath(process.argv[3] ?? 'target/debug/acp-fixture');
 const root = await realpath(await mkdtemp(join(tmpdir(),'messaging-first-run-')));
 const setup = join(root,'prepared');
 const workspace = join(setup,'workspace');
 const manifest = join(setup,'workspace.json');
+const providerAudit = join(root,'provider-audit');
+const rpcAudit = join(root,'provider-rpc-audit');
+const localUrl = 'http://127.0.0.1:18002/v1';
+const reviewedUrl = 'http://127.0.0.1:18003/v1';
 const password = 'Disposable first run '+randomBytes(16).toString('hex');
 const screenshotDir = process.env.SOULSTEADS_CONFIGURATION_SCREENSHOT_DIR;
 const reservation = createServer();
@@ -87,6 +92,37 @@ try{
   await chmod(codex,0o700);
   const opts=['--directory',setup,'--backend','codex','--port',String(port)];
   execFileSync(binary,['workspace','setup','--prepare',...opts],{cwd:root,env,stdio:['ignore','pipe','pipe']});
+  // Host enrollment is the existing trust boundary. Do not give the browser
+  // arbitrary endpoint, executable, or environment write authority.
+  const native = join(root,'soulsteads-harness');
+  const harnessConfig = join(root,'harness.toml');
+  const harnessHome = join(root,'harness-home');
+  const harnessCwd = join(root,'harness-cwd');
+  const project = join(root,'project');
+  await copyFile(fixture,native);
+  await chmod(native,0o700);
+  await writeFile(harnessConfig,'# Disposable ACP fixture only.\n',{mode:0o600});
+  await mkdir(harnessHome,{mode:0o700});
+  await mkdir(harnessCwd,{mode:0o700});
+  await mkdir(project,{mode:0o700});
+  const enrolledManifest=JSON.parse(await readFile(manifest,'utf8'));
+  enrolledManifest.agents[0].config.acp.backends={
+    soulsteads:{
+      command:native,args:['--config',harnessConfig,'--home',harnessHome,'acp'],
+      agentHome:harnessCwd,
+      env:{HARNESS_BASE_URL:localUrl,ACP_FIXTURE_PROVIDER_AUDIT:providerAudit,ACP_FIXTURE_RPC_AUDIT:rpcAudit,
+        ACP_FIXTURE_CONFIG_OPTIONS:JSON.stringify([{id:'model',category:'model',currentValue:'one',options:[{value:'one'},{value:'two'}]}])},
+      sessionDefaults:{model:'one'},
+      workspaceHarnessProvider:{baseline:'local',selected:'local',presets:[
+        {id:'local',baseUrl:localUrl,model:'one'},{id:'reviewed',baseUrl:reviewedUrl,model:'two'},
+      ]},
+    },
+  };
+  enrolledManifest.privateWorkspace.directoryChoices={local:{
+    files:{path:join(setup,'files')},project:{path:project},
+  }};
+  // Directory choices require launch commands independent of the chosen cwd.
+  await writeFile(manifest,JSON.stringify(enrolledManifest),{mode:0o600});
   const code=execFileSync('python3',[join(fixtures,'workspace-owner-enrollment-pty.py'),binary,workspace],{
     encoding:'utf8',stdio:['ignore','pipe','ignore']
   }).trim();
@@ -108,47 +144,117 @@ try{
   await openChat(mobile.page);
   await mobile.page.locator('#welcome').waitFor();
   await shot(mobile.page,'initial-mobile');
-  console.log('Baseline fresh owner: direct blank chat welcomes generic tasks; setup entry count in chat: '+await mobile.page.locator('#welcome').getByRole('button',{name:/setup|configur/i}).count());
-  await mobile.page.getByRole('button',{name:'Configuration',exact:true}).click();
+  await mobile.page.locator('#welcome').getByRole('button',{name:'Set up this agent',exact:true}).click();
   const panel=mobile.page.locator('#workspace-configuration');
   await panel.getByRole('heading',{name:'Connectors',exact:true}).waitFor();
   assert.equal(await panel.getByLabel('Default backend').inputValue(),'codex');
-  console.log('Baseline settings headings: '+(await panel.locator('h3').allTextContents()).join(' | '));
+  const guide = panel.getByRole('region',{name:'Set up this agent'});
+  assert.match(await guide.innerText(),/configured.*not verified/i);
+  assert.match(await guide.innerText(),/Skip this step if you only use browser chat/);
   await shot(mobile.page,'configuration-mobile');
+  const backendButton=guide.getByRole('button',{name:'Review backend',exact:true});
+  await backendButton.focus();
+  await mobile.page.keyboard.press('Enter');
+  assert.equal(await panel.getByRole('heading',{name:'Agent backend',exact:true}).evaluate(el=>document.activeElement===el),true);
+  const backend=panel.getByLabel('Default backend');
+  assert.equal(await backend.locator('option[value="claude"]').isDisabled(),true);
+  await backend.selectOption('soulsteads');
+  const savedBackend=mobile.page.waitForResponse(r=>r.request().method()==='PATCH'&&new URL(r.url()).pathname==='/api/configuration');
+  await backend.locator('xpath=ancestor::form').getByRole('button',{name:/Save/}).click();
+  assert.equal((await savedBackend).status(),200);
+  await guide.getByText(/Saved configuration needs a restart/).waitFor();
+  await guide.getByRole('button',{name:'Review model and endpoint',exact:true}).click();
+  assert.equal(await panel.getByRole('heading',{name:'Backend session defaults',exact:true}).evaluate(el=>document.activeElement===el),true);
+  const preset=panel.getByLabel('Endpoint and model preset',{exact:true});
+  assert.equal(await preset.inputValue(),'local');
+  await preset.selectOption('reviewed');
+  const savedPreset=mobile.page.waitForResponse(r=>r.request().method()==='PATCH'&&new URL(r.url()).pathname==='/api/configuration');
+  await preset.locator('xpath=ancestor::form').getByRole('button',{name:/Save/}).click();
+  assert.equal((await savedPreset).status(),200);
+  await guide.getByText(/Saved preset: reviewed/).waitFor();
+  await assert.rejects(stat(providerAudit),{code:'ENOENT'},'No backend was launched by configuration');
+  await shot(mobile.page,'model-mobile');
+  await guide.getByRole('button',{name:'Review directory',exact:true}).click();
+  assert.equal(await panel.getByRole('heading',{name:'Agent directory',exact:true}).evaluate(el=>document.activeElement===el),true);
+  const directory=panel.getByLabel('Agent directory',{exact:true});
+  assert.equal(await directory.inputValue(),'files');
+  await directory.selectOption('project');
+  const saveDirectory=mobile.page.waitForResponse(r=>r.request().method()==='PATCH'&&new URL(r.url()).pathname==='/api/configuration');
+  await directory.locator('xpath=ancestor::form').getByRole('button',{name:/Save/}).click();
+  assert.equal((await saveDirectory).status(),200);
+  await guide.getByText(/Saved choice: project/).waitFor();
+  await shot(mobile.page,'directory-mobile');
+  await guide.getByRole('button',{name:'Choose chat apps',exact:true}).click();
+  assert.equal(await panel.getByRole('heading',{name:'Connectors',exact:true}).evaluate(el=>document.activeElement===el),true);
   assert.equal(await mobile.page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
   await panel.getByRole('button',{name:'Configure Telegram',exact:true}).click();
   await panel.getByRole('heading',{name:'Telegram',exact:true}).waitFor();
   assert.match(await panel.getByRole('list',{name:'Required connection settings'}).innerText(),/Missing/);
   assert.equal(await panel.getByLabel('Replacement Telegram bot token').count(),0);
   await shot(mobile.page,'connector-mobile');
-  await panel.getByRole('button',{name:/All connectors/}).click();
-  await panel.getByRole('button',{name:'Back to chats'}).click();
-  await openChat(mobile.page);
-  await mobile.page.getByRole('textbox',{name:'Message',exact:true}).fill('Quickstart test');
-  await mobile.page.getByRole('button',{name:'Send message'}).click();
-  await mobile.page.locator('#transcript').getByText('Quickstart test reply',{exact:true}).waitFor({timeout:20000});
-  await shot(mobile.page,'first-reply-mobile');
-  const chat=await (await mobile.context.request.get('/api/agents/local/chat')).json();
-  assert.equal(chat.turns[0].text,'Quickstart test');
-  assert.equal(chat.turns[0].state,'completed');
-  assert.equal(chat.turns[0].reply,'Quickstart test reply');
+  const allowed=panel.getByLabel('Allowed users',{exact:true});
+  await allowed.fill('123');
+  const savedConnector=mobile.page.waitForResponse(r=>r.request().method()==='PATCH'&&new URL(r.url()).pathname==='/api/configuration');
+  await allowed.locator('xpath=ancestor::form').getByRole('button',{name:/Save/}).click();
+  assert.equal((await savedConnector).status(),200);
   const original=await readFile(manifest);
+  const configured=JSON.parse(original);
+  assert.deepEqual(configured.agents[0].config.telegram.allowedUsers,['123']);
+  assert.equal(configured.agents[0].config.telegram.enabled,false);
+  assert.equal(configured.agents[0].config.acp.defaultBackend,'soulsteads');
+  assert.equal(configured.agents[0].config.acp.agentHome,project);
+  assert.equal(configured.agents[0].config.acp.backends.soulsteads.env.HARNESS_BASE_URL,reviewedUrl);
+  await panel.getByRole('button',{name:/All connectors/}).click();
+  await guide.getByRole('button',{name:'Return to chat',exact:true}).click();
+  assert.equal(await mobile.page.locator('#workspace').isVisible(),true);
+  await assert.rejects(stat(providerAudit),{code:'ENOENT'});
+  // Apply staged host configuration through an actual service restart.
+  await halt();
+  await mobile.context.close();
+  await start();
+  const resumed=await visit({width:411,height:814});
+  await login(resumed);
+  await openChat(resumed.page);
+  await resumed.page.getByRole('textbox',{name:'Message',exact:true}).fill('Onboarding fixture message');
+  await resumed.page.getByRole('button',{name:'Send message'}).click();
+  let chat;
+  for(let i=0;i<100;i++){
+    chat=await (await resumed.context.request.get('/api/agents/local/chat')).json();
+    if(chat.turns?.[0]?.state==='completed')break;
+    await delay(100);
+  }
+  assert.equal(chat.turns[0].text,'Onboarding fixture message');
+  assert.equal(chat.turns[0].state,'completed');
+  assert.equal(chat.turns[0].reply,'hello world');
+  await resumed.page.locator('#transcript').getByText('hello world',{exact:true}).waitFor({timeout:20000});
+  await shot(resumed.page,'first-reply-mobile');
+  const audit=await readFile(providerAudit,'utf8');
+  assert.equal(audit.trim(),reviewedUrl);
+  const rpc=(await readFile(rpcAudit,'utf8')).trim().split('\n').map(JSON.parse);
+  const setModel=rpc.findIndex(r=>r.method==='session/set_config_option' && r.params.configId==='model' && r.params.value==='two');
+  const prompt=rpc.findIndex(r=>r.method==='session/prompt');
+  assert.ok(setModel>=0&&prompt>setModel,'Selected model set before first native adapter prompt');
+  assert.deepEqual(resumed.errors,[]);
+  await resumed.context.close();
   assert.equal(original.includes(Buffer.from(code))||original.includes(Buffer.from(password)),false);
   assert.deepEqual(mobile.errors,[]);
-  await mobile.context.close();
   await halt();
   await start();
   const desktop=await visit({width:1280,height:800});
   await login(desktop);
   await openChat(desktop.page);
-  await desktop.page.locator('#transcript').getByText('Quickstart test reply',{exact:true}).waitFor({timeout:12000});
+  await desktop.page.locator('#transcript').getByText('hello world',{exact:true}).waitFor({timeout:12000});
   await desktop.page.getByRole('button',{name:'Configuration',exact:true}).click();
   await desktop.page.getByRole('heading',{name:'Connectors',exact:true}).waitFor();
+  assert.equal(await desktop.page.getByLabel('Default backend').inputValue(),'soulsteads');
+  assert.equal(await desktop.page.getByLabel('Endpoint and model preset').inputValue(),'reviewed');
+  assert.equal(await desktop.page.getByLabel('Agent directory',{exact:true}).inputValue(),'project');
+  assert.equal((await (await desktop.context.request.get('/api/configuration')).json()).pendingRestart,false);
   await shot(desktop.page,'configuration-desktop');
   assert.deepEqual(await readFile(manifest),original,'Read-only setup inspection must not edit host settings');
   assert.deepEqual(desktop.errors,[]);
   await desktop.context.close();
-  console.log('ACTUAL fresh prepare → owner enrollment → inspect configuration → native Codex loopback fixture reply → restart/readback passed. No external provider or chat-app delivery tested.');
+  console.log('ACTUAL fresh prepare → owner enrollment → guided backend/preset, host-approved directory and disabled connector save → restart → native ACP fixture reply → restart/readback passed. No external provider or chat-app delivery tested.');
 } finally{
   if(browser)await browser.close();
   await halt();
