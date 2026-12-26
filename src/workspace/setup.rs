@@ -317,7 +317,7 @@ fn reviewed_choices(root: &Path, project: &Path) -> Result<Value> {
     Ok(choices)
 }
 
-fn manifest(root: &Path, acp: Option<Value>, port: u16, agent_directory: Option<&Path>) -> Result<Value> {
+pub(super) fn manifest(root: &Path, acp: Option<Value>, port: u16, agent_directory: Option<&Path>) -> Result<Value> {
     let state = root.join("state");
     let workspace = root.join("workspace");
     let Some(acp) = acp else {

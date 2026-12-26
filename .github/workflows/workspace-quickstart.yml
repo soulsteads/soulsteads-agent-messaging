@@ -15,6 +15,7 @@ on:
       - 'src/workspace/**'
       - 'tests/workspace-quickstart.py'
       - 'tests/workspace-bootstrap.py'
+      - 'tests/workspace-web-completion.py'
       - 'tests/workspace-native-harness.py'
       - 'tests/fixtures/workspace-quickstart-codex.py'
       - 'tests/fixtures/workspace-quickstart-systemd.py'
@@ -48,6 +49,7 @@ jobs:
           python3 tests/workspace-quickstart.py
           python3 tests/workspace-native-harness.py
           python3 -B tests/workspace-bootstrap.py target/debug/soulsteads-messaging
+          python3 -B tests/workspace-web-completion.py target/debug/soulsteads-messaging
 
   bootstrap-macos:
     name: Native macOS empty-install setup
@@ -72,6 +74,7 @@ jobs:
           export TMPDIR="$(cd "$RUNNER_TEMP" && pwd -P)"
           cargo build --locked --no-default-features --bin soulsteads-messaging
           python3 -B tests/workspace-bootstrap.py target/debug/soulsteads-messaging
+          python3 -B tests/workspace-web-completion.py target/debug/soulsteads-messaging
 
   published-linux:
     name: Published Linux release first run
