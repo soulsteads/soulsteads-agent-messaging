@@ -192,6 +192,9 @@ impl Drop for Exclusive<'_> {
 
 pub(crate) enum ModelSelection {
     Ignored,
+    /// A request or another picker action owns the conversation right now.
+    /// Nothing was consumed, so the same menu can be used when it is idle.
+    Busy,
     Finished(String),
 }
 
@@ -286,13 +289,13 @@ impl Bridge {
         };
         // This is a direct control, not a synthetic chat message or tool approval.
         let Some(_exclusive) = Exclusive::claim(&slot) else {
-            return ModelSelection::Ignored;
+            return ModelSelection::Busy;
         };
         let Ok(mut state) = slot.try_lock() else {
-            return ModelSelection::Ignored;
+            return ModelSelection::Busy;
         };
         let Ok(_expiry) = slot.expiry_cleanup.try_lock() else {
-            return ModelSelection::Ignored;
+            return ModelSelection::Busy;
         };
         let Some(menu) = state.model_menu.as_ref().filter(|menu| {
             menu.expires > Instant::now()
