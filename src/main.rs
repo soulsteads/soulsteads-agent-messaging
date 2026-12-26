@@ -106,6 +106,9 @@ enum WorkspaceCommand {
         /// Run the Workspace in this terminal instead of a user service.
         #[arg(long, conflicts_with = "prepare")]
         foreground: bool,
+        /// Never open a desktop browser; print the Workspace URL for manual use.
+        #[arg(long)]
+        no_browser: bool,
     },
     /// Inspect saved connector requirements without exposing tokens or starting clients.
     Connectors {
@@ -1409,6 +1412,7 @@ async fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
                     complete,
                     prepare,
                     foreground,
+                    no_browser,
                 },
         } => {
             use soulsteads_messaging::workspace::setup::{self, Mode, Request};
@@ -1433,6 +1437,7 @@ async fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
                 setup_only,
                 complete,
                 mode,
+                no_browser,
             })
             .await
             .map_err(|error| {

@@ -836,6 +836,13 @@ impl Workspace {
         let manager_app = app.clone();
         let manager_stop = stop.clone();
         let shutdown = wait_for_stop(stop.clone());
+        let browser = match &self.listener {
+            Listener::Local(listener) => listener
+                .local_addr()
+                .ok()
+                .and_then(super::browser_launch::foreground_after_ready),
+            Listener::Unix(_) => None,
+        };
         let http = async move {
             match self.listener {
                 Listener::Local(listener) => {
@@ -863,6 +870,9 @@ impl Workspace {
             result = &mut server => Some(result),
             () = wait_for_stop(stop) => None,
         };
+        if let Some(browser) = browser {
+            browser.abort();
+        }
         app.stopping.store(true, Ordering::Release);
         // A slow HTTP client must not keep turn settlement from running. The
         // gateway awaits both phases and cannot call this a clean stop after

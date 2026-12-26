@@ -1,5 +1,7 @@
 //! Configure and optionally run one standalone, loopback-only private Workspace.
-use super::{issue_access_key, validate_private_ancestry, validate_private_directory};
+use super::{
+    browser_launch, issue_access_key, validate_private_ancestry, validate_private_directory,
+};
 use crate::private_journal::Disk;
 #[cfg(target_os = "linux")]
 use crate::service;
@@ -78,6 +80,7 @@ pub struct Request {
     pub setup_only: bool,
     pub complete: bool,
     pub mode: Mode,
+    pub no_browser: bool,
 }
 
 fn find_on_path(name: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
@@ -599,7 +602,7 @@ async fn serve_unit(exe: &Path, root: &Path, manifest: &Path, port: u16) -> Resu
             && response
                 .text()
                 .await
-                .is_ok_and(|text| text.contains("Workspace access key"))
+                .is_ok_and(|text| browser_launch::recognized_login_page(&text))
         {
             manager(&["is-active", "--quiet", UNIT])?;
             return Ok(());
@@ -682,8 +685,7 @@ pub async fn run(request: Request) -> Result<()> {
         return Ok(());
     }
     let fresh = prepare(&root, Some(acp), request.port, mode, request.agent_directory.as_deref())?;
-    #[cfg(not(target_os = "linux"))]
-    let _ = fresh;
+    let open_browser = fresh && browser_launch::requested(request.no_browser);
     let exe = env::current_exe()?;
     let manifest = root.join(MANIFEST);
     let url = format!("http://127.0.0.1:{}/", request.port);
@@ -695,12 +697,15 @@ pub async fn run(request: Request) -> Result<()> {
         Mode::Foreground => {
             validate(&exe, &root, &manifest)?;
             println!("Workspace: {url} (stop with Ctrl-C)");
-            return Err(command(&exe, &root)
-                .arg("--serve")
-                .arg("--config")
-                .arg(&manifest)
-                .exec()
-                .into());
+            let mut serve = command(&exe, &root);
+            serve.arg("--serve").arg("--config").arg(&manifest);
+            // Only a fresh interactive graphical setup may ask its own
+            // foreground HTTP listener to open once ready.
+            serve.env_remove(browser_launch::FOREGROUND_PORT);
+            if open_browser {
+                serve.env(browser_launch::FOREGROUND_PORT, request.port.to_string());
+            }
+            return Err(serve.exec().into());
         }
         Mode::Service => {
             #[cfg(target_os = "linux")]
@@ -713,6 +718,9 @@ pub async fn run(request: Request) -> Result<()> {
                             .write_all(b"One-time Workspace key: ")
                             .and_then(|_| tty.write_all(&key));
                     }
+                }
+                if open_browser {
+                    browser_launch::launch(request.port);
                 }
             }
         }
