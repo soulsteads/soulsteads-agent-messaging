@@ -54,8 +54,10 @@ no script bytes arrive; verify the printed URL and use the block above for autom
 The script uses a compatible Messaging binary on `PATH`, or downloads and
 checks the latest stable native release. Linux defaults to a systemd user
 service; macOS runs in this terminal (no background service is installed).
-Then it sets up private browser chat
-on `127.0.0.1:8787` using your installed agent, without configuring a chat bot.
+It sets up private browser chat on `127.0.0.1:8787` using your installed agent,
+without configuring a chat bot. Compatible builds open that local URL after readiness
+on the first interactive graphical setup. Use `--no-browser` for an explicit
+opt-out; SSH and headless runs do not launch a browser.
 The installer prints the exact CLI path; follow the printed `export PATH`
 command when needed. It does not edit shell startup files. See the [Private Workspace guide](../docs/PRIVATE-WORKSPACE.md#quickstart-private-browser-no-chat-bot)
 for sign-in and setup without systemd.

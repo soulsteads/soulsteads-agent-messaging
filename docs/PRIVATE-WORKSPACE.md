@@ -212,8 +212,14 @@ latest stable release for your OS and CPU, create a private localhost Workspace,
 and use your installed agent. On macOS both commands run in the foreground;
 Messaging does not install a macOS background service. The foreground mode uses
 the same persistent Workspace; leave the terminal open while you use it. The
-installer accepts `--no-browser` after `bash -s --` to preserve a headless workflow
-without launching a browser, including releases that only support manual opening.
+installer accepts `--no-browser` after `bash -s --` to preserve a headless workflow.
+Builds supporting the new browser handoff automatically open the exact local
+Workspace URL once ready on a first interactive graphical setup (Linux
+`xdg-open`, macOS `open`). Existing installations, SSH/headless sessions,
+`--prepare`, and explicit opt-out never launch a browser. If the desktop opener
+is missing or fails, use the same printed URL manually. No key or enrollment code
+is placed in the URL, and published binaries without this feature still require
+manual opening.
 
 1. Open the printed **Workspace** URL, usually `http://127.0.0.1:8787/`,
    in a browser on the same machine.

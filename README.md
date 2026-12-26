@@ -68,7 +68,9 @@ curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messagi
 ```
 
 Linux uses a systemd user service by default; macOS runs in this terminal.
-Open the printed Workspace URL and sign in using the key from the indicated
+On a fresh interactive graphical install, compatible builds open the local browser
+after the Workspace is ready. For headless or SSH installs, open the printed URL
+locally or use the headless setup options. Sign in using the key from the indicated
 file. If no URL is displayed, check the installer output before continuing.
 If the download fails before Bash receives any bytes, this interactive pipeline
 can still return zero. For setup without systemd or automation that must wait
