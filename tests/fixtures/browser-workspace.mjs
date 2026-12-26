@@ -759,7 +759,7 @@ try {
   await says(page, '#status', 'Backend:');
   await message.fill('/commands all');
   await send.click();
-  await says(page, '#status', 'Browsing backend-native commands is not supported here.');
+  await says(page, '#status', 'No additional backend commands are available for this chat yet.');
   assert.equal((await readChat()).id, null);
   if (await page.locator('#open-configuration').count() === 0) {
     await message.fill('/bridge-config soulsteads model');

@@ -1765,9 +1765,10 @@ async fn chat(
     Path(agent): Path<String>,
     headers: HeaderMap,
 ) -> Api<Response> {
-    let bridge = app.agents.get(&agent).ok_or(NOT_FOUND)?.clone();
+    let catalog_bridge = app.agents.get(&agent).ok_or(NOT_FOUND)?;
+    let bridge = catalog_bridge.clone();
     let config = app.config.clone();
-    let Json(row) = detail(&app, move |doc, tx| {
+    let Json(mut row) = detail(&app, move |doc, tx| {
         let existing = direct_chat(doc, &agent);
         let (mut value, latest) = if let Some(row) = existing {
             conversation_detail(tx, row)?
@@ -1812,6 +1813,20 @@ async fn chat(
         Ok((value, latest))
     })
     .await?;
+
+    let context = &row["executionContext"];
+    if context["binding"] == "saved"
+        && context["homeLink"].is_null()
+        && let Some(id) = row["id"].as_str().and_then(|id| Uuid::parse_str(id).ok())
+        && let Some(backend) = context["backend"].as_str()
+    {
+        let commands = catalog_bridge
+            .workspace_command_catalog(id, backend, execution::command_catalog)
+            .await;
+        if !commands.is_empty() {
+            row["nativeCommands"] = json!(commands);
+        }
+    }
 
     // Admission revisions can stay the same while a turn settles or its live
     // progress, tools, cancellation, or approvals change. Validate the exact

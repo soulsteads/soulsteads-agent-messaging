@@ -20,6 +20,9 @@
   [Mattermost](docs/MATTERMOST.md).
 - Separate connector setup completeness from observed live health in the
   Workspace configuration view.
+- Show commands advertised by the active backend in the Workspace composer.
+  Choosing a backend command prepares a draft without sending it; Workspace
+  controls and connector registration settings are unchanged.
 - Native model pickers on Telegram, Slack and Discord now say when a request is
   running instead of ignoring the selection, and Workspace slash commands
   explain why they cannot run.

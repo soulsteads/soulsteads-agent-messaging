@@ -1820,7 +1820,7 @@ function syncSend(active = Boolean(activeTurn())) {
   $('stop-icon').toggleAttribute('hidden', !active);
   button.disabled = state.busy || !draftAgent() || (active ? cancellation :
     (!localComposerCommand() && (state.chatReadFailure || state.writeUnconfirmed || state.directChanged || !homeReady())));
-  syncCommandLauncher();
+  drawCommands();
 }
 
 const liveReadFailure = 'Live updates unavailable. The turn may still be running.';
@@ -2163,14 +2163,19 @@ function workspaceCommand(text) {
   }
   const command = workspaceCommands.find(command => command.name === tokens[0] ||
     command.alias === tokens[0] || (command.name === '/help' && tokens[0] === '/h'));
-  return command && {...command, invalid: tokens.length > 1};
+  const all = tokens.length === 2 && tokens[0] === '/commands' && tokens[1] === 'all';
+  return command && {...command, all, invalid: tokens.length > 1 && !all};
 }
+
+const commandPrefix = /^\/[a-z0-9_.:-]*$/i;
+const matchesCommand = (button, value) => [button.dataset.command, button.dataset.alias]
+  .some(name => name?.toLowerCase().startsWith(value));
 
 function syncCommandLauncher() {
   const launcher = $('command-launcher');
-  const value = $('message').value.trim();
+  const value = $('message').value.trim().toLowerCase();
   launcher.disabled = state.locked || state.busy || !draftAgent() || Boolean(state.draftFiles.length)
-    || Boolean(value && (!/^\/[a-z_-]*$/i.test(value) || ![...$('command-options').children].some(button => [button.dataset.command, button.dataset.alias].some(name => name?.startsWith(value.toLowerCase())))));
+    || Boolean(value && (!commandPrefix.test(value) || ![...$('command-options').children].some(button => matchesCommand(button, value))));
   launcher.setAttribute('aria-expanded', String(!$('workspace-commands').hidden));
 }
 $('command-launcher').addEventListener('click', () => {
@@ -2193,13 +2198,50 @@ function dismissCommands() {
   drawCommands();
 }
 
+function nativeMenuCommands() {
+  if (state.locked || !draftAgent() || state.chatReadFailure || state.directChanged || state.writeUnconfirmed) return [];
+  return state.selected?.nativeCommands ?? [];
+}
+
+let nativeMenuKey = '[]';
+function syncNativeCommandOptions() {
+  const commands = nativeMenuCommands();
+  const key = JSON.stringify(commands);
+  if (key === nativeMenuKey) return;
+  nativeMenuKey = key;
+  const options = $('command-options');
+  for (const button of [...options.children]) {
+    if (button.dataset.native) button.remove();
+  }
+  for (const command of commands) {
+    const button = node('button', 'command-option');
+    button.type = 'button';
+    button.dataset.command = command.name;
+    button.dataset.native = 'true';
+    const detail = ['Backend', command.description, command.hint].filter(Boolean).join(' · ');
+    button.append(node('code', '', command.name), node('span', '', detail));
+    button.addEventListener('click', () => {
+      if (state.busy || state.draftFiles.length || !nativeMenuCommands().some(current => current.name === command.name)) return;
+      const input = $('message');
+      input.value = command.name + (command.hint ? ' ' : '');
+      syncDraftWarning();
+      dismissCommands();
+      syncSend();
+      input.focus();
+    });
+    options.append(button);
+  }
+}
+
 function drawCommands() {
+  syncNativeCommandOptions();
   const input = $('message').value.trim().toLowerCase();
   const value = !input && state.commandsFromLauncher ? '/' : input;
-  const show = !state.commandsDismissed && /^\/[a-z_-]*$/.test(value);
+  const show = !state.commandsDismissed && commandPrefix.test(value);
   let found = false;
   for (const button of $('command-options').children) {
-    button.hidden = !show || ![button.dataset.command, button.dataset.alias].some(name => name?.startsWith(value));
+    button.hidden = !show || !matchesCommand(button, value);
+    if (button.dataset.native) button.disabled = state.busy || Boolean(state.draftFiles.length);
     found ||= !button.hidden;
   }
   $('workspace-commands').hidden = !found;
@@ -2336,7 +2378,7 @@ function runWorkspaceCommand(command) {
   }
   if (command.invalid) {
     commandStatus(command.name === '/help'
-      ? 'Use /help without arguments for Workspace commands. Browsing backend-native commands is not supported here.'
+      ? 'Use /help for Workspace commands or /commands all to include commands advertised by this backend.'
       : `Use ${command.name} without arguments.`);
     input.focus();
     return;
@@ -2346,6 +2388,9 @@ function runWorkspaceCommand(command) {
     return;
   }
   input.focus();
+  if (command.all && !nativeMenuCommands().length) {
+    commandStatus('No additional backend commands are available for this chat yet. The menu still shows Workspace commands.');
+  }
   if (command.name === '/stop') stopTurn();
   if (command.name === '/status') commandStatus($('turn-state').textContent || 'No turns in this chat yet.');
 }

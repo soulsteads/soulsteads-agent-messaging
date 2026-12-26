@@ -68,8 +68,8 @@ try {
   for (const dir of ['agents','agents/local','work']) await mkdir(join(root,dir),{mode:0o700});
   const source={stateDir:join(root,'agents'),agents:[{id:'local',config:{rateLimitSeconds:0,acp:{
     defaultBackend:'opencode',command:fixture,args:['--echo-prompt'],backends:{
-      opencode:{command:fixture,args:['--echo-prompt'],env:{ACP_FIXTURE_PROVIDER_AUDIT:oldAudit}},
-      codex:{command:fixture,args:['--echo-prompt'],env:{ACP_FIXTURE_PROVIDER_AUDIT:newAudit}},
+      opencode:{command:fixture,args:['--echo-prompt'],env:{ACP_FIXTURE_PROVIDER_AUDIT:oldAudit,ACP_ECHO_FIXTURE_COMMAND:'skill:fixture-one'}},
+      codex:{command:fixture,args:['--echo-prompt'],env:{ACP_FIXTURE_PROVIDER_AUDIT:newAudit,ACP_ECHO_FIXTURE_COMMAND:'fixture-two'}},
       pi:{command:join(root,'missing-backend'),args:[]},
     },
   }}}],privateWorkspace:{directory:join(root,'work'),owner:'fixture-owner',origin,browserLogin:true,agents:['local'],backendChoices:{local:['opencode','codex','pi']}}};
@@ -137,6 +137,24 @@ try {
   const old=await waitReply(desktop,'Original backend browser prompt');
   assert.equal(await exists(oldAudit),true);
   assert.equal(await exists(newAudit),false);
+  const composer=desktop.page.getByLabel('Message',{exact:true});
+  const palette=desktop.page.getByRole('group',{name:'Workspace commands'});
+  await slash(desktop.page,'/commands all');
+  const nativeCommand=palette.getByRole('button',{name:/\/skill:fixture-one/});
+  await nativeCommand.waitFor({timeout:4000});
+  assert.equal(await nativeCommand.count(),1,'One entry per advertised command');
+  assert.equal(await palette.getByRole('button',{name:/Conflicts|foreign-command|foo\/bar/}).count(),0);
+  await composer.press('Escape');
+  assert.equal((await (await desktop.context.request.get(chat)).json()).turns.length,1);
+  await composer.fill('/skill:f');
+  await composer.press('ArrowDown');
+  assert.equal(await nativeCommand.evaluate(el=>el===document.activeElement),true);
+  await desktop.page.keyboard.press('Enter');
+  assert.equal(await composer.inputValue(),'/skill:fixture-one ');
+  assert.equal((await (await desktop.context.request.get(chat)).json()).turns.length,1,'Selecting a backend command must not send it');
+  const native=await waitReply(desktop,`${await composer.inputValue()}Mixed Case`);
+  assert.equal(native.id,old.id);
+  assert.equal(native.turns.at(-1).reply.split(' via ').at(-1),old.turns.at(-1).reply.split(' via ').at(-1),'Command should reach the same native session');
   await desktop.page.getByLabel('Message',{exact:true}).fill('Keep this draft');
   await openChoice(desktop.page);
   assert.equal(await desktop.page.getByLabel('Message',{exact:true}).inputValue(),'Keep this draft');
@@ -162,12 +180,28 @@ try {
   assert.equal(selected.selectedBackend,'codex');
   assert.deepEqual(selected.turns,[]);
   assert.equal(await exists(newAudit),false,'Selecting a backend must not launch it');
+  await composer.fill('/skill:f');
+  assert.equal(await nativeCommand.isVisible(),false,'Do not reuse the archived backend’s commands');
   const completed=await waitReply(desktop,'Selected backend browser prompt');
   assert.equal(await exists(newAudit),true);
   assert.equal(completed.selectedBackend,'codex');
+  await slash(desktop.page,'/commands all');
+  await palette.getByRole('button',{name:/\/fixture-two/}).waitFor();
+  assert.equal(await nativeCommand.isVisible(),false);
   // Reopening the current direct chat explicitly after another tab archived it.
   await mobile.page.goto('/');
   await mobile.page.getByLabel('Message',{exact:true}).waitFor();
+  await mobile.page.setViewportSize({width:320,height:690});
+  const mobileComposer=mobile.page.getByLabel('Message',{exact:true});
+  const mobilePalette=mobile.page.getByRole('group',{name:'Workspace commands'});
+  await mobileComposer.fill('/fixture-');
+  const mobileCommand=mobilePalette.getByRole('button',{name:/\/fixture-two/});
+  await mobileCommand.waitFor();
+  assert.ok(await mobilePalette.evaluate(el=>el.getBoundingClientRect().width<=innerWidth));
+  await mobileCommand.click();
+  assert.equal(await mobileComposer.inputValue(),'/fixture-two ');
+  assert.equal(await mobilePalette.isVisible(),false);
+  assert.equal((await (await mobile.context.request.get(chat)).json()).turns.length,1,'Tapping a command must not send it');
   await slash(mobile.page,'/backend list');
   const mobileDialog=mobile.page.locator('#backend-chat-preview');
   await mobileDialog.waitFor();
@@ -179,7 +213,7 @@ try {
   assert.equal(await mobile.page.locator('#prompt').isVisible(),false);
   assert.equal(await mobile.page.getByRole('button',{name:'Start a new backend chat',exact:true}).isVisible(),false);
   assert.deepEqual([...desktop.errors,...mobile.errors],[]);
-  console.log('Live Workspace backend chat: owner dialog, draft refusal, distinct selected backend, mobile layout, and archived bookmark passed.');
+  console.log('Live Workspace backend chat: default backend command discovery, same-session dispatch, 320px menu, owner dialog, distinct backend and archived bookmark passed.');
 } finally {
   if (browser) await browser.close();
   await stop();
