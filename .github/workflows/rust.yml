@@ -81,6 +81,7 @@ jobs:
         node tests/fixtures/browser-workspace-cooldown.mjs
         node tests/fixtures/browser-workspace.mjs
         node tests/fixtures/browser-configuration-attention.mjs
+        node tests/fixtures/browser-configuration-reflow.mjs
         node tests/fixtures/browser-owner-enrollment.mjs
         node tests/fixtures/browser-first-run.mjs
         node tests/fixtures/browser-setup-only.mjs

@@ -18,6 +18,67 @@
   const connectorDisclosure = new Map();
   let requiredTarget, activeLoad, liveRead, liveFailures = 0;
   let returnComposer;
+  let visibleField, resizeFocusFrame = 0;
+  // Track the actually visible, focused editor control before a CSS viewport
+  // resize. A fold/unfold or window reflow can otherwise leave the still
+  // focused field above/below the viewport while its value is being edited.
+  function focusedFieldView() {
+    const field = document.activeElement;
+    if (panel.hidden || state.locked || !field?.matches('input:not([type=checkbox]), textarea, select')
+      || !container.contains(field) || field.matches(':disabled') || !field.getClientRects().length) return undefined;
+    const box = field.getBoundingClientRect();
+    const viewport = window.visualViewport;
+    const left = viewport?.offsetLeft ?? 0, top = viewport?.offsetTop ?? 0;
+    const nav = panel.querySelector('.configuration-navigation')?.getBoundingClientRect();
+    return {field, width:innerWidth, height:innerHeight,
+      visible:box.left >= left-1 && box.right <= left+(viewport?.width ?? innerWidth)+1
+        && box.top >= Math.max(top,nav?.bottom ?? top)-1
+        && box.bottom <= top+(viewport?.height ?? innerHeight)+1};
+  }
+  function rememberFocusedField() {
+    const current = focusedFieldView();
+    // A scroll event caused by the resize itself is not pre-resize evidence.
+    // Keep the older observation until the resize handler has settled.
+    if (visibleField?.field === current?.field && current
+      && (visibleField.width !== current.width || visibleField.height !== current.height)) return;
+    visibleField = current;
+  }
+  function cancelResizeFocus() {
+    if (resizeFocusFrame) cancelAnimationFrame(resizeFocusFrame);
+    resizeFocusFrame = 0;
+    visibleField = undefined;
+  }
+  function noteResizeInteraction() {
+    // A deliberate wheel, pointer, touch or key action wins over a queued
+    // resize correction. Merely observing a new approval never scrolls.
+    if (!resizeFocusFrame) return;
+    cancelResizeFocus();
+    visibleField = focusedFieldView();
+  }
+  function restoreFieldAfterResize() {
+    const previous = visibleField, current = focusedFieldView();
+    if (resizeFocusFrame) cancelAnimationFrame(resizeFocusFrame);
+    resizeFocusFrame = 0;
+    if (!previous?.visible || !current || previous.field !== current.field
+      || (previous.width === current.width && previous.height === current.height)) {
+      visibleField = current;
+      return;
+    }
+    const scrollAtResize = [scrollX,scrollY];
+    const field = current.field;
+    resizeFocusFrame = requestAnimationFrame(() => {
+      resizeFocusFrame = 0;
+      const next = focusedFieldView();
+      if (next?.field === field && !next.visible
+        && scrollX === scrollAtResize[0] && scrollY === scrollAtResize[1]) {
+        // Retain the existing focus/selection and only reveal the control.
+        // No scroll if it was already out of view, navigation/access changed,
+        // or the reader moved intentionally while the resize settled.
+        field.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});
+      }
+      visibleField = focusedFieldView();
+    });
+  }
   let liveReceivedAt = performance.now();
   function retireLoad() {
     if (!activeLoad) return;
@@ -1357,6 +1418,16 @@
     }
   }
   if (entry) {
+    container.addEventListener('focusin', () => {
+      cancelResizeFocus();
+      visibleField = focusedFieldView();
+    });
+    container.addEventListener('focusout', cancelResizeFocus);
+    window.addEventListener('scroll', rememberFocusedField, {passive:true});
+    window.addEventListener('resize', restoreFieldAfterResize);
+    for (const event of ['wheel','pointerdown','touchmove','keydown']) {
+      window.addEventListener(event, noteResizeInteraction, {capture:true,passive:true});
+    }
     function openPanel(composerScope) {
       returnComposer = composerScope;
       panel.hidden = false;
@@ -1442,6 +1513,7 @@
     setInterval(() => { if (!panel.hidden && !state.locked && !busy && model) for (const update of updateCards) update(); },1000);
     setInterval(() => { void refreshConnectorHealth(); },10000);
     document.addEventListener('workspace-access-cleared', () => {
+      cancelResizeFocus();
       clearCredentialInput();
       retireLoad();
       liveRead=undefined;
