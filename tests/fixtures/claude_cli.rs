@@ -61,10 +61,21 @@ pub fn run() {
     assert!(args.iter().any(|arg| arg == "--print"));
     assert!(args.iter().any(|arg| arg == "stdio"));
     assert!(!args.iter().any(|arg| arg.contains("skip-permissions")));
-    assert!(
-        args.windows(2)
-            .any(|pair| pair == ["--permission-mode", "manual"])
-    );
+    let permission_modes = args
+        .windows(2)
+        .filter(|pair| pair[0] == "--permission-mode")
+        .collect::<Vec<_>>();
+    assert_eq!(permission_modes.len(), 1);
+    let requested_mode = permission_modes[0][1].as_str();
+    assert!(matches!(requested_mode, "manual" | "auto"));
+    let reported_mode = std::env::var("CLAUDE_FIXTURE_REPORTED_MODE").unwrap_or_else(|_| {
+        if requested_mode == "manual" {
+            "default"
+        } else {
+            "auto"
+        }
+        .to_owned()
+    });
     let session = args
         .windows(2)
         .find(|pair| matches!(pair[0].as_str(), "--session-id" | "--resume"))
@@ -93,7 +104,7 @@ pub fn run() {
                 match message["request"]["subtype"].as_str().unwrap() {
                     "initialize" => control(
                         id,
-                        json!({"models":[{"value":"default","displayName":"Default","description":"Fixture","supportedEffortLevels":["low","high"]},{"value":"haiku","displayName":"Haiku","description":"Fixture"}],"commands":[{"name":"compact","description":"Compact context"}],"current_permission_mode":"manual"}),
+                        json!({"models":[{"value":"default","displayName":"Default","description":"Fixture","supportedEffortLevels":["low","high"]},{"value":"haiku","displayName":"Haiku","description":"Fixture"}],"commands":[{"name":"compact","description":"Compact context"}],"current_permission_mode":reported_mode}),
                     ),
                     "set_model" | "set_permission_mode" | "apply_flag_settings" => {
                         control(id, json!({}))

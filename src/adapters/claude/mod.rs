@@ -221,6 +221,12 @@ impl State {
         if self.sessions.lock().await.len() >= 32 {
             bail!("Claude open session limit exceeded");
         }
+        let permission_mode = match std::env::var("CLAUDE_PERMISSION_MODE") {
+            Err(std::env::VarError::NotPresent) => "manual",
+            Ok(mode) if mode == "manual" => "manual",
+            Ok(mode) if mode == "auto" => "auto",
+            _ => bail!("CLAUDE_PERMISSION_MODE must be manual or auto"),
+        };
         let mut args = vec![
             "--print".into(),
             "--input-format".into(),
@@ -233,7 +239,7 @@ impl State {
             "--permission-prompt-tool".into(),
             "stdio".into(),
             "--permission-mode".into(),
-            "manual".into(),
+            permission_mode.into(),
             if load {
                 "--resume".into()
             } else {
@@ -286,6 +292,13 @@ impl State {
                 return Err(error);
             }
         };
+        if permission_mode == "auto" {
+            if initialized["current_permission_mode"] != "auto" {
+                native.shutdown().await?;
+                bail!("Claude did not confirm Auto permission mode");
+            }
+            session.settings.lock().await.mode = "auto".into();
+        }
         let models = initialized["models"]
             .as_array()
             .context("Claude initialization omitted models")?
@@ -427,6 +440,10 @@ impl State {
                 let mode = match value {
                     "default" => "manual",
                     "plan" => "plan",
+                    // Auto is a host startup policy, not a grant chat can add.
+                    "auto" if settings.mode == "auto" => {
+                        return Ok(json!({"configOptions":config_options(&settings, &catalog)}));
+                    }
                     _ => bail!("Unknown Claude permission mode"),
                 };
                 session
