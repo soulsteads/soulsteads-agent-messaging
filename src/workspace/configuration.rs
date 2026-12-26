@@ -169,6 +169,16 @@ impl ConfigurationEditor {
                     }).collect();
                     result["defaultBackend"] = json!(selected);
                     result["backends"] = json!(backends);
+                    if let Some(choices) = workspace.directory_choices.get(&agent.id) {
+                        let selected = agent.config["acp"]["agentHome"].as_str()
+                            .and_then(|current| directory_choices::selection(choices, current));
+                        let choices: Vec<_> = choices.iter().map(|(id, choice)| {
+                            let (kind, available) = choice.inspect().map_or(("unavailable", false),
+                                |(detected, usable)| (detected.kind, usable));
+                            json!({"id":id,"type":kind,"available":available})
+                        }).collect();
+                        result["directory"] = json!({"selected":selected,"choices":choices});
+                    }
                 }
                 Some(result)
             }).collect();
@@ -1101,6 +1111,12 @@ pub enum OfflineChange {
         backend: String,
         values: Map<String, Value>,
     },
+    Directory {
+        choice: String,
+        path: Option<std::path::PathBuf>,
+        working_directory: Option<std::path::PathBuf>,
+        confirmed: bool,
+    },
     SelectEndpoint {
         preset: String,
     },
@@ -1118,6 +1134,101 @@ pub fn parse_setup_details(input: &str) -> Result<Map<String, Value>> {
         .ok()
         .and_then(|value| value.as_object().cloned())
         .context("Expected one duplicate-free JSON object on private input")
+}
+
+/// Enroll a host-reviewed directory choice (if requested), retain the
+/// existing admitted cwd as a restorable choice, and return the safe selection.
+/// No directory or profile is created, read for content, or modified.
+fn offline_directory_choice(
+    raw: &mut Value,
+    initial: &Gateway,
+    agent: &Agent,
+    choice: &str,
+    path: Option<&Path>,
+    working_directory: Option<&Path>,
+    confirmed: bool,
+) -> Result<Option<String>> {
+    let ws = initial
+        .workspace
+        .as_ref()
+        .context("Private Workspace required")?;
+    let current = agent.config["acp"]["agentHome"]
+        .as_str()
+        .context("No current working directory")?;
+    let mut choices = raw["privateWorkspace"]["directoryChoices"]
+        .get(agent.id.as_str())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    if let Some(path) = path {
+        let path = path
+            .to_str()
+            .context("Use an existing UTF-8 absolute directory")?;
+        ensure!(
+            choice != directory_choices::DEFAULT && choices.get(choice).is_none(),
+            "Choose a new directory label"
+        );
+        let mut candidate = json!({"path":path});
+        if let Some(workdir) = working_directory {
+            candidate["workingDirectory"] = json!(
+                workdir
+                    .to_str()
+                    .context("Use an existing UTF-8 absolute working directory")?
+            );
+        }
+        let new: directory_choices::DirectoryChoice = serde_json::from_value(candidate.clone())?;
+        choices[choice] = candidate;
+        // An existing nonempty cwd must remain restorable. If no host choice
+        // names it yet, enroll the exact current workable directory with a
+        // deterministic unused label; never infer or import a profile path.
+        let parsed: directory_choices::Choices = serde_json::from_value(choices.clone())?;
+        if !current.is_empty()
+            && current != new.workdir()
+            && directory_choices::selection(&parsed, current).is_none()
+        {
+            let previous: directory_choices::DirectoryChoice =
+                serde_json::from_value(json!({"path":current}))?;
+            ensure!(
+                previous.inspect()?.1,
+                "Current working directory is not usable as a restore choice"
+            );
+            let restore = (0..16)
+                .map(|index| {
+                    if index == 0 {
+                        "previous".to_owned()
+                    } else {
+                        format!("previous-{index}")
+                    }
+                })
+                .find(|label| choices.get(label).is_none())
+                .context("No unused restore label")?;
+            choices[restore] = json!({"path":current});
+        }
+        raw["privateWorkspace"]["directoryChoices"][agent.id.as_str()] = choices.clone();
+    } else {
+        ensure!(
+            working_directory.is_none(),
+            "Provide --path when enrolling a profile working directory"
+        );
+    }
+    let parsed: directory_choices::Choices = serde_json::from_value(choices)?;
+    ensure!(
+        directory_choices::valid_choices(&parsed, [&initial.state, ws.directory()]),
+        "Invalid enrolled directory choices"
+    );
+    ensure!(
+        directory_choices::selection(&parsed, current).is_some(),
+        "Current working directory must remain a restorable choice"
+    );
+    if choice == directory_choices::DEFAULT {
+        return Ok(None);
+    }
+    let candidate = parsed.get(choice).context("Unknown directory choice")?;
+    let (detected, usable) = candidate.inspect()?;
+    ensure!(
+        usable && (detected.kind != "unconfirmed" || confirmed),
+        "Directory unavailable, profile-only, or needs explicit confirmation"
+    );
+    Ok(Some(candidate.workdir().to_owned()))
 }
 
 /// Return only a safe operation result, never a provider URL or credential.
@@ -1168,6 +1279,14 @@ pub fn configure_offline(
             .iter()
             .find(|entry| entry.id == agent)
             .context("Unknown Workspace agent")?;
+        let directory = match &edit {
+            OfflineChange::Directory { choice, path, working_directory, confirmed } => {
+                stage.set("Choose an admitted directory or enroll an existing canonical service-user-controlled path. Profiles need a separate reviewed working directory; uncertain detection requires --confirm.");
+                Some(offline_directory_choice(&mut raw, &initial, initial_agent, choice,
+                    path.as_deref(), working_directory.as_deref(), *confirmed)?)
+            }
+            _ => None,
+        };
         let row = raw["agents"]
             .as_array_mut()
             .context("Invalid agents")?
@@ -1229,6 +1348,22 @@ pub fn configure_offline(
                 }
                 acp.insert("defaultBackend".into(), json!(backend));
                 Some(backend)
+            }
+            OfflineChange::Directory { .. } => {
+                let selected = directory.context("Directory selection missing")?;
+                let acp = config
+                    .as_object_mut()
+                    .context("Invalid agent")?
+                    .entry("acp")
+                    .or_insert_with(|| json!({}))
+                    .as_object_mut()
+                    .context("Invalid ACP configuration")?;
+                if let Some(path) = selected {
+                    acp.insert("agentHome".into(), json!(path));
+                } else {
+                    acp.remove("agentHome");
+                }
+                None
             }
             OfflineChange::SelectEndpoint { preset } => {
                 stage.set("Select a host-enrolled native Harness endpoint preset.");

@@ -192,6 +192,20 @@ enum SetupEdit {
         #[arg(long)]
         reasoning_effort: Option<String>,
     },
+    /// Select a reviewed agent working directory or enroll a local host-approved choice.
+    Directory {
+        /// An existing choice label, a new label with --path, or @default.
+        choice: String,
+        /// Enroll an existing canonical directory owned by the service user or root.
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Separate reviewed working directory for an enrolled agent profile.
+        #[arg(long, requires = "path")]
+        working_directory: Option<PathBuf>,
+        /// Confirm use of a directory whose type cannot be identified.
+        #[arg(long)]
+        confirm: bool,
+    },
     /// Select an enrolled native Harness endpoint/model preset; no provider call is made.
     Endpoint {
         preset: String,
@@ -1534,6 +1548,28 @@ fn configure_workspace_cli(agent: &str, command: SetupEdit, config: Option<PathB
                     }
                 }
             }
+            if let Some(directory) = selected.get("directory") {
+                println!(
+                    "Agent directory: {}",
+                    directory["selected"].as_str().unwrap_or("host managed")
+                );
+                for choice in directory["choices"].as_array().into_iter().flatten() {
+                    println!(
+                        "  {}: {} ({})",
+                        choice["id"].as_str().unwrap_or_default(),
+                        choice["type"].as_str().unwrap_or_default(),
+                        if choice["available"] == true {
+                            "available"
+                        } else {
+                            "unavailable"
+                        }
+                    );
+                }
+            } else {
+                println!(
+                    "Agent directory: host managed; enroll an approved choice with workspace configure directory."
+                );
+            }
             for connector in selected["connectors"].as_array().into_iter().flatten() {
                 let state = if connector.get("unavailable").is_some() {
                     "unavailable in this build"
@@ -1613,6 +1649,17 @@ fn configure_workspace_cli(agent: &str, command: SetupEdit, config: Option<PathB
             }
             OfflineChange::Backend { backend, values }
         }
+        SetupEdit::Directory {
+            choice,
+            path,
+            working_directory,
+            confirm,
+        } => OfflineChange::Directory {
+            choice,
+            path,
+            working_directory,
+            confirmed: confirm,
+        },
         SetupEdit::Endpoint {
             preset,
             enroll_stdin: true,

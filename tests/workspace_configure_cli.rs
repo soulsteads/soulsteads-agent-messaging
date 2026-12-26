@@ -320,3 +320,324 @@ fn native_endpoint_enrollment_retains_baseline_credentials_and_never_probes() {
     assert_eq!(native(read(&path))["env"]["HARNESS_BASE_URL"], baseline);
     assert!(fs::read_dir(home).unwrap().next().is_none());
 }
+
+struct GatewayService(std::process::Child);
+impl Drop for GatewayService {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+impl GatewayService {
+    async fn stop(mut self) {
+        // SAFETY: the unreaped child belongs to this disposable fixture.
+        assert_eq!(unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) }, 0);
+        for _ in 0..200 {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                assert!(status.success());
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("fixture gateway did not stop");
+    }
+}
+
+fn regular_tree(path: &Path) -> std::collections::BTreeMap<PathBuf, (u32, Vec<u8>)> {
+    fn visit(
+        root: &Path,
+        path: &Path,
+        rows: &mut std::collections::BTreeMap<PathBuf, (u32, Vec<u8>)>,
+    ) {
+        for entry in fs::read_dir(path).unwrap() {
+            let path = entry.unwrap().path();
+            let metadata = fs::symlink_metadata(&path).unwrap();
+            if metadata.is_dir() {
+                visit(root, &path, rows);
+            } else if metadata.is_file() {
+                rows.insert(
+                    path.strip_prefix(root).unwrap().to_owned(),
+                    (metadata.permissions().mode(), fs::read(path).unwrap()),
+                );
+            }
+        }
+    }
+    let mut rows = std::collections::BTreeMap::new();
+    visit(path, path, &mut rows);
+    rows
+}
+
+#[tokio::test]
+async fn configure_reviewed_directory_then_run_real_fixture_from_both_approved_choices() {
+    use reqwest::{Client, StatusCode};
+    use std::time::Duration;
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    executable(&root.join("opencode"));
+    // Obtain a disposable loopback port. Nothing external is contacted.
+    let reserve = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = reserve.local_addr().unwrap().port();
+    let origin = format!("http://127.0.0.1:{port}");
+    drop(reserve);
+    success(run(
+        &root,
+        &[
+            "workspace",
+            "setup",
+            "--prepare",
+            "--backend",
+            "opencode",
+            "--port",
+            &port.to_string(),
+        ],
+        None,
+    ));
+    let path = manifest(&root);
+    let setup_root = path.parent().unwrap();
+    let generated = setup_root.join("files");
+    let project = root.join("project");
+    let profile = root.join(".hermes");
+    let reviewed = root.join("reviewed-cwd");
+    let unconfirmed = root.join("unconfirmed");
+    let writable = root.join("writable");
+    let alias = root.join("alias");
+    for directory in [&project, &profile, &reviewed, &unconfirmed, &writable] {
+        fs::create_dir(directory).unwrap();
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::set_permissions(&writable, fs::Permissions::from_mode(0o777)).unwrap();
+    std::os::unix::fs::symlink(&project, &alias).unwrap();
+    fs::write(profile.join("config.yaml"), "private: never-read-fixture\n").unwrap();
+    fs::write(profile.join("SOUL.md"), "profile-fixture\n").unwrap();
+    for name in ["AGENTS.md", "SOUL.md", "IDENTITY.md"] {
+        fs::write(unconfirmed.join(name), "unconfirmed-fixture\n").unwrap();
+    }
+    let profiles_before = regular_tree(&profile);
+    let key = fs::read_to_string(setup_root.join("login-key")).unwrap();
+    let key = key.trim().to_owned();
+    let audit = root.join("rpc-audit.jsonl");
+    let cwd_audit = root.join("cwd-audit");
+    // Test-only fixture launch, not provider setup: the actual binary receives
+    // the real cwd through ACP and records its OS cwd at process start.
+    let mut fixture = read(&path);
+    fixture["agents"][0]["config"]["acp"]["command"] = json!(env!("CARGO_BIN_EXE_acp-fixture"));
+    fixture["agents"][0]["config"]["acp"]["args"] = json!([]);
+    fixture["agents"][0]["config"]["acp"]["env"] =
+        json!({"ACP_FIXTURE_RPC_AUDIT":audit,"ACP_FIXTURE_CWD_AUDIT":cwd_audit});
+    fixture["agents"][0]["config"]["rateLimitSeconds"] = json!(0);
+    fixture["privateWorkspace"]["backendChoices"] = json!({"local":["opencode"]});
+    fs::write(&path, serde_json::to_vec(&fixture).unwrap()).unwrap();
+
+    let original = fs::read(&path).unwrap();
+    for refused in [
+        &alias,
+        &writable,
+        &profile,
+        &unconfirmed,
+        &setup_root.join("state"),
+    ] {
+        let result = configure(
+            &root,
+            &["directory", "invalid", "--path", refused.to_str().unwrap()],
+            None,
+        );
+        assert!(!result.status.success());
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+    success(configure(
+        &root,
+        &["directory", "project", "--path", project.to_str().unwrap()],
+        None,
+    ));
+    let selected = read(&path);
+    assert_eq!(
+        selected["agents"][0]["config"]["acp"]["agentHome"],
+        json!(project)
+    );
+    assert_eq!(
+        selected["privateWorkspace"]["directoryChoices"]["local"]["previous"]["path"],
+        json!(generated)
+    );
+    assert_eq!(
+        selected["privateWorkspace"]["directoryChoices"]["local"]["project"]["path"],
+        json!(project)
+    );
+    assert_eq!(regular_tree(&profile), profiles_before);
+
+    let client = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+    async fn start(
+        root: &Path,
+        path: &Path,
+        client: &Client,
+        origin: &str,
+        key: &str,
+    ) -> (GatewayService, String) {
+        let mut service = GatewayService(
+            command(root)
+                .args(["--serve", "--config", path.to_str().unwrap()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        for _ in 0..150 {
+            assert!(
+                service.0.try_wait().unwrap().is_none(),
+                "disposable gateway exited"
+            );
+            if client
+                .get(format!("{origin}/login"))
+                .send()
+                .await
+                .is_ok_and(|response| response.status() == StatusCode::OK)
+            {
+                let login = client
+                    .post(format!("{origin}/login"))
+                    .header("Origin", origin)
+                    .form(&[("access_key", key)])
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(login.status(), StatusCode::SEE_OTHER);
+                let cookie = login.headers()["set-cookie"]
+                    .to_str()
+                    .unwrap()
+                    .split(';')
+                    .next()
+                    .unwrap()
+                    .to_owned();
+                return (service, cookie);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("disposable gateway unavailable");
+    }
+    async fn chat(client: &Client, origin: &str, cookie: &str) -> Value {
+        client
+            .get(format!("{origin}/api/agents/local/chat"))
+            .header("Cookie", cookie)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+    async fn reply(client: &Client, origin: &str, cookie: &str, revision: Value) -> Value {
+        let response = client
+            .post(format!("{origin}/api/agents/local/chat/turns"))
+            .header("Origin", origin)
+            .header("Cookie", cookie)
+            .json(&json!({"revision":revision,"text":"followup"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        for _ in 0..200 {
+            let current = chat(client, origin, cookie).await;
+            if let Some(last) = current["turns"].as_array().unwrap().last() {
+                if last["state"] == "completed" {
+                    assert_eq!(last["reply"], "followed");
+                    return current;
+                }
+                assert!(matches!(last["state"].as_str(), Some("running" | "queued")));
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("fixture reply incomplete");
+    }
+    let (service, cookie) = start(&root, &path, &client, &origin, &key).await;
+    assert!(!audit.exists() && !cwd_audit.exists());
+    let first = reply(&client, &origin, &cookie, json!(0)).await;
+    assert_eq!(
+        fs::read_to_string(&cwd_audit).unwrap().trim(),
+        project.to_str().unwrap()
+    );
+    assert!(
+        fs::read_to_string(&audit)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .any(|event| event["method"] == "session/new"
+                && event["params"]["cwd"] == json!(project))
+    );
+    // Active service locks stop an edit; after graceful stop, config changes
+    // leave private state and login files unchanged.
+    let frozen = fs::read(&path).unwrap();
+    let active_edit = configure(&root, &["directory", "previous"], None);
+    assert!(!active_edit.status.success());
+    assert_eq!(fs::read(&path).unwrap(), frozen);
+    service.stop().await;
+    let state = regular_tree(&setup_root.join("state"));
+    let workspace = regular_tree(&setup_root.join("workspace"));
+    success(configure(
+        &root,
+        &[
+            "directory",
+            "reviewed",
+            "--path",
+            profile.to_str().unwrap(),
+            "--working-directory",
+            reviewed.to_str().unwrap(),
+        ],
+        None,
+    ));
+    assert_eq!(regular_tree(&setup_root.join("state")), state);
+    assert_eq!(regular_tree(&setup_root.join("workspace")), workspace);
+    assert_eq!(regular_tree(&profile), profiles_before);
+    let saved_status = configure(&root, &["status", "--json"], None);
+    assert!(saved_status.status.success());
+    let rendered = String::from_utf8_lossy(&saved_status.stdout);
+    assert!(!rendered.contains(root.to_str().unwrap()) && !rendered.contains("never-read-fixture"));
+    let ready: Value = serde_json::from_slice(&saved_status.stdout).unwrap();
+    assert_eq!(ready["agent"]["directory"]["selected"], "reviewed");
+
+    let (service, cookie) = start(&root, &path, &client, &origin, &key).await;
+    let retained = chat(&client, &origin, &cookie).await;
+    assert_eq!(retained["id"], first["id"]);
+    assert_eq!(retained["turns"], first["turns"]);
+    // Explicitly create a new chat through the existing approved backend
+    // workflow; never silently rebind the earlier conversation to another cwd.
+    let created = client.post(format!("{origin}/api/agents/local/chat/new"))
+        .header("Origin",&origin).header("Cookie",&cookie)
+        .json(&json!({"conversation":retained["id"],"revision":retained["revision"],"backend":"opencode","archive_previous":true}))
+        .send().await.unwrap();
+    assert_eq!(created.status(), StatusCode::OK);
+    let empty = chat(&client, &origin, &cookie).await;
+    assert_ne!(empty["id"], first["id"]);
+    assert!(empty["turns"].as_array().unwrap().is_empty());
+    reply(&client, &origin, &cookie, empty["revision"].clone()).await;
+    let process_cwds = fs::read_to_string(&cwd_audit).unwrap();
+    assert_eq!(
+        process_cwds.lines().collect::<Vec<_>>(),
+        [project.to_str().unwrap(), reviewed.to_str().unwrap()]
+    );
+    let requests: Vec<Value> = fs::read_to_string(&audit)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect();
+    let cwd_values: Vec<_> = requests
+        .iter()
+        .filter(|event| event["method"] == "session/new")
+        .map(|event| event["params"]["cwd"].clone())
+        .collect();
+    assert_eq!(cwd_values, [json!(project), json!(reviewed)]);
+    service.stop().await;
+    success(configure(&root, &["directory", "previous"], None));
+    assert_eq!(
+        read(&path)["agents"][0]["config"]["acp"]["agentHome"],
+        json!(generated)
+    );
+    assert_eq!(regular_tree(&profile), profiles_before);
+}

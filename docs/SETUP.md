@@ -96,11 +96,40 @@ soulsteads-messaging workspace configure endpoint another
 
 Run `workspace configure status` to list saved endpoint-preset IDs and see the selected choice without showing URLs.
 The first baseline must match the resolved existing Harness endpoint and
-current session-default model if set. The same existing Workspace-only,
-non-linked agent restriction and endpoint identity checks apply. TLS URLs and
+current session-default model if set. Endpoint presets currently require a dedicated Workspace-only, non-linked
+agent with no external connector or active Agent Network binding. For a native
+Harness agent that also handles Telegram, Slack or another external connector,
+configure the reviewed provider endpoint directly in its private Harness TOML
+before setup and preserve its session destination. Use a separate dedicated
+Workspace agent when you want preset selection. Endpoint identity checks still
+apply. TLS URLs and
 literal loopback HTTP URLs are supported; URLs with embedded credentials,
 queries, or fragments are refused. Endpoint changes do not silently resume
 old sessions at a different destination.
+
+**Choose the agent's working directory.** The host can enroll an existing
+reviewed path and select it in one stopped-gateway edit, or select a previously
+enrolled label. The path must be absolute, without symlinks or unsafe write
+access, and controlled by the service user or root. Messaging retains the
+previous working directory as a restorable choice; it does not import, move
+or copy agent profile files.
+
+```sh
+soulsteads-messaging workspace configure directory project --path "$HOME/project"
+soulsteads-messaging workspace configure status
+soulsteads-messaging workspace configure directory previous
+```
+
+A Hermes or OpenClaw profile directory requires an explicitly reviewed
+separate `--working-directory PATH`; it is not eligible as a launch directory
+itself. When the type is unconfirmed, select with `--confirm` only after
+reviewing it. `@default` requests the normal Messaging session directory.
+The status lists choice labels, detected type and availability, not private
+paths. Changes only affect the agent's default cwd; a backend-specific
+working directory still takes precedence (native Harness uses its reviewed
+workspace grant). Existing conversation bindings are not moved to a changed
+cwd; restore the previous directory to resume or deliberately create a new
+chat through an already approved backend choice.
 
 **Check and start.** Validate your edited manifest and run in the foreground:
 
