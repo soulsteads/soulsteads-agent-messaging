@@ -447,7 +447,7 @@
     }
     section.append(node('h4','Connect your account'),
       node('p',credentialHelp[connector.id] || 'Use a dedicated account for this connection.'),
-      node('p','Set the allowed users, enter the app credentials, and check authentication before enabling. Saved credentials are never displayed again. A running connection is checked separately.'));
+      node('p','Keep the app disabled until you have a successful Workspace reply. Set the allowed users, enter the app credentials, and check authentication before enabling. Saved credentials are never displayed again. Authentication does not start the connection or prove message delivery.'));
     const current = () => model.agents.find(a=>a.id===agent.id)?.connectors.find(c=>c.id===connector.id);
     if (!model.credentialOwnerSession) {
       section.append(node('p','Sign in using the normal owner username and password to enter app credentials. If no owner account exists, stop Messaging and have the host issue a one-time enrollment code before restarting. Integration access keys cannot write credentials.'));
@@ -516,7 +516,7 @@
         model=next;
         liveReceivedAt=performance.now();
         render(drafts);
-        statusText('Credentials saved. Check authentication before enabling the connector.');
+        statusText('Credentials saved. Check authentication while the app is off, then enable it after a successful Workspace reply.');
       }catch(error){
         if(state.locked)return;
         if(error.httpStatus===409)stale=true;
@@ -650,7 +650,7 @@
     section.setAttribute('aria-labelledby','setup-guide-title');
     const title = node('h3','Set up this agent');
     title.id = 'setup-guide-title';
-    section.append(title,node('p','Choose the backend, model and working directory, then connect any chat apps you want. Browser chat is built in.'));
+    section.append(title,node('p','Choose the backend, model and working directory. Get a successful reply in this Workspace, then enable optional chat apps. Browser chat is built in.'));
     const steps = node('ol');
     steps.className = 'configuration-steps';
     const step = (label, action, activate) => {
@@ -682,8 +682,8 @@
       focusSection('setup-profile-title');
     });
     const directory = step('Choose working directory','Review directory',() => focusSection('setup-directory-title'));
-    const connectors = step('Connect your chat apps (optional)','Choose chat apps',() => focusSection('setup-connectors-title'));
-    const finish = step('Try your first message','Return to chat',() => back.click());
+    const finish = step('Get your first Workspace reply','Return to chat',() => back.click());
+    const connectors = step('Enable chat apps after your first reply (optional)','Choose chat apps',() => focusSection('setup-connectors-title'));
     section.append(steps);
     parent.append(section);
     updateCards.push(() => {
@@ -692,7 +692,9 @@
       const chosen = current.backends.find(b => b.id === current.defaultBackend);
       const describe = (node, text) => { if (node.textContent !== text) node.textContent = text; };
       describe(backend.detail, chosen?.available
-        ? chosen.label + ' is configured. Account and model availability are not verified.'
+        ? chosen.harnessGenerated && !stale && chosen.modelReplyVerifiedThisRun
+          ? chosen.label + ' is configured. A Workspace reply succeeded this run.'
+          : chosen.label + ' is configured. Account and model availability are not verified.'
         : 'No usable saved backend. Install and configure the backend on the Messaging host first.');
       const provider = chosen?.harnessProvider;
       const preset = provider?.presets.find(p => p.id === provider.selected);
@@ -701,7 +703,7 @@
       } else if (preset) {
         describe(profile.detail,'Saved preset: ' + preset.id + ' · ' + preset.model + '. The endpoint is not contacted here.');
       } else if (chosen.harnessGenerated) {
-        describe(profile.detail,'Saved native model: ' + chosen.harnessGenerated.model + ' · ' + chosen.harnessGenerated.kind + '. Provider access is not verified until your first reply.');
+        describe(profile.detail,'Saved native model: ' + chosen.harnessGenerated.model + ' · ' + chosen.harnessGenerated.kind + (chosen.modelReplyVerifiedThisRun?'. Model replied successfully this run.':'. Provider access is not verified until your first reply.'));
       } else if (chosen.id === 'soulsteads') {
         describe(profile.detail,'Native Harness endpoint and model are host-managed until an approved preset is enrolled.');
       } else {
@@ -716,14 +718,19 @@
         : 'Current directory is host-managed. Review the default or ask the host to approve another directory.');
       const apps = current.connectors.filter(c => c.id !== 'web' && c.fields?.some(f => f.key === 'enabled' && f.value));
       const connected = apps.filter(c => observedLive(c).connectionVerified).length;
+      const authenticated=current.connectors.filter(c=>c.id!=='web'&&!stale&&c.credentialAuthentication==='authenticated').length;
       describe(connectors.detail, apps.length
-        ? apps.length + ' enabled in saved settings; ' + connected + ' have a recent connection observation. Delivery is checked separately.'
-        : 'No external apps enabled. Skip this step if you only use browser chat.');
+        ? apps.length + ' enabled in saved settings; ' + connected + ' have a recent connection observation. ' + authenticated + ' have saved credential identity verified this run. Send a test message in each app to check delivery.'
+        : chosen?.harnessGenerated && !chosen.modelReplyVerifiedThisRun
+        ? 'Keep chat apps off until your Workspace model replies. You can save and check app credentials now without starting a connection. Skip this step if you only use browser chat.'
+        : 'No external apps enabled. After a successful Workspace reply, enable only the apps you need. Check credentials, connection and delivery separately. Skip this step if you only use browser chat.');
       describe(finish.detail, stale
         ? 'Saved settings changed. Reload configuration to confirm what needs to be applied.'
         : model.pendingRestart
         ? 'Saved configuration needs a restart. Restart Messaging or its container from the host, reopen this page, then send a message.'
-        : 'Send a short message when ready. A saved configuration does not prove that the backend can reply.');
+        : chosen?.harnessGenerated && chosen.modelReplyVerifiedThisRun
+        ? 'A Workspace model reply succeeded this run. This verifies the current model reply, not any chat app or its message delivery.'
+        : 'Send a short message and check that the model replies before enabling chat apps. A saved configuration does not prove that the backend can reply.');
     });
   }
   function addBackend(agent, parent) {
@@ -748,6 +755,71 @@
     }], ({backend}) => ({kind: 'backend', agent: agent.id, backend}),
     () => true, 'Save default backend for ' + agent.id);
     parent.append(section);
+  }
+  function addModelReplacement(agent,current,section){
+    const offer=current.modelReplacement;
+    if(!offer)return;
+    const status=node('p',current.modelReplyVerifiedThisRun?'Model replied successfully this run':offer.pending?'Saved replacement · not verified':'Model reply not verified this run');
+    status.className='connector-authentication';status.setAttribute('role','status');
+    status.dataset.tone=current.modelReplyVerifiedThisRun?'ready':'neutral';
+    section.append(status);
+    if(!model.credentialOwnerSession){section.append(node('p','Sign in with your owner username and password to replace a model profile.'));return;}
+    if(offer.pending){
+      const card=node('div');card.className='setup-harness-fields';
+      card.append(node('h4','Replacement saved · restart required'),node('p','Messaging cannot send new messages with this pending replacement. Restart from the host, then explicitly start a new chat with Soulsteads Harness. Your previous chat history and native session are retained.'));
+      const cancel=node('button','Cancel saved replacement');cancel.type='button';
+      const help=node('p','Cancel restores the previous model profile and its previous credential before restart. The new saved key is removed from the active configuration.');help.className='configuration-hint';
+      const outcome=node('p');outcome.setAttribute('role','status');
+      card.append(help,cancel,outcome);section.append(card);
+      updateCards.push(()=>{cancel.disabled=busy||stale||state.locked||!model.credentialOwnerSession;});
+      cancel.addEventListener('click',async()=>{
+        if(cancel.disabled)return;busy=saving=true;sync();
+        try{const next=await api(endpoint+'/cancel-model-replacement','POST',{revision:model.revision});if(state.locked)return;model=next;render();statusText('Saved replacement canceled. Previous model profile restored.');document.getElementById('setup-profile-title')?.focus();}
+        catch(error){if(!state.locked){if(error.httpStatus===409)stale=true;outcome.textContent='Cancel could not be confirmed. Reload configuration before continuing.';}}
+        finally{busy=saving=false;sync();}
+      });return;
+    }
+    if(!offer.available){
+      section.append(node('p',offer.reason==='hostApprovalRequired'?'To replace this model profile, restore the same host-approved HARNESS_BASE_URL and trusted Harness launcher in the service environment, then restart.':'Model replacement is host-managed while external chat apps, Agent Network, linked profiles or peer tools are enabled. For a dedicated local profile, disable the chat apps and Agent Network in Configuration if your host allows it, restart Messaging, then review model correction again. Ask the host to review shared or linked profiles and peer tools.'));
+      return;
+    }
+    const open=node('button','Correct model or API key');open.type='button';open.dataset.configurationNavigation='';
+    const form=node('form');form.hidden=true;form.className='setup-harness-fields';
+    form.append(node('h4','New dedicated model profile'),node('p','Same reviewed endpoint: '+offer.providerEndpoint),node('p','Save a fresh profile; the current chat cannot send with its replacement. After restarting, start a new chat. This never copies the previous API key.'));
+    const kindLabel=node('label','New provider protocol');const kind=node('select');kind.id='replace-model-kind';kindLabel.htmlFor=kind.id;kind.append(new Option('OpenAI-compatible Chat Completions','openai-compat'),new Option('OpenAI Responses','openai-responses'));kind.value=current.harnessGenerated.kind;
+    const modelLabel=node('label','New model ID');const modelId=node('input');modelId.id='replace-model-id';modelId.type='text';modelId.maxLength=128;modelId.autocomplete='off';modelId.value=current.harnessGenerated.model;modelLabel.htmlFor=modelId.id;
+    const authLabel=node('label','New model API key');const auth=node('select');auth.id='replace-model-auth';authLabel.htmlFor=auth.id;
+    auth.append(new Option('Choose explicitly',''),new Option('No API key required','none'),new Option('Use host credential','host'),new Option('Enter a new API key','provided'));auth.querySelector('option[value="host"]').disabled=!offer.hostCredentialAvailable;
+    const secretHelp=node('p','Use your model server key, not a chat-app bot token. The previous key is never copied.');secretHelp.className='configuration-hint';
+    const secretWrap=node('div');secretWrap.className='setup-harness-secret';secretWrap.hidden=true;
+    const keyLabel=node('label','New API key');const key=node('input');key.type='password';key.autocomplete='new-password';key.maxLength=4096;key.id='replace-model-key';key.dataset.connectorSecret='';keyLabel.htmlFor=key.id;secretWrap.append(keyLabel,key);
+    const confirmLabel=node('label');confirmLabel.className='configuration-confirm';const confirm=node('input');confirm.type='checkbox';confirmLabel.append(confirm,node('span','I understand that I must restart and start a new chat. Existing history is retained.'));
+    const save=node('button','Save replacement profile');save.type='submit';save.className='primary';save.dataset.credentialSubmit='';
+    const close=node('button','Cancel editing');close.type='button';const result=node('p');result.setAttribute('role','status');
+    const actions=node('div');actions.className='configuration-actions';actions.append(save,close,result);
+    form.append(kindLabel,kind,modelLabel,modelId,authLabel,auth,secretHelp,secretWrap,confirmLabel,actions);
+    section.append(open,form);
+    function syncReplacement(){
+      const blocked=busy||stale||state.locked||!model.credentialOwnerSession;
+      open.disabled=blocked;
+      for(const control of [kind,modelId,auth,key,confirm,close])control.disabled=blocked;
+      secretWrap.hidden=auth.value!=='provided';
+      const validModel=/^[A-Za-z0-9._:/@+\-]{1,128}$/.test(modelId.value);
+      const validKey=key.value.length>0&&key.value.length<=4096&&!/[\s{}\p{Cc}]/u.test(key.value);
+      save.disabled=blocked||!confirm.checked||!validModel||!auth.value||(kind.value==='openai-responses'&&auth.value==='none')||(auth.value==='provided'&&!validKey)||(auth.value==='host'&&!offer.hostCredentialAvailable);
+    }
+    updateCards.push(syncReplacement);
+    open.addEventListener('click',()=>{form.hidden=false;open.hidden=true;modelId.focus();syncReplacement();});
+    close.addEventListener('click',()=>{key.value='';confirm.checked=false;auth.value='';form.hidden=true;open.hidden=false;open.focus();syncReplacement();});
+    auth.addEventListener('change',()=>{key.value='';syncReplacement();});kind.addEventListener('change',syncReplacement);modelId.addEventListener('input',syncReplacement);key.addEventListener('input',syncReplacement);confirm.addEventListener('change',syncReplacement);
+    form.addEventListener('submit',async event=>{
+      event.preventDefault();if(save.disabled)return;
+      const harness={kind:kind.value,model:modelId.value,authentication:auth.value};if(auth.value==='provided')harness.apiKey=key.value;
+      key.value='';busy=saving=true;sync();
+      try{const next=await api(endpoint+'/model-replacement','POST',{agent:agent.id,revision:model.revision,selection:offer.selection,harness,confirmed:true});if(state.locked)return;model=next;render();statusText('New model profile saved. Restart Messaging, then start a new chat.');document.getElementById('setup-profile-title')?.focus();}
+      catch(error){if(!state.locked){if(error.httpStatus===409)stale=true;result.textContent='Replacement could not be confirmed. Reload saved configuration and review before trying again.';}}
+      finally{busy=saving=false;sync();}
+    });
   }
   function addBackendProfile(agent, parent) {
     const ready = agent.backends.filter(backend => backend.available);
@@ -787,7 +859,8 @@
     if (current.id === 'soulsteads') {
       const generated=current.harnessGenerated;
       if(generated){
-        section.append(node('h4','Native Harness provider'),node('p','Endpoint: '+generated.endpoint),node('p','Model: '+generated.model+' · '+generated.kind),node('p','Model API key: '+(generated.credentialConfigured?'configured, not shown':'none')),node('p','This dedicated first-run profile is pinned to its reviewed endpoint and model. Existing sessions remain bound to it. To change destinations, use a separate reviewed native profile.'));
+        section.append(node('h4','Native Harness provider'),node('p','Endpoint: '+generated.endpoint),node('p','Model: '+generated.model+' · '+generated.kind),node('p','Model API key: '+(generated.credentialConfigured?'configured, not shown':'none')),node('p','This dedicated profile is pinned to its reviewed endpoint and model. Existing sessions remain bound to it. To change destinations, use a separate reviewed native profile.'));
+        addModelReplacement(agent,current,section);
         parent.append(section);return;
       }
       const provider = current.harnessProvider;
@@ -915,7 +988,7 @@
     if(model.setupCompletionStaged){
       const label=new Map([['codex','Codex'],['claude','Claude Code'],['opencode','OpenCode'],['pi','Pi'],['soulsteads','Soulsteads Agent Harness']]).get(model.setupCompletionBackend);
       section.append(node('p',(label||'The reviewed backend')+' is saved with the dedicated private files directory. No agent or connector is running in this setup-only process.'),
-        node('p','Restart Messaging or its container from the host, then sign in with your existing owner account. Continue model and chat-app setup before sending your first message.'));
+        node('p','Restart Messaging or its container from the host, then sign in with your existing owner account. Get a successful Workspace reply before enabling optional chat apps.'));
       if(model.setupCompletionProvider) section.append(node('p','Model: '+model.setupCompletionProvider.model+' · '+model.setupCompletionProvider.kind),node('p','Model API key: '+(model.setupCompletionProvider.credentialConfigured?'configured, not verified':'none')));
       const discard=node('button','Discard saved setup');discard.type='button';
       const discardHelp=node('p','Made a mistake? Discard the saved backend and its setup credential before restarting. No agent has run yet.');
@@ -1121,6 +1194,11 @@
       const live = node('p', liveDetail(current));
       live.className = 'connector-instructions connector-live-status';
       card.append(live);
+      if(current.id!=='web'){
+        const guidance=node('p','First get a successful reply in this Workspace. App credentials, a running connection, and message delivery are separate checks.');
+        guidance.className='connector-instructions';
+        card.append(guidance);
+      }
       updateCards.push(() => {
         const latest = model.agents.find(a=>a.id===agent.id)?.connectors.find(c=>c.id===current.id) || current;
         live.textContent = liveDetail(latest);
@@ -1367,7 +1445,7 @@
       const connectorsTitle = node('h3','Connectors');
       connectorsTitle.id = 'setup-connectors-title';
       connectorsTitle.tabIndex = -1;
-      connectors.append(connectorsTitle,node('p','Add only the chat apps this agent needs. Leave the others off.'));
+      connectors.append(connectorsTitle,node('p','Get a successful Workspace reply first, then enable only the chat apps this agent needs. You can save and check credentials while an app is off. A running connection and message delivery must be checked separately.'));
       addConnectorCards(agent, connectors);
       container.append(connectors);
       addAgentCooldown(agent, container);
@@ -1455,7 +1533,10 @@
     entry.addEventListener('click', () => {
       if (state.locked) return;
       openPanel();
-      if (!attempted) void load();
+      // A generated profile's first-reply observation can change in chat
+      // without a manifest revision. Refresh the exact redacted model status
+      // on explicit re-entry; load() retains ordinary field drafts.
+      if (!attempted || model?.agents?.some(agent=>agent.backends?.some(backend=>backend.harnessGenerated))) void load();
       else void refreshConnectorHealth();
     });
     document.addEventListener('workspace-configuration-request', async event => {

@@ -587,7 +587,7 @@ mod setup_web;
 #[cfg(unix)]
 pub(crate) mod directory_choices;
 #[cfg(unix)]
-pub use configuration::{ConfigurationEditor, OfflineChange, configure_offline, configure_offline_reviewed, parse_setup_details};
+pub use configuration::{ConfigurationEditor, OfflineChange, configure_offline, configure_offline_reviewed, parse_setup_details, replace_generated_model_offline_reviewed};
 #[cfg(unix)]
 mod login;
 #[cfg(unix)]

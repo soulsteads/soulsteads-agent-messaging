@@ -659,6 +659,8 @@ pre, .message { white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0
 .configuration-actions[hidden] { display:none; }
 .setup-harness-fields { display:grid; gap:.5rem; padding:.65rem; border:1px solid var(--line); border-radius:.6rem; background:var(--tint); }
 .setup-harness-fields[hidden],.setup-harness-secret[hidden] { display:none; }
+.configuration-card .configuration-confirm { display:flex; align-items:flex-start; gap:.5rem; }
+.configuration-card .configuration-confirm input { width:auto; flex:none; margin-top:.2rem; }
 .setup-harness-fields code { overflow-wrap:anywhere; white-space:normal; }
 .setup-harness-fields .configuration-hint { font-size:.85rem; line-height:1.45; color:var(--muted); margin:0; }
 .setup-harness-secret { display:grid; gap:.5rem; }

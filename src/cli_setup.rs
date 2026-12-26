@@ -144,6 +144,65 @@ fn yes(terminal: &mut File, label: &str) -> Result<bool> {
     }
 }
 
+pub(crate) const FIRST_REPLY_GUIDANCE: &str = "Before enabling optional chat apps, start Messaging and get a real reply in Private Workspace. Save app credentials while disabled; explicitly test token-based identity separately, then enable and restart. WhatsApp pairs after startup. Offline setup cannot verify model replies, app authentication or message delivery.";
+pub(crate) const HOST_MANAGED_MODEL_GUIDANCE: &str = "Generated model correction is host managed while an external connector is enabled. Stop Messaging and review the saved model, approved endpoint and connector plan on the host; this command will not change them automatically.";
+
+pub(crate) fn external_connectors_enabled(agent: &Value) -> bool {
+    agent["connectors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|row| row["id"] != "web" && row["enabledInConfig"] == true)
+}
+
+pub(crate) fn readiness(agent: &Value) -> Value {
+    let default = agent["defaultBackend"].as_str();
+    let selected = agent["backends"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|row| row["id"].as_str() == default && default.is_some());
+    let model = match selected {
+        Some(row) if row["sessionDefaults"]["model"].is_string() => "saved",
+        Some(_) => "runtime_managed",
+        None => "unconfigured",
+    };
+    json!({"defaultModel":model,"modelReply":"not_checked_offline","externalConnectorsEnabled":external_connectors_enabled(agent),"generatedModelConfigured":selected.is_some_and(|row| row["generatedModelConfigured"] == true)})
+}
+
+pub(crate) fn first_reply_summary(agent: &Value) -> Vec<&'static str> {
+    let summary = readiness(agent);
+    let model = match summary["defaultModel"].as_str() {
+        Some("saved") => "Default model: saved; actual model reply not checked offline.",
+        Some("runtime_managed") => {
+            "Default model: runtime managed; actual model reply not checked offline."
+        }
+        _ => "Default model: not configured; actual model reply not checked offline.",
+    };
+    let mut lines = vec![model, FIRST_REPLY_GUIDANCE];
+    if summary["externalConnectorsEnabled"] == true {
+        lines.push("External chat apps are enabled in saved settings; running activation and delivery are not checked.");
+        if summary["generatedModelConfigured"] == true {
+            lines.push(HOST_MANAGED_MODEL_GUIDANCE);
+        }
+    }
+    lines
+}
+
+pub(crate) fn credential_summary(connector: &Value) -> &'static str {
+    if connector.get("unavailable").is_some() {
+        "credentials unavailable in this build"
+    } else if connector["id"] == "web" {
+        "owner login is separate"
+    } else if connector["usesPairing"] == true {
+        "linked-device pairing; not checked offline"
+    } else if connector["credentialConfigured"] == true {
+        "credentials configured; authentication not checked offline"
+    } else {
+        "credentials missing or unresolved; authentication not checked offline"
+    }
+}
+
 pub(crate) fn interactive_connector(
     connector: &str,
 ) -> Result<(Map<String, Value>, Map<String, Value>)> {
@@ -221,6 +280,7 @@ pub(crate) fn interactive_connector(
             details.insert(key.to_owned(), json!(input));
         }
     }
+    writeln!(terminal, "{FIRST_REPLY_GUIDANCE}")?;
     let enabled = yes(
         &mut terminal,
         "Enable this connector when Messaging starts? [y/N]",
@@ -257,6 +317,32 @@ pub(crate) fn complete_native_profile(
     ).map_err(|_|anyhow::anyhow!(
         "Native profile could not be saved. Stop Messaging; use the unchanged setup-only Workspace with its first-owner code already issued. Check the saved port, trusted native Harness launcher, explicit safe HARNESS_BASE_URL, protocol/model and optional HARNESS_API_KEY host reference. Inspect saved status before retrying."
     ))
+}
+
+pub(crate) const MODEL_REPLACEMENT_SAVED: &str = "Saved corrected native model in a new private profile at the same reviewed endpoint. Previous chat and profile retained. Restart Messaging separately, then start a new chat to test the model. No live provider was contacted.";
+
+pub(crate) fn replace_native_model(
+    path: &std::path::Path,
+    agent: &str,
+    protocol: &str,
+    model: &str,
+    use_host_key: bool,
+    reviewed: [u8; 32],
+) -> Result<()> {
+    ensure!(
+        agent == "local",
+        "Model correction is only available for the dedicated local generated Harness profile."
+    );
+    // The shared helper revalidates the exact reviewed setup and stopped
+    // owner journal under locks. Its errors are already categorized/redacted.
+    soulsteads_messaging::workspace::replace_generated_model_offline_reviewed(
+        path,
+        std::env::vars().collect(),
+        protocol,
+        model,
+        use_host_key,
+        reviewed,
+    )
 }
 
 /// Guided host setup uses the exact typed stopped writer used by script flags.
@@ -341,9 +427,30 @@ pub(crate) async fn wizard(path: &std::path::Path, agent: &str) -> Result<()> {
                 .find(|row| row["id"].as_str() == Some(agent)).context("Choose a saved Workspace agent with --agent")?;
             writeln!(tty, "\nSaved default backend: {}. No live connection checked.",
                 selected["defaultBackend"].as_str().unwrap_or("unconfigured"))?;
+            let replacement_supported=agent=="local" && status["generatedModelReplacementSupported"]==true;
+            for line in first_reply_summary(selected) { writeln!(tty, "{line}")?; }
             writeln!(tty, "1. Backend, model and reasoning effort\n2. Native Harness endpoint preset\n3. Agent working directory\n4. Chat connector\n5. Finish")?;
-            let choice = prompt(&mut tty, "Choose a stage [1-5] (blank finishes)")?;
+            if replacement_supported {
+                writeln!(tty, "6. Correct generated native Harness model (same reviewed endpoint, new chat)")?;
+            }
+            let choice = prompt(&mut tty, if replacement_supported {"Choose a stage [1-6] (blank finishes)"} else {"Choose a stage [1-5] (blank finishes)"})?;
             let edit = match choice.trim() {
+                "6" if replacement_supported => {
+                    writeln!(tty, "The host-reviewed model endpoint stays unchanged. This creates a new private profile; the old profile and chat are retained. Restart separately and start a new chat. No provider will be contacted and no raw key will be collected.")?;
+                    let protocol=prompt(&mut tty, "Provider protocol (openai-compat or openai-responses)")?;
+                    let model=prompt(&mut tty, "Model ID")?;
+                    let authentication=prompt(&mut tty, "Model authentication (host-key or no-key)")?;
+                    let use_host_key=match authentication.trim() {
+                        "host-key"=>true,
+                        "no-key"=>false,
+                        _=>bail!("Choose host-key or no-key explicitly; current stage was not saved."),
+                    };
+                    if !yes(&mut tty,"Save corrected model, keeping previous history and requiring a new chat after restart? [y/N]")? {continue;}
+                    replace_native_model(path,agent,protocol.trim(),model.trim(),use_host_key,reviewed)?;
+                    saved+=1;
+                    writeln!(tty,"{MODEL_REPLACEMENT_SAVED}")?;
+                    continue;
+                }
                 "" | "5" => break,
                 "1" => {
                     writeln!(tty, "Installed launchers (not provider sign-in):")?;
@@ -359,7 +466,11 @@ pub(crate) async fn wizard(path: &std::path::Path, agent: &str) -> Result<()> {
                         .context("Choose an installed backend; this stage was not saved.")?;
                     let mut values = Map::new();
                     if backend == "soulsteads" && profile.get("generatedNativeProfile").is_some() {
-                        writeln!(tty, "This generated native profile pins its reviewed endpoint and model. Use a separate reviewed native profile to change them.")?;
+                        if replacement_supported {
+                            writeln!(tty, "Generated model defaults are pinned. Use stage 6 to correct the generated native model.")?;
+                        } else {
+                            writeln!(tty, "This generated native profile pins its reviewed endpoint and model. Model correction is host managed for this saved setup.")?;
+                        }
                     } else if backend == "soulsteads" && profile.get("endpointPresets").is_some() {
                         writeln!(tty, "Model is bound to the reviewed endpoint preset. Use stage 2 to change it.")?;
                     } else {
@@ -382,9 +493,10 @@ pub(crate) async fn wizard(path: &std::path::Path, agent: &str) -> Result<()> {
                         continue;
                     };
                     if let Some(generated)=profile.get("generatedNativeProfile") {
-                        writeln!(tty, "Generated native model: {} · {}. Reviewed endpoint pinned (not shown); use a separate reviewed native profile to change it.",
+                        writeln!(tty, "Generated native model: {} · {}. Reviewed endpoint pinned (not shown). {}",
                             generated["model"].as_str().unwrap_or("unavailable"),
-                            generated["kind"].as_str().unwrap_or("unavailable"))?;
+                            generated["kind"].as_str().unwrap_or("unavailable"),
+                            if replacement_supported { "Use stage 6 to correct the model at the same endpoint; a different endpoint requires separate host review." } else { "Model correction remains host managed for this saved setup." })?;
                         continue;
                     }
                     let catalog = &profile["endpointPresets"];
@@ -438,8 +550,8 @@ pub(crate) async fn wizard(path: &std::path::Path, agent: &str) -> Result<()> {
                     writeln!(tty, "Optional chat connectors (saved status; not authenticated):")?;
                     for row in selected["connectors"].as_array().into_iter().flatten()
                         .filter(|row| row["id"] != "web" && row.get("unavailable").is_none()) {
-                        writeln!(tty, "  {}: {}", row["id"].as_str().unwrap_or_default(),
-                            if row["enabledInConfig"] == true { "enabled" } else { "disabled" })?;
+                        writeln!(tty, "  {}: {}; {}", row["id"].as_str().unwrap_or_default(),
+                            if row["enabledInConfig"] == true { "enabled in saved config" } else { "disabled in saved config" }, credential_summary(row))?;
                     }
                     let connector = prompt(&mut tty, "Connector ID (blank to skip)")?;
                     let connector = connector.trim().to_owned();
@@ -454,7 +566,7 @@ pub(crate) async fn wizard(path: &std::path::Path, agent: &str) -> Result<()> {
                     OfflineChange::Connector { connector, values, details }
                 }
                 _ => {
-                    writeln!(tty, "Choose 1 through 5.")?;
+                    writeln!(tty, "{}", if replacement_supported {"Choose 1 through 6."} else {"Choose 1 through 5."})?;
                     continue;
                 }
             };

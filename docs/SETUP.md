@@ -61,8 +61,8 @@ If you prepared an empty Workspace with `workspace setup --prepare --setup-only`
 issue its first-owner enrollment code as shown by the setup command, install
 your chosen backend, and run `workspace configure wizard` while stopped. Its
 first stage completes the existing Workspace with that reviewed backend and
-optional directory (native Harness requires its existing reviewed config and
-home). Owner state is retained. No browser is needed for these local edits;
+optional directory (native Harness can use existing reviewed config and home
+or generate a new dedicated profile as described below). Owner state is retained. No browser is needed for these local edits;
 browser owner enrollment is still required to use the browser UI.
 
 For non-interactive automation, use `workspace configure --help` and the
@@ -90,8 +90,46 @@ change prior reviewed profiles. Start Messaging separately and send a first
 message to verify model access. Status shows the saved model and protocol,
 not private endpoint URLs or key values.
 
-**Connect a chat app.** For an interactive terminal, choose a connector and
-follow the prompts. Credentials are not echoed, and cancelling or declining
+**Correct a generated native Harness model (keep previous history).** If
+the first reply fails due to an incorrect model or key, the owner web guide
+offers **Correct model or API key** for a dedicated generated native profile.
+Review and save or cancel, then restart and start a new chat; the existing
+host-approved endpoint and previous chat/profile remain intact. For a
+headless Workspace, stop Messaging, inspect saved status and explicitly
+choose the credential mode and confirm:
+
+```sh
+soulsteads-messaging workspace configure model --protocol openai-compat --model your-model-id --no-key --confirm
+```
+
+Use `--host-key` instead of `--no-key` if the privately supplied host
+`HARNESS_API_KEY` reference is needed. Responses API requires the host key.
+The existing host-approved `HARNESS_BASE_URL` must match the saved endpoint.
+No raw key or replacement URL is accepted as a command argument. The local
+wizard also offers the correction stage for eligible generated profiles,
+with an explicit save prompt. Cancellation leaves that stage unchanged.
+The previous key is never silently copied, no model is contacted or service
+started, and old chat/profile data are retained; restart and start a new chat
+to test actual model access. Reviewed existing host Harness profiles and
+endpoint presets keep their existing host-managed workflow.
+
+**Connect a chat app after your first Workspace reply.** Save the optional
+connector credentials and explicit allowed users with the connector disabled.
+Start Messaging and get an actual reply in Private Workspace first; a saved
+model and an available launcher do not prove the provider works. If using a
+bot-token connector, stop Messaging and explicitly run its supported
+`workspace configure test` identity check before enabling it. Authentication
+success does not prove delivery, and the offline `workspace configure status`
+reports saved credentials, configuration and unchecked model replies, not
+live verification. Whether using the web guide or the terminal, enable and
+restart separately after that first reply, then test delivery in each enabled
+chat app. A generated native profile cannot be corrected with the dedicated correction
+command while an external connector is enabled; review the model, approved
+endpoint and connector configuration on the host. Existing settings are not
+silently changed.
+
+For an interactive terminal, choose a connector and follow the prompts.
+Credentials are not echoed, and cancelling or declining
 confirmation leaves the saved manifest unchanged. This is only staged setup,
 not a provider sign-in or connection test.
 
@@ -105,7 +143,7 @@ the service environment (never in command arguments or a checked-in file).
 Replace the sample user ID below with the user you intend to admit.
 
 ```sh
-soulsteads-messaging workspace configure connector telegram     --enable --allow-user 123456789 --details-stdin < private-telegram.json
+soulsteads-messaging workspace configure connector telegram --disable --allow-user 123456789 --details-stdin < private-telegram.json
 soulsteads-messaging workspace connectors
 ```
 
@@ -117,7 +155,8 @@ the bot and obtaining user IDs. The same JSON input may also contain typed
 advanced connector settings, for example `{"threadIsolation":true}` or
 `{"attachments.maxFilesPerMessage":2}` where supported. Use `--disable` to
 turn a connector off. To explicitly verify the saved credential's identity
-without starting a consumer, first leave the connector disabled:
+without starting a consumer, first leave the connector disabled. After a
+successful Workspace reply, stop Messaging and run:
 
 ```sh
 soulsteads-messaging workspace configure test telegram

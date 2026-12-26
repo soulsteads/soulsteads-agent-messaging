@@ -403,6 +403,36 @@ host endpoint approval before saving, remove `HARNESS_BASE_URL` from the
 service environment and restart the setup-only process. No browser-provided
 URL or key is used to probe a server during setup.
 
+### Correct a saved model or API key without rebinding your chat
+
+If your first native Harness reply is interrupted, select **Review model
+settings**, or open **Configuration → Model and endpoint → Correct model or
+API key**. This option applies to the
+dedicated generated local Workspace profile, with external chat-app consumers,
+linked profiles and peer tools disabled. Your original host-approved
+`HARNESS_BASE_URL` and trusted native launcher must still be admitted in the
+service environment. It cannot change destinations from the browser.
+
+Choose the model/protocol and explicitly select no key, the host credential
+reference, or enter a **new** model server key. The old key is never copied to
+the new profile. Confirm that the replacement requires a restart and new chat.
+Saving creates a fresh private native configuration and session home without
+contacting the provider or starting an agent. Existing conversation messages,
+native sessions and generated configuration are retained. While the replacement
+is pending, Messaging refuses new messages until you cancel the replacement or
+restart. **Cancel saved replacement** restores the exact previous saved profile
+and credential before restart, not after it has been activated.
+
+Restart Messaging on the host, then explicitly select **Start new model
+chat → Soulsteads Harness → Start new chat**. An older
+conversation cannot send with the replacement, even if its initial failed turn
+had no confirmed native session; it will be archived as read-only history when
+you choose the new chat. Send a new message to verify the corrected model and
+credential. **Model replied successfully this run** is shown only after a
+completed actual reply was observed and its transcript settled for the exact
+active profile. It is not a provider health guarantee, and resets on restart or
+replacement. No test request is sent merely by opening configuration.
+
 ### Use an existing reviewed Harness profile
 
 If your Messaging build lists `soulsteads` in `workspace setup --help`,
