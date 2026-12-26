@@ -1111,15 +1111,8 @@ impl Bridge {
         if telegram_approval_control(event) {
             return true;
         }
-        if self.handoff_enabled(event) {
-            let text = event.text.trim();
-            let query = text
-                .strip_prefix(self.trigger(&event.platform))
-                .unwrap_or(text)
-                .trim();
-            if self.handoff_cancel_slot(event, query).await.is_some() {
-                return true;
-            }
+        if self.scoped_handoff_cancellation(event).await {
+            return true;
         }
         let rate = format!("{}\0{}", event.platform, event.user);
         let seconds = self.config["rateLimitSeconds"]
@@ -1132,6 +1125,16 @@ impl Bridge {
             .await
             .get(&rate)
             .is_some_and(|time| time.elapsed().as_secs_f64() < seconds)
+    }
+    /// A control-lane candidate still needs the connector's ordinary address
+    /// admission. Never reserve permits for unrelated or disallowed users.
+    pub(crate) async fn scoped_handoff_cancellation(&self, event: &Event) -> bool {
+        if !self.user_allowed(event) || !self.handoff_enabled(event) {
+            return false;
+        }
+        let text = event.text.trim();
+        let query = text.strip_prefix(self.trigger(&event.platform)).unwrap_or(text).trim();
+        self.handoff_cancel_slot(event, query).await.is_some()
     }
     pub fn new(config: Value, env: BTreeMap<String, String>, workspace: PathBuf) -> Result<Self> {
         Self::new_with_restart_dispatcher(config, env, workspace, Arc::new(SystemdUserRestart))

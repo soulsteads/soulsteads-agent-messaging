@@ -118,7 +118,7 @@ impl Control {
     pub(super) fn clear(&self) {
         self.0.lock().unwrap().queued.take();
     }
-    fn cancellable(&self) -> bool {
+    pub(super) fn cancellable(&self) -> bool {
         let state = self.0.lock().unwrap();
         state.queued.is_some() || state.active.is_some()
     }
@@ -160,6 +160,18 @@ impl Control {
 impl Attempt<'_> {
     fn cancelled(&self) -> bool {
         *self.cancel.borrow()
+    }
+
+    async fn until_cancelled<T>(
+        &self,
+        operation: impl std::future::Future<Output = T>,
+    ) -> Option<T> {
+        let mut cancel = self.cancel.clone();
+        tokio::select! {
+            biased;
+            _ = cancel.wait_for(|cancelled| *cancelled) => None,
+            result = operation => Some(result),
+        }
     }
 
     fn finish(&self) -> bool {
@@ -263,14 +275,13 @@ impl Bridge {
         let target_root = self
             .agent_home(target)?
             .unwrap_or_else(|| super::session_dir(&self.workspace, platform, context));
-        let target_id = self.backend_identity(target)?;
-        if std::fs::canonicalize(target_root).ok().as_deref() != Some(cwd)
-            || self
-                .store
-                .get(platform, context, target)?
-                .is_some_and(|entry| Path::new(&entry.cwd) != cwd || entry.backend_id != target_id)
-        {
-            bail!("Context handoff requires the same workspace and an unchanged target binding.");
+        if self.store.get(platform, context, target)?.is_some() {
+            bail!(
+                "Target already has a saved session; use ordinary backend selection to resume it."
+            );
+        }
+        if std::fs::canonicalize(target_root).ok().as_deref() != Some(cwd) {
+            bail!("Context handoff requires the same workspace.");
         }
         Ok(cwd.to_path_buf())
     }
@@ -307,16 +318,42 @@ impl Bridge {
                 .emit(json!({"type":"response", "text": CANCELLED}))
                 .await;
         }
-        let (client, identity) = self.launch(target, &cwd).await?;
+        // Dropping an unfinished launch releases its owned transport. Never
+        // hold the conversation gate waiting for target initialization after
+        // the scoped user has cancelled before context dispatch.
+        let Some(launch) = attempt.until_cancelled(self.launch(target, &cwd)).await else {
+            return sink
+                .emit(json!({"type":"response", "text": CANCELLED}))
+                .await;
+        };
+        let (client, identity) = launch?;
+        let startup = async {
+            if client.working_directory() != cwd || std::fs::canonicalize(&cwd)? != cwd {
+                bail!("Workspace changed before context handoff");
+            }
+            self.new_configured_session(&client, target).await
+        };
+        let Some(startup) = attempt.until_cancelled(startup).await else {
+            // An unselected client with no dispatched prompt has no user work
+            // to drain; its owned transport kills the child on drop. A
+            // cooperative shutdown can wait on the very startup RPC we cancelled.
+            drop(client);
+            return sink
+                .emit(json!({"type":"response", "text": CANCELLED}))
+                .await;
+        };
+        let session_id = match startup {
+            Ok(id) => id,
+            Err(error) => {
+                let _ = client.shutdown().await;
+                return Err(error);
+            }
+        };
         let mut activated = false;
         let outcome = async {
             if attempt.cancelled() {
                 return sink.emit(json!({"type":"response", "text": CANCELLED})).await;
             }
-            if client.working_directory() != cwd || std::fs::canonicalize(&cwd)? != cwd {
-                bail!("Workspace changed before context handoff");
-            }
-            let session_id = self.new_configured_session(&client, target).await?;
             let mut submission = self.resolve_human_prompt(&client, event, sink, target).await?;
             submission.text = &text;
             let turn = receipt.as_ref().map(|(store, scope)| store.begin(scope)).transpose()?;
@@ -331,15 +368,15 @@ impl Bridge {
                 return if let Some(turn) = turn { turn.finish(Outcome::Cancelled, CANCELLED, sink).await }
                     else { sink.emit(json!({"type":"response", "text": CANCELLED})).await };
             }
-            let (result, _, _, observation, delivery) = response.expect("finished response")?;
+            let (result, tool_results, _, mut observation, delivery) = response.expect("finished response")?;
             let text = crate::core::sanitize(&crate::core::media(&crate::core::media(&result.text, false).1, true).1);
             if result.stop_reason.as_deref() == Some("end_turn") && !result.output.output_lost && !text.trim().is_empty() {
                 let mut state = conversation.lock().await;
-                self.store.set(Entry {
+                self.store.set_new(Entry {
                     connector: event.platform.clone(), thread_id: context.into(), session_id,
                     cwd: cwd.to_string_lossy().into(), backend_id: identity,
                     updated_at: chrono::Utc::now().to_rfc3339(), backend: target.clone(),
-                }, true)?;
+                })?;
                 self.revoke_local_client(&event.platform, context);
                 Self::activate_session(&event.platform, target, &mut state, &client).await;
                 state.last_activity = Instant::now();
@@ -349,7 +386,17 @@ impl Bridge {
                 state.handoff.complete(&event.text, &text);
                 activated = true;
             }
-            let text = if activated { &text } else { STOPPED };
+            let mut images = delivery.uploaded;
+            let text = if activated {
+                let media = super::human_turn::deliver_final_media(&client, sink, &result.text, &tool_results, delivery).await;
+                images = media.images;
+                observation["uploadedMedia"] = media.uploaded.into();
+                observation["uploadFailures"] = media.failed.into();
+                media.clean
+            } else {
+                STOPPED.to_owned()
+            };
+            let text = text.as_str();
             sink.finish_typing().await;
             let delivery_result = if let Some(turn) = turn {
                 turn.finish(if activated { Outcome::Completed } else { Outcome::Stopped }, text, sink).await
@@ -358,7 +405,7 @@ impl Bridge {
             } else {
                 sink.emit(json!({"type":"response", "text": text})).await
             };
-            super::observe_response(sink, text, observation, delivery.uploaded, delivery_result).await
+            super::observe_response(sink, text, observation, images, delivery_result).await
         }.await;
         if !activated {
             let _ = client.shutdown().await;

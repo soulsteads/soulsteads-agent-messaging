@@ -99,7 +99,8 @@ async fn cancel_beats_dispatch_while_status_owns_the_conversation() -> anyhow::R
 }
 
 #[tokio::test]
-async fn cancel_can_reach_the_queue_before_its_chat_acknowledgement_returns() -> anyhow::Result<()> {
+async fn cancel_can_reach_the_queue_before_its_chat_acknowledgement_returns() -> anyhow::Result<()>
+{
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     let bridge = setup(root, "pi", 0.0);
@@ -107,20 +108,44 @@ async fn cancel_can_reach_the_queue_before_its_chat_acknowledgement_returns() ->
     let gate = StatusGate::default();
     send(&bridge, &sink, "seed", "", "!agent Remember this").await?;
     let baseline = std::fs::read(root.join("store.json"))?;
-    let mut queue = std::pin::pin!(send(&bridge, &gate, "queue", "seed", "!agent /backend codex --carry"));
+    let mut queue = std::pin::pin!(send(
+        &bridge,
+        &gate,
+        "queue",
+        "seed",
+        "!agent /backend codex --carry"
+    ));
     tokio::select! {
         _ = gate.entered.notified() => {},
         result = &mut queue => panic!("queue did not wait on its chat acknowledgement: {result:?}"),
     }
-    let cancel = tokio::time::timeout(std::time::Duration::from_secs(1),
-        send(&bridge, &sink, "cancel", "seed", "!agent /cancel")).await;
+    let cancel = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        send(&bridge, &sink, "cancel", "seed", "!agent /cancel"),
+    )
+    .await;
     gate.release.notify_one();
     queue.await?;
-    let cancelled = sink.0.lock().await.iter().any(|event| event["text"] == "Queued context handoff cancelled.");
+    let cancelled = sink
+        .0
+        .lock()
+        .await
+        .iter()
+        .any(|event| event["text"] == "Queued context handoff cancelled.");
     let unchanged = baseline == std::fs::read(root.join("store.json"))?;
-    send(&bridge, &sink, "next", "seed", "!agent Continue on the source").await?;
+    send(
+        &bridge,
+        &sink,
+        "next",
+        "seed",
+        "!agent Continue on the source",
+    )
+    .await?;
     bridge.shutdown().await?;
-    assert!(cancel.is_ok() && cancelled, "cancel missed the already announced queue");
+    assert!(
+        cancel.is_ok() && cancelled,
+        "cancel missed the already announced queue"
+    );
     cancel??;
     assert!(unchanged);
     assert!(audit(root, "codex").is_empty());
@@ -136,7 +161,32 @@ impl Sink for Capture {
 }
 
 fn setup(root: &Path, source: &str, rate: f64) -> Bridge {
-    let backends = BACKENDS
+    setup_with(root, source, rate, |_| {})
+}
+
+fn setup_with(
+    root: &Path,
+    source: &str,
+    rate: f64,
+    configure: impl FnOnce(&mut BTreeMap<&str, Value>),
+) -> Bridge {
+    setup_mode(
+        root,
+        source,
+        rate,
+        json!({"backendContextHandoff": true}),
+        configure,
+    )
+}
+
+fn setup_mode(
+    root: &Path,
+    source: &str,
+    rate: f64,
+    additional: Value,
+    configure: impl FnOnce(&mut BTreeMap<&str, Value>),
+) -> Bridge {
+    let mut backends = BACKENDS
         .into_iter()
         .map(|name| {
             (
@@ -148,12 +198,18 @@ fn setup(root: &Path, source: &str, rate: f64) -> Bridge {
             )
         })
         .collect::<BTreeMap<_, _>>();
-    let config = config::load(&json!({
+    configure(&mut backends);
+    let mut supplied = json!({
         "trigger": "!agent", "rateLimitSeconds": rate, "sessionStorePath": root.join("store.json"),
         "mattermost": {"allowedChannels": ["channel"], "allowedUsers": ["owner"],
-            "threadIsolation": true, "respondToThreadReplies": true, "backendContextHandoff": true},
+            "threadIsolation": true, "respondToThreadReplies": true},
         "acp": {"defaultBackend": source, "backends": backends}
-    }).to_string(), &BTreeMap::new()).unwrap();
+    });
+    supplied["mattermost"]
+        .as_object_mut()
+        .unwrap()
+        .extend(additional.as_object().unwrap().clone());
+    let config = config::load(&supplied.to_string(), &BTreeMap::new()).unwrap();
     Bridge::new(config, BTreeMap::new(), root.join("sessions")).unwrap()
 }
 
@@ -285,4 +341,430 @@ async fn every_distinct_configured_backend_pair_transfers_completed_context() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+#[tokio::test]
+async fn cancel_held_target_startup_releases_source_without_target_release() -> anyhow::Result<()> {
+    cancel_held_startup("INIT").await
+}
+
+#[tokio::test]
+async fn cancel_held_target_session_creation_releases_source_without_target_release()
+-> anyhow::Result<()> {
+    cancel_held_startup("NEW").await
+}
+
+async fn cancel_held_startup(stage: &str) -> anyhow::Result<()> {
+    use std::time::Duration;
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let started = root.join("started");
+    let release = root.join("release");
+    let bridge = setup_with(root, "pi", 0.0, |backends| {
+        let env = backends.get_mut("codex").unwrap()["env"]
+            .as_object_mut()
+            .unwrap();
+        env.insert(format!("ACP_FIXTURE_{stage}_STARTED_FILE"), json!(started));
+        env.insert(format!("ACP_FIXTURE_{stage}_RELEASE_FILE"), json!(release));
+    });
+    let sink = Capture::default();
+    send(&bridge, &sink, "seed", "", "!agent Remember this").await?;
+    send(
+        &bridge,
+        &sink,
+        "queue",
+        "seed",
+        "!agent /backend codex --carry",
+    )
+    .await?;
+    let before = std::fs::read(root.join("store.json"))?;
+    let mut target = std::pin::pin!(send(&bridge, &sink, "next", "seed", "!agent Continue"));
+    tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                _ = async { while !started.exists() { tokio::time::sleep(Duration::from_millis(5)).await; } } => {},
+                result = &mut target => panic!("target did not wait in {stage}: {result:?}"),
+            }
+        }).await?;
+    send(&bridge, &sink, "cancel", "seed", "!agent /cancel").await?;
+    // Keep release absent until completion, so the test cannot pass merely
+    // by permitting the old blocked initialize/session-new operation.
+    let stopped = tokio::time::timeout(Duration::from_secs(2), &mut target).await;
+    if stopped.is_err() {
+        // Let the red fixture unwind safely rather than leaking a process.
+        std::fs::write(&release, "")?;
+        target.await?;
+        panic!("handoff remained blocked during {stage}");
+    }
+    stopped??;
+    assert!(!release.exists());
+    assert_eq!(std::fs::read(root.join("store.json"))?, before);
+    send(
+        &bridge,
+        &sink,
+        "source",
+        "seed",
+        "!agent Source still works",
+    )
+    .await?;
+    assert_eq!(bridge.selected("mattermost", "channel:seed")?, "pi");
+    assert_eq!(
+        audit(root, "pi")
+            .iter()
+            .filter(|row| row["method"] == "session/prompt")
+            .count(),
+        2
+    );
+    assert!(
+        !audit(root, "codex")
+            .iter()
+            .any(|row| row["method"] == "session/prompt")
+    );
+    assert!(
+        sink.0
+            .lock()
+            .await
+            .iter()
+            .any(|event| event["text"] == "Context handoff cancelled before dispatch.")
+    );
+    bridge.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn saved_target_binding_survives_round_trip() -> anyhow::Result<()> {
+    saved_binding_and_reload(false).await
+}
+
+#[tokio::test]
+async fn queued_reload_clears_context_and_queue_together() -> anyhow::Result<()> {
+    saved_binding_and_reload(true).await
+}
+
+async fn saved_binding_and_reload(reload: bool) -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let bridge = setup_with(root, "pi", 0.0, |backends| {
+        for name in ["pi", "codex"] {
+            backends.get_mut(name).unwrap()["args"] = json!(["--echo-prompt"]);
+        }
+    });
+    let sink = Capture::default();
+    send(&bridge, &sink, "seed", "", "!agent Original source").await?;
+    let first_id = audit(root, "pi")
+        .into_iter()
+        .find(|row| row["method"] == "session/prompt")
+        .unwrap()["params"]["sessionId"]
+        .clone();
+    if reload {
+        send(
+            &bridge,
+            &sink,
+            "queued",
+            "seed",
+            "!agent /backend codex --carry",
+        )
+        .await?;
+        send(&bridge, &sink, "reload", "seed", "!agent /reload").await?;
+        send(&bridge, &sink, "status", "seed", "!agent /backend status").await?;
+        send(
+            &bridge,
+            &sink,
+            "afterreload",
+            "seed",
+            "!agent Source after reload",
+        )
+        .await?;
+        assert!(audit(root, "codex").is_empty());
+        assert_eq!(bridge.selected("mattermost", "channel:seed")?, "pi");
+        assert!(sink.0.lock().await.iter().any(|event| {
+            event["text"]
+                .as_str()
+                .is_some_and(|s| s.contains("Queued context handoff cleared"))
+        }));
+    }
+    send(
+        &bridge,
+        &sink,
+        "queue",
+        "seed",
+        "!agent /backend codex --carry",
+    )
+    .await?;
+    send(&bridge, &sink, "switch", "seed", "!agent Start target").await?;
+    assert_eq!(bridge.selected("mattermost", "channel:seed")?, "codex");
+    let target_id = audit(root, "codex")
+        .into_iter()
+        .find(|row| row["method"] == "session/prompt")
+        .unwrap()["params"]["sessionId"]
+        .clone();
+    assert_ne!(first_id, target_id);
+    let before = std::fs::read(root.join("store.json"))?;
+    send(
+        &bridge,
+        &sink,
+        "reverse",
+        "seed",
+        "!agent /backend pi --carry",
+    )
+    .await?;
+    assert_eq!(std::fs::read(root.join("store.json"))?, before);
+    send(
+        &bridge,
+        &sink,
+        "reverse-next",
+        "seed",
+        "!agent Still on target",
+    )
+    .await?;
+    assert_eq!(bridge.selected("mattermost", "channel:seed")?, "codex");
+    assert_eq!(
+        soulsteads_messaging::store::Store::new(root.join("store.json"))
+            .get("mattermost", "channel:seed", "pi")?
+            .unwrap()
+            .session_id,
+        first_id.as_str().unwrap()
+    );
+    assert!(sink.0.lock().await.iter().any(|event| {
+        event["text"]
+            .as_str()
+            .is_some_and(|s| s.contains("target already has a saved session"))
+    }));
+    send(&bridge, &sink, "ordinary", "seed", "!agent /backend pi").await?;
+    send(
+        &bridge,
+        &sink,
+        "resume",
+        "seed",
+        "!agent Continue original source",
+    )
+    .await?;
+    let last = audit(root, "pi")
+        .into_iter()
+        .filter(|row| row["method"] == "session/prompt")
+        .last()
+        .unwrap();
+    assert_eq!(last["params"]["sessionId"], first_id);
+    assert_eq!(
+        last["params"]["prompt"][0]["text"],
+        "Continue original source"
+    );
+    bridge.shutdown().await
+}
+
+#[tokio::test]
+async fn delayed_queue_ack_refusal_does_not_charge_immediate_retry() -> anyhow::Result<()> {
+    use std::time::Duration;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let bridge = setup(root, "pi", 0.25);
+    let sink = Capture::default();
+    let gate = StatusGate::default();
+    send(&bridge, &sink, "seed", "", "!agent First text").await?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut queued = std::pin::pin!(send(
+        &bridge,
+        &gate,
+        "queue",
+        "seed",
+        "!agent /backend codex --carry"
+    ));
+    tokio::select! {
+        _ = gate.entered.notified() => {},
+        result = &mut queued => panic!("queue did not wait for acknowledgement: {result:?}"),
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    send(
+        &bridge,
+        &sink,
+        "refused",
+        "seed",
+        "!agent First followup refused",
+    )
+    .await?;
+    assert!(sink.0.lock().await.iter().any(|row| {
+        row["text"]
+            .as_str()
+            .is_some_and(|s| s.contains("Your message did not run; please retry"))
+    }));
+    assert!(audit(root, "codex").is_empty());
+    gate.release.notify_one();
+    queued.await?;
+    send(&bridge, &sink, "retry", "seed", "!agent Immediate retry").await?;
+    assert_eq!(bridge.selected("mattermost", "channel:seed")?, "codex");
+    let prompts = audit(root, "codex")
+        .into_iter()
+        .filter(|row| row["method"] == "session/prompt")
+        .collect::<Vec<_>>();
+    assert_eq!(prompts.len(), 1);
+    let text = prompts[0]["params"]["prompt"][0]["text"].as_str().unwrap();
+    assert!(text.ends_with("Immediate retry"));
+    assert!(!text.contains("First followup refused"));
+    bridge.shutdown().await
+}
+
+#[derive(Default)]
+struct MediaCapture {
+    events: Capture,
+    uploads: Mutex<Vec<(String, Vec<u8>)>>,
+}
+#[async_trait]
+impl Sink for MediaCapture {
+    async fn emit(&self, event: Value) -> anyhow::Result<()> {
+        self.events.emit(event).await
+    }
+    async fn upload(&self, name: &str, _mime: &str, bytes: Vec<u8>) -> anyhow::Result<()> {
+        self.uploads.lock().await.push((name.into(), bytes));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn first_target_reply_delivers_answer_and_tool_media_once() -> anyhow::Result<()> {
+    use soulsteads_messaging::store::Store;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let script = root.join("target-script.json");
+    let bridge = setup_with(root, "pi", 0.0, |backends| {
+        let env = backends.get_mut("codex").unwrap()["env"]
+            .as_object_mut()
+            .unwrap();
+        env.insert("ACP_FIXTURE_MATRIX_SCRIPT".into(), json!(script));
+        env.insert(
+            "ACP_FIXTURE_MATRIX_COUNTER".into(),
+            json!(root.join("target-counter")),
+        );
+    });
+    let sink = MediaCapture::default();
+    send(&bridge, &sink, "seed", "", "!agent Seed text only").await?;
+    let entry = Store::new(root.join("store.json"))
+        .get("mattermost", "channel:seed", "pi")?
+        .unwrap();
+    let cwd = std::path::PathBuf::from(entry.cwd);
+    std::fs::write(cwd.join("answer.txt"), "answer file")?;
+    std::fs::write(cwd.join("tool.txt"), "tool file")?;
+    std::fs::write(&script, json!([{
+        "updates":[{"update":{"sessionUpdate":"tool_call_update","toolCallId":"fixture-file","status":"completed","rawOutput":{"output":"[DOCLIBRARY_DOC]tool.txt[/DOCLIBRARY_DOC]"}}}],
+        "text":"Here are the files. [DOCLIBRARY_DOC]answer.txt[/DOCLIBRARY_DOC] [DOCLIBRARY_DOC]answer.txt[/DOCLIBRARY_DOC]",
+        "stopReason":"end_turn"
+    }]).to_string())?;
+    send(
+        &bridge,
+        &sink,
+        "queue",
+        "seed",
+        "!agent /backend codex --carry",
+    )
+    .await?;
+    send(&bridge, &sink, "next", "seed", "!agent Continue").await?;
+    assert_eq!(bridge.selected("mattermost", "channel:seed")?, "codex");
+    let uploads = sink.uploads.lock().await;
+    assert_eq!(uploads.len(), 2);
+    assert!(uploads.contains(&("answer.txt".into(), b"answer file".to_vec())));
+    assert!(uploads.contains(&("tool.txt".into(), b"tool file".to_vec())));
+    drop(uploads);
+    assert!(
+        sink.events
+            .0
+            .lock()
+            .await
+            .iter()
+            .any(|row| row["text"] == "Here are the files.")
+    );
+    // Carry into a fresh third backend: media markers/results do not become excerpts.
+    send(
+        &bridge,
+        &sink,
+        "queue2",
+        "seed",
+        "!agent /backend claude --carry",
+    )
+    .await?;
+    send(&bridge, &sink, "third", "seed", "!agent Continue again").await?;
+    let target = audit(root, "claude")
+        .into_iter()
+        .find(|row| row["method"] == "session/prompt")
+        .unwrap();
+    let text = target["params"]["prompt"][0]["text"].as_str().unwrap();
+    assert!(text.contains("Here are the files."));
+    assert!(
+        !text.contains("DOCLIBRARY") && !text.contains("answer.txt") && !text.contains("tool.txt")
+    );
+    bridge.shutdown().await
+}
+
+#[tokio::test]
+async fn default_handoff_requires_explicit_carry_and_existing_private_scope() -> anyhow::Result<()>
+{
+    for (override_config, allowed) in [
+        (json!({}), true),
+        (json!({"backendContextHandoff":false}), false),
+        (json!({"backendContextHandoff":"yes"}), false),
+        (json!({"allowedUsers":["owner","another"]}), false),
+        (json!({"threadIsolation":false}), false),
+    ] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let bridge = setup_mode(root, "pi", 0.0, override_config, |_| {});
+        let sink = Capture::default();
+        // One ordinary switch and a prompt never transfer preceding text.
+        send(&bridge, &sink, "seed", "", "!agent Ordinary source marker").await?;
+        send(&bridge, &sink, "ordinary", "seed", "!agent /backend codex").await?;
+        send(
+            &bridge,
+            &sink,
+            "ordinary-next",
+            "seed",
+            "!agent Ordinary target message",
+        )
+        .await?;
+        let ordinary = audit(root, "codex")
+            .into_iter()
+            .find(|row| row["method"] == "session/prompt")
+            .unwrap();
+        assert_eq!(
+            ordinary["params"]["prompt"][0]["text"],
+            "Ordinary target message"
+        );
+        // Only this explicit request can arm a fresh target on the same scope.
+        send(
+            &bridge,
+            &sink,
+            "carry",
+            "seed",
+            "!agent /backend claude --carry",
+        )
+        .await?;
+        assert!(audit(root, "claude").is_empty());
+        send(
+            &bridge,
+            &sink,
+            "carry-next",
+            "seed",
+            "!agent Explicit carry followup",
+        )
+        .await?;
+        if allowed {
+            let target = audit(root, "claude")
+                .into_iter()
+                .find(|row| row["method"] == "session/prompt")
+                .unwrap();
+            let prompt = target["params"]["prompt"][0]["text"].as_str().unwrap();
+            assert!(
+                prompt.contains("Ordinary target message")
+                    && prompt.ends_with("Explicit carry followup")
+            );
+            assert!(!prompt.contains("Ordinary source marker"));
+            assert_eq!(bridge.selected("mattermost", "channel:seed")?, "claude");
+        } else {
+            assert!(audit(root, "claude").is_empty());
+            assert!(sink.0.lock().await.iter().any(|row| {
+                row["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("Context handoff must be enabled"))
+            }));
+        }
+        bridge.shutdown().await?;
+    }
+    Ok(())
 }

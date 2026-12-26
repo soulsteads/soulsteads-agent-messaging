@@ -37,6 +37,17 @@ pub struct NativeServer {
     drain: JoinHandle<()>,
     timeout: Duration,
 }
+// Cancellation while waiting for the initial readiness line must retain the
+// owned child's group-cleanup contract, even before NativeServer exists.
+struct StartingChild(Option<Child>);
+impl Drop for StartingChild {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.as_mut() {
+            terminate_owned_group(child);
+        }
+    }
+}
+
 impl NativeServer {
     pub async fn start(options: impl Into<Options>) -> Result<Self> {
         let options = options.into();
@@ -70,9 +81,10 @@ impl NativeServer {
         }
         #[cfg(unix)]
         command.process_group(0);
-        let mut child = command
+        let mut starting = StartingChild(Some(command
             .spawn()
-            .context("Could not start owned OpenCode native server")?;
+            .context("Could not start owned OpenCode native server")?));
+        let child = starting.0.as_mut().expect("owned startup child");
         let lease = child.stdin.take().context("Missing OpenCode stdin lease")?;
         let stdout = child
             .stdout
@@ -114,7 +126,7 @@ impl NativeServer {
             Ok(Ok(client)) => client,
             failure => {
                 drop(lease);
-                terminate_owned_group(&mut child);
+                terminate_owned_group(child);
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 match failure {
@@ -124,6 +136,7 @@ impl NativeServer {
                 }
             }
         };
+        let child = starting.0.take().expect("owned startup child");
         #[cfg(test)]
         if test_stdio {
             let client = client.with_test_stdio(lease, stdout);

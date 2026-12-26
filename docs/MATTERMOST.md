@@ -106,8 +106,9 @@ lists plain-text forms for status, backend setup, and model commands such as
 
 ## Optional: carry recent context when switching backends
 
-Set `mattermost.backendContextHandoff: true` with thread isolation and one
-allowed user. See [backend context handoff](guide.md#carry-context-when-switching-backends)
+With thread isolation and one allowed user, the explicit `/backend NAME --carry`
+command is available by default. Ordinary backend switching never carries excerpts.
+Set `mattermost.backendContextHandoff: false` to disable it. See [backend context handoff](guide.md#carry-context-when-switching-backends)
 for the command, privacy boundaries, and limitations.
 
 ## Optional: native slash commands and model dropdown

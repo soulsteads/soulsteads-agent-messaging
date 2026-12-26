@@ -320,7 +320,19 @@ impl Bridge {
         {
             return sink.emit(json!({"type":"response", "text":text})).await;
         }
-        if event.platform != "matrix" && !self.take_rate(&event, sink).await? {
+        let command = input
+            .command_text(&event.text)
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let out_of_band = matches!(command.as_str(), "/cancel" | "/status")
+            || (event.platform == "mattermost" && command == "/recover");
+        let non_matrix_gate = event.platform != "matrix"
+            && self.handoff_enabled(&event)
+            && !out_of_band
+            && !(event.platform == "telegram" && matches!(command.as_str(), "/approve" | "/deny"));
+        if event.platform != "matrix" && !non_matrix_gate && !self.take_rate(&event, sink).await? {
             return Ok(());
         }
         let conversation = self.conversation(&event.platform, &context).await?;
@@ -333,12 +345,20 @@ impl Bridge {
                 .emit(json!({"type":"notice","text":"An agent request is already running. Please wait."}))
                 .await;
         }
-        let command = input
-            .command_text(&event.text)
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        // Acquire the exclusive gate before charging cooldown or loading media.
+        // A still-pending handoff acknowledgement refuses ordinary work visibly;
+        // that refusal must not consume the next retry's rate budget.
+        let _non_matrix_handoff_gate = if non_matrix_gate {
+            let Ok(guard) = conversation.handoff_gate.try_lock() else {
+                return sink.emit(json!({"type":"response","text":"A request is already running in this conversation. Your message did not run; please retry."})).await;
+            };
+            if !self.take_rate(&event, sink).await? {
+                return Ok(());
+            }
+            Some(guard)
+        } else {
+            None
+        };
         let (mut turn, mut _admission_guard, refusal) = if event.platform == "matrix" {
             let mut admission = conversation.matrix_admission.lock().unwrap();
             if (matrix_control(&command) || matrix_session_change(&command))
@@ -492,9 +512,14 @@ impl Bridge {
         }
         // An active prompt can be waiting for a broker decision. Only gate
         // work which made it past the existing approval and question paths.
-        let out_of_band = matches!(command.as_str(), "/cancel" | "/status")
-            || (event.platform == "mattermost" && command == "/recover");
-        let _handoff_gate = if self.handoff_enabled(&event) && !out_of_band {
+        // Ordinary Matrix turns have their own collector and follow-up admission.
+        // Only an actual queued/active handoff or a session control needs the
+        // exclusive handoff gate; opting in must not block ordinary forwarding.
+        let _handoff_gate = if event.platform == "matrix"
+            && self.handoff_enabled(&event)
+            && !out_of_band
+            && (!matrix_query(&command) || conversation.handoff_control.cancellable())
+        {
             let Ok(guard) = conversation.handoff_gate.try_lock() else {
                 return sink.emit(json!({"type":"response","text":"A request is already running in this conversation. Your message did not run; please retry."})).await;
             };

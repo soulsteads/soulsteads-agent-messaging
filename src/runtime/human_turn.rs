@@ -53,6 +53,72 @@ impl HumanInput {
     }
 }
 
+pub(super) struct FinalMedia {
+    pub clean: String,
+    pub attempted: std::collections::HashSet<String>,
+    pub uploaded: usize,
+    pub images: usize,
+    pub failed: usize,
+}
+
+/// Use one bounded, workspace-scoped outbound path for a settled ordinary
+/// turn and the first successful target turn of an explicit handoff.
+pub(super) async fn deliver_final_media(
+    client: &Client,
+    sink: &dyn Sink,
+    answer: &str,
+    tool_results: &str,
+    delivery: super::InlineDelivery,
+) -> FinalMedia {
+    let mut clean = answer.to_owned();
+    let mut uploaded = delivery.attempted;
+    let mut successful_uploads = delivery.uploaded;
+    let mut successful_images = delivery.uploaded;
+    let mut failed_uploads = delivery.failed;
+    let cwd = client.working_directory();
+    for document in [false, true] {
+        let (paths, remaining) = crate::core::media(&clean, document);
+        clean = remaining;
+        let (tool_paths, _) = crate::core::media(tool_results, document);
+        for path in tool_paths.into_iter().chain(paths) {
+            if uploaded.len() >= 16 {
+                break;
+            }
+            if !uploaded.insert(path.clone()) {
+                continue;
+            }
+            if let Ok(media) = crate::media::read_supported(
+                cwd,
+                &std::env::temp_dir().join("doclibrary_cache"),
+                &path,
+                20 * 1024 * 1024,
+            ) {
+                let is_image = media.mime.starts_with("image/");
+                if sink
+                    .upload(&media.name, &media.mime, media.bytes)
+                    .await
+                    .is_ok()
+                {
+                    successful_uploads += 1;
+                    successful_images += usize::from(is_image);
+                } else {
+                    failed_uploads += 1;
+                }
+            } else {
+                failed_uploads += 1;
+            }
+        }
+    }
+    let clean = crate::core::sanitize(&clean);
+    FinalMedia {
+        clean,
+        attempted: uploaded,
+        uploaded: successful_uploads,
+        images: successful_images,
+        failed: failed_uploads,
+    }
+}
+
 impl Bridge {
     pub(super) async fn process(
         &self,
@@ -464,7 +530,10 @@ impl Bridge {
                     return sink.emit(json!({"type":"response","text":"Send the context handoff command as plain text without attachments."})).await;
                 }
                 if !handoff_enabled {
-                    return sink.emit(json!({"type":"response","text":"Context handoff requires connector opt-in, one allowed user, and an isolated thread where applicable."})).await;
+                    return sink.emit(json!({"type":"response","text":"Context handoff must be enabled, with exactly one allowed user and an isolated thread where applicable."})).await;
+                }
+                if self.store.get(&event.platform, context, target)?.is_some() {
+                    return sink.emit(json!({"type":"response","text":"The target already has a saved session. Use ordinary /backend selection to resume it without replacing its history."})).await;
                 }
                 self.handoff_workspace(&event.platform, context, &state, target).await?;
                 conversation.handoff_control.enqueue((*target).into());
@@ -499,6 +568,14 @@ impl Bridge {
         ]
         .contains(&command.as_str())
         {
+            if (matches!(command.as_str(), "/r" | "/reload")
+                || (matches!(command.as_str(), "/s" | "/sessions") && !argument.is_empty()))
+                && conversation.handoff_control.queued().is_some()
+            {
+                conversation.handoff_control.clear();
+                state.handoff = Default::default();
+                sink.emit(json!({"type":"response","text":"Queued context handoff cleared before changing or reloading the session. Finish a new text turn to queue another handoff."})).await?;
+            }
             return self
                 .picker(event, context, &command, argument, &mut state, sink)
                 .await;
@@ -836,46 +913,8 @@ impl Bridge {
             state.output_chars += result.text.encode_utf16().count();
         }
         state.last_activity = Instant::now();
-        let mut clean = result.text.clone();
-        let mut uploaded = delivery.attempted;
-        let mut successful_uploads = delivery.uploaded;
-        let mut successful_images = delivery.uploaded;
-        let mut failed_uploads = delivery.failed;
-        let cwd = client.working_directory();
-        for document in [false, true] {
-            let (paths, remaining) = crate::core::media(&clean, document);
-            clean = remaining;
-            let (tool_paths, _) = crate::core::media(&tool_results, document);
-            for path in tool_paths.into_iter().chain(paths) {
-                if uploaded.len() >= 16 {
-                    break;
-                }
-                if !uploaded.insert(path.clone()) {
-                    continue;
-                }
-                if let Ok(media) = crate::media::read_supported(
-                    cwd,
-                    &std::env::temp_dir().join("doclibrary_cache"),
-                    &path,
-                    20 * 1024 * 1024,
-                ) {
-                    let is_image = media.mime.starts_with("image/");
-                    if sink
-                        .upload(&media.name, &media.mime, media.bytes)
-                        .await
-                        .is_ok()
-                    {
-                        successful_uploads += 1;
-                        successful_images += usize::from(is_image);
-                    } else {
-                        failed_uploads += 1;
-                    }
-                } else {
-                    failed_uploads += 1;
-                }
-            }
-        }
-        let clean = crate::core::sanitize(&clean);
+        let FinalMedia { clean, attempted: uploaded, uploaded: successful_uploads, images: successful_images, failed: failed_uploads } =
+            deliver_final_media(&client, sink, &result.text, &tool_results, delivery).await;
         let completed_answer =
             !clean.trim().is_empty() && result.stop_reason.as_deref() == Some("end_turn");
         if handoff_enabled && portable_text && completed_answer && !result.output.output_lost {

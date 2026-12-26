@@ -163,8 +163,22 @@ async fn failed_backend_candidate_and_store_publication_keep_original_usable() {
 
 #[tokio::test]
 async fn matrix_followup_during_initialization_uses_one_prompt_collector() {
+    matrix_followup_during_initialization(false).await;
+}
+
+#[tokio::test]
+async fn matrix_opted_in_ordinary_followup_uses_one_prompt_collector() {
+    matrix_followup_during_initialization(true).await;
+}
+
+async fn matrix_followup_during_initialization(carry: bool) {
     let directory = tempfile::tempdir().unwrap();
     let mut configuration = configuration(directory.path());
+    if carry {
+        configuration["matrix"]["threadIsolation"] = json!(true);
+        configuration["matrix"]["allowedUsers"] = json!(["@user:localhost"]);
+        configuration["matrix"]["backendContextHandoff"] = json!(true);
+    }
     let started = directory.path().join("started");
     let release = directory.path().join("release");
     let prompt_started = directory.path().join("prompt-started");

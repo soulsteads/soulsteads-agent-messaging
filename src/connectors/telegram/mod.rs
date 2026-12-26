@@ -932,8 +932,13 @@ async fn poll_updates(
                         }
                         continue;
                     }
-                    let control = inbound::map(&platform, update)
-                        .is_some_and(|event| crate::runtime::telegram_approval_control(&event));
+                    let control = if let Some(event) = inbound::map(&platform, update) {
+                        crate::runtime::telegram_approval_control(&event)
+                            || (bridge.scoped_handoff_cancellation(&event).await
+                                && inbound::admit(&platform, &bridge, update).await?.is_some())
+                    } else {
+                        false
+                    };
                     let permit = if control {
                         tokio::select! {
                             _ = shutdown.changed() => break 'telegram,

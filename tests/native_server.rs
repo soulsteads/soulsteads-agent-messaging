@@ -60,3 +60,61 @@ async fn readiness_timeout_is_bounded() {
             .is_err()
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dropping_pending_native_startup_retires_owned_descendant_listener() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut options = options(
+        r#"import subprocess,sys,time
+subprocess.Popen([sys.executable, '-u', '-c', '''import pathlib,socket,time
+sock = socket.socket()
+sock.bind(('127.0.0.1',0))
+sock.listen()
+pathlib.Path('port').write_text(str(sock.getsockname()[1]))
+while not pathlib.Path('release').exists(): time.sleep(.01)
+'''])
+while True: time.sleep(.05)
+"#,
+    );
+    options.cwd = root.path().to_path_buf();
+    // The synthetic Python parent resolves its own interpreter for its child.
+    options.env.insert("PATH".into(), std::env::var("PATH")?);
+    options.timeout = Duration::from_secs(15);
+    let mut startup = Box::pin(native_server::NativeServer::start(options));
+    let port = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            result = &mut startup => match result { Ok(_) => panic!("native startup completed before readiness"), Err(error) => panic!("native fixture failed before readiness: {error:#}") },
+            port = async {
+                loop {
+                    if let Ok(text) = std::fs::read_to_string(root.path().join("port"))
+                        && let Ok(port) = text.parse::<u16>() { break port; }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } => port,
+        }
+    }).await?;
+    let address = (std::net::Ipv4Addr::LOCALHOST, port);
+    // Positive control: the descendant really owns a live local listener.
+    drop(tokio::net::TcpStream::connect(address).await?);
+    drop(startup);
+    let result = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if tokio::net::TcpStream::connect(address)
+                .await
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::ConnectionRefused)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    // Always release the synthetic descendant if the pre-fix control failed.
+    std::fs::write(root.path().join("release"), "")?;
+    assert!(
+        result.is_ok(),
+        "dropping native readiness left an owned descendant listener running"
+    );
+    Ok(())
+}

@@ -24,10 +24,13 @@
 
 ## Carry context when switching backends
 
-Context handoff is off by default. Set `backendContextHandoff` to `true` in the
-specific `telegram`, `matrix`, `mattermost`, `slack`, `discord`, or `whatsapp`
-configuration section and allow exactly one user on that connector. This does
-not change who may use the bot or register new app commands.
+The explicit context-handoff command is available by default in eligible private
+conversations: exactly one allowed user and the isolated scope below. No context
+is transferred by ordinary backend selection or without `/backend NAME --carry`.
+Set `backendContextHandoff` to `false` in the specific `telegram`, `matrix`,
+`mattermost`, `slack`, `discord`, or `whatsapp` configuration section to disable
+this command and its in-memory excerpts. This does not change who may use the bot
+or register new app commands.
 
 | Chat app | Scope |
 | --- | --- |
@@ -44,13 +47,16 @@ trigger before the command so the chat app sends it as ordinary text. Then send
 your next plain-text prompt in the same conversation. The switch command does
 not launch the target; the next prompt starts a fresh session in the same
 workspace with bounded excerpts from recent completed user and assistant text.
-Your old backend stays selected unless the target completes a usable text reply.
+Your old backend stays selected unless the fresh target completes a usable text reply.
+If the target already has a saved session, handoff refuses to replace it; use
+ordinary `/backend NAME` to reopen that history.
 If a message arrives while the queue confirmation is still being delivered and
 the bot reports it did not run, send it again after the confirmation settles.
 
-Review which providers may receive those excerpts before enabling this. No
+Review which providers may receive those excerpts before requesting a handoff. No
 attachments, tool calls or results, approvals, or private reasoning are carried.
-The queue and excerpts are kept in memory and do not survive a restart. Send
+The queue and excerpts are kept in memory and do not survive a restart. Reloading
+or choosing another saved session cancels a queued handoff with a notice. Send
 `/cancel` (addressed as usual) to stop a queued or starting handoff. A cancellation
 cannot retract text already sent to the target. The prior native session is not
 deleted. Ordinary `/backend NAME` is unchanged. OpenCode profile-copy mode and
