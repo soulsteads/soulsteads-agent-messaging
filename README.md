@@ -48,9 +48,9 @@ and the full checklist are in [Before you start](docs/OVERVIEW.md#before-you-sta
 | 🧭 **Another chat app** | [Choose a setup](docs/SETUP.md#find-your-platform) |
 
 <a name="homebrew-macos-and-linux"></a><a name="private-workspace-installer-linux"></a>
-[Install with Homebrew](docs/install-and-deploy.md#homebrew-macos-and-linux) · [Private Workspace installer](docs/install-and-deploy.md#private-workspace-installer-linux)
+**macOS and Linux:** [Install with Homebrew](docs/install-and-deploy.md#homebrew-macos-and-linux) on Apple Silicon or Intel Macs, or on x86-64 or ARM64 Linux with glibc 2.39+. Homebrew installs the Messaging CLI; it does not configure connectors or start the gateway.
 
-On x86-64 Linux (glibc 2.39+) with a systemd user session, after installing
+**Linux quickstart:** The [Private Workspace installer](docs/install-and-deploy.md#private-workspace-installer-linux) is a separate setup path. On x86-64 Linux (glibc 2.39+) with a systemd user session, after installing
 your agent, [download and inspect the installer](https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh)
 before running it with Bash, or use this quickstart:
 
