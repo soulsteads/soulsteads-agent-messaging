@@ -403,6 +403,9 @@ async fn select_model(
         .await
     {
         ModelSelection::Finished(text) => text,
+        ModelSelection::Busy => {
+            "A request is running here. Open /messaging_model again when it finishes.".into()
+        }
         // Discord already matched and consumed this private receipt. A newer
         // picker or changed session can leave its message visible but inactive.
         ModelSelection::Ignored => {

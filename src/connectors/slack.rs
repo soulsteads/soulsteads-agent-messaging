@@ -400,12 +400,17 @@ async fn socket_once(
             let platform = platform.clone();
             tasks.spawn(async move {
                 let _permit = permit;
-                if let ModelSelection::Finished(text) = bridge
+                let text = match bridge
                     .select_chat_model(&pick.actor, &pick.installation, &pick.message, &pick.handle)
                     .await
                 {
-                    let _ = model_ephemeral(&platform, &pick.actor, &text, None).await;
-                }
+                    ModelSelection::Finished(text) => text,
+                    ModelSelection::Busy => {
+                        "A request is running in this thread. Try the model menu again when it finishes.".into()
+                    }
+                    ModelSelection::Ignored => return,
+                };
+                let _ = model_ephemeral(&platform, &pick.actor, &text, None).await;
             });
         }
         if let Some((event, permit)) = admitted {

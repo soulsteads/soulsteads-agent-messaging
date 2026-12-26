@@ -159,6 +159,18 @@ pub(super) async fn click(platform: &Platform, bridge: &Bridge, query: &Value) {
         .await
     {
         ModelSelection::Ignored => {}
+        ModelSelection::Busy => {
+            // Keep the picker intact; it stays usable once the request ends.
+            let mut notice = json!({
+                "chat_id":chat,"text":"A request is running. Tap a model again when it finishes.",
+                "reply_parameters":{"message_id":message_id,"allow_sending_without_reply":true}
+            });
+            if let Some(topic) = topic {
+                notice["message_thread_id"] = json!(topic);
+            }
+            let _ = tokio::time::timeout(CALLBACK_WAIT, platform.api("POST", "sendMessage", notice))
+                .await;
+        }
         ModelSelection::Finished(text) => {
             let edit = tokio::time::timeout(CALLBACK_WAIT, platform.api("POST", "editMessageText", json!({
                 "chat_id":chat,"message_id":message_id,"text":text,"reply_markup":{"inline_keyboard":[]}
