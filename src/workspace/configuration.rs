@@ -906,28 +906,74 @@ impl ConfigurationEditor {
     /// Local host-only authentication check for a saved, disabled connector.
     /// The same bounded identity probe is used by the enrolled browser route.
     pub async fn test_saved_connector(
-        path: &Path, environment: BTreeMap<String,String>, agent: &str, connector: &str,
+        path: &Path,
+        environment: BTreeMap<String, String>,
+        agent: &str,
+        connector: &str,
     ) -> Result<Value> {
         Self::validate_manifest_path(path)?;
         let parent = path.parent().context("Missing manifest directory")?;
-        let name = path.file_name().and_then(|s| s.to_str()).context("Invalid manifest filename")?;
-        let bytes = Disk::read_snapshot(parent,name,LIMIT)?.context("Gateway manifest is missing")?;
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("Invalid manifest filename")?;
+        let bytes =
+            Disk::read_snapshot(parent, name, LIMIT)?.context("Gateway manifest is missing")?;
         let raw = crate::settings::parse_object(std::str::from_utf8(&bytes)?)
             .map_err(|_| anyhow::anyhow!("Invalid gateway manifest"))?;
-        let environment = crate::config::settings_environment(&std::env::current_dir()?,environment)?;
-        let checked = Gateway::load(raw.clone(),&environment)
+        let cwd = std::env::current_dir()?;
+        let ambient = environment;
+        let environment = crate::config::settings_environment(&cwd, ambient.clone())?;
+        let checked = Gateway::load(raw.clone(), &environment)
             .map_err(|_| anyhow::anyhow!("Invalid gateway manifest; run --check-config"))?;
-        ensure!(checked.workspace.as_ref().is_some_and(|workspace| workspace.includes(agent)),
-            "Agent is not in this Workspace");
-        let effective = checked.agents.iter().find(|row| row.id == agent).context("Unknown Workspace agent")?;
-        let source = raw["agents"].as_array().and_then(|rows| rows.iter().find(|row| row["id"].as_str()==Some(agent)))
+        ensure!(
+            checked
+                .workspace
+                .as_ref()
+                .is_some_and(|workspace| workspace.includes(agent)),
+            "Agent is not in this Workspace"
+        );
+        let effective = checked
+            .agents
+            .iter()
+            .find(|row| row.id == agent)
             .context("Unknown Workspace agent")?;
-        let grant = Grant::from_config(connector,&source["config"],&effective.config)
+        let source = raw["agents"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["id"].as_str() == Some(agent)))
+            .context("Unknown Workspace agent")?;
+        let grant = Grant::from_host_config(connector,&source["config"],&effective.config)
             .context("Check the disabled connector and its explicit host-reviewed credential destination")?;
-        let result = grant.probe(&effective.config).verify().await;
-        ensure!(Disk::read_snapshot(parent,name,LIMIT)?.as_deref()==Some(bytes.as_slice()),
-            "Gateway manifest changed during test. Reload and retry.");
-        Ok(json!({"source":"saved_manifest","status":result,"consumerStarted":false,"readyToEnable":result.can_enable()}))
+        let probe = grant.probe(&effective.config);
+        let result = probe.verify().await;
+        ensure!(
+            Disk::read_snapshot(parent, name, LIMIT)?.as_deref() == Some(bytes.as_slice()),
+            "Gateway manifest changed during test. Reload and retry."
+        );
+        // Host verification can resolve credential/server references from a
+        // private project .env outside the manifest. Re-admit that exact
+        // effective input as well before reporting a current identity result.
+        let latest_environment = crate::config::settings_environment(&cwd, ambient)?;
+        let latest = Gateway::load(raw.clone(), &latest_environment).map_err(|_| {
+            anyhow::anyhow!("Saved connector credential source changed during test")
+        })?;
+        let latest_agent = latest
+            .agents
+            .iter()
+            .find(|row| row.id == agent)
+            .context("Saved agent changed during test")?;
+        let latest_grant =
+            Grant::from_host_config(connector, &source["config"], &latest_agent.config)
+                .context("Saved connector credential source changed during test")?;
+        ensure!(
+            latest_grant == grant
+                && latest_grant.probe(&latest_agent.config) == probe
+                && Disk::read_snapshot(parent, name, LIMIT)?.as_deref() == Some(bytes.as_slice()),
+            "Saved connector credential source changed during test. Inspect current setup before retrying."
+        );
+        Ok(
+            json!({"source":"saved_manifest","status":result,"consumerStarted":false,"readyToEnable":result.can_enable()}),
+        )
     }
 
     pub(super) fn connector_probe(&self, agent: &str, connector: &str, expected: &str) -> std::result::Result<Probe, Failure> {

@@ -701,6 +701,13 @@ fn all_connector_setup_paths_are_staged_and_never_claim_verified_delivery() {
     ));
     let path = manifest(&root);
 
+    let missing = configure(&root, &["test", "telegram", "--json"], None);
+    assert!(!missing.status.success());
+    let missing: Value = serde_json::from_slice(&missing.stdout).unwrap();
+    assert_eq!(
+        missing,
+        json!({"source":"saved_manifest","status":"missing","readyToEnable":false,"consumerStarted":false})
+    );
     // The effective Matrix default does not count as host-reviewed setup.
     success(configure(
         &root,
@@ -727,6 +734,9 @@ fn all_connector_setup_paths_are_staged_and_never_claim_verified_delivery() {
     let saved = fs::read(&path).unwrap();
     let implicit = configure(&root, &["connector", "matrix", "--enable"], None);
     assert!(!implicit.status.success());
+    assert_eq!(fs::read(&path).unwrap(), saved);
+    let implicit_probe = configure(&root, &["test", "matrix", "--json"], None);
+    assert!(!implicit_probe.status.success());
     assert_eq!(fs::read(&path).unwrap(), saved);
 
     for (id, user, detail, platform_sdks) in [
@@ -1112,4 +1122,120 @@ fn live_pty_connector_wizard_hides_credentials_and_cancel_never_saves() {
         assert!(!String::from_utf8_lossy(&terminal.transcript).contains("synthetic_private"));
         assert_eq!(fs::read(&path).unwrap(), frozen);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_explicit_identity_probe_accepts_resolved_host_reference_and_refuses_changed_source() {
+    use axum::{
+        Json, Router,
+        http::{HeaderMap, StatusCode},
+        routing::get,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    executable(&root.join("codex"));
+    success(run(
+        &root,
+        &["workspace", "setup", "--prepare", "--backend", "codex"],
+        None,
+    ));
+    let path = manifest(&root);
+    let env_path = root.join(".env");
+    fs::write(&env_path, "QA_MATTERMOST=synthetic_private_identity\n").unwrap();
+    fs::set_permissions(&env_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let count = requests.clone();
+    let changed = env_path.clone();
+    let router = Router::new().route(
+        "/api/v4/users/me",
+        get(move |headers: HeaderMap| {
+            let count = count.clone();
+            let changed = changed.clone();
+            async move {
+                if headers
+                    .get("authorization")
+                    .and_then(|header| header.to_str().ok())
+                    != Some("Bearer synthetic_private_identity")
+                {
+                    return Err(StatusCode::UNAUTHORIZED);
+                }
+                if count.fetch_add(1, Ordering::SeqCst) == 2 {
+                    // The same saved manifest now resolves a different credential.
+                    // This simulated host-side change must invalidate the result.
+                    fs::write(changed, "QA_MATTERMOST=synthetic_private_changed\n").unwrap();
+                }
+                Ok(Json(json!({"id":"fixture-owner"})))
+            }
+        }),
+    );
+    let service = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let url = format!("http://127.0.0.1:{port}");
+    let detail = json!({"url":url,"token":"{env:QA_MATTERMOST}"});
+    success(configure(
+        &root,
+        &[
+            "connector",
+            "mattermost",
+            "--allow-user",
+            "fixture-user",
+            "--details-stdin",
+        ],
+        Some(&detail.to_string()),
+    ));
+    let frozen = fs::read(&path).unwrap();
+    assert_eq!(
+        read(&path)["agents"][0]["config"]["mattermost"]["token"],
+        "{env:QA_MATTERMOST}"
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 0, "staging must not probe");
+    let run_test = |root: PathBuf| {
+        tokio::task::spawn_blocking(move || {
+            configure(&root, &["test", "mattermost", "--json"], None)
+        })
+    };
+    let verified = run_test(root.clone()).await.unwrap();
+    assert!(verified.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&verified.stdout).unwrap(),
+        json!({"source":"saved_manifest","status":"authenticated","readyToEnable":true,"consumerStarted":false})
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    assert_eq!(fs::read(&path).unwrap(), frozen);
+    let human_root = root.clone();
+    let human =
+        tokio::task::spawn_blocking(move || configure(&human_root, &["test", "mattermost"], None))
+            .await
+            .unwrap();
+    assert!(human.status.success());
+    let text = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        text.contains("Saved credential authenticated")
+            && text.contains("No consumer or message delivery")
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    let stale = run_test(root.clone()).await.unwrap();
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("saved setup changed"));
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
+    assert_eq!(fs::read(&path).unwrap(), frozen);
+    // Missing host reference is refused before contacting the fixture.
+    fs::write(&env_path, "QA_MATTERMOST=\n").unwrap();
+    let missing = run_test(root.clone()).await.unwrap();
+    assert!(!missing.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&missing.stdout).unwrap(),
+        json!({"source":"saved_manifest","status":"missing","readyToEnable":false,"consumerStarted":false})
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
+    assert_eq!(fs::read(&path).unwrap(), frozen);
+    service.abort();
 }

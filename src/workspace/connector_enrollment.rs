@@ -53,18 +53,35 @@ pub(super) struct Grant {
 
 impl Grant {
     pub(super) fn from_config(id: &str, raw: &Value, effective: &Value) -> Option<Self> {
+        Self::from_config_inner(id, raw, effective, false)
+    }
+
+    /// Explicit local host verification may use resolved host references,
+    /// but this never authorizes a browser credential write.
+    pub(super) fn from_host_config(id: &str, raw: &Value, effective: &Value) -> Option<Self> {
+        Self::from_config_inner(id, raw, effective, true)
+    }
+
+    fn from_config_inner(
+        id: &str,
+        raw: &Value,
+        effective: &Value,
+        host_verification: bool,
+    ) -> Option<Self> {
         if !supported(id) || raw[id]["enabled"] == true || effective[id]["enabled"] == true {
             return None;
         }
         // Credentials provided from host environment remain host-controlled.
         // No browser input can overwrite those references.
         for key in fields(id) {
-            if raw[id][*key].as_str().is_some_and(|v| v.contains("{env:")) {
+            if !host_verification && raw[id][*key].as_str().is_some_and(|v| v.contains("{env:")) {
                 return None;
             }
         }
         let (raw_server, server) = if let Some(field) = server_field(id) {
-            if !super::configuration_fields::explicitly_configured_server(raw,effective,id) { return None; }
+            if !super::configuration_fields::explicitly_configured_server(raw, effective, id) {
+                return None;
+            }
             let declared = raw[id][field].as_str()?.to_owned();
             if declared.trim().is_empty() {
                 return None;
@@ -74,7 +91,11 @@ impl Grant {
         } else {
             (None, None)
         };
-        Some(Self { id: id.to_owned(), raw_server, server })
+        Some(Self {
+            id: id.to_owned(),
+            raw_server,
+            server,
+        })
     }
 
     pub(super) fn stage(&self, config: &mut Value, values: serde_json::Map<String, Value>) -> anyhow::Result<()> {
@@ -104,6 +125,7 @@ impl Grant {
 }
 
 /// The credential and target never cross the HTTP response boundary.
+#[derive(PartialEq, Eq)]
 pub(super) struct Probe {
     id: String,
     server: Option<url::Url>,
@@ -148,7 +170,7 @@ fn nonempty(value: &Value, key: &str) -> bool {
 }
 
 impl Probe {
-    pub(super) async fn verify(self) -> Authentication {
+    pub(super) async fn verify(&self) -> Authentication {
         if self.credentials.iter().any(|v| v.is_empty() || v.contains("{env:")) {
             return Authentication::Missing;
         }
@@ -254,6 +276,7 @@ mod tests {
         assert!(Grant::from_config("matrix",&raw,&effective).is_some());
         let raw=json!({"matrix":{"enabled":false,"homeserver":"https://matrix.org","accessToken":"{env:PRIVATE}" }});
         assert!(Grant::from_config("matrix",&raw,&effective).is_none());
+        assert!(Grant::from_host_config("matrix",&raw,&effective).is_some());
         let raw=json!({"matrix":{"enabled":false,"homeserver":"http://example.test"}});
         let effective=json!({"matrix":{"enabled":false,"homeserver":"http://example.test"}});
         assert!(Grant::from_config("matrix",&raw,&effective).is_none());

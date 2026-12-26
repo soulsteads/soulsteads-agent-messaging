@@ -73,7 +73,24 @@ credentials in this file. See the relevant platform guide above for creating
 the bot and obtaining user IDs. The same JSON input may also contain typed
 advanced connector settings, for example `{"threadIsolation":true}` or
 `{"attachments.maxFilesPerMessage":2}` where supported. Use `--disable` to
-turn a connector off. Specify your Matrix homeserver or Mattermost server
+turn a connector off. To explicitly verify the saved credential's identity
+without starting a consumer, first leave the connector disabled:
+
+```sh
+soulsteads-messaging workspace configure test telegram
+soulsteads-messaging workspace configure connector telegram --enable
+```
+
+Run the test only when you intend to contact that credential's reviewed
+provider identity endpoint. For a Matrix or Mattermost identity check use an
+explicitly reviewed HTTPS or literal loopback HTTP URL. The test result
+applies to the current saved credential/destination snapshot, including
+resolved private environment references; changing it requires another check.
+Slack bot authentication alone does not verify the app-level Socket Mode
+token, and WhatsApp requires pairing. A successful identity check does not
+prove delivery or an active consumer.
+
+Specify your Matrix homeserver or Mattermost server
 explicitly, even if a default is displayed elsewhere; a credential must not
 implicitly be sent to an unreviewed destination. If a host has deliberately
 enabled an allow-all policy, the CLI refuses a restricted-list edit until that
