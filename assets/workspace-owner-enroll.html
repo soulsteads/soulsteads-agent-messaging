@@ -1,6 +1,6 @@
     <form method="post" action="/owner/enroll">
       <label for="code">One-time enrollment code</label>
-      <input id="code" name="code" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="47" required>
+      <input id="code" name="code" type="password" autocomplete="one-time-code" autocapitalize="none" spellcheck="false" maxlength="47" required>
       <details class="key-help">
         <summary>Where to find the enrollment code</summary>
         <p>While Messaging is stopped, run <code>soulsteads-messaging workspace issue-enrollment --directory &lt;private Workspace directory&gt;</code> on the host. Open this page again after starting the service. The code is valid for 30 minutes and is not an integration key.</p>

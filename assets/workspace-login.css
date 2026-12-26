@@ -7,7 +7,7 @@ h1 { margin: .35rem 0; font-size: 2rem; }
 p { line-height: 1.5; }
 form { display: grid; margin-top: 1.5rem; gap: .6rem; }
 label { font-weight: 600; }
-input, button { font: inherit; border-radius: .5rem; padding: .65rem .8rem; min-height: 44px; }
+input, button { font: inherit; font-size: 1rem; border-radius: .5rem; padding: .65rem .8rem; min-height: 44px; }
 input { min-width: 0; border: 1px solid #637986; margin-bottom: .5rem; }
 button { border: 1px solid #146254; background: #146254; color: white; font-weight: 700; cursor: pointer; }
 button:hover { background: #0d5146; }

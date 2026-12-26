@@ -63,9 +63,11 @@
     write(field.value);
     return {key: field.key, input, read, write};
   }
-  function addForm(parent, key, fields, makeBody, canSave = () => true) {
+  function addForm(parent, key, fields, makeBody, canSave = () => true, saveLabel = 'Save changes') {
     const element = node('form'), fieldset = node('fieldset');
-    const save = node('button', 'Save changes');
+    // Each form names what it saves; identical "Save changes" buttons are
+    // indistinguishable in a screen-reader button list.
+    const save = node('button', saveLabel);
     save.type = 'submit';
     save.className = 'primary configuration-save';
     const baseline = new Map(fields.map(f => [f.key, f.read()]));
@@ -331,7 +333,8 @@
       write: value => { if ([...picker.options].some(o => o.value === value && !o.disabled)) picker.value = value; },
     }, confirmation], () => ({kind: 'agentDirectory', agent: agent.id, choice: picker.value, confirmed: confirmation.read()}),
     edits => Object.hasOwn(edits, 'choice') && (picker.value === '@default'
-      || (choice()?.available && (choice().type !== 'unconfirmed' || confirmation.read()))));
+      || (choice()?.available && (choice().type !== 'unconfirmed' || confirmation.read()))),
+    'Save agent directory for ' + agent.id);
     updateCards.push(() => {
       confirmation.input.closest('label').hidden = choice()?.type !== 'unconfirmed' || !choice().available;
       const label = kinds.get(choice()?.type);
@@ -356,7 +359,8 @@
     addForm(section, JSON.stringify([agent.id, 'backend']), [{
       key: 'backend', label: 'Default backend', input, read: () => input.value,
       write: value => { if ([...input.options].some(o => o.value === value && !o.disabled)) input.value = value; },
-    }], ({backend}) => ({kind: 'backend', agent: agent.id, backend}));
+    }], ({backend}) => ({kind: 'backend', agent: agent.id, backend}),
+    () => true, 'Save default backend for ' + agent.id);
     parent.append(section);
   }
   function addBackendProfile(agent, parent) {
@@ -407,7 +411,8 @@
         addForm(section, JSON.stringify([agent.id, 'harness-provider']), [{
           key:'preset', label:'Endpoint and model preset', input:select, read:() => select.value,
           write:value => { if ([...select.options].some(option => option.value === value)) select.value = value; },
-        }], ({preset}) => ({kind:'harnessProvider',agent:agent.id,preset}));
+        }], ({preset}) => ({kind:'harnessProvider',agent:agent.id,preset}),
+        () => true, 'Save endpoint and model preset for ' + agent.id);
         parent.append(section);
         return;
       }
@@ -426,7 +431,8 @@
       return {...field,label};
     });
     addForm(section, JSON.stringify([agent.id, 'backend-profile', current.id]), fields,
-      values => ({kind:'backendProfile',agent:agent.id,backend:current.id,values}));
+      values => ({kind:'backendProfile',agent:agent.id,backend:current.id,values}),
+      () => true, 'Save ' + current.label + ' session defaults for ' + agent.id);
     parent.append(section);
   }
 
@@ -478,7 +484,7 @@
           allowedSenders:allow.read(),
         })),
       },
-    }));
+    }), () => true, 'Save Agent Network changes');
     parent.append(section);
   }
 
@@ -736,7 +742,8 @@
       }
       addForm(card, JSON.stringify([agent.id, 'connector', current.id]),
         current.fields.filter(field => !field.hostManaged).map(field => ({...control(field), label: field.label})),
-        values => ({kind: 'connector', agent: agent.id, connector: current.id, values}));
+        values => ({kind: 'connector', agent: agent.id, connector: current.id, values}),
+        () => true, 'Save ' + (connectorLabels.get(current.id) || current.id) + ' changes for ' + agent.id);
       container.append(card, connectorAttribution());
     } else {
       selectedConnector = undefined;
@@ -828,6 +835,7 @@
   if (entry) {
     function openPanel() {
       panel.hidden = false;
+      drawAttention();
       entry.setAttribute('aria-pressed', 'true');
       chats.inert = true;
       heading.focus();
@@ -885,6 +893,7 @@
         attempted = false;
       }
       panel.hidden = true;
+      drawAttention();
       liveRead=undefined;
       chats.inert = false;
       entry.setAttribute('aria-pressed', 'false');
@@ -906,6 +915,7 @@
       retained.clear();
       chats.inert = false;
       entry.hidden = panel.hidden = true;
+      drawAttention();
       container.replaceChildren();
       statusText('');
     });
