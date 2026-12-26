@@ -1,0 +1,115 @@
+name: Native ARM64 containers
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main, feat/container-pinned-native-harness]
+    paths:
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'compose.yaml'
+      - '.github/workflows/container-arm64.yml'
+      - 'scripts/smoke-*container*'
+      - 'scripts/smoke-pi-provider.cjs'
+      - 'tests/fixtures/browser-container-workspace.mjs'
+      - 'tests/fixtures/container-enrollment-pty.py'
+      - 'docs/containers.md'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'src/**'
+      - 'assets/workspace*'
+  push:
+    branches: [main]
+    paths:
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'compose.yaml'
+      - '.github/workflows/container-arm64.yml'
+      - 'scripts/smoke-*container*'
+      - 'scripts/smoke-pi-provider.cjs'
+      - 'tests/fixtures/browser-container-workspace.mjs'
+      - 'tests/fixtures/container-enrollment-pty.py'
+      - 'docs/containers.md'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'src/**'
+      - 'assets/workspace*'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
+
+permissions:
+  contents: read
+jobs:
+  arm64:
+    name: Linux arm64 (${{ matrix.engine }})
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [docker, podman]
+    env:
+      ENGINE: ${{ matrix.engine }}
+      IMAGE: localhost/soulsteads-agent-messaging:smoke-arm64
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Confirm actual Linux arm64 host
+        run: |
+          set -eu
+          test "$(uname -s):$(uname -m)" = Linux:aarch64
+          echo "Native runner: $(uname -s) $(uname -m)"
+      - name: Install Podman if needed
+        if: matrix.engine == 'podman'
+        run: |
+          if ! command -v podman >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y podman
+          fi
+      - name: Build minimal image
+        run: |
+          set -eu
+          "$ENGINE" build --tag "$IMAGE" .
+          test "$("$ENGINE" image inspect --format '{{.Architecture}}' "$IMAGE")" = arm64
+          "$ENGINE" run --rm --network none --read-only --entrypoint sh "$IMAGE" -ec 'test "$(uname -m)" = aarch64; test "$(id -u)" = 10001'
+          sh scripts/smoke-container.sh "$ENGINE" "$IMAGE"
+      - name: Build documented bundled agent image with Compose
+        if: matrix.engine == 'docker'
+        run: MESSAGING_IMAGE="${IMAGE}-harnesses" docker compose build
+      - name: Build bundled agent image with Podman
+        if: matrix.engine == 'podman'
+        run: podman build --target harnesses --tag "${IMAGE}-harnesses" .
+      - name: Check arm64 bundled clients and both numeric UIDs
+        run: |
+          set -eu
+          test "$("$ENGINE" image inspect --format '{{.Architecture}}' "${IMAGE}-harnesses")" = arm64
+          "$ENGINE" run --rm --network none --read-only --entrypoint sh "${IMAGE}-harnesses" -ec 'test "$(uname -m)" = aarch64; test "$(node -p process.arch)" = arm64; test "$(id -u)" = 10001'
+          sh scripts/smoke-harness-container.sh "$ENGINE" "${IMAGE}-harnesses"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install pinned native Playwright Chromium
+        run: |
+          set -euo pipefail
+          test "$(node -p process.arch)" = arm64
+          browser_dir="$RUNNER_TEMP/messaging-arm64-browser"
+          npm install --prefix "$browser_dir" --no-save --ignore-scripts --no-audit --no-fund 'playwright@1.65.1'
+          "$browser_dir/node_modules/.bin/playwright" install --with-deps --only-shell chromium
+      - name: Actual packaged Pi first reply and recreation on ARM64
+        run: |
+          set -euo pipefail
+          export SOULSTEADS_PLAYWRIGHT_MODULE="$RUNNER_TEMP/messaging-arm64-browser/node_modules/playwright/index.mjs"
+          node tests/fixtures/browser-container-workspace.mjs "$ENGINE" "${IMAGE}-harnesses"
+      - name: Build pinned native Harness variant
+        run: |
+          set -eu
+          "$ENGINE" build --target harnesses-with-soulsteads --tag "${IMAGE}-native" .
+          test "$("$ENGINE" image inspect --format '{{.Architecture}}' "${IMAGE}-native")" = arm64
+          "$ENGINE" run --rm --network none --read-only --entrypoint sh "${IMAGE}-native" -ec 'test "$(uname -m)" = aarch64; test "$(id -u)" = 10001; test "$(soulsteads-harness --version)" = "soulsteads-harness 0.3.0"'
+      - name: Actual native Harness first reply and recreation on ARM64
+        run: |
+          set -euo pipefail
+          export SOULSTEADS_PLAYWRIGHT_MODULE="$RUNNER_TEMP/messaging-arm64-browser/node_modules/playwright/index.mjs"
+          node tests/fixtures/browser-container-workspace.mjs "$ENGINE" "${IMAGE}-native" soulsteads
