@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {execFileSync,spawn} from 'node:child_process';
+import {execFileSync,spawn,spawnSync} from 'node:child_process';
 import {once} from 'node:events';
 import {chmod,copyFile,mkdtemp,mkdir,readFile,readdir,realpath,rm} from 'node:fs/promises';
 import {createServer} from 'node:net';
@@ -10,7 +10,7 @@ import {randomBytes,createHash} from 'node:crypto';
 const here=fileURLToPath(new URL('.',import.meta.url));
 const fixtures=here;
 const {chromium}=await import(pathToFileURL(resolve(process.env.SOULSTEADS_PLAYWRIGHT_MODULE)).href);
-const binary=await realpath(process.argv[2]??'target/debug/soulsteads-messaging'),harness=await realpath(process.argv[3]),failure=process.argv[4];assert.ok(['key','model'].includes(failure));assert.equal(execFileSync(harness,['--version'],{encoding:'utf8'}).trim(),'soulsteads-harness 0.3.0');
+const binary=await realpath(process.argv[2]??'target/debug/soulsteads-messaging'),harness=await realpath(process.argv[3]),failure=process.argv[4],method=process.argv[5]??'web';assert.ok(['key','model'].includes(failure));assert.ok(['web','cli'].includes(method));assert.equal(execFileSync(harness,['--version'],{encoding:'utf8'}).trim(),'soulsteads-harness 0.3.0');
 const root=await realpath(await mkdtemp(join(tmpdir(),'messaging-model-error-')));const setup=join(root,'prepared'),manifest=join(setup,'workspace.json'),workspace=join(setup,'workspace');
 const binDir=join(root,'bin'),native=join(binDir,'soulsteads-harness'),audit=join(root,'audit');const env={PATH:binDir,HOME:root};
 const password='Disposable failed model '+randomBytes(16).toString('hex');const key=failure==='key'?'synthetic-wrong-model-key':'synthetic-correct-model-key';const model=failure==='model'?'qa-wrong-model':'qa-correct-model';const capture=process.env.SOULSTEADS_CONFIGURATION_SCREENSHOT_DIR;
@@ -23,7 +23,7 @@ async function login(view){await view.page.getByLabel('Username',{exact:true}).f
 async function get(page,path){const result=await page.evaluate(async path=>{const r=await fetch(path,{credentials:'same-origin'});return {status:r.status,text:await r.text()}},path);assert.equal(result.status,200);assert.ok(!result.text.includes('synthetic-wrong-model-key')&&!result.text.includes('synthetic-correct-model-key'));return JSON.parse(result.text)}
 async function request(page,method,path,data){const response=await page.evaluate(async({method,path,data})=>{const r=await fetch(path,{method,credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});return{status:r.status,text:await r.text()}},{method,path,data});assert.ok(!response.text.includes('synthetic-wrong-model-key')&&!response.text.includes('synthetic-correct-model-key'));return response;}
 async function treeDigest(root){const rows=[];async function visit(dir,prefix=''){for(const entry of (await readdir(dir,{withFileTypes:true})).sort((a,b)=>a.name.localeCompare(b.name))){const child=join(dir,entry.name),name=prefix+entry.name;if(entry.isDirectory()){await visit(child,name+'/');}else if(entry.isFile()){rows.push([name,createHash('sha256').update(await readFile(child)).digest('hex')]);}else assert.fail('Unexpected native state entry');}}await visit(root);return rows;}
-async function shot(page,name){if(capture){await mkdir(capture,{recursive:true});await page.screenshot({path:join(capture,failure+'-'+name+'.png'),animations:'disabled'})}}
+async function shot(page,name){if(capture){await mkdir(capture,{recursive:true});await page.screenshot({path:join(capture,(method==='cli'?'cli-':'')+failure+'-'+name+'.png'),animations:'disabled'})}}
 try{
  await mkdir(binDir,{mode:0o700});await copyFile(harness,native);await chmod(native,0o700);
  provider=spawn('python3',[join(here,'harness_model_recovery_provider.py'),audit],{stdio:['ignore','pipe','ignore']});const [line]=await once(provider.stdout,'data');const providerPort=Number(String(line).trim());assert.ok(Number.isInteger(providerPort)&&providerPort>0);env.HARNESS_BASE_URL='http://127.0.0.1:'+providerPort+'/v1';
@@ -61,6 +61,37 @@ try{
    await active.page.getByRole('button',{name:'Configuration',exact:true}).click();await active.page.getByRole('button',{name:'Review model and endpoint',exact:true}).click();card=active.page.locator('#setup-profile-title').locator('..');
    savedConfig=await get(active.page,'/api/configuration');offered=savedConfig.agents[0].backends.find(b=>b.id==='soulsteads').modelReplacement;assert.equal(offered.available,true);
  }
+ let oldState;
+ if(method==='cli'){
+   const cliEnv={...env,HARNESS_API_KEY:'synthetic-correct-model-key'};
+   const args=['--config',manifest,'workspace','configure','model','--protocol','openai-compat','--model','qa-correct-model','--host-key'];
+   function run(confirmed,environment=cliEnv){
+     const result=spawnSync(binary,[...args,...(confirmed?['--confirm']:[])],{cwd:setup,env:environment,encoding:'utf8',stdio:['ignore','pipe','pipe']});
+     assert.ifError(result.error);
+     assert.ok(!(result.stdout+result.stderr).includes('synthetic-'));
+     return result;
+   }
+   const live=run(true);assert.notEqual(live.status,0);
+   assert.deepEqual(await readFile(manifest),rawBefore);assert.equal((await readFile(audit,'utf8')).trim(),observed);
+   assert.deepEqual(active.errors,[]);await active.context.close();await halt(child);
+   oldState=await treeDigest(oldHome);assert.ok(oldState.length>0);
+   const journal=await readFile(join(workspace,'workspace.json'));
+   const originalOwner=await readFile(join(workspace,'workspace-owner.json'));
+   assert.notEqual(run(false).status,0);
+   assert.notEqual(run(true,{...cliEnv,HARNESS_BASE_URL:'http://127.0.0.1:1/v1'}).status,0);
+   assert.deepEqual(await readFile(manifest),rawBefore);assert.deepEqual(await readFile(join(workspace,'workspace.json')),journal);
+   const saved=run(true);assert.equal(saved.status,0,saved.stderr);
+   assert.match(saved.stdout,/Restart Messaging separately, then start a new chat/);
+   const newRaw=await readFile(manifest);const newProfile=JSON.parse(newRaw).agents[0].config.acp.backends.soulsteads;
+   assert.notEqual(newProfile.args[1],oldProfile.args[1]);assert.notEqual(newProfile.args[3],oldHome);
+   assert.equal(newProfile.env.HARNESS_API_KEY,'{env:HARNESS_API_KEY}');
+   assert.equal(newProfile.sessionDefaults.model,'qa-correct-model');
+   assert.ok(!newRaw.includes(Buffer.from('synthetic-wrong-model-key'))&&!newRaw.includes(Buffer.from('synthetic-correct-model-key')));
+   assert.deepEqual(await readFile(oldProfile.args[1]),oldToml);assert.deepEqual(await treeDigest(oldHome),oldState);
+   assert.deepEqual(await readFile(join(workspace,'workspace.json')),journal);assert.deepEqual(await readFile(join(workspace,'workspace-owner.json')),originalOwner);
+   assert.equal((await readFile(audit,'utf8')).trim(),observed);
+   env.HARNESS_API_KEY=cliEnv.HARNESS_API_KEY;await start();
+ }else{
  let capturedBlank=false;
  async function fillReplacement(){await card.getByRole('button',{name:'Correct model or API key',exact:true}).click();await card.getByLabel('New model ID',{exact:true}).fill('qa-correct-model');const auth=card.getByRole('combobox',{name:'New model API key',exact:true});assert.equal(await auth.inputValue(),'');await auth.selectOption('provided');const token=card.getByLabel('New API key',{exact:true});assert.equal(await token.inputValue(),'');if(capture&&!capturedBlank){await mkdir(capture,{recursive:true});await card.locator('form.setup-harness-fields').screenshot({path:join(capture,failure+'-correction-form-blank.png'),animations:'disabled'});capturedBlank=true;}const save=card.getByRole('button',{name:'Save replacement profile',exact:true});assert.equal(await save.isDisabled(),true);await token.fill('synthetic-correct-model-key');assert.equal(await save.isDisabled(),true);await card.getByRole('checkbox',{name:'I understand that I must restart and start a new chat. Existing history is retained.'}).check();return save;}
  const initialOffer={agent:'local',revision:savedConfig.revision,selection:offered.selection,harness:{kind:'openai-compat',model:'qa-correct-model',authentication:'provided',apiKey:'synthetic-correct-model-key'},confirmed:true};
@@ -76,7 +107,8 @@ try{
  assert.equal((await request(active.page,'POST','/api/configuration/model-replacement',initialOffer)).status,422);
  const saveAgain=await fillReplacement();stagedResponse=active.page.waitForResponse(r=>r.request().method()==='POST'&&new URL(r.url()).pathname==='/api/configuration/model-replacement');await saveAgain.click();assert.equal((await stagedResponse).status(),200);await card.getByRole('heading',{name:'Replacement saved · restart required',exact:true}).waitFor();
  const newRaw=await readFile(manifest);const newProfile=JSON.parse(newRaw).agents[0].config.acp.backends.soulsteads;assert.notEqual(newProfile.args[1],oldProfile.args[1]);assert.equal(newProfile.env.HARNESS_API_KEY,'synthetic-correct-model-key');if(failure==='key')assert.ok(!newRaw.includes(Buffer.from('synthetic-wrong-model-key')));assert.ok(!(await readFile(newProfile.args[1])).includes(Buffer.from('synthetic-correct-model-key')));
- assert.deepEqual(active.errors,[]);await active.context.close();await halt(child);const oldState=await treeDigest(oldHome);assert.ok(oldState.length>0);await start();
+ assert.deepEqual(active.errors,[]);await active.context.close();await halt(child);oldState=await treeDigest(oldHome);assert.ok(oldState.length>0);await start();
+ }
  const ready=await visit();await login(ready);const old=await get(ready.page,'/api/agents/local/chat');assert.equal(old.id,wrongChat.id);assert.deepEqual(old.turns,wrongChat.turns);assert.equal(old.executionContext.modelProfileRequiresNewChat,true);
  await ready.page.getByText('This chat belongs to an earlier model profile. Start a new approved chat; its existing history is retained.',{exact:true}).waitFor();await shot(ready.page,'old-chat-fenced');
  assert.equal((await request(ready.page,'POST','/api/agents/local/chat/turns',{text:'must not dispatch old chat',revision:old.revision})).status,424);assert.equal((await readFile(audit,'utf8')).trim(),observed);
@@ -90,5 +122,5 @@ try{
  await ready.page.getByRole('button',{name:'Configuration',exact:true}).click();await ready.page.getByRole('button',{name:'Review model and endpoint',exact:true}).click();await ready.page.getByText('Model replied successfully this run',{exact:true}).waitFor();await shot(ready.page,'verified-reply-status');
  assert.equal((await get(ready.page,'/api/configuration')).agents[0].backends.find(b=>b.id==='soulsteads').modelReplyVerifiedThisRun,true);
  assert.deepEqual(ready.errors,[]);await ready.context.close();await halt(child);await start();const reopened=await visit();await login(reopened);assert.equal((await get(reopened.page,'/api/agents/local/chat')).turns[0].reply,'Corrected model fixture reply');assert.equal((await get(reopened.page,'/api/configuration')).agents[0].backends.find(b=>b.id==='soulsteads').modelReplyVerifiedThisRun,false);await reopened.context.close();
- console.log('ACTUAL wrong '+failure+' corrected: provider refused first turn; staged/cancel/reselect and explicit restart/new chat, old provider dispatch refused, archived native history retained, actual new reply and verification status passed.');
+ console.log('ACTUAL '+method+' wrong '+failure+' corrected: provider refused first turn; '+(method==='web'?'staged/cancel/reselect':'stopped CLI confirmation, live and endpoint refusal, byte-identical journal')+' and explicit restart/new chat, old provider dispatch refused, archived native history retained, actual new reply and verification status passed.');
 }finally{if(browser)await browser.close();await halt(child);await halt(provider);await rm(root,{recursive:true,force:true})}

@@ -236,6 +236,32 @@ pub(crate) fn interactive_connector(
     Ok((values, details))
 }
 
+pub(crate) const MODEL_REPLACEMENT_SAVED: &str = "Saved corrected native model in a new private profile at the same reviewed endpoint. Previous chat and profile retained. Restart Messaging separately, then start a new chat to test the model. No live provider was contacted.";
+
+pub(crate) fn replace_native_model(
+    path: &std::path::Path,
+    agent: &str,
+    protocol: &str,
+    model: &str,
+    use_host_key: bool,
+    reviewed: [u8; 32],
+) -> Result<()> {
+    ensure!(
+        agent == "local",
+        "Model correction is only available for the dedicated local generated Harness profile."
+    );
+    // The shared helper revalidates the exact reviewed setup and stopped
+    // owner journal under locks. Its errors are already categorized/redacted.
+    soulsteads_messaging::workspace::replace_generated_model_offline_reviewed(
+        path,
+        std::env::vars().collect(),
+        protocol,
+        model,
+        use_host_key,
+        reviewed,
+    )
+}
+
 /// Guided host setup uses the exact typed stopped writer used by script flags.
 /// Every stage is separately confirmed; no hidden service start or probe.
 pub(crate) async fn wizard(path: &std::path::Path, agent: &str) -> Result<()> {
@@ -301,9 +327,29 @@ pub(crate) async fn wizard(path: &std::path::Path, agent: &str) -> Result<()> {
                 .find(|row| row["id"].as_str() == Some(agent)).context("Choose a saved Workspace agent with --agent")?;
             writeln!(tty, "\nSaved default backend: {}. No live connection checked.",
                 selected["defaultBackend"].as_str().unwrap_or("unconfigured"))?;
+            let replacement_supported=agent=="local" && status["generatedModelReplacementSupported"]==true;
             writeln!(tty, "1. Backend, model and reasoning effort\n2. Native Harness endpoint preset\n3. Agent working directory\n4. Chat connector\n5. Finish")?;
-            let choice = prompt(&mut tty, "Choose a stage [1-5] (blank finishes)")?;
+            if replacement_supported {
+                writeln!(tty, "6. Correct generated native Harness model (same reviewed endpoint, new chat)")?;
+            }
+            let choice = prompt(&mut tty, if replacement_supported {"Choose a stage [1-6] (blank finishes)"} else {"Choose a stage [1-5] (blank finishes)"})?;
             let edit = match choice.trim() {
+                "6" if replacement_supported => {
+                    writeln!(tty, "The host-reviewed model endpoint stays unchanged. This creates a new private profile; the old profile and chat are retained. Restart separately and start a new chat. No provider will be contacted and no raw key will be collected.")?;
+                    let protocol=prompt(&mut tty, "Provider protocol (openai-compat or openai-responses)")?;
+                    let model=prompt(&mut tty, "Model ID")?;
+                    let authentication=prompt(&mut tty, "Model authentication (host-key or no-key)")?;
+                    let use_host_key=match authentication.trim() {
+                        "host-key"=>true,
+                        "no-key"=>false,
+                        _=>bail!("Choose host-key or no-key explicitly; current stage was not saved."),
+                    };
+                    if !yes(&mut tty,"Save corrected model, keeping previous history and requiring a new chat after restart? [y/N]")? {continue;}
+                    replace_native_model(path,agent,protocol.trim(),model.trim(),use_host_key,reviewed)?;
+                    saved+=1;
+                    writeln!(tty,"{MODEL_REPLACEMENT_SAVED}")?;
+                    continue;
+                }
                 "" | "5" => break,
                 "1" => {
                     writeln!(tty, "Installed launchers (not provider sign-in):")?;
@@ -318,7 +364,9 @@ pub(crate) async fn wizard(path: &std::path::Path, agent: &str) -> Result<()> {
                         .find(|row| row["id"].as_str() == Some(&backend) && row["launcherAvailable"] == true)
                         .context("Choose an installed backend; this stage was not saved.")?;
                     let mut values = Map::new();
-                    if backend == "soulsteads" && profile.get("endpointPresets").is_some() {
+                    if backend == "soulsteads" && replacement_supported {
+                        writeln!(tty, "Generated model defaults are pinned. Use stage 6 to correct the generated native model.")?;
+                    } else if backend == "soulsteads" && profile.get("endpointPresets").is_some() {
                         writeln!(tty, "Model is bound to the reviewed endpoint preset. Use stage 2 to change it.")?;
                     } else {
                         writeln!(tty, "Optional new-session IDs are validated by the backend when a real session starts; this wizard does not discover remote models.")?;
@@ -406,7 +454,7 @@ pub(crate) async fn wizard(path: &std::path::Path, agent: &str) -> Result<()> {
                     OfflineChange::Connector { connector, values, details }
                 }
                 _ => {
-                    writeln!(tty, "Choose 1 through 5.")?;
+                    writeln!(tty, "{}", if replacement_supported {"Choose 1 through 6."} else {"Choose 1 through 5."})?;
                     continue;
                 }
             };

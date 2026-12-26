@@ -84,6 +84,8 @@ jobs:
         node tests/fixtures/browser-harness-web-provider.mjs target/debug/soulsteads-messaging "$RUNNER_TEMP/verified-harness-browser/soulsteads-harness"
         node tests/fixtures/browser-harness-model-replacement.mjs target/debug/soulsteads-messaging "$RUNNER_TEMP/verified-harness-browser/soulsteads-harness" key
         node tests/fixtures/browser-harness-model-replacement.mjs target/debug/soulsteads-messaging "$RUNNER_TEMP/verified-harness-browser/soulsteads-harness" model
+        node tests/fixtures/browser-harness-model-replacement.mjs target/debug/soulsteads-messaging "$RUNNER_TEMP/verified-harness-browser/soulsteads-harness" key cli
+        node tests/fixtures/browser-harness-model-replacement.mjs target/debug/soulsteads-messaging "$RUNNER_TEMP/verified-harness-browser/soulsteads-harness" model cli
         node tests/fixtures/browser-manager-login.mjs
         node tests/fixtures/browser-backend-chat.mjs
         node tests/fixtures/browser-configuration.mjs

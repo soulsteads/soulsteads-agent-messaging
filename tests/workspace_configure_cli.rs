@@ -1509,3 +1509,246 @@ fn guided_headless_native_presets_enroll_and_select_without_revealing_destinatio
     assert_eq!(native["sessionDefaults"]["model"], "next-model");
     assert!(fs::read_dir(home).unwrap().next().is_none());
 }
+
+#[test]
+fn generated_model_correction_requires_explicit_choice_and_preserves_old_profile() {
+    use soulsteads_messaging::workspace::setup::complete_generated_harness;
+    use std::collections::BTreeMap;
+
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    executable(&root.join("soulsteads-harness"));
+    success(run(
+        &root,
+        &[
+            "workspace",
+            "setup",
+            "--prepare",
+            "--setup-only",
+            "--port",
+            "19483",
+        ],
+        None,
+    ));
+    let path = manifest(&root);
+    let workspace = path.parent().unwrap().join("workspace");
+    let mut owner = SetupTerminal::start_args(
+        &root,
+        &[
+            "workspace",
+            "issue-enrollment",
+            "--directory",
+            workspace.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(owner.finish().success());
+
+    let endpoint = "http://127.0.0.1:19999/v1";
+    let key = "synthetic_private_replacement_host_key";
+    let launcher_path = format!("{}:/usr/bin:/bin", root.display());
+    let environment = BTreeMap::from([
+        ("HOME".to_owned(), root.to_str().unwrap().to_owned()),
+        ("PATH".to_owned(), launcher_path),
+        ("HARNESS_BASE_URL".to_owned(), endpoint.to_owned()),
+        ("HARNESS_API_KEY".to_owned(), key.to_owned()),
+    ]);
+    let env = [("HARNESS_BASE_URL", endpoint), ("HARNESS_API_KEY", key)];
+    let correction = |vars: &[(&str, &str)], args: &[&str]| {
+        let output = command(&root)
+            .envs(vars.iter().copied())
+            .args(["workspace", "configure"])
+            .args(args)
+            .output()
+            .unwrap();
+        let all = [output.stdout.as_slice(), output.stderr.as_slice()].concat();
+        let all = String::from_utf8_lossy(&all);
+        assert!(
+            !all.contains(key) && !all.contains(endpoint) && !all.contains("unexpected-launch")
+        );
+        output
+    };
+    let setup_only = fs::read(&path).unwrap();
+    let no_key = [
+        "model",
+        "--protocol",
+        "openai-compat",
+        "--model",
+        "new-model",
+        "--no-key",
+        "--confirm",
+    ];
+    assert!(!correction(&env, &no_key).status.success());
+    assert_eq!(fs::read(&path).unwrap(), setup_only);
+    complete_generated_harness(
+        path.parent().unwrap(),
+        19483,
+        "openai-compat",
+        "wrong-model",
+        true,
+        environment,
+    )
+    .unwrap();
+    let original = fs::read(&path).unwrap();
+    let raw = read(&path);
+    let old = &raw["agents"][0]["config"]["acp"]["backends"]["soulsteads"];
+    let old_config = PathBuf::from(old["args"][1].as_str().unwrap());
+    let old_home = PathBuf::from(old["args"][3].as_str().unwrap());
+    let old_toml = fs::read(&old_config).unwrap();
+    let old_marker = old_home.join("fixture-history-marker");
+    fs::write(&old_marker, b"retained old native state").unwrap();
+    let owner = workspace.join("workspace-owner.json");
+    let owner_bytes = fs::read(&owner).unwrap();
+
+    for args in [
+        &[
+            "model",
+            "--protocol",
+            "openai-compat",
+            "--model",
+            "new-model",
+            "--no-key",
+        ][..],
+        &[
+            "model",
+            "--protocol",
+            "openai-compat",
+            "--model",
+            "new-model",
+            "--confirm",
+        ][..],
+        &[
+            "model",
+            "--protocol",
+            "openai-compat",
+            "--model",
+            "new-model",
+            "--host-key",
+            "--no-key",
+            "--confirm",
+        ][..],
+        &[
+            "model",
+            "--protocol",
+            "unsupported",
+            "--model",
+            "new-model",
+            "--no-key",
+            "--confirm",
+        ][..],
+        &[
+            "model",
+            "--protocol",
+            "openai-responses",
+            "--model",
+            "new-model",
+            "--no-key",
+            "--confirm",
+        ][..],
+    ] {
+        assert!(!correction(&env, args).status.success());
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+    let mut wrong_agent = vec!["--agent", "other"];
+    wrong_agent.extend(no_key);
+    assert!(!correction(&env, &wrong_agent).status.success());
+    assert!(
+        !correction(
+            &[("HARNESS_BASE_URL", endpoint)],
+            &[
+                "model",
+                "--protocol",
+                "openai-compat",
+                "--model",
+                "new-model",
+                "--host-key",
+                "--confirm",
+            ]
+        )
+        .status
+        .success()
+    );
+    assert_eq!(fs::read(&path).unwrap(), original);
+    let other = [
+        ("HARNESS_BASE_URL", "http://127.0.0.1:19998/v1"),
+        ("HARNESS_API_KEY", key),
+    ];
+    assert!(!correction(&other, &no_key).status.success());
+    assert_eq!(fs::read(&path).unwrap(), original);
+    let status = correction(&env, &["status", "--json"]);
+    assert!(status.status.success());
+    let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["generatedModelReplacementSupported"], true);
+    assert_eq!(status["connectionVerified"], false);
+    const WIZARD: &[&str] = &["workspace", "configure", "wizard"];
+    let mut decline = SetupTerminal::start_args(&root, WIZARD, &env);
+    decline.step("Choose a stage", b"6\n");
+    decline.step("Provider protocol", b"openai-compat\n");
+    decline.step("Model ID", b"corrected-model\n");
+    decline.step("Model authentication", b"no-key\n");
+    decline.step("Save corrected model", b"n\n");
+    decline.step("Choose a stage", b"5\n");
+    assert!(decline.finish().success());
+    assert_eq!(fs::read(&path).unwrap(), original);
+    let mut wizard = SetupTerminal::start_args(&root, WIZARD, &env);
+    wizard.step("Choose a stage", b"6\n");
+    wizard.step("Provider protocol", b"openai-compat\n");
+    wizard.step("Model ID", b"corrected-model\n");
+    wizard.step("Model authentication", b"no-key\n");
+    wizard.step("Save corrected model", b"y\n");
+    wizard.step("Choose a stage", b"5\n");
+    assert!(wizard.finish().success());
+    let transcript = String::from_utf8_lossy(&wizard.transcript);
+    assert!(
+        transcript.contains("Previous chat and profile retained")
+            && transcript.contains("1 confirmed stage(s) saved")
+    );
+    assert!(
+        !transcript.contains(key)
+            && !transcript.contains(endpoint)
+            && !transcript.contains("unexpected-launch")
+    );
+
+    let corrected = read(&path);
+    let new_profile = &corrected["agents"][0]["config"]["acp"]["backends"]["soulsteads"];
+    assert_ne!(new_profile["args"], old["args"]);
+    assert_eq!(new_profile["sessionDefaults"]["model"], "corrected-model");
+    assert!(new_profile["env"].get("HARNESS_API_KEY").is_none());
+    assert_eq!(fs::read(&old_config).unwrap(), old_toml);
+    assert_eq!(fs::read(&old_marker).unwrap(), b"retained old native state");
+    assert_eq!(fs::read(&owner).unwrap(), owner_bytes);
+    assert_eq!(
+        corrected["privateWorkspace"]["backendChoices"],
+        json!({"local":["soulsteads"]})
+    );
+
+    let new_config = PathBuf::from(new_profile["args"][1].as_str().unwrap());
+    let new_toml = fs::read(&new_config).unwrap();
+    let result = correction(
+        &env,
+        &[
+            "model",
+            "--protocol",
+            "openai-responses",
+            "--model",
+            "scripted-model",
+            "--host-key",
+            "--confirm",
+        ],
+    );
+    assert!(result.status.success());
+    let output = String::from_utf8_lossy(&result.stdout);
+    assert!(output.contains("Restart Messaging separately") && output.contains("start a new chat"));
+    let saved = fs::read(&path).unwrap();
+    assert!(!String::from_utf8_lossy(&saved).contains(key));
+    let saved: Value = serde_json::from_slice(&saved).unwrap();
+    let replaced = &saved["agents"][0]["config"]["acp"]["backends"]["soulsteads"];
+    assert_ne!(new_profile["args"], replaced["args"]);
+    assert_eq!(replaced["sessionDefaults"]["model"], "scripted-model");
+    assert_eq!(replaced["env"]["HARNESS_API_KEY"], "{env:HARNESS_API_KEY}");
+    assert_eq!(fs::read(old_config).unwrap(), old_toml);
+    assert_eq!(fs::read(old_marker).unwrap(), b"retained old native state");
+    assert_eq!(fs::read(new_config).unwrap(), new_toml);
+    assert_eq!(fs::read(owner).unwrap(), owner_bytes);
+}

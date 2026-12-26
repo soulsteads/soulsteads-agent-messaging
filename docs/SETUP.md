@@ -68,6 +68,29 @@ browser owner enrollment is still required to use the browser UI.
 For non-interactive automation, use `workspace configure --help` and the
 individual scriptable commands below, not the wizard.
 
+**Correct a generated native Harness model (keep previous history).** If
+the first reply fails due to an incorrect model or key, the owner web guide
+offers **Correct model or API key** for a dedicated generated native profile.
+Review and save or cancel, then restart and start a new chat; the existing
+host-approved endpoint and previous chat/profile remain intact. For a
+headless Workspace, stop Messaging, inspect saved status and explicitly
+choose the credential mode and confirm:
+
+```sh
+soulsteads-messaging workspace configure model --protocol openai-compat --model your-model-id --no-key --confirm
+```
+
+Use `--host-key` instead of `--no-key` if the privately supplied host
+`HARNESS_API_KEY` reference is needed. Responses API requires the host key.
+The existing host-approved `HARNESS_BASE_URL` must match the saved endpoint.
+No raw key or replacement URL is accepted as a command argument. The local
+wizard also offers the correction stage for eligible generated profiles,
+with an explicit save prompt. Cancellation leaves that stage unchanged.
+The previous key is never silently copied, no model is contacted or service
+started, and old chat/profile data are retained; restart and start a new chat
+to test actual model access. Reviewed existing host Harness profiles and
+endpoint presets keep their existing host-managed workflow.
+
 **Connect a chat app.** For an interactive terminal, choose a connector and
 follow the prompts. Credentials are not echoed, and cancelling or declining
 confirmation leaves the saved manifest unchanged. This is only staged setup,

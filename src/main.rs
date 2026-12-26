@@ -178,6 +178,25 @@ enum WorkspaceCommand {
 enum SetupEdit {
     /// Guided local terminal for reviewed backend, endpoint, directory and chat setup.
     Wizard,
+    /// Correct a dedicated generated Harness model while stopped; same host-approved endpoint,
+    /// new private profile and new chat. Never supply a raw key.
+    Model {
+        /// Provider protocol supported by the existing host-approved model endpoint.
+        #[arg(long, value_parser = ["openai-compat", "openai-responses"])]
+        protocol: String,
+        /// Exact model ID; the provider is not contacted during setup.
+        #[arg(long)]
+        model: String,
+        /// Explicitly use the privately supplied host HARNESS_API_KEY reference.
+        #[arg(long, conflicts_with = "no_key")]
+        host_key: bool,
+        /// Explicitly use no model API key (Chat Completions only).
+        #[arg(long)]
+        no_key: bool,
+        /// Confirm replacing the private profile and starting a new chat after restart.
+        #[arg(long)]
+        confirm: bool,
+    },
     /// Show saved readiness, backend launcher and endpoint-preset choices (no live connection check).
     Status {
         #[arg(long)]
@@ -1549,6 +1568,19 @@ async fn configure_workspace_cli(
     if let SetupEdit::Wizard = command {
         return cli_setup::wizard(&path, agent).await;
     }
+    if let SetupEdit::Model { protocol, model, host_key, no_key, confirm } = &command {
+        use soulsteads_messaging::workspace::ConfigurationEditor;
+        anyhow::ensure!(*confirm, "Nothing saved. Review the existing generated profile, stop Messaging, then rerun with --confirm to replace it and start a new chat after restart.");
+        anyhow::ensure!(*host_key ^ *no_key, "Choose exactly one of --host-key or --no-key. Raw model keys are never command arguments.");
+        anyhow::ensure!(agent == "local", "Model correction is only available for the dedicated local generated Harness profile.");
+        let (status, reviewed) = ConfigurationEditor::inspect_setup_revision(&path, std::env::vars().collect())
+            .map_err(|_| anyhow::anyhow!("Check the saved owner-only Workspace manifest and environment"))?;
+        anyhow::ensure!(status["generatedModelReplacementSupported"] == true,
+            "Only a dedicated local generated Harness profile can be corrected through this command. Reviewed host profiles and presets stay host managed.");
+        cli_setup::replace_native_model(&path, agent, protocol, model, *host_key, reviewed)?;
+        println!("{}", cli_setup::MODEL_REPLACEMENT_SAVED);
+        return Ok(());
+    }
     if let SetupEdit::Test { connector, json } = &command {
         use soulsteads_messaging::workspace::ConfigurationEditor;
         let setup = ConfigurationEditor::inspect_setup(&path, std::env::vars().collect())
@@ -1650,11 +1682,13 @@ async fn configure_workspace_cli(
             .flatten()
             .find(|row| row["id"].as_str() == Some(agent))
             .context("Choose a saved Workspace agent with --agent")?;
+        let replacement_supported = agent == "local" && status["generatedModelReplacementSupported"] == true;
         if json {
-            println!(
-                "{}",
-                serde_json::json!({"source":"saved_manifest","setupOnly":false,"connectionVerified":false,"agent":selected})
-            );
+            let mut view = serde_json::json!({"source":"saved_manifest","setupOnly":false,"connectionVerified":false,"agent":selected});
+            if replacement_supported {
+                view["generatedModelReplacementSupported"] = true.into();
+            }
+            println!("{}", view);
         } else {
             println!(
                 "Saved setup only; no running service, runtime sign-in, or provider connection checked."
@@ -1666,6 +1700,9 @@ async fn configure_workspace_cli(
                     .as_str()
                     .unwrap_or("unconfigured")
             );
+            if replacement_supported {
+                println!("Generated native model supports owner-confirmed correction while stopped: workspace configure model --help. New profile, same reviewed endpoint, old chat retained.");
+            }
             if let Some(cooldown) = selected.get("messageCooldown") {
                 if cooldown["hostManaged"] == true {
                     println!("Message cooldown: host managed");
@@ -1765,7 +1802,7 @@ async fn configure_workspace_cli(
         return Ok(());
     }
     let edit = match command {
-        SetupEdit::Wizard | SetupEdit::Status { .. } | SetupEdit::Test { .. } => unreachable!("handled above"),
+        SetupEdit::Wizard | SetupEdit::Model { .. } | SetupEdit::Status { .. } | SetupEdit::Test { .. } => unreachable!("handled above"),
         SetupEdit::Connector {
             connector,
             enable,
