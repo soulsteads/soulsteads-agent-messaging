@@ -915,9 +915,10 @@ pub async fn run(request: Request) -> Result<()> {
     let exe = env::current_exe()?;
     let manifest = root.join(MANIFEST);
     let fresh = if resumed.is_some() {
-        // Preserve saved bytes and credentials; validate the actual manifest,
-        // not regenerated defaults, before any original start mode proceeds.
-        validate(&exe, &root, &manifest)?;
+        // Preserve saved bytes and credentials. Prepare/foreground validate
+        // the actual saved manifest below; serve_unit validates stopped/new
+        // services and verifies an already-active exact unit without opening
+        // the live gateway's locked agent state.
         false
     } else {
         prepare(&root, Some(acp), port, mode, request.agent_directory.as_deref())?
