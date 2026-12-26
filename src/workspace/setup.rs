@@ -74,6 +74,9 @@ pub struct Request {
     pub harness_config: Option<PathBuf>,
     pub harness_home: Option<PathBuf>,
     pub port: u16,
+    pub agent_directory: Option<PathBuf>,
+    pub setup_only: bool,
+    pub complete: bool,
     pub mode: Mode,
 }
 
@@ -289,7 +292,69 @@ fn harness_acp(
     ))
 }
 
-fn prepare(root: &Path, acp: Value, port: u16, mode: Mode) -> Result<bool> {
+// Validate the explicitly requested directory before creating a setup root.
+fn reviewed_choices(root: &Path, project: &Path) -> Result<Value> {
+    ensure!(
+        project.is_absolute() && project.canonicalize()? == project
+            && project != root.join("files"),
+        "Choose a separate existing absolute canonical agent directory without symlinks"
+    );
+    validate_private_ancestry(project)?;
+    // SAFETY: geteuid has no preconditions and does not change process state.
+    let metadata = fs::symlink_metadata(project)?;
+    ensure!(
+        metadata.is_dir() && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.mode() & 0o022 == 0,
+        "The selected agent directory must be owned by the setup user and not group/world writable"
+    );
+    let choices = json!({"files":{"path":root.join("files")},"project":{"path":project}});
+    let catalog: super::directory_choices::Choices = serde_json::from_value(choices.clone())?;
+    ensure!(
+        super::directory_choices::valid_choices(&catalog,[&root.join("state"),&root.join("workspace")])
+            && catalog.get("project").is_some_and(|choice| choice.inspect().is_ok_and(|(_, usable)| usable)),
+        "Choose an ordinary, safe working directory separate from Messaging state; linked profiles require explicit host enrollment"
+    );
+    Ok(choices)
+}
+
+fn manifest(root: &Path, acp: Option<Value>, port: u16, agent_directory: Option<&Path>) -> Result<Value> {
+    let state = root.join("state");
+    let workspace = root.join("workspace");
+    let Some(acp) = acp else {
+        return Ok(json!({
+            "stateDir": state, "agents": [],
+            "privateWorkspace": {
+                "directory": workspace, "owner": "local-owner",
+                "origin": format!("http://127.0.0.1:{port}"), "browserLogin": true,
+                "configurationEditor": true, "setupOnly": true, "agents": []
+            }
+        }));
+    };
+    let mut agent = json!({"acp": acp});
+    for connector in ["telegram", "discord", "slack", "matrix", "mattermost", "whatsapp", "web"] {
+        agent[connector] = json!({"enabled": false});
+    }
+    let mut expected = json!({
+        "stateDir": state, "agents": [{"id": "local", "config": agent}],
+        "privateWorkspace": {
+            "directory": workspace, "owner": "local-owner",
+            "origin": format!("http://127.0.0.1:{port}"), "browserLogin": true,
+            "agents": ["local"]
+        }
+    });
+    if let Some(project) = agent_directory {
+        let choices = reviewed_choices(root, project)?;
+        let catalog: super::directory_choices::Choices = serde_json::from_value(choices.clone())?;
+        ensure!(
+            catalog.values().all(|choice| choice.inspect().is_ok_and(|(_, usable)| usable)),
+            "Choose ordinary, safe working directories; linked profiles require explicit host enrollment"
+        );
+        expected["privateWorkspace"]["directoryChoices"] = json!({"local":choices});
+    }
+    Ok(expected)
+}
+
+fn prepare(root: &Path, acp: Option<Value>, port: u16, mode: Mode, agent_directory: Option<&Path>) -> Result<bool> {
     ensure!(
         root.is_absolute() && root != Path::new("/"),
         "Choose an absolute private directory, not /."
@@ -339,26 +404,7 @@ fn prepare(root: &Path, acp: Value, port: u16, mode: Mode) -> Result<bool> {
             )?;
         }
     }
-    let mut agent = json!({"acp": acp});
-    for connector in [
-        "telegram",
-        "discord",
-        "slack",
-        "matrix",
-        "mattermost",
-        "whatsapp",
-        "web",
-    ] {
-        agent[connector] = json!({"enabled": false});
-    }
-    let expected = json!({
-        "stateDir": state, "agents": [{"id": "local", "config": agent}],
-        "privateWorkspace": {
-            "directory": workspace, "owner": "local-owner",
-            "origin": format!("http://127.0.0.1:{port}"), "browserLogin": true,
-            "agents": ["local"]
-        }
-    });
+    let expected = manifest(root, acp, port, agent_directory)?;
     if let Some(disk) = disk {
         disk.write(&serde_json::to_vec_pretty(&expected)?, true)?;
         let key = issue_access_key(&workspace, false)?;
@@ -378,6 +424,45 @@ fn prepare(root: &Path, acp: Value, port: u16, mode: Mode) -> Result<bool> {
         super::login::check_verifier_metadata(&workspace)?;
     }
     Ok(fresh)
+}
+
+// Promotion is a new host-only, stopped operation, not a migration or
+// implicit edit of a configured installation. Retain the existing owner
+// verifier and journal, and never start an agent as part of promotion.
+fn complete(root: &Path, acp: Value, port: u16, agent_directory: Option<&Path>) -> Result<()> {
+    let state = root.join("state");
+    let workspace = root.join("workspace");
+    for directory in [root, &state, &state.join("local"), &workspace, &root.join("files")] {
+        validate_private_directory(directory)?;
+    }
+    // Gateway startup obtains the state lock before the manifest and Workspace
+    // locks. Follow that same order; all three must exclude live services.
+    let state_guard = Disk::open(&state, "sessions.json", 1)?;
+    let disk = Disk::open(root, MANIFEST, 32 * 1024)?;
+    let owner_guard = Disk::open(&workspace, super::login::VERIFIER_FILE, super::login::VERIFIER_LIMIT)?;
+    super::login::check_verifier_metadata(&workspace)?;
+    ensure!(
+        super::owner::read(&owner_guard)?.is_some(),
+        "Issue a first-owner enrollment code before completing setup"
+    );
+    let previous = disk.read()?.context("Missing setup-only manifest")?;
+    ensure!(
+        serde_json::from_slice::<Value>(&previous)? == manifest(root, None, port, None)?,
+        "Expected the unchanged setup-only manifest created by this setup command. No settings were overwritten."
+    );
+    let candidate = manifest(root, Some(acp), port, agent_directory)?;
+    // Apply the same gateway validation used at startup without creating a
+    // Bridge, launching a process, probing a provider, or binding a listener.
+    crate::gateway::Gateway::load(candidate.clone(), &env::vars().collect())?;
+    state_guard.rebind()?;
+    owner_guard.rebind()?;
+    ensure!(disk.read()?.as_deref() == Some(previous.as_slice()), "Setup-only manifest changed");
+    let bytes = serde_json::to_vec_pretty(&candidate)?;
+    let write = disk.write(&bytes, false);
+    disk.confirm_pending_publication()?;
+    if disk.read()?.as_deref() == Some(bytes.as_slice()) { return Ok(()); }
+    write?;
+    bail!("Setup completion publication could not be confirmed")
 }
 
 fn command(exe: &Path, root: &Path) -> Command {
@@ -548,8 +633,27 @@ pub async fn run(request: Request) -> Result<()> {
             product.join("workspace")
         }
     };
+    if request.setup_only {
+        ensure!(
+            mode == Mode::Prepare && !request.complete && request.backend.is_none()
+                && request.harness_config.is_none() && request.harness_home.is_none() && request.agent_directory.is_none(),
+            "--setup-only requires --prepare and no backend options"
+        );
+        prepare(&root, None, request.port, mode, None)?;
+        validate(&env::current_exe()?, &root, &root.join(MANIFEST))?;
+        println!("Prepared setup-only Workspace at http://127.0.0.1:{}/; no backend, connector or listener started.", request.port);
+        println!("Issue a one-time owner code with workspace issue-enrollment --directory {} before starting the service.", root.join("workspace").display());
+        println!("Start with --serve --config {}.", root.join(MANIFEST).display());
+        return Ok(());
+    }
+    ensure!(!request.complete || (mode == Mode::Prepare && request.backend.is_some()),
+        "--complete requires --prepare and an explicit --backend");
+    if let Some(directory) = request.agent_directory.as_deref() {
+        reviewed_choices(&root, directory)?;
+    }
     let (backend, executable) = select_backend(request.backend)?;
     let (acp, variables) = if backend == Backend::Soulsteads {
+        ensure!(request.agent_directory.is_none(), "Native Harness uses the reviewed grants.workspace from its own configuration");
         harness_acp(
             request.harness_config.as_deref(),
             request.harness_home.as_deref(),
@@ -571,7 +675,13 @@ pub async fn run(request: Request) -> Result<()> {
         #[cfg(not(target_os = "linux"))]
         bail!("Use --foreground or --prepare on this platform.");
     }
-    let fresh = prepare(&root, acp, request.port, mode)?;
+    if request.complete {
+        complete(&root, acp, request.port, request.agent_directory.as_deref())?;
+        validate(&env::current_exe()?, &root, &root.join(MANIFEST))?;
+        println!("Saved the reviewed backend. Owner state retained. Start Messaging with --serve --config {}.", root.join(MANIFEST).display());
+        return Ok(());
+    }
+    let fresh = prepare(&root, Some(acp), request.port, mode, request.agent_directory.as_deref())?;
     #[cfg(not(target_os = "linux"))]
     let _ = fresh;
     let exe = env::current_exe()?;

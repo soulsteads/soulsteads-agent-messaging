@@ -636,6 +636,9 @@ pre, .message { white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0
 .connector-chip { border-radius: 1rem; background: #eef1f4; color: #485a6d; padding: .22rem .48rem; font-size: .72rem; font-weight: 700; white-space: nowrap; }
 .connector-chip[data-tone=ready] { background: var(--brand-soft); color: var(--brand-strong); }
 .connector-chip[data-tone=attention] { background: #fff2d9; color: #775000; }
+.setup-only-welcome { margin: clamp(.8rem,3vw,2rem); padding: clamp(1rem,4vw,2rem); border-radius: var(--radius); background: var(--tint); }
+.setup-only-welcome p { color: var(--muted); margin-block: .5rem 1rem; }
+.configuration-steps code { overflow-wrap: anywhere; white-space: normal; }
 .welcome-setup { margin-block-start: .85rem; color: var(--brand-strong); border-color: var(--line); }
 .configuration-guide { background: var(--surface); border-block-start: 3px solid var(--brand); }
 .configuration-steps { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%, 13rem),1fr)); gap: .65rem; list-style: none; padding: 0; margin-block: .95rem 0; counter-reset: setup; }

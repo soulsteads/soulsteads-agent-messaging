@@ -26,6 +26,7 @@ pub struct ConfigurationEditor {
     disk: Mutex<Disk>,
     owner: String,
     origin: String,
+    setup_only: bool,
     telegram_live_apply: bool,
     telegram_credential_write: bool,
     agents: Vec<String>,
@@ -691,6 +692,7 @@ impl ConfigurationEditor {
             disk: Mutex::new(disk),
             owner: workspace.owner.clone(),
             origin: workspace.origin.clone(),
+            setup_only: workspace.setup_only(),
             telegram_live_apply: workspace.telegram_live_apply_enabled()?,
             telegram_credential_write: workspace.telegram_credential_write_enabled()?,
             agents: workspace.agents.clone(),
@@ -816,7 +818,7 @@ impl ConfigurationEditor {
                     view["telegramCredentialWriteAllowed"] = json!(self.credential_write_allowed(raw, &agent.id));
                 Some(view)
             }).collect();
-        json!({"pendingRestart": revision != self.started, "revision":revision, "agents":agents,
+        json!({"setupOnly": self.setup_only, "pendingRestart": revision != self.started, "revision":revision, "agents":agents,
             "telegramLiveApplyEnrolled": self.telegram_live_apply && raw["privateWorkspace"]["telegramLiveApply"] == true,
             "agentNetwork":{"supported":cfg!(feature = "agent-network"),"settings":network}})
     }
@@ -830,6 +832,7 @@ impl ConfigurationEditor {
     }
 
     pub(super) fn save(&self, change: Change) -> std::result::Result<Value, Failure> {
+        if self.setup_only { return Err(Failure::InvalidGateway); }
         let disk = self.disk.lock().map_err(|_| Failure::Unavailable)?;
         let (bytes, mut raw) = self.read(&disk)?;
         if let Change::AgentNetwork {

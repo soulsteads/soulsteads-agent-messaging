@@ -277,6 +277,50 @@ it intact and choose another nonexistent destination. The generated `files/`
 subdirectory is the ordinary agent's project (a native Harness instead uses
 its separately configured workspace).
 
+## Prepare the private web setup before installing an agent (source builds)
+
+When your build lists `--setup-only` in `workspace setup --help`, you can
+prepare a new, empty Workspace even if no backend is installed. This is an
+explicit setup-only mode, not an agent with invalid configuration. There is
+no agent dispatch, connector consumer, Agent Network, approval grant, public
+registration, or integration key sign-in in this mode.
+
+```bash
+soulsteads-messaging workspace setup --setup-only --prepare
+soulsteads-messaging workspace issue-enrollment --directory ~/.soulsteads/messaging/workspace/workspace
+soulsteads-messaging --serve --config ~/.soulsteads/messaging/workspace/workspace.json
+```
+
+Open the printed loopback URL, create your owner account with the one-time
+code, and choose **Continue setup**. The browser displays the next trusted
+host steps, not an arbitrary executable or endpoint installer. Install and
+sign in to a backend on that host, stop the setup-only service, and complete
+the same Workspace (for example, Codex):
+
+```bash
+soulsteads-messaging workspace setup --complete --prepare --backend codex
+soulsteads-messaging --serve --config ~/.soulsteads/messaging/workspace/workspace.json
+```
+
+Use the same `--directory` and `--port` in both setup commands if you chose
+custom values. A stopped completion changes only the original, unchanged
+setup-only manifest, keeps the existing owner account and private verifier,
+validates the new backend, and starts nothing. It refuses a running Workspace
+or one that is already fully configured. Sign in with your existing owner
+account and follow the setup guide to your first message.
+
+For a newly prepared non-Harness backend, add `--agent-directory /absolute/project`
+to `workspace setup --prepare` (or to the stopped `--complete --prepare` step)
+to explicitly enroll an existing owner-controlled canonical project directory.
+The default is the generated private `files/` directory. In the web guide,
+choose **Review directory → project**, save, and restart to use the reviewed
+directory for new sessions. The chosen path cannot overlap Messaging state,
+be a symlink, be group/world writable, or be an unreviewed linked agent
+profile. Browser setup never browses the host filesystem. Native Harness
+continues to use the workspace from its reviewed configuration.
+
+Published releases may not include these source-build commands yet.
+
 ## Guided Soulsteads Agent Harness setup (source builds)
 
 If your Messaging build lists `soulsteads` in `workspace setup --help`,

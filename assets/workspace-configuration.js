@@ -584,6 +584,27 @@
     for (const [key, edits] of collectDrafts()) retained.set(key, edits);
     return new Map(retained);
   }
+  function addSetupOnly(parent) {
+    const section = node('section');
+    section.className = 'panel configuration-card configuration-guide';
+    section.append(node('h3','Connect your first backend'),
+      node('p','Your owner account can be used now. There is no agent, model or external chat connector yet, so sending is disabled.'));
+    const steps = node('ol');
+    steps.className = 'configuration-steps';
+    const install = node('li');
+    install.append(node('h4','Install and sign in'),
+      node('p','On the Messaging host, install and sign in to the backend you want: Codex, Claude Code, OpenCode, Pi, or Soulsteads Harness. For Harness, prepare the reviewed provider configuration and private state first.'));
+    const choose = node('li');
+    choose.append(node('h4','Choose the backend on the host'),
+      node('p','Stop this setup-only process. Complete your saved Workspace from a trusted local terminal, using the same directory and port. For example, to approve an installed Codex:'),
+      node('code','soulsteads-messaging workspace setup --complete --prepare --backend codex'));
+    const finish = node('li');
+    finish.append(node('h4','Restart and sign in'),
+      node('p','Use the exact service start command printed by the host setup. Sign in with your existing owner account. Configuration will guide you through model and chat app setup.'));
+    steps.append(install,choose,finish);
+    section.append(steps);
+    parent.append(section);
+  }
   function render(drafts = new Map()) {
     for (const [key, edits] of drafts) retained.set(key, edits);
     forms = [];
@@ -607,7 +628,12 @@
       if (requiredTarget.backend) selectedProfile = requiredTarget.backend;
     }
     const agent = model.agents.find(a => a.id === selectedAgent) || model.agents[0];
-    if (!agent) return false;
+    if (!agent) {
+      if (!model.setupOnly) return false;
+      addSetupOnly(container);
+      sync();
+      return true;
+    }
     selectedAgent = agent.id;
     const current = agent.connectors.find(c => c.id === selectedConnector && c.fields?.length && !c.unavailable);
     if (current) {
@@ -911,7 +937,7 @@
         if (!target && !model.agents.length) statusText('No agents are available to configure.');
         return false;
       }
-      statusText(!model.agents.length ? 'No agents are available to configure.' : drafts.size ? 'Configuration reloaded. Review your retained edits before saving.' : model.pendingRestart ? 'Saved configuration differs from service startup. Changes explicitly applied live do not require a restart; other saved changes still do.' : '');
+      statusText(model.setupOnly ? '' : !model.agents.length ? 'No agents are available to configure.' : drafts.size ? 'Configuration reloaded. Review your retained edits before saving.' : model.pendingRestart ? 'Saved configuration differs from service startup. Changes explicitly applied live do not require a restart; other saved changes still do.' : '');
       return true;
     } catch (error) {
       if (state.locked || activeLoad !== owner) return false;
@@ -945,6 +971,7 @@
       if (state.locked || entry.hidden || !state.selected?.agent) return;
       document.dispatchEvent(new CustomEvent('workspace-configuration-request',{detail:{agent:state.selected.agent,option:'setup'}}));
     });
+    document.getElementById('open-setup-only')?.addEventListener('click',() => entry.click());
     entry.addEventListener('click', () => {
       if (state.locked) return;
       openPanel();
