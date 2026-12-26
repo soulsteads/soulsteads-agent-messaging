@@ -41,6 +41,12 @@ def ready(port):
         return False
 
 
+def listener_closed(port):
+    with socket.socket() as probe:
+        probe.settimeout(0.4)
+        return probe.connect_ex(("127.0.0.1", port)) == errno.ECONNREFUSED
+
+
 def until(condition, child=None, timeout=20):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -52,27 +58,43 @@ def until(condition, child=None, timeout=20):
     raise AssertionError("Workspace or opener did not become ready")
 
 
-def tty_process(command, env):
+def tty_process(command, env, *, stream=None):
     master, slave = pty.openpty()
 
     def acquire_terminal():
         os.setsid()
-        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+        # Streamed stdin is a pipe; the output PTY is the controlling
+        # terminal, just as in a real interactive curl | bash install.
+        fcntl.ioctl(1, termios.TIOCSCTTY, 0)
 
     try:
-        child = subprocess.Popen(command, env=env, stdin=slave, stdout=slave,
-                                 stderr=slave, preexec_fn=acquire_terminal)
+        child = subprocess.Popen(command, env=env,
+                                 stdin=slave if stream is None else subprocess.PIPE,
+                                 stdout=slave, stderr=slave, preexec_fn=acquire_terminal)
+    except BaseException:
+        os.close(master)
+        raise
     finally:
         os.close(slave)
     os.set_blocking(master, False)
+    if stream is not None:
+        try:
+            child.stdin.write(stream)
+            child.stdin.close()
+        except BaseException:
+            child.kill()
+            child.wait(timeout=5)
+            os.close(master)
+            raise
     return child, master
 
 
 def tty_stream(opts, env):
-    command = ["/bin/bash", "--noprofile", "--norc", "-c",
-               'script=$1; shift; cat "$script" | /bin/bash -s -- "$@"',
-               "workspace-test", str(ROOT / "install.sh"), *opts]
-    return tty_process(command, env)
+    # Bash consumes the actual script from a pipe, then execs the native
+    # foreground process. Its PID is ours to stop directly, without a nested
+    # shell pipeline or process-group signal (which can fail on macOS).
+    command = ["/bin/bash", "--noprofile", "--norc", "-s", "--", *opts]
+    return tty_process(command, env, stream=(ROOT / "install.sh").read_bytes())
 
 
 def read_terminal(master):
@@ -92,14 +114,13 @@ def read_terminal(master):
 
 def stop(child):
     if child.poll() is None:
+        child.terminate()
         try:
-            os.killpg(child.pid, signal.SIGTERM)
             child.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            os.killpg(child.pid, signal.SIGKILL)
+        except subprocess.TimeoutExpired as error:
+            child.kill()
             child.wait(timeout=5)
-        except ProcessLookupError:
-            child.wait(timeout=5)
+            raise AssertionError("Owned foreground process did not stop after SIGTERM") from error
 
 
 def case(binary, *, service=False, graphical=True, ssh=False,
@@ -206,7 +227,7 @@ finally:
                 key = (state / "login-key").read_bytes()
                 if not service:
                     stop(child)
-                    until(lambda: not ready(port))
+                    until(lambda: listener_closed(port))
                 if master is not None:
                     read_terminal(master)
                     os.close(master)
@@ -303,6 +324,8 @@ finally:
                 except ProcessLookupError:
                     pass
                 until(lambda: not ready(port))
+            # A successful teardown must not leave a fixture listener alive.
+            until(lambda: listener_closed(port))
 
 
 if __name__ == "__main__":

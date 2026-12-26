@@ -2,6 +2,13 @@ name: Local Workspace quickstart
 
 on:
   workflow_dispatch:
+  # Qualify this test-only fix on real macOS without rerunning unrelated
+  # Linux, release, or published-install lanes on the stacked draft.
+  push:
+    branches: [fix/native-macos-opener-fixture]
+    paths:
+      - 'tests/workspace-browser-launch.py'
+      - '.github/workflows/workspace-quickstart.yml'
   pull_request:
     branches: [dev, main, feat/native-workspace-installer-platforms]
     paths:
@@ -34,6 +41,7 @@ permissions:
 
 jobs:
   candidate-linux:
+    if: github.event_name != 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -103,6 +111,7 @@ jobs:
           python3 -B tests/workspace-harness-headless-provider.py target/debug/soulsteads-messaging "$RUNNER_TEMP/verified-harness/soulsteads-harness"
 
   published-linux:
+    if: github.event_name != 'push'
     name: Published Linux release first run
     runs-on: ubuntu-24.04
     timeout-minutes: 8
@@ -116,6 +125,7 @@ jobs:
         run: python3 tests/workspace-published-install.py
 
   published-other-native:
+    if: github.event_name != 'push'
     name: Published native first run (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 12
