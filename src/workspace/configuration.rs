@@ -1294,6 +1294,10 @@ pub fn configure_offline(
             .find(|row| row["id"].as_str() == Some(agent))
             .context("Unknown Workspace agent")?;
         let config = &mut row["config"];
+        let edited_connector = match &edit {
+            OfflineChange::Connector { connector, .. } => Some(connector.clone()),
+            _ => None,
+        };
         let selected = match edit {
             OfflineChange::Connector {
                 connector,
@@ -1301,6 +1305,10 @@ pub fn configure_offline(
                 details,
             } => {
                 stage.set("Check the connector name, allowed users and typed fields; use private input for its credential and server URL.");
+                if values.contains_key("allowedUsers") && initial_agent.config[&connector]["allowAllUsers"] == true {
+                    stage.set("This connector has an explicit host allow-all policy. Change that policy on the host before setting a restricted user list.");
+                    anyhow::bail!("Host-managed allow-all policy");
+                }
                 if !values.is_empty() {
                     configuration_fields::update_connector(config, &connector, values)?;
                 }
@@ -1415,6 +1423,16 @@ pub fn configure_offline(
         };
         stage.set("The resulting gateway configuration is invalid. Check connector credentials, allowed users and backend compatibility.");
         let checked = Gateway::load(raw.clone(), &environment)?;
+        if let Some(connector) = edited_connector.as_deref().filter(|id| matches!(*id, "matrix" | "mattermost")) {
+            let checked_agent = checked.agents.iter().find(|entry| entry.id == agent).context("Unknown Workspace agent")?;
+            if checked_agent.config[connector]["enabled"] == true {
+                stage.set("Specify the host-reviewed Matrix homeserver or Mattermost server URL explicitly, without embedded credentials, query, or fragment.");
+                let raw_agent = raw["agents"].as_array().context("Invalid agents")?.iter()
+                    .find(|entry| entry["id"].as_str() == Some(agent)).context("Unknown Workspace agent")?;
+                ensure!(configuration_fields::explicitly_configured_server(&raw_agent["config"], &checked_agent.config, connector),
+                    "No explicitly reviewed connector server URL");
+            }
+        }
         if let Some(backend) = selected {
             stage.set("The selected backend is unavailable in the current gateway environment.");
             let checked_agent = checked

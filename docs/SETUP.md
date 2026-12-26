@@ -64,7 +64,11 @@ credentials in this file. See the relevant platform guide above for creating
 the bot and obtaining user IDs. The same JSON input may also contain typed
 advanced connector settings, for example `{"threadIsolation":true}` or
 `{"attachments.maxFilesPerMessage":2}` where supported. Use `--disable` to
-turn a connector off. Saved settings are not proof of a live connection.
+turn a connector off. Specify your Matrix homeserver or Mattermost server
+explicitly, even if a default is displayed elsewhere; a credential must not
+implicitly be sent to an unreviewed destination. If a host has deliberately
+enabled an allow-all policy, the CLI refuses a restricted-list edit until that
+policy is corrected by the host. Saved settings are not proof of a live connection.
 
 **Choose a backend and defaults.** Install and configure the backend first;
 Messaging selects its launcher and stages options for future sessions, not

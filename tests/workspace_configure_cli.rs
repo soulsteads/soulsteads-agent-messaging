@@ -641,3 +641,192 @@ async fn configure_reviewed_directory_then_run_real_fixture_from_both_approved_c
     );
     assert_eq!(regular_tree(&profile), profiles_before);
 }
+
+#[test]
+fn all_connector_setup_paths_are_staged_and_never_claim_verified_delivery() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    executable(&root.join("codex"));
+    success(run(
+        &root,
+        &["workspace", "setup", "--prepare", "--backend", "codex"],
+        None,
+    ));
+    let path = manifest(&root);
+
+    // The effective Matrix default does not count as host-reviewed setup.
+    success(configure(
+        &root,
+        &[
+            "connector",
+            "matrix",
+            "--allow-user",
+            "@fixture:example.invalid",
+            "--details-stdin",
+        ],
+        Some(r#"{"accessToken":"synthetic_private_matrix"}"#),
+    ));
+    let status = configure(&root, &["status", "--json"], None);
+    assert!(status.status.success());
+    let value: Value = serde_json::from_slice(&status.stdout).unwrap();
+    let matrix = value["agent"]["connectors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "matrix")
+        .unwrap();
+    assert_eq!(matrix["setupConfigured"], false);
+    assert_eq!(matrix["connectionVerified"], false);
+    let saved = fs::read(&path).unwrap();
+    let implicit = configure(&root, &["connector", "matrix", "--enable"], None);
+    assert!(!implicit.status.success());
+    assert_eq!(fs::read(&path).unwrap(), saved);
+
+    for (id, user, detail, platform_sdks) in [
+        (
+            "telegram",
+            "123",
+            json!({"token":"123:synthetic_private_telegram"}),
+            false,
+        ),
+        (
+            "slack",
+            "U123",
+            json!({"botToken":"synthetic_private_slack_bot","appToken":"synthetic_private_slack_app"}),
+            false,
+        ),
+        (
+            "discord",
+            "123456789",
+            json!({"botToken":"synthetic_private_discord"}),
+            false,
+        ),
+        (
+            "mattermost",
+            "fixture-user",
+            json!({"token":"synthetic_private_mattermost","url":"http://127.0.0.1:18789","teamName":"fixture-team"}),
+            false,
+        ),
+        (
+            "matrix",
+            "@fixture:example.invalid",
+            json!({"accessToken":"synthetic_private_matrix","homeserver":"http://127.0.0.1:18790"}),
+            true,
+        ),
+        (
+            "whatsapp",
+            "15550000000",
+            json!({"respondToOthers":false}),
+            true,
+        ),
+    ] {
+        let before = fs::read(&path).unwrap();
+        let staged = configure(
+            &root,
+            &[
+                "connector",
+                id,
+                "--enable",
+                "--allow-user",
+                user,
+                "--details-stdin",
+            ],
+            Some(&detail.to_string()),
+        );
+        if platform_sdks && !cfg!(feature = "platform-sdks") {
+            assert!(!staged.status.success(), "unsupported build admitted {id}");
+            assert_eq!(fs::read(&path).unwrap(), before);
+            continue;
+        }
+        success(staged);
+        let document = read(&path);
+        assert_eq!(document["agents"][0]["config"][id]["enabled"], true);
+        assert_eq!(
+            document["agents"][0]["config"][id]["allowedUsers"],
+            json!([user])
+        );
+        for (key, value) in detail.as_object().unwrap() {
+            assert_eq!(&document["agents"][0]["config"][id][key], value);
+        }
+        success(run(
+            &root,
+            &["--config", path.to_str().unwrap(), "--check-config"],
+            None,
+        ));
+        let status = configure(&root, &["status", "--json"], None);
+        assert!(status.status.success());
+        let text = String::from_utf8_lossy(&status.stdout);
+        assert!(!text.contains("127.0.0.1:18789") && !text.contains("127.0.0.1:18790"));
+        let value: Value = serde_json::from_slice(&status.stdout).unwrap();
+        let connector = value["agent"]["connectors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id)
+            .unwrap();
+        assert_eq!(connector["enabledInConfig"], true);
+        assert_eq!(connector["setupConfigured"], true);
+        assert_eq!(connector["connectionVerified"], false);
+        assert_eq!(connector["liveStatus"]["state"], "not_checked");
+        if id == "whatsapp" {
+            assert_eq!(connector["usesPairing"], true);
+            assert!(connector.get("credentialRequirements").is_none());
+        }
+        let saved = fs::read(&path).unwrap();
+        let wrong = configure(
+            &root,
+            &["connector", id, "--details-stdin"],
+            Some(r#"{"credential":"synthetic_private_wrong"}"#),
+        );
+        assert!(!wrong.status.success());
+        assert_eq!(fs::read(&path).unwrap(), saved);
+        success(configure(&root, &["connector", id, "--disable"], None));
+    }
+
+    // Credential references can be configured privately without storing their resolved values.
+    let mut child = command(&root)
+        .env("QA_PRIVATE_BOT", "123:synthetic_private_reference")
+        .args([
+            "workspace",
+            "configure",
+            "connector",
+            "telegram",
+            "--enable",
+            "--allow-user",
+            "123",
+            "--details-stdin",
+        ])
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"token":"{env:QA_PRIVATE_BOT}"}"#)
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    for bytes in [&output.stdout, &output.stderr, &fs::read(&path).unwrap()] {
+        assert!(!String::from_utf8_lossy(bytes).contains("synthetic_private_reference"));
+    }
+    assert_eq!(
+        read(&path)["agents"][0]["config"]["telegram"]["token"],
+        "{env:QA_PRIVATE_BOT}"
+    );
+    // Host-authored allow-all must not silently make a newly supplied list
+    // decorative. Keep the existing policy and refuse the misleading edit.
+    let mut manifest = read(&path);
+    manifest["agents"][0]["config"]["telegram"]["enabled"] = false.into();
+    manifest["agents"][0]["config"]["telegram"]["allowAllUsers"] = true.into();
+    fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let before = fs::read(&path).unwrap();
+    let denied = configure(
+        &root,
+        &["connector", "telegram", "--allow-user", "456"],
+        None,
+    );
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("host allow-all policy"));
+    assert_eq!(fs::read(&path).unwrap(), before);
+}
