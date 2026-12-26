@@ -309,6 +309,12 @@ impl<'a> ResolvedPrompt<'a> {
         Self::bound(source, text, images, interaction, presentation)
     }
 }
+#[derive(PartialEq, Eq)]
+pub struct ApprovalMenuReceipt {
+    pub(crate) bot: String,
+    pub(crate) message_id: i64,
+}
+
 #[async_trait]
 pub trait Sink: Send + Sync {
     async fn finish_typing(&self) {}
@@ -357,6 +363,16 @@ pub trait Sink: Send + Sync {
     }
     async fn emit_approval_notice(&self, text: String) -> Result<()> {
         self.emit(json!({"type":"notice", "text":text})).await
+    }
+    /// When available, bind buttons to the acknowledged message containing
+    /// the same approval preview. A text-only notice needs no button receipt.
+    async fn emit_approval_request(
+        &self,
+        _id: &str,
+        text: String,
+    ) -> Result<Option<ApprovalMenuReceipt>> {
+        self.emit_approval_notice(text).await?;
+        Ok(None)
     }
     fn owned(&self) -> Option<Arc<dyn Sink>> {
         None
@@ -946,6 +962,32 @@ impl Bridge {
             cwd: cwd.into(),
         }
     }
+
+    pub(crate) fn decide_telegram_approval(
+        &self,
+        event: &Event,
+        id: &str,
+        approve: bool,
+        receipt: &ApprovalMenuReceipt,
+    ) -> bool {
+        if event.platform != "telegram"
+            || self.config["telegram"]["interactivePermissions"] != true
+            || self.config["telegram"]["nativeCommands"] != true
+            || !self.user_allowed(event)
+        {
+            return false;
+        }
+        let scope = crate::connectors::matrix_permissions::Scope {
+            sender: event.user.clone(),
+            room: event.room.clone(),
+            thread: event.thread.clone(),
+            context: format!("telegram\0{}", self.context(event)),
+            cwd: PathBuf::new(),
+        };
+        self.permissions
+            .decide_menu(&scope, id, approve, &event.id, receipt)
+    }
+
     pub fn working_directory(&self, event: &Event) -> PathBuf {
         let backend = self.selected(&event.platform, &self.context(event)).ok();
         backend

@@ -14,6 +14,7 @@ use crate::{
 use anyhow::{Result, bail};
 use serde_json::json;
 
+pub(super) mod approval_menu;
 mod commands;
 pub(super) mod model_menu;
 
@@ -719,6 +720,8 @@ async fn poll_updates(
         .then(|| commands::MenuQueue::start(platform.clone(), &mut menu_worker));
     let has_choices =
         menu_queue.is_some() && !reviews.as_ref().is_some_and(|reviews| reviews.reviews_only);
+    let has_approval_buttons =
+        has_choices && bridge.config["telegram"]["interactivePermissions"] == true;
     let allowed_updates = if has_choices {
         json!(["message", "callback_query"])
     } else {
@@ -894,6 +897,25 @@ async fn poll_updates(
                         continue;
                     }
                     if let Some(query) = update.get("callback_query") {
+                        if approval_menu::is_approval(query) {
+                            if has_approval_buttons {
+                                let permit = tokio::select! {
+                                    _ = shutdown.changed() => break 'telegram,
+                                    permit = controls.clone().acquire_owned() => permit.expect("Telegram control semaphore remains open"),
+                                };
+                                let platform = platform.clone();
+                                let bridge = bridge.clone();
+                                let query = query.clone();
+                                tasks.spawn(async move {
+                                    let _permit = permit;
+                                    approval_menu::click(&platform, &bridge, &query).await;
+                                });
+                            }
+                            if let Some(id) = update_id {
+                                offset = offset.max(id.saturating_add(1));
+                            }
+                            continue;
+                        }
                         if let Some(id) = update_id {
                             offset = offset.max(id.saturating_add(1));
                         }
@@ -977,6 +999,7 @@ async fn poll_updates(
                         }
                         observe(scope, "handler_started");
                         let sink = PlatformSink::new(platform, event.clone())
+                            .with_telegram_approval_buttons(has_approval_buttons)
                             .with_thread_isolation(crate::config::boolean(
                                 &bridge.config[&event.platform],
                                 "threadIsolation",

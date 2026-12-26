@@ -594,11 +594,11 @@ individual calls’ arguments, even with `toolMessages.showArguments` enabled.
 Argument visibility for other notices and separately selected tool output
 are unchanged.
 
-Grouped chat command previews require an explicit
-`toolMessages.showCommandPreview: true`. With the setting absent or false,
-status remains visible without literal commands; upgrading an existing config
-will not opt it in automatically. They show the first line of the command and
-its status, not the tool's output. Long previews are shortened. A simple
+Private Telegram chats show grouped command previews by default. Telegram
+groups and other connectors still require `toolMessages.showCommandPreview:
+true`. With the setting explicitly `false`, only status stays visible. A
+preview shows the first line of the command and its status, not the tool's
+output. Long previews are shortened. A simple
 literal shell wrapper such as `/bin/bash -lc "git status"` displays its inner
 command; complex or ambiguous invocations remain literal. The preview masks
 recognized credential values (common token/password flags and assignments,
@@ -606,9 +606,9 @@ authorization headers, and URL credentials) and the rest of that line rather
 than guessing where a quoted or escaped value ends. **This is best-effort,
 not a secret detector:** unrecognized credentials, paths or URLs may remain.
 Set `toolMessages.showCommandPreview: false` in shared or sensitive rooms.
-An explicit older `toolMessages.showOpenCodeCommandPreview: true` still opts
-in only Telegram OpenCode when the global setting is absent; either explicit
-false takes precedence for that backend. Commands with no reported result
+The older `toolMessages.showOpenCodeCommandPreview` setting still applies only
+to Telegram OpenCode; either explicit `false` takes precedence for that
+backend. Commands with no reported result
 are labeled **outcome unavailable**.
 
 In the private Workspace, a host that explicitly enables

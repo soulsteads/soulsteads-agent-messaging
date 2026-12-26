@@ -6,6 +6,8 @@ use anyhow::{Error, Result};
 use serde_json::{Value, json};
 use unicode_segmentation::UnicodeSegmentation;
 
+pub(super) const REPLY_TARGET_MISSING: &str = "Bad Request: message to be replied not found";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TelegramApiRejectionKind {
     InvalidFormatting,
@@ -47,9 +49,7 @@ pub(crate) fn classify_api_rejection(
         ("sendMessage", text) if text.starts_with("Bad Request: can't parse entities") => {
             TelegramApiRejectionKind::InvalidFormatting
         }
-        ("sendMessage", "Bad Request: message to be replied not found") => {
-            TelegramApiRejectionKind::ReplyTargetMissing
-        }
+        ("sendMessage", REPLY_TARGET_MISSING) => TelegramApiRejectionKind::ReplyTargetMissing,
         ("editMessageText", "Bad Request: message to edit not found") => {
             TelegramApiRejectionKind::EditTargetMissing
         }
@@ -67,6 +67,12 @@ pub(crate) fn classify_api_rejection(
         _ => return None,
     };
     Some(Error::new(TelegramApiRejection { kind }))
+}
+
+pub(super) fn reply_target_missing(error: &Error) -> bool {
+    error
+        .downcast_ref::<TelegramApiRejection>()
+        .is_some_and(|rejection| rejection.kind == TelegramApiRejectionKind::ReplyTargetMissing)
 }
 
 pub(super) fn model_outcome_edit_refused(error: &Error) -> bool {
@@ -203,12 +209,7 @@ async fn send_reply(
         };
         let (response, acknowledged) = match first {
             Err(error)
-                if body.get("reply_to_message_id").is_some()
-                    && error
-                        .downcast_ref::<TelegramApiRejection>()
-                        .is_some_and(|rejection| {
-                            rejection.kind == TelegramApiRejectionKind::ReplyTargetMissing
-                        }) =>
+                if body.get("reply_to_message_id").is_some() && reply_target_missing(&error) =>
             {
                 let mut retry = body;
                 retry.as_object_mut().unwrap().remove("reply_to_message_id");
@@ -257,12 +258,7 @@ async fn send_rendered(
         }
         let response = match platform.api("POST", "sendMessage", body.clone()).await {
             Err(error)
-                if body.get("reply_to_message_id").is_some()
-                    && error
-                        .downcast_ref::<TelegramApiRejection>()
-                        .is_some_and(|rejection| {
-                            rejection.kind == TelegramApiRejectionKind::ReplyTargetMissing
-                        }) =>
+                if body.get("reply_to_message_id").is_some() && reply_target_missing(&error) =>
             {
                 let mut retry = body;
                 retry.as_object_mut().unwrap().remove("reply_to_message_id");
