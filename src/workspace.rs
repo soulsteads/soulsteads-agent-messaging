@@ -552,6 +552,8 @@ fn validate_private_ancestry(path: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
+mod browser_launch;
+#[cfg(unix)]
 mod configuration;
 #[cfg(unix)]
 mod configuration_fields;

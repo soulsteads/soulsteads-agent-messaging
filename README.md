@@ -58,16 +58,19 @@ Homebrew installs the CLI only; it does not start the gateway. See the
 [Homebrew setup guide](docs/install-and-deploy.md#homebrew-macos-and-linux) for next steps.
 
 <a name="private-workspace-installer-linux"></a>
-**[Private Workspace quickstart (Linux)](docs/install-and-deploy.md#private-workspace-installer-linux):**
-On x86-64 Linux (glibc 2.39+) with a systemd user session, install and sign in
-to your agent first. [Download and inspect the installer](https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh)
+**[Private Workspace quickstart (Linux and macOS)](docs/install-and-deploy.md#private-workspace-installer-linux):**
+On x86-64 or ARM64 Linux (glibc 2.39+) or Intel/Apple Silicon macOS, install and
+sign in to your agent first. [Download and inspect the installer](https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh)
 before running it with Bash, or use this quickstart:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh | bash
 ```
 
-Open the printed Workspace URL and sign in using the key from the indicated
+Linux uses a systemd user service by default; macOS runs in this terminal.
+On a fresh interactive graphical install, compatible builds open the local browser
+after the Workspace is ready. For headless or SSH installs, open the printed URL
+locally or use the headless setup options. Sign in using the key from the indicated
 file. If no URL is displayed, check the installer output before continuing.
 If the download fails before Bash receives any bytes, this interactive pipeline
 can still return zero. For setup without systemd or automation that must wait
