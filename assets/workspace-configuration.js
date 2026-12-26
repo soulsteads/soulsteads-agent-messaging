@@ -1030,7 +1030,12 @@
     kind.addEventListener('change',sync);
     modelId.addEventListener('input',sync);
     key.addEventListener('input',sync);
-    recheck.addEventListener('click',()=>{key.value='';void load();});
+    recheck.addEventListener('click',async()=>{
+      key.value='';
+      if(await load() && !panel.hidden && !state.locked) {
+        container.querySelector('#setup-only-backend')?.focus({preventScroll:true});
+      }
+    });
     form.addEventListener('submit',async event=>{
       event.preventDefault();
       const selected=choice();

@@ -2,7 +2,7 @@
 
 const $ = id => document.getElementById(id);
 const state = {
-  rows: [], selected: null, settings: null, agents: [], agentOptions: {},
+  rows: [], selected: null, settings: null, agents: [], agentOptions: {}, setupOnly: false,
   busy: false, locked: false, chatPoll: null, follow: false, chatReadFailure: null,
   accessNotice: '',
   selection: 0, writeUnconfirmed: false, draftAtCapacity: false,
@@ -114,6 +114,7 @@ function clearWorkspace({clearRoute = true} = {}) {
   state.rows = [];
   state.agents = [];
   state.agentOptions = {};
+  state.setupOnly = false;
   state.settings = null;
   state.homePending.clear();
   state.backendChatPreview = null;
@@ -1334,6 +1335,7 @@ function drawExecutionDetails(reset = false) {
   const hint = row
     ? row.readOnly ? `${row.agent}${row.selectedBackend ? ` · ${row.selectedBackend}` : ''} · Read-only history` : home ? 'Home profile chat' : row.selectedBackend ? `Direct chat · ${row.selectedBackend}` : 'Direct chat'
     : state.agents.length ? 'Choose an agent to start.'
+    : state.setupOnly ? 'Continue setup to choose your first backend.'
     : 'No agents are available yet. Ask the host operator to enroll an agent, then reload this page.';
   if ($('detail-hint').textContent !== hint) $('detail-hint').textContent = hint;
   $('execution-native-label').hidden = $('execution-native').hidden = !context?.nativeExecution;
@@ -3042,6 +3044,7 @@ async function loadWorkspace() {
       const config = await api('/api/workspace');
       state.agents = config.agents;
       state.agentOptions = config.agentOptions;
+      state.setupOnly = config.setupOnly === true;
       $('default-agent').replaceChildren(new Option('No preference', ''));
       for (const agent of state.agents) {
         $('default-agent').add(new Option(agent, agent));
@@ -3057,6 +3060,8 @@ async function loadWorkspace() {
         storeRoute(row, {entry: route.entry ?? 0});
         if (state.agents.length) {
           status('Connected to your private workspace.', {quiet: true});
+        } else if (state.setupOnly) {
+          status('Your private workspace is ready for setup.', {quiet: true});
         } else {
           status('No agents are available in this workspace yet. Ask the host operator to enroll an agent, then reload this page.');
         }
