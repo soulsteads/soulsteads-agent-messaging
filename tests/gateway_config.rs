@@ -505,7 +505,7 @@ fn preflight_checks_absolute_backend_without_spawning_it() {
     let check = |command: &Path| {
         fs::write(
             &path,
-            json!({"acp":{"command":command,"args":[marker]}}).to_string(),
+            json!({"acp":{"command":command,"args":[marker]},"telegram":{"enabled":true,"token":"1:fixture","allowedUsers":["1"]}}).to_string(),
         )
         .unwrap();
         Command::new(env!("CARGO_BIN_EXE_soulsteads-messaging"))

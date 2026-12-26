@@ -368,16 +368,74 @@ fn prepare(root: &Path, acp: Value, port: u16, mode: Mode) -> Result<bool> {
             root.join(KEY_FILE).display()
         );
     } else {
-        let previous = Disk::read_snapshot(root, MANIFEST, 32 * 1024)?.context(
+        // The configuration editor allows manifests up to 1 MiB; a rerun
+        // must be able to read back what setup plus later edits produced.
+        let previous = Disk::read_snapshot(root, MANIFEST, 1024 * 1024)?.context(
             "Existing Workspace setup is incomplete; choose a new nonexistent --directory (Workspace state root, not a project directory). Existing state was not changed.",
         )?;
-        ensure!(
-            serde_json::from_slice::<Value>(&previous)? == expected,
-            "Existing Workspace settings differ. Use the same options or a new directory."
+        validate_existing_manifest(&previous, &state, &workspace, port)?;
+        println!(
+            "Existing Workspace manifest kept as-is, including any later edits; setup options do not overwrite it."
         );
         super::login::check_verifier_metadata(&workspace)?;
     }
     Ok(fresh)
+}
+
+/// Admit an existing setup on rerun. The manifest may have been edited
+/// since setup (connectors enabled in the Workspace UI, backend or login
+/// settings changed); requiring byte-for-byte equality with the original
+/// generated manifest made every such rerun fail. What must still hold is
+/// that the manifest describes *this* root: same state and workspace
+/// directories, same owner and local agent, and the requested loopback
+/// port. Anything else is refused with the specific mismatch named, and
+/// the existing manifest is never overwritten here. Full gateway
+/// validation still runs afterwards via `--check-config`.
+fn validate_existing_manifest(
+    previous: &[u8],
+    state: &Path,
+    workspace: &Path,
+    port: u16,
+) -> Result<()> {
+    let manifest: Value = serde_json::from_slice(previous).map_err(|_| {
+        anyhow::anyhow!(
+            "Existing Workspace manifest (workspace.json) is not valid JSON. Fix it or choose a new nonexistent --directory. Existing state was not changed."
+        )
+    })?;
+    let mismatch = |what: &str| {
+        anyhow::anyhow!(
+            "Existing Workspace manifest {what} does not match this setup directory. Use the original --directory/--port or choose a new nonexistent --directory. Existing state was not changed."
+        )
+    };
+    if manifest["stateDir"] != json!(state) {
+        return Err(mismatch("stateDir"));
+    }
+    let private = &manifest["privateWorkspace"];
+    if private["directory"] != json!(workspace) {
+        return Err(mismatch("privateWorkspace.directory"));
+    }
+    if private["owner"] != "local-owner" || private["agents"] != json!(["local"]) {
+        return Err(mismatch("privateWorkspace owner/agents"));
+    }
+    let origin = private["origin"].as_str().unwrap_or_default();
+    if origin != format!("http://127.0.0.1:{port}") {
+        if let Some(existing) = origin
+            .strip_prefix("http://127.0.0.1:")
+            .and_then(|rest| rest.parse::<u16>().ok())
+        {
+            bail!(
+                "Existing Workspace uses port {existing}; rerun setup with --port {existing} or choose a new nonexistent --directory. Existing state was not changed."
+            );
+        }
+        return Err(mismatch("privateWorkspace.origin"));
+    }
+    let agents = manifest["agents"].as_array();
+    if !agents.is_some_and(|agents| {
+        agents.len() == 1 && agents[0]["id"] == "local" && agents[0]["config"].is_object()
+    }) {
+        return Err(mismatch("agents list"));
+    }
+    Ok(())
 }
 
 fn command(exe: &Path, root: &Path) -> Command {
@@ -597,4 +655,76 @@ pub async fn run(request: Request) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod rerun_tests {
+    use super::*;
+
+    #[test]
+    fn rerun_after_manifest_edit_keeps_existing_setup() {
+        let temp = tempfile::tempdir().unwrap();
+        // Ancestry validation rejects group-writable parents; the test
+        // runner's umask may create the temp dir group-accessible.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let root = temp.path().canonicalize().unwrap().join("workspace-root");
+        let acp = json!({"defaultBackend": "codex", "agentHome": root.join("files")});
+        assert!(prepare(&root, acp.clone(), 18787, Mode::Prepare).unwrap());
+        // Simulate a later edit through the Workspace configuration UI:
+        // enable Telegram and a private-workspace option setup did not write.
+        let manifest_path = root.join(MANIFEST);
+        let mut manifest: Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        manifest["agents"][0]["config"]["telegram"] = json!({
+            "enabled": true, "token": "123:fixture", "allowedUsers": ["1"]
+        });
+        manifest["privateWorkspace"]["telegramLiveApply"] = json!(true);
+        let edited = serde_json::to_vec_pretty(&manifest).unwrap();
+        fs::write(&manifest_path, &edited).unwrap();
+
+        assert!(!prepare(&root, acp.clone(), 18787, Mode::Prepare).unwrap());
+        assert_eq!(fs::read(&manifest_path).unwrap(), edited);
+
+        let error = prepare(&root, acp, 18788, Mode::Prepare).unwrap_err();
+        assert!(
+            error.to_string().contains("--port 18787"),
+            "port mismatch must name the existing port: {error}"
+        );
+        assert_eq!(fs::read(&manifest_path).unwrap(), edited);
+    }
+
+    #[test]
+    fn existing_manifest_must_describe_this_root() {
+        let state = Path::new("/private/root/state");
+        let workspace = Path::new("/private/root/workspace");
+        let manifest = |state_dir: &Path| {
+            serde_json::to_vec(&json!({
+                "stateDir": state_dir,
+                "agents": [{"id": "local", "config": {"telegram": {"enabled": true}}}],
+                "privateWorkspace": {
+                    "directory": workspace, "owner": "local-owner",
+                    "origin": "http://127.0.0.1:8787", "agents": ["local"]
+                }
+            }))
+            .unwrap()
+        };
+        assert!(validate_existing_manifest(&manifest(state), state, workspace, 8787).is_ok());
+        let error = validate_existing_manifest(
+            &manifest(Path::new("/elsewhere/state")),
+            state,
+            workspace,
+            8787,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("stateDir"), "{error}");
+        assert!(
+            validate_existing_manifest(b"{not json", state, workspace, 8787)
+                .unwrap_err()
+                .to_string()
+                .contains("not valid JSON")
+        );
+    }
 }

@@ -251,7 +251,10 @@ first; preview does not create a unit or call systemd:
 )
 ```
 
-After inspecting the preview, install it. This is an atomic no-clobber operation:
+The `--config` file must already exist; the installer (including
+`--dry-run`) refuses a missing path instead of generating a unit that would
+fail at service start. After inspecting the preview, install it. This is an
+atomic no-clobber operation:
 if `soulsteads-messaging.service` already exists, the command refuses it rather
 than replacing an existing service. Installation requires Linux procfs and a unit
 directory filesystem that supports anonymous temporary files. The installer

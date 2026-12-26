@@ -247,6 +247,11 @@ fn validates_agent_review_queue_without_initializing_it() {
 fn legacy_check_preserves_empty_dotenv_device_links() {
     let temp = tempfile::tempdir().unwrap();
     std::os::unix::fs::symlink("/dev/null", temp.path().join(".env.local")).unwrap();
+    std::fs::write(
+        temp.path().join("soulsteads-messaging.json"),
+        r#"{"telegram":{"enabled":true,"token":"1:fixture","allowedUsers":["1"]}}"#,
+    )
+    .unwrap();
     let legacy = run(temp.path(), &["--check-config"], &[]);
     assert!(
         legacy.status.success(),
@@ -366,7 +371,7 @@ fn legacy_prompt_keeps_literal_settings_words() {
                 &["--config", "absent.json", prompt[0], prompt[1]],
                 &[],
             ),
-            "Chat bridge failed",
+            "absent.json: cannot read the configuration file",
         );
     }
 }

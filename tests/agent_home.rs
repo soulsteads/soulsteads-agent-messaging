@@ -469,7 +469,8 @@ fn check_config_rejects_invalid_agent_home_without_spawning_backend() {
     std::fs::write(
         root.path().join("soulsteads-messaging.json"),
         json!({
-            "acp": {"command": env!("CARGO_BIN_EXE_acp-fixture"), "agentHome": "relative", "env": {"ACP_FIXTURE_RPC_AUDIT": audit}}
+            "acp": {"command": env!("CARGO_BIN_EXE_acp-fixture"), "agentHome": "relative", "env": {"ACP_FIXTURE_RPC_AUDIT": audit}},
+            "telegram": {"enabled": true, "token": "1:fixture", "allowedUsers": ["1"]}
         })
         .to_string(),
     )

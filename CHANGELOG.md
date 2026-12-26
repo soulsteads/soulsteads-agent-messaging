@@ -1,5 +1,45 @@
 # Changelog
 
+## Unreleased
+
+- Configuration errors are now specific instead of generic or silent: a
+  malformed auto-discovered `soulsteads-messaging.json` fails by name on
+  `--serve` instead of falling back to defaults, single-agent
+  `--check-config` rejects unservable configs (unknown or command-less
+  `acp.defaultBackend`, an enabled connector without credentials, or no
+  connectors enabled), wrong-typed settings are errors while unknown
+  settings warn by name, a missing `{env:NAME}` variable is reported by
+  name, and `service install` refuses a `--config` file that does not
+  exist. Rerunning `workspace setup` after editing the manifest keeps the
+  edited manifest instead of failing. See [setup guidance](docs/SETUP.md).
+
+- `telegram.nativeCommands` now defaults to `true`. After upgrade, a Telegram
+  bot that does not set it syncs the scoped command menu for authorized
+  private chats, receives `callback_query` updates and shows model-picker
+  buttons. Set `telegram.nativeCommands` to `false` and restart to opt out. See
+  [Telegram](docs/TELEGRAM.md).
+- Add opt-in one-time owner enrollment for the private Workspace. The existing
+  Workspace access key keeps working for browser sign-in after an owner is
+  enrolled; rotate it if it may have leaked. See
+  [Private Workspace](docs/PRIVATE-WORKSPACE.md#optional-one-time-owner-enrollment).
+- Add owner-enrolled, write-only Telegram credential replacement with live
+  apply, non-consuming readiness checks, and a safe stop when credential
+  publication cannot be confirmed. See
+  [Telegram](docs/TELEGRAM.md#recover-from-an-unconfirmed-credential-write).
+- Add private native model pickers and help for Slack, Discord and Mattermost,
+  and an optional Mattermost native-command callback receiver. See
+  [Mattermost](docs/MATTERMOST.md).
+- Separate connector setup completeness from observed live health in the
+  Workspace configuration view.
+- Native model pickers on Telegram, Slack and Discord now say when a request is
+  running instead of ignoring the selection, and Workspace slash commands
+  explain why they cannot run.
+- Grouped chat command previews require explicit opt-in with
+  `toolMessages.showCommandPreview: true`. Existing explicit opt-outs and the
+  Telegram OpenCode-only opt-in are respected. The display-only preview masks
+  recognized credential values before truncation; the filter is best effort,
+  not a guarantee against secret disclosure. See [setup guidance](docs/SETUP.md).
+
 ## 0.7.0
 
 - Qualify release packages for Linux x86-64 and ARM64, and for macOS Intel
