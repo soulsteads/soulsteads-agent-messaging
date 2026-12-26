@@ -18,6 +18,46 @@ Use **Docker Compose v2** if you want to chat from a browser on the same trusted
 Linux host. The optional harness image below includes Pi, OpenCode, and Codex,
 but the lightweight default image does not include these clients.
 
+### One-command first run
+
+From the source checkout on a trusted native Linux host, with the engine,
+`curl` and `ss` (iproute2) installed, open a **private interactive terminal**:
+
+```sh
+sh scripts/container-workspace-quickstart.sh
+# Or use native Linux Podman:
+sh scripts/container-workspace-quickstart.sh podman
+```
+
+This builds the bundled image, prepares an empty private named volume,
+issues the one-time owner code directly in your terminal (the transient
+enrollment container has no engine logging), and starts the local Workspace.
+It prints the browser URL and exact restart command. Open the URL, enroll,
+choose an installed backend and save it; restart when the guide asks. Configure
+the agent's model/provider and verify a first reply before enabling connectors.
+
+The helper is **fresh-install only**. Its default project/volume name is
+`soulsteads-messaging-workspace` (Compose data volume:
+`soulsteads-messaging-workspace_data`). If you already have an installation,
+keep its existing project and volume instead. The helper refuses an existing
+project or named volume and never uses volume deletion or credential reset.
+If first setup fails partway through, keep the volume and follow the manual
+commands below; do not run the helper again on that volume.
+
+Optional: choose `--name my-workspace --port 8788` for a separate fresh
+installation, or use `--skip-build` after building the required local bundled
+image yourself. For a helper-created Compose installation, use the
+same project name in later Compose commands (for the default:
+`docker compose -p soulsteads-messaging-workspace ps`, `stop`, `start`,
+or `down` without `-v`). Do not mix it with the default project name in
+the manual alternative below.
+
+### Manual Compose alternative
+
+Use this instead of the helper if you want to perform every step yourself.
+The following commands use the current checkout's default Compose project;
+for a helper-created installation, include its `-p` project name.
+
 ```sh
 docker compose build
 docker compose run --rm --no-deps messaging workspace setup --setup-only --prepare
@@ -54,7 +94,8 @@ LAN or tailnet. Host networking shares the host's network namespace; run only
 on a trusted host and use the connector-only bridge-network recipe below when
 no browser is needed. Docker Desktop and virtual-machine engines do not
 necessarily share the browser host's loopback and are not qualified by this
-recipe. Use the [private HTTPS ingress guide](PRIVATE-WORKSPACE.md#configure-a-private-https-ingress)
+recipe. Do not disable Enhanced Container Isolation or publish a port to
+work around this limitation. Use the [private HTTPS ingress guide](PRIVATE-WORKSPACE.md#configure-a-private-https-ingress)
 for a separate reviewed deployment from other devices; the Configuration
 editor is currently direct-loopback only.
 
