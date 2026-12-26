@@ -105,7 +105,9 @@ tool activity, and approve supported tool actions from chat.
 [One-time owner enrollment](docs/PRIVATE-WORKSPACE.md#optional-one-time-owner-enrollment)
 (builds with `workspace issue-enrollment`)
 
-![Soulsteads Messaging showing the operations chat, a generated release-notes file, and a collapsed summary of two tool actions](assets/private-workspace-demo.png)
+![Private Workspace showing a demo release-notes chat, a Markdown download, and two collapsed tool actions](assets/private-workspace-demo.png)
+
+*Private Workspace with sample data.*
 
 > [!CAUTION]
 > **Your agent keeps its machine permissions.** This bridge is not a sandbox.
