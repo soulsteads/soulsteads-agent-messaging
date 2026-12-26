@@ -8,22 +8,26 @@ use crate::backend::{Client, PromptControl};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
-/// A missing global setting must preserve the old no-disclosure default.
-/// The explicitly enabled legacy Telegram/OpenCode setting is still an opt-in
-/// for that one backend; either explicit opt-out wins over it.
-fn chat_command_preview(options: &Value, platform: &str, backend: &str) -> bool {
-    let global = options["showCommandPreview"].as_bool();
+/// Private Telegram chats default to previews. Shared chats and other
+/// connectors keep their opt-in. Either applicable explicit false wins.
+fn chat_command_preview(options: &Value, platform: &str, backend: &str, direct: bool) -> bool {
+    let global = options.get("showCommandPreview");
     let legacy = if platform == "telegram" && backend == "opencode" {
-        options["showOpenCodeCommandPreview"].as_bool()
+        options.get("showOpenCodeCommandPreview")
     } else {
         None
     };
-    global != Some(false) && legacy != Some(false) && (global == Some(true) || legacy == Some(true))
+    match (global, legacy) {
+        (Some(Value::Bool(false)), _) | (_, Some(Value::Bool(false))) => false,
+        (Some(Value::Bool(true)), _) | (_, Some(Value::Bool(true))) => true,
+        (None, None) => platform == "telegram" && direct,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
 #[test]
-fn grouped_command_preview_requires_explicit_opt_in() {
+fn grouped_command_preview_defaults_to_private_telegram_only_and_preserves_overrides() {
     for platform in [
         "matrix",
         "mattermost",
@@ -32,39 +36,27 @@ fn grouped_command_preview_requires_explicit_opt_in() {
         "slack",
         "whatsapp",
     ] {
-        for backend in ["pi", "opencode", "codex"] {
-            assert!(!chat_command_preview(&json!({}), platform, backend));
-            assert!(!chat_command_preview(
-                &json!({"showArguments":true}),
-                platform,
-                backend
-            ));
-            assert!(chat_command_preview(
-                &json!({"showCommandPreview":true}),
-                platform,
-                backend
-            ));
-            assert!(!chat_command_preview(
-                &json!({"showCommandPreview":false,"showOpenCodeCommandPreview":true}),
-                platform,
-                backend
-            ));
-            assert_eq!(
-                chat_command_preview(
-                    &json!({"showOpenCodeCommandPreview":true}),
-                    platform,
-                    backend
-                ),
-                platform == "telegram" && backend == "opencode"
-            );
-            assert_eq!(
-                chat_command_preview(
-                    &json!({"showCommandPreview":true,"showOpenCodeCommandPreview":false}),
-                    platform,
-                    backend
-                ),
-                platform != "telegram" || backend != "opencode"
-            );
+        for backend in ["pi", "opencode", "codex", "claude"] {
+            for direct in [false, true] {
+                let enabled = |options| chat_command_preview(&options, platform, backend, direct);
+                let default = platform == "telegram" && direct;
+                let legacy = platform == "telegram" && backend == "opencode";
+                assert_eq!(enabled(json!({})), default);
+                assert_eq!(enabled(json!({"showArguments":true})), default);
+                assert!(!enabled(json!({"showCommandPreview":"false"})));
+                assert!(enabled(json!({"showCommandPreview":true})));
+                assert!(!enabled(
+                    json!({"showCommandPreview":false,"showOpenCodeCommandPreview":true})
+                ));
+                assert_eq!(
+                    enabled(json!({"showOpenCodeCommandPreview":true})),
+                    legacy || default
+                );
+                assert_eq!(
+                    enabled(json!({"showCommandPreview":true,"showOpenCodeCommandPreview":false})),
+                    !legacy
+                );
+            }
         }
     }
 }
@@ -112,6 +104,7 @@ impl Bridge {
                 &self.config["toolMessages"],
                 &event.platform,
                 backend,
+                event.direct,
             )),
         };
         Ok(ResolvedPrompt::human(

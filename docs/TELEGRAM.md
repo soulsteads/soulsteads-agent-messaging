@@ -225,13 +225,29 @@ saved by Telegram. Telegram's Bot
 API does not offer a conditional write. Complete the restart before editing
 menus externally to avoid a concurrent change between a read and write.
 
-The grouped events view displays tool status by default. Set
-`toolMessages.showCommandPreview: true` to opt into shortened command
-previews; recognizable credential values are masked on a best-effort basis.
-Unrecognized secrets may still appear. Leave previews disabled in shared or
-sensitive rooms. Existing explicit `toolMessages.showOpenCodeCommandPreview:
-true` opts in only Telegram OpenCode when the global setting is absent; either
-explicit false wins for that backend.
+### Approve or deny a tool request
+
+When `telegram.interactivePermissions` is enabled, supported shell requests
+show the working directory and command. Tap **Approve once** or **Deny** under
+the preview. Only the user who requested the operation can decide, in the
+original chat and topic. Each request accepts one decision and expires after
+45 minutes or when the turn ends. The buttons do not change tool permissions.
+
+You can still type `/approve <id>` or `/deny <id>` as shown in the notice. Use
+these commands for long previews, when the original message was deleted, or
+when `telegram.nativeCommands` is off. If Telegram does not confirm delivery of
+the button preview or its replacement after a deleted message, that request
+cannot be approved.
+
+### Tool activity
+
+In private Telegram chats, terminal activity shows a shortened preview of the
+reported command alongside its status by default. Groups still require
+`toolMessages.showCommandPreview: true`. Set it to `false` for status only.
+Recognizable credentials are masked on a best-effort basis; unrecognized
+secrets may still appear. The older `toolMessages.showOpenCodeCommandPreview`
+setting still applies only to Telegram OpenCode; either explicit `false`
+suppresses previews for that backend.
 Separate tool output is off unless selected with `toolMessages.showOutputFor`;
 previews do not enable it or expose general tool arguments.
 

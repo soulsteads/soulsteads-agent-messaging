@@ -1233,6 +1233,7 @@ fn mattermost_image_filename(caption: &str, extension: &str) -> String {
 pub struct PlatformSink {
     pub platform: Platform,
     pub event: Event,
+    telegram_approval_buttons: bool,
     activities: Mutex<std::collections::HashMap<String, Activity>>,
     activity_threaded: bool,
     typing_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -1243,6 +1244,7 @@ impl PlatformSink {
         Self {
             platform,
             event,
+            telegram_approval_buttons: false,
             activities: Mutex::new(std::collections::HashMap::new()),
             activity_threaded: true,
             typing_task: Mutex::new(None),
@@ -1251,6 +1253,10 @@ impl PlatformSink {
     }
     pub fn with_thread_isolation(mut self, enabled: bool) -> Self {
         self.activity_threaded = enabled;
+        self
+    }
+    pub(super) fn with_telegram_approval_buttons(mut self, enabled: bool) -> Self {
+        self.telegram_approval_buttons = enabled;
         self
     }
     fn reply_event(&self) -> Event {
@@ -1426,6 +1432,23 @@ impl Drop for PlatformSink {
 
 #[async_trait]
 impl Sink for PlatformSink {
+    async fn emit_approval_request(
+        &self,
+        id: &str,
+        text: String,
+    ) -> Result<Option<crate::runtime::ApprovalMenuReceipt>> {
+        use super::telegram::approval_menu::{self, Delivery};
+        if self.telegram_approval_buttons {
+            match approval_menu::send(&self.platform, &self.event, id, &text).await? {
+                Delivery::Inline(receipt) => return Ok(Some(receipt)),
+                Delivery::Typed => return Ok(None),
+                Delivery::UseLegacyNotice => {}
+            }
+        }
+        self.emit_approval_notice(text).await?;
+        Ok(None)
+    }
+
     async fn send_model_menu(
         &self, text: &str, buttons: &[crate::runtime::ModelMenuButton],
     ) -> Result<Option<crate::runtime::ModelMenuReceipt>> {
@@ -1525,7 +1548,8 @@ impl Sink for PlatformSink {
 
     fn owned(&self) -> Option<Arc<dyn Sink>> {
         let mut sink = Self::new(self.platform.clone(), self.event.clone())
-            .with_thread_isolation(self.activity_threaded);
+            .with_thread_isolation(self.activity_threaded)
+            .with_telegram_approval_buttons(self.telegram_approval_buttons);
         sink.mattermost_typing = self.mattermost_typing.clone();
         Some(Arc::new(sink))
     }
@@ -1821,6 +1845,14 @@ pub(super) async fn read_json(response: reqwest::Response) -> Result<Value> {
     if response.status().as_u16() == 204 {
         return Ok(Value::Null);
     }
+    let bytes = read_response_body(response).await?;
+    if bytes.is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_slice(&bytes).context("Platform returned invalid JSON")
+}
+
+pub(super) async fn read_response_body(response: reqwest::Response) -> Result<Vec<u8>> {
     let mut stream = response.bytes_stream();
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
@@ -1830,8 +1862,5 @@ pub(super) async fn read_json(response: reqwest::Response) -> Result<Value> {
         }
         bytes.extend_from_slice(&chunk);
     }
-    if bytes.is_empty() {
-        return Ok(Value::Null);
-    }
-    serde_json::from_slice(&bytes).context("Platform returned invalid JSON")
+    Ok(bytes)
 }

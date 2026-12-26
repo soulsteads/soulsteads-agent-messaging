@@ -161,21 +161,27 @@ async fn all_http_connectors_group_native_backend_outcomes_and_never_duplicate_o
             .with_state((platform, requests.clone()));
         let server = tokio::spawn(axum::serve(listener, app).into_future());
         let mut cases = vec![
-            ("pi", None, None, false),
-            ("pi", None, Some(false), false),
-            ("pi", None, Some(true), true),
-            ("opencode", None, Some(true), true),
-            ("codex", None, Some(true), true),
-            ("claude", None, Some(true), true),
+            ("pi", None, None, false, false),
+            ("pi", None, Some(false), false, false),
+            ("pi", None, Some(true), false, true),
+            ("opencode", None, Some(true), false, true),
+            ("codex", None, Some(true), false, true),
+            ("claude", None, Some(true), false, true),
         ];
         if platform == "telegram" {
             cases.extend([
-                ("opencode", Some(false), None, false),
-                ("opencode", Some(true), None, true),
-                ("opencode", Some(true), Some(false), false),
+                ("opencode", Some(false), None, false, false),
+                ("opencode", Some(true), None, false, true),
+                ("opencode", Some(true), Some(false), false, false),
+                ("pi", None, None, true, true),
+                ("opencode", None, None, true, true),
+                ("codex", None, None, true, true),
+                ("claude", None, None, true, true),
+                ("claude", None, Some(false), true, false),
+                ("opencode", Some(false), None, true, false),
             ]);
         }
-        for (backend, telegram_preview, global_preview, preview) in cases {
+        for (backend, telegram_preview, global_preview, direct, preview) in cases {
             let dir = tempfile::tempdir().unwrap();
             requests.lock().await.clear();
             let mut tools = json!({});
@@ -193,12 +199,12 @@ async fn all_http_connectors_group_native_backend_outcomes_and_never_duplicate_o
                 Bridge::new(cfg, Default::default(), dir.path().join("workspace")).unwrap();
             let event = Event {
                 platform: platform.into(),
-                room: room.into(),
+                room: if direct { "123" } else { room }.into(),
                 thread: root.into(),
                 id: trigger.into(),
                 user: "123".into(),
                 text: chat_shell::PROMPT.into(),
-                direct: false,
+                direct,
                 mentioned: true,
                 bot: false,
                 images: vec![],
@@ -234,7 +240,7 @@ async fn all_http_connectors_group_native_backend_outcomes_and_never_duplicate_o
                     sent.iter()
                         .any(|call| wire_text(platform, &call["body"]).contains(command)),
                     preview,
-                    "{platform}/{backend}, Telegram opt-in {telegram_preview:?}, global {global_preview:?}: {command}"
+                    "{platform}/{backend}, private {direct}, Telegram override {telegram_preview:?}, global {global_preview:?}: {command}"
                 );
             }
             assert_eq!(
@@ -394,10 +400,15 @@ async fn ordinary_command_previews_are_literal_and_opt_out_keeps_status_on_real_
             .with_state((platform, requests.clone()));
         let server = tokio::spawn(axum::serve(listener, app).into_future());
 
-        for enabled in [true, false] {
+        let mut cases = vec![(false, Some(true), true), (false, Some(false), false)];
+        if platform == "telegram" {
+            cases.push((true, None, true));
+        }
+        for (direct, configured, enabled) in cases {
             requests.lock().await.clear();
             let dir = tempfile::tempdir().unwrap();
-            let tools = json!({"showCommandPreview":enabled});
+            let tools =
+                configured.map_or_else(|| json!({}), |value| json!({"showCommandPreview":value}));
             let cfg = config::load(
                 &json!({"rateLimitSeconds":0,"toolMessages":tools,"sessionStorePath":dir.path().join("store.json"),"acp":chat_shell::acp(dir.path(), "pi")}).to_string(),
                 &Default::default(),
@@ -406,12 +417,12 @@ async fn ordinary_command_previews_are_literal_and_opt_out_keeps_status_on_real_
                 Bridge::new(cfg, Default::default(), dir.path().join("workspace")).unwrap();
             let event = Event {
                 platform: platform.into(),
-                room: room.into(),
+                room: if direct { "123" } else { room }.into(),
                 thread: root.into(),
                 id: trigger.into(),
                 user: "123".into(),
                 text: "chat-shell-command-preview".into(),
-                direct: false,
+                direct,
                 mentioned: true,
                 bot: false,
                 images: vec![],
