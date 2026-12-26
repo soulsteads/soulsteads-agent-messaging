@@ -1,13 +1,57 @@
 name: Container smoke
 on:
   workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'compose.yaml'
+      - '.github/workflows/container.yml'
+      - 'scripts/smoke-*container*'
+      - 'scripts/smoke-pi-provider.cjs'
+      - 'tests/fixtures/browser-container-workspace.mjs'
+      - 'tests/fixtures/container-enrollment-pty.py'
+      - 'docs/containers.md'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'src/workspace/**'
+      - 'src/workspace.rs'
+      - 'src/main.rs'
+      - 'src/config.rs'
+      - 'src/runtime/bridge_config.rs'
+      - 'assets/workspace*'
+  push:
+    branches: [main]
+    paths:
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'compose.yaml'
+      - '.github/workflows/container.yml'
+      - 'scripts/smoke-*container*'
+      - 'scripts/smoke-pi-provider.cjs'
+      - 'tests/fixtures/browser-container-workspace.mjs'
+      - 'tests/fixtures/container-enrollment-pty.py'
+      - 'docs/containers.md'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'src/workspace/**'
+      - 'src/workspace.rs'
+      - 'src/main.rs'
+      - 'src/config.rs'
+      - 'src/runtime/bridge_config.rs'
+      - 'assets/workspace*'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
 
 permissions:
   contents: read
 jobs:
   container:
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -53,3 +97,15 @@ jobs:
         run: podman build --target harnesses --tag "${IMAGE}-harnesses" .
       - name: Check agent image offline
         run: sh scripts/smoke-harness-container.sh "$ENGINE" "${IMAGE}-harnesses"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Private Workspace first run and container replacement
+        env:
+          PLAYWRIGHT_CHROMIUM_EXECUTABLE: /usr/bin/google-chrome
+        run: |
+          set -euo pipefail
+          browser_dir="$RUNNER_TEMP/messaging-container-browser"
+          npm install --prefix "$browser_dir" --no-save --ignore-scripts --no-audit --no-fund 'playwright@1.65.1'
+          export SOULSTEADS_PLAYWRIGHT_MODULE="$browser_dir/node_modules/playwright/index.mjs"
+          node tests/fixtures/browser-container-workspace.mjs "$ENGINE" "${IMAGE}-harnesses"
