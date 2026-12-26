@@ -115,7 +115,7 @@ try{
   const enabled=panel.getByLabel('Enabled',{exact:true});
   await enabled.check();
   const savedEnabled=page.waitForResponse(r=>r.request().method()==='PATCH'&&new URL(r.url()).pathname==='/api/configuration');
-  await enabled.locator('xpath=ancestor::form').getByRole('button',{name:/Save changes/}).click();
+  await enabled.locator('xpath=ancestor::form').getByRole('button',{name:"Save Discord changes for local",exact:true}).click();
   assert.equal((await savedEnabled).status(),200);
   await panel.getByRole('button',{name:/All connectors/}).click();
   const card=panel.locator('.connector-card').filter({has:page.getByRole('heading',{name:'Discord',exact:true})});

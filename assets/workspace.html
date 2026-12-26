@@ -20,6 +20,7 @@
   </header>
   <main class="wrap dashboard">
     <p id="status" class="workspace-status" role="status">Loading your workspace…</p>
+    <button id="workspace-retry" type="button" hidden>Retry loading workspace</button>
     <section id="workspace-configuration" class="configuration-view" aria-labelledby="configuration-title" hidden>
       <header class="configuration-header">
         <div>
@@ -31,6 +32,10 @@
         <button id="configuration-refresh" type="button" hidden>Reload configuration</button>
       </header>
       <p id="configuration-status" class="configuration-notice" role="status"></p>
+      <div id="configuration-attention" class="configuration-attention" role="status" hidden>
+        <p id="configuration-attention-text"></p>
+        <button id="configuration-attention-back" type="button">Back to chats to review</button>
+      </div>
       <div id="configuration-fields"></div>
     </section>
     <div class="layout" id="workspace" hidden>
@@ -56,6 +61,7 @@
             <ul id="attention-chats" class="chat-list"></ul>
           </section>
           <ul id="agents" class="chat-list" aria-label="Direct chats"></ul>
+          <p id="no-agents" hidden>No agents are available yet. Ask the host operator to enroll an agent, then reload this page.</p>
           <details id="history" hidden>
             <summary>Earlier chats</summary>
             <ul id="conversations" class="chat-list" aria-label="Earlier chats"></ul>
@@ -89,8 +95,10 @@
             <summary class="icon-button" aria-label="Chat options" title="Chat options">
               <svg aria-hidden="true" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg>
             </summary>
-            <button id="reload" type="button">Refresh chat</button>
-            <button id="new-backend-chat" type="button" hidden>Start a new backend chat</button>
+            <div class="thread-options-menu">
+              <button id="reload" type="button">Refresh chat</button>
+              <button id="new-backend-chat" type="button" hidden>Start a new backend chat</button>
+            </div>
           </details>
         </header>
         <dialog id="backend-chat-preview" aria-labelledby="backend-chat-heading">
@@ -293,7 +301,7 @@
               <p id="image-error" class="draft-conflict" role="status" hidden></p>
               <div class="composer-notes">
                 <button id="command-launcher" type="button" aria-label="Workspace commands" aria-controls="workspace-commands" aria-expanded="false" title="Open Workspace commands"><kbd aria-hidden="true">/</kbd> Commands</button>
-                <p id="composer-help">Type <kbd>/</kbd> for commands · Shift+Enter for a new line</p>
+                <p id="composer-help">Enter to send · Shift+Enter for a new line · Type <kbd>/</kbd> for commands</p>
                 <p id="image-limits" hidden></p>
               </div>
 

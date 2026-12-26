@@ -75,7 +75,7 @@ try{
   await page.getByLabel(/Allow requests to review from/).selectOption('build');
   const form=page.locator('form').filter({has:page.getByLabel('Enable Agent Network after restart')});
   const saved=page.waitForResponse(response=>response.request().method()==='PATCH'&&new URL(response.url()).pathname==='/api/configuration');
-  await form.getByRole('button',{name:'Save changes'}).click();
+  await form.getByRole('button',{name:'Save Agent Network changes',exact:true}).click();
   assert.equal((await saved).status(),200);
   await form.getByText('Saved. Restart the service to apply.').waitFor();
   const stored=JSON.parse(await readFile(manifest,'utf8')).privateWorkspace.agentNetwork;

@@ -118,7 +118,7 @@ try{
   const fileCount=panel.getByLabel('Maximum files per message',{exact:true});
   const fileBytes=panel.getByLabel('Maximum file bytes',{exact:true});
   const enabled=panel.getByLabel('Allow attachments',{exact:true});
-  const save=panel.getByRole('button',{name:'Save changes',exact:true});
+  const save=panel.getByRole('button',{name:'Save Web chat changes for local',exact:true});
   assert.equal(await fileCount.inputValue(),'5');
   assert.equal(await fileBytes.inputValue(),'6291456');
   const guidance=await fileCount.getAttribute('aria-describedby');
@@ -186,7 +186,7 @@ try{
   await telegramCount.fill('18');
   await attachments.locator('summary').click();
   const beforeInvalid=await bytes();
-  const saveTelegram=panel.getByRole('button',{name:'Save changes',exact:true});
+  const saveTelegram=panel.getByRole('button',{name:'Save Telegram changes for local',exact:true});
   await saveTelegram.click();
   assert(await telegramCount.isVisible(),'Invalid hidden field expands on Save');
   assert(await telegramCount.evaluate(el=>el===document.activeElement),'Invalid control receives native focus');

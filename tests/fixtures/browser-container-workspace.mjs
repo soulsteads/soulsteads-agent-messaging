@@ -370,7 +370,7 @@ try{
   }
   await backend.selectOption('codex');
   const saved=first.page.waitForResponse(r=>r.request().method()==='PATCH'&&new URL(r.url()).pathname==='/api/configuration');
-  await panel.locator('section').filter({has:first.page.getByRole('heading',{name:'Agent backend',exact:true})}).getByRole('button',{name:'Save changes',exact:true}).click();
+  await panel.locator('section').filter({has:first.page.getByRole('heading',{name:'Agent backend',exact:true})}).getByRole('button',{name:'Save default backend for local',exact:true}).click();
   assert.equal((await saved).status(),200);
   // Browser selects a different host-enrolled preset without contacting it.
   await panel.getByRole('combobox',{name:'Backend profile',exact:true}).selectOption('soulsteads');
@@ -378,7 +378,7 @@ try{
   assert.equal(await endpointSelect.inputValue(),'reviewed');
   await endpointSelect.selectOption('baseline');
   const endpointSaved=first.page.waitForResponse(r=>r.request().method()==='PATCH'&&new URL(r.url()).pathname==='/api/configuration');
-  await endpointSelect.locator('xpath=ancestor::form').getByRole('button',{name:'Save changes',exact:true}).click();
+  await endpointSelect.locator('xpath=ancestor::form').getByRole('button',{name:'Save endpoint and model preset for local',exact:true}).click();
   assert.equal((await endpointSaved).status(),200);
   // Independently stage a second, disabled connector through the actual
   // owner's write-only browser credential UI. Never use the live test/enable control.
@@ -398,7 +398,7 @@ try{
   const users=panel.getByRole('textbox',{name:'Allowed users',exact:true});
   await users.fill('456');
   const usersSaved=first.page.waitForResponse(r=>r.request().method()==='PATCH'&&new URL(r.url()).pathname==='/api/configuration');
-  await users.locator('xpath=ancestor::form').getByRole('button',{name:'Save changes',exact:true}).click();
+  await users.locator('xpath=ancestor::form').getByRole('button',{name:'Save Discord changes for local',exact:true}).click();
   assert.equal((await usersSaved).status(),200);
   await checkConfiguration(first,'After web edits','codex','baseline',true);
   await first.page.getByRole('button',{name:'Sign out',exact:true}).click();

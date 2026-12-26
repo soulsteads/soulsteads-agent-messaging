@@ -138,7 +138,8 @@ try {
   const feedback = page.locator('#send-feedback');
   await feedback.getByText(/Not sent.*on cooldown/).waitFor();
   assert.equal(await draft.inputValue(), 'Keep this draft during cooldown');
-  assert.equal(await page.locator('#image-names').textContent(), 'pixel.png');
+  assert.equal(await page.locator('#image-names').textContent(), '1 image attached: pixel.png (70 bytes)');
+  assert.equal(await page.getByRole('button', {name:'Remove pixel.png (70 bytes)', exact:true}).isVisible(), true);
   assert.equal(await page.locator('#draft-conflict').isVisible(), false);
   const rejected = await chat();
   assert.equal(rejected.revision, 1);
@@ -194,7 +195,7 @@ try {
   await cooldown.fill('0');
   const staged=page.waitForResponse(r=>r.request().method()==='PATCH'&&new URL(r.url()).pathname==='/api/configuration');
   await panel.locator('section').filter({has:page.getByRole('heading',{name:'Message cooldown',exact:true})})
-    .getByRole('button',{name:'Save changes',exact:true}).click();
+    .getByRole('button',{name:'Save message cooldown for review',exact:true}).click();
   assert.equal((await staged).status(),200);
   await panel.getByText('Saved. Restart the service to apply.',{exact:true}).waitFor();
   assert.equal((await savedAgent('review')).rateLimitSeconds,0);
