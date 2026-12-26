@@ -61,6 +61,7 @@ struct WireReplayFixture {
     telegram_changed: Arc<Notify>,
     socket_ready: Arc<Notify>,
     socket_connected: Arc<AtomicBool>,
+    unconfirmed_queue: Arc<AtomicBool>,
 }
 
 impl WireReplayFixture {
@@ -79,6 +80,7 @@ impl WireReplayFixture {
             telegram_changed: Arc::new(Notify::new()),
             socket_ready: Arc::new(Notify::new()),
             socket_connected: Arc::new(AtomicBool::new(false)),
+            unconfirmed_queue: Arc::default(),
         }
     }
 
@@ -208,7 +210,7 @@ impl WireReplayFixture {
     }
 }
 
-async fn endpoint(State(fixture): State<WireReplayFixture>, request: Request) -> Json<Value> {
+async fn endpoint(State(fixture): State<WireReplayFixture>, request: Request) -> Response {
     let method = request.method().to_string();
     let path = request.uri().path().to_owned();
     let body = if fixture.kind == "discord"
@@ -253,6 +255,12 @@ async fn endpoint(State(fixture): State<WireReplayFixture>, request: Request) ->
         ordinal
     };
     fixture.requests_changed.notify_waiters();
+    if fixture.kind == "telegram" && path.ends_with("sendMessage")
+        && body["text"].as_str().is_some_and(|text| text.starts_with("Context handoff to codex queued"))
+        && fixture.unconfirmed_queue.swap(false, Ordering::SeqCst)
+    {
+        return axum::http::StatusCode::NO_CONTENT.into_response();
+    }
 
     let response = if path.ends_with("getUpdates") {
         json!(fixture.next_telegram().await)
@@ -260,6 +268,8 @@ async fn endpoint(State(fixture): State<WireReplayFixture>, request: Request) ->
         json!({"id": "BOT", "username": "bridge"})
     } else if path.ends_with("deleteWebhook") {
         json!(true)
+    } else if path.ends_with("getFile") {
+        json!({"file_path":"handoff-fixture.txt"})
     } else if path.ends_with("users/me") || path.ends_with("users/@me") {
         json!({"id": "BOT", "username": "bridge"})
     } else if path.ends_with("auth.test") {
@@ -278,9 +288,9 @@ async fn endpoint(State(fixture): State<WireReplayFixture>, request: Request) ->
         json!({"id": "17", "message_id": 17, "ok": true})
     };
     if fixture.kind == "telegram" && path.contains("/bot") {
-        Json(json!({"ok": true, "result": response}))
+        Json(json!({"ok": true, "result": response})).into_response()
     } else {
-        Json(response)
+        Json(response).into_response()
     }
 }
 
@@ -812,6 +822,20 @@ impl RunningReplay {
             });
         }
         if let Some((connector, cooldown)) = connector_settings {
+            if connector["backendContextHandoff"] == true {
+                let script = root.path().join("carry-target.json");
+                std::fs::write(&script, json!([{
+                    "updates":[{"update":{"sessionUpdate":"agent_message_chunk",
+                        "content":{"type":"text","text":"Target accepted the handoff"}}}],
+                    "stopReason":"end_turn"
+                }]).to_string())?;
+                settings["acp"]["backends"]["codex"] = json!({
+                    "command":env!("CARGO_BIN_EXE_acp-fixture"), "args":[], "transport":"acp",
+                    "env":{"ACP_FIXTURE_RPC_AUDIT":root.path().join("carry-target.jsonl"),
+                        "ACP_FIXTURE_MATRIX_SCRIPT":script,
+                        "ACP_FIXTURE_MATRIX_COUNTER":root.path().join("carry-target-counter")},
+                });
+            }
             settings[case.kind] = connector;
             settings["rateLimitSeconds"] = json!(cooldown);
         }
@@ -923,6 +947,159 @@ impl Drop for RunningReplay {
             let _ = bridge.shutdown().await;
         });
     }
+}
+
+async fn verify_wire_handoff(case: &ProtocolCase) -> Result<()> {
+    let mut settings = json!({"allowedUsers":["human"], "threadIsolation":true,
+        "backendContextHandoff":true});
+    if case.kind == "mattermost" {
+        settings["allowedChannels"] = json!([ROOM]);
+    }
+    let (mut running, root) =
+        RunningReplay::start_with_fixture(case, false, false, None, Some((settings, 0)), false)
+            .await?;
+    let target = root.path().join("carry-target.jsonl");
+    let store = root.path().join("store.json");
+    let result = async {
+        let step = |id, command, text| {
+            let running = &running;
+            async move {
+                running.dispatch(case, command, id).await;
+                let receipt = running
+                    .fixture
+                    .wait_for_request(text, |request| {
+                        is_output(case, request)
+                            && output_text(case, request).is_some_and(|body| body.contains(text))
+                            && assert_routing(case, request, id).is_ok()
+                    })
+                    .await?;
+                assert_routing(case, &receipt, id)
+            }
+        };
+        step(101, "Record blue-juniper", "hello").await?;
+        let baseline = std::fs::read(&store)?;
+        let telegram_attachment = |caption, id| {
+            let mut file = telegram_wire(caption, id);
+            let message = file["message"].as_object_mut().unwrap();
+            let caption = message.remove("text").unwrap();
+            message.insert("caption".into(), caption);
+            message.insert(
+                "document".into(),
+                json!({"file_id":"doc-fixture","file_name":"handoff-fixture.txt"}),
+            );
+            file
+        };
+        if case.kind == "telegram" {
+            running.fixture.enqueue_telegram(telegram_attachment("/backend codex --carry", 102)).await;
+            running.fixture.wait_for_request("attachment caption refusal", |req| {
+                is_output(case, req) && output_text(case, req).is_some_and(|text| text.contains("as plain text without attachments"))
+            }).await?;
+            assert!(!target.exists());
+            assert_eq!(std::fs::read(&store)?, baseline);
+        }
+        step(
+            103,
+            "/backend codex --carry",
+            "Context handoff to codex queued",
+        )
+        .await?;
+        ensure!(
+            !target.exists() && std::fs::read(&store)? == baseline,
+            "{} queue touched the target or changed the binding",
+            case.kind
+        );
+        if case.kind == "telegram" {
+            let after = running.fixture.requests().await.len();
+            running.fixture.enqueue_telegram(telegram_attachment("Do not carry this attachment caption", 104)).await;
+            let download = running.fixture.wait_for_request("download fixture", |req| {
+                req.ordinal > after && req.method == "GET" && req.path.ends_with("/handoff-fixture.txt")
+            }).await?;
+            running.fixture.wait_for_request("source attachment reply", |req| {
+                req.ordinal > download.ordinal && is_output(case, req)
+                    && output_text(case, req).is_some_and(|text| text.contains("hello world"))
+            }).await?;
+            assert!(!target.exists(), "an attachment must not consume the queue");
+        }
+        step(105, "Continue from the marker", "Target accepted the handoff").await?;
+        let event = Platform::new(case.kind, "http://127.0.0.1:9", "fixture", "UBOT", "bridge")
+            .map(&(case.wire)("", 105)).context("map wire scope")?;
+        assert_eq!(running.bridge.selected(case.kind, &running.bridge.context(&event))?, "codex");
+        let calls: Vec<Value> = std::fs::read_to_string(&target)?.lines()
+            .map(serde_json::from_str).collect::<Result<_,_>>()?;
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call["method"] == "session/new")
+                .count(),
+            1
+        );
+        assert!(!calls.iter().any(|call| matches!(
+            call["method"].as_str(),
+            Some("session/load" | "session/resume")
+        )));
+        let prompts: Vec<_> = calls
+            .iter()
+            .filter(|call| call["method"] == "session/prompt")
+            .map(|call| &call["params"])
+            .collect();
+        assert_eq!(prompts.len(), 1);
+        let text = prompts[0]["prompt"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("Record blue-juniper")
+                && text.contains("hello")
+                && text.ends_with("Continue from the marker"),
+            "{text}"
+        );
+        assert!(!text.contains("Do not carry this attachment caption") && !text.contains("handoff-fixture.txt"));
+
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    let cleanup = running.cleanup().await;
+    result.and(cleanup.map(|_| ()))
+}
+
+#[tokio::test]
+async fn context_handoff_over_chat_wire() -> Result<()> {
+    assert_protocol_closure();
+    let results = futures_util::future::join_all(
+        PROTOCOLS
+            .iter()
+            .map(|case| async { verify_wire_handoff(case).await.with_context(|| case.kind) }),
+    )
+    .await;
+    let failures: Vec<_> = results
+        .into_iter()
+        .filter_map(Result::err)
+        .map(|error| format!("{error:#}"))
+        .collect();
+    ensure!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn telegram_unconfirmed_handoff_notice_does_not_arm_the_queue() -> Result<()> {
+    let case = &PROTOCOLS[0];
+    assert_eq!(case.kind, "telegram");
+    let (mut running, root) = RunningReplay::start_with_fixture(case, false, false, None,
+        Some((json!({"allowedUsers":["human"], "threadIsolation":true, "backendContextHandoff":true}), 0)), false).await?;
+    let result = async {
+        running.dispatch(case, "Keep this on the source", 201).await;
+        running.fixture.wait_for_request("source reply", |req| output_text(case, req) == Some("hello world")).await?;
+        running.fixture.unconfirmed_queue.store(true, Ordering::SeqCst);
+        running.dispatch(case, "/backend codex --carry", 202).await;
+        let warning = running.fixture.wait_for_request("unconfirmed queue warning", |req| {
+            is_output(case, req) && output_text(case, req).is_some_and(|text| text.contains("could not be confirmed; no context handoff is queued"))
+        }).await?;
+        running.dispatch(case, "Stay with the source", 203).await;
+        running.fixture.wait_for_request("next source reply", |req| req.ordinal > warning.ordinal
+            && is_output(case, req) && output_text(case, req) == Some("hello world")).await?;
+        assert!(!root.path().join("carry-target.jsonl").exists());
+        assert_eq!(running.bridge.selected("telegram", "-100:77")?, "opencode");
+        Ok::<_, anyhow::Error>(())
+    }.await;
+    let cleanup = running.cleanup().await;
+    result.and(cleanup.map(|_| ()))
 }
 
 const COMMON_LOCAL_COMMANDS: &[(u64, &str, &str)] = &[

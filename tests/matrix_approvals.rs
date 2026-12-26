@@ -874,12 +874,22 @@ fn event(text: &str) -> Event {
 }
 #[tokio::test]
 async fn opted_in_matrix_permission_waits_for_scoped_approve_once() {
+    matrix_permission_with_chat_handoff(false).await;
+}
+
+#[tokio::test]
+async fn matrix_permission_still_settles_with_context_handoff_enabled() {
+    matrix_permission_with_chat_handoff(true).await;
+}
+
+async fn matrix_permission_with_chat_handoff(carry: bool) {
     let root = tempfile::tempdir().unwrap();
     let audit = root.path().join("rpc.jsonl");
     let cfg = config::load(&json!({"rateLimitSeconds":0,"sessionStorePath":root.path().join("store.json"),
         "acp":{"command":"/usr/bin/python3","args":[concat!(env!("CARGO_MANIFEST_DIR"),"/tests/fixtures/matrix-approval-peer.py")],
             "env":{"APPROVAL_AUDIT":audit}},
-        "matrix":{"interactivePermissions":true,"respondToAllMessages":true,"threadIsolation":false,
+        "matrix":{"interactivePermissions":true,"respondToAllMessages":true,"threadIsolation":carry,
+            "backendContextHandoff":carry,
             "allowedUsers":["@requester:local"],"allowedRooms":["!approval:local"],"strictAllowedRooms":true}
     }).to_string(),&BTreeMap::new()).unwrap();
     let bridge = Arc::new(Bridge::new(cfg, BTreeMap::new(), root.path().join("sessions")).unwrap());

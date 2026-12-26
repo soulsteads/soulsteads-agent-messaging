@@ -41,14 +41,81 @@ pub(super) enum HumanInput {
     Chat,
     WebCommands,
     Attachment,
+    TelegramAttachment,
 }
 
 impl HumanInput {
     pub(super) fn command_text(self, text: &str) -> &str {
         match self {
-            Self::Chat | Self::WebCommands => text,
+            Self::Chat | Self::WebCommands | Self::TelegramAttachment => text,
             Self::Attachment => "",
         }
+    }
+}
+
+pub(super) struct FinalMedia {
+    pub clean: String,
+    pub attempted: std::collections::HashSet<String>,
+    pub uploaded: usize,
+    pub images: usize,
+    pub failed: usize,
+}
+
+/// Use one bounded, workspace-scoped outbound path for a settled ordinary
+/// turn and the first successful target turn of an explicit handoff.
+pub(super) async fn deliver_final_media(
+    client: &Client,
+    sink: &dyn Sink,
+    answer: &str,
+    tool_results: &str,
+    delivery: super::InlineDelivery,
+) -> FinalMedia {
+    let mut clean = answer.to_owned();
+    let mut uploaded = delivery.attempted;
+    let mut successful_uploads = delivery.uploaded;
+    let mut successful_images = delivery.uploaded;
+    let mut failed_uploads = delivery.failed;
+    let cwd = client.working_directory();
+    for document in [false, true] {
+        let (paths, remaining) = crate::core::media(&clean, document);
+        clean = remaining;
+        let (tool_paths, _) = crate::core::media(tool_results, document);
+        for path in tool_paths.into_iter().chain(paths) {
+            if uploaded.len() >= 16 {
+                break;
+            }
+            if !uploaded.insert(path.clone()) {
+                continue;
+            }
+            if let Ok(media) = crate::media::read_supported(
+                cwd,
+                &std::env::temp_dir().join("doclibrary_cache"),
+                &path,
+                20 * 1024 * 1024,
+            ) {
+                let is_image = media.mime.starts_with("image/");
+                if sink
+                    .upload(&media.name, &media.mime, media.bytes)
+                    .await
+                    .is_ok()
+                {
+                    successful_uploads += 1;
+                    successful_images += usize::from(is_image);
+                } else {
+                    failed_uploads += 1;
+                }
+            } else {
+                failed_uploads += 1;
+            }
+        }
+    }
+    let clean = crate::core::sanitize(&clean);
+    FinalMedia {
+        clean,
+        attempted: uploaded,
+        uploaded: successful_uploads,
+        images: successful_images,
+        failed: failed_uploads,
     }
 }
 
@@ -99,6 +166,19 @@ impl Bridge {
         } else if event.platform == "mattermost" && command == "/recover" {
             return sink
                 .emit(json!({"type":"notice","text":"Mattermost reply recovery is not enabled."}))
+                .await;
+        }
+        let handoff_enabled = self.handoff_enabled(event);
+        let portable_text = matches!(source, HumanInput::Chat)
+            && !command.is_empty()
+            && !command.starts_with('/')
+            && event.images.is_empty();
+        if handoff_enabled
+            && portable_text
+            && let Some(attempt) = conversation.handoff_control.begin()
+        {
+            return self
+                .carry_context(event, context, conversation, sink, attempt, receipt)
                 .await;
         }
         // This bridge-owned command doesn't open or switch the backend. It
@@ -346,6 +426,8 @@ impl Bridge {
         }
         if matches!(command.as_str(), "/clear" | "/reset" | "/d" | "/detach") {
             let backend = self.selected(&event.platform, context)?;
+            conversation.handoff_control.clear();
+            state.handoff = Default::default();
             let had_session = matches!(event.platform.as_str(), "matrix" | "cli")
                 || state.client.is_some()
                 || self
@@ -427,17 +509,43 @@ impl Bridge {
                     if names.is_empty() { "none".into() } else { names.join(", ") }
                 };
                 let unavailable_names: Vec<_> = unavailable.iter().map(String::as_str).collect();
-                let text = format!(
+                let mut text = format!(
                     "Backend: {selected}\nConfigured (not verified): {}\nUnavailable: {}",
                     describe(&configured),
                     describe(&unavailable_names)
                 );
+                if handoff_enabled && let Some(target) = conversation.handoff_control.queued() {
+                    text.push_str(&format!(
+                        "\nContext handoff to {target} queued for your next text message."
+                    ));
+                }
                 let kind = if event.platform == "matrix" { "notice" } else { "response" };
                 return sink
                     .emit(json!({"type":kind,"text":text}))
                     .await
                     .map_err(|error| error.context(BackendReplyDelivery::Status));
             }
+            if let [target, "--carry"] = arguments.as_slice() {
+                if !matches!(source, HumanInput::Chat) || !event.images.is_empty() {
+                    return sink.emit(json!({"type":"response","text":"Send the context handoff command as plain text without attachments."})).await;
+                }
+                if !handoff_enabled {
+                    return sink.emit(json!({"type":"response","text":"Context handoff must be enabled, with exactly one allowed user and an isolated thread where applicable."})).await;
+                }
+                if self.store.get(&event.platform, context, target)?.is_some() {
+                    return sink.emit(json!({"type":"response","text":"The target already has a saved session. Use ordinary /backend selection to resume it without replacing its history."})).await;
+                }
+                self.handoff_workspace(&event.platform, context, &state, target).await?;
+                conversation.handoff_control.enqueue((*target).into());
+                if sink.emit_handoff_queue(&format!("Context handoff to {target} queued for your next text message.")).await.is_err() {
+                    // The work gate still excludes a consuming turn, but a
+                    // cancellation may already have removed this queue.
+                    conversation.handoff_control.clear();
+                    return sink.emit(json!({"type":"response","text":"The queue confirmation could not be confirmed; no context handoff is queued. The previous backend is still selected."})).await;
+                }
+                return Ok(());
+            }
+            conversation.handoff_control.clear();
             if arguments.len() != 1 {
                 return Err(BackendSwitchIssue::Usage.into());
             }
@@ -460,6 +568,14 @@ impl Bridge {
         ]
         .contains(&command.as_str())
         {
+            if (matches!(command.as_str(), "/r" | "/reload")
+                || (matches!(command.as_str(), "/s" | "/sessions") && !argument.is_empty()))
+                && conversation.handoff_control.queued().is_some()
+            {
+                conversation.handoff_control.clear();
+                state.handoff = Default::default();
+                sink.emit(json!({"type":"response","text":"Queued context handoff cleared before changing or reloading the session. Finish a new text turn to queue another handoff."})).await?;
+            }
             return self
                 .picker(event, context, &command, argument, &mut state, sink)
                 .await;
@@ -601,6 +717,9 @@ impl Bridge {
             .as_ref()
             .map(|(store, scope)| store.begin(scope))
             .transpose()?;
+        if handoff_enabled && portable_text {
+            state.handoff.start();
+        }
         drop(state);
         let local_client = self
             .issue_local_client(event, context, &backend, &client, sink)
@@ -794,48 +913,13 @@ impl Bridge {
             state.output_chars += result.text.encode_utf16().count();
         }
         state.last_activity = Instant::now();
-        let mut clean = result.text.clone();
-        let mut uploaded = delivery.attempted;
-        let mut successful_uploads = delivery.uploaded;
-        let mut successful_images = delivery.uploaded;
-        let mut failed_uploads = delivery.failed;
-        let cwd = client.working_directory();
-        for document in [false, true] {
-            let (paths, remaining) = crate::core::media(&clean, document);
-            clean = remaining;
-            let (tool_paths, _) = crate::core::media(&tool_results, document);
-            for path in tool_paths.into_iter().chain(paths) {
-                if uploaded.len() >= 16 {
-                    break;
-                }
-                if !uploaded.insert(path.clone()) {
-                    continue;
-                }
-                if let Ok(media) = crate::media::read_supported(
-                    cwd,
-                    &std::env::temp_dir().join("doclibrary_cache"),
-                    &path,
-                    20 * 1024 * 1024,
-                ) {
-                    let is_image = media.mime.starts_with("image/");
-                    if sink
-                        .upload(&media.name, &media.mime, media.bytes)
-                        .await
-                        .is_ok()
-                    {
-                        successful_uploads += 1;
-                        successful_images += usize::from(is_image);
-                    } else {
-                        failed_uploads += 1;
-                    }
-                } else {
-                    failed_uploads += 1;
-                }
-            }
-        }
-        let clean = crate::core::sanitize(&clean);
+        let FinalMedia { clean, attempted: uploaded, uploaded: successful_uploads, images: successful_images, failed: failed_uploads } =
+            deliver_final_media(&client, sink, &result.text, &tool_results, delivery).await;
         let completed_answer =
             !clean.trim().is_empty() && result.stop_reason.as_deref() == Some("end_turn");
+        if handoff_enabled && portable_text && completed_answer && !result.output.output_lost {
+            state.handoff.complete(&event.text, &clean);
+        }
         if !matches!(event.platform.as_str(), "matrix" | "cli") {
             state.output_chars += clean.encode_utf16().count();
         }

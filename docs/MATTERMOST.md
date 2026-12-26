@@ -104,6 +104,13 @@ Send `!oc !help` (replace `!oc` with your configured trigger). The reply
 lists plain-text forms for status, backend setup, and model commands such as
 `!oc !model`. This path needs no custom slash command or callback receiver.
 
+## Optional: carry recent context when switching backends
+
+With thread isolation and one allowed user, the explicit `/backend NAME --carry`
+command is available by default. Ordinary backend switching never carries excerpts.
+Set `mattermost.backendContextHandoff: false` to disable it. See [backend context handoff](guide.md#carry-context-when-switching-backends)
+for the command, privacy boundaries, and limitations.
+
 ## Optional: native slash commands and model dropdown
 
 Mattermost does not discover these commands from the bot. The gateway callback

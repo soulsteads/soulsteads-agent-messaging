@@ -932,8 +932,13 @@ async fn poll_updates(
                         }
                         continue;
                     }
-                    let control = inbound::map(&platform, update)
-                        .is_some_and(|event| crate::runtime::telegram_approval_control(&event));
+                    let control = if let Some(event) = inbound::map(&platform, update) {
+                        crate::runtime::telegram_approval_control(&event)
+                            || (bridge.scoped_handoff_cancellation(&event).await
+                                && inbound::admit(&platform, &bridge, update).await?.is_some())
+                    } else {
+                        false
+                    };
                     let permit = if control {
                         tokio::select! {
                             _ = shutdown.changed() => break 'telegram,
@@ -1004,7 +1009,14 @@ async fn poll_updates(
                                 &bridge.config[&event.platform],
                                 "threadIsolation",
                             ));
-                        let result = bridge.handle(event, &sink).await;
+                        let body = update.get("message").filter(|body| body.is_object()).unwrap_or(&update);
+                        let result = if body["caption"].is_string()
+                            || crate::core::attachments(body).as_array().is_some_and(|files| !files.is_empty())
+                        {
+                            bridge.handle_telegram_attachment(event, &sink).await
+                        } else {
+                            bridge.handle(event, &sink).await
+                        };
                         if result.is_err() {
                             uncertain.store(true, Ordering::Release);
                         }

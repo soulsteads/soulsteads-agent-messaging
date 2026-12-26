@@ -225,7 +225,7 @@ fn all_source_configuration_oracles_match_without_panics() {
         .collect();
     for (index, case) in oracle["cases"].as_array().unwrap().iter().enumerate() {
         let mut actual = config::load(&case["input"].to_string(), &env).unwrap();
-        // Rust-only extensions: validate disabled defaults, then compare
+        // Rust-only extensions: validate their exact defaults, then compare
         // every legacy field to the unchanged source-generated oracle.
         if let Some(acp) = actual["acp"].as_object_mut() {
             assert_eq!(acp.remove("agentHome"), Some(json!("")));
@@ -272,6 +272,13 @@ fn all_source_configuration_oracles_match_without_panics() {
                     section.remove("allowAllUsers"),
                     Some(serde_json::json!(false)),
                     "{connector} must default to closed access"
+                );
+                // The capability is available by default; context transfer still
+                // requires an explicit carry request and the private-scope gates.
+                assert_eq!(
+                    section.remove("backendContextHandoff"),
+                    Some(json!(true)),
+                    "source config case {index}: {connector} handoff capability must default on"
                 );
             }
         }

@@ -316,6 +316,22 @@ impl Store {
             data.sessions.push(entry);
         })
     }
+    /// A fresh context handoff may never displace a saved target binding.
+    /// Check under the same store writer lock used by ordinary updates.
+    pub(crate) fn set_new(&self, entry: Entry) -> Result<()> {
+        self.update_checked(|data| {
+            if data.sessions.iter().any(|old| {
+                old.connector == entry.connector
+                    && old.thread_id == entry.thread_id
+                    && old.backend == entry.backend
+            }) {
+                bail!("Target session binding already exists");
+            }
+            Self::select(data, &entry.connector, &entry.thread_id, &entry.backend);
+            data.sessions.push(entry);
+            Ok(())
+        })
+    }
     pub fn set_selected(&self, connector: &str, thread: &str, backend: &str) -> Result<()> {
         self.update(|data| Self::select(data, connector, thread, backend))
     }
@@ -342,13 +358,17 @@ impl Store {
         })
     }
     fn update(&self, action: impl FnOnce(&mut Document)) -> Result<()> {
+        self.update_checked(|data| { action(data); Ok(()) })
+    }
+
+    fn update_checked(&self, action: impl FnOnce(&mut Document) -> Result<()>) -> Result<()> {
         #[cfg(unix)]
         if let Some(disk) = &self.1 {
             let disk = disk
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Workspace session store lock failed"))?;
             let (mut document, missing) = Self::read_private(&disk)?;
-            action(&mut document);
+            action(&mut document)?;
             return disk.write(&serde_json::to_vec_pretty(&document)?, missing);
         }
         let parent = self
@@ -426,7 +446,7 @@ impl Store {
             path: lock_path,
         };
         let mut document = self.read()?;
-        action(&mut document);
+        action(&mut document)?;
         let temporary = parent.join(format!(".sessions-{}.tmp", uuid::Uuid::new_v4()));
         let result = (|| -> Result<()> {
             let mut options = OpenOptions::new();

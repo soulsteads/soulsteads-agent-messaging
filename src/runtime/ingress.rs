@@ -7,7 +7,7 @@ use super::human_turn::{HumanInput, RequestStage};
 use super::{
     Bridge, Event, MatrixAdmissionGuard, MatrixTurn, RequestAdmissionGuard, Sink,
     controls::{matrix_control, matrix_query, matrix_session_change, text_command_alias},
-    csv, matrix_read,
+    matrix_read,
     sessions::{BackendReplyDelivery, BackendSwitchIssue, CHAT_BACKENDS, StoredBackendMismatch},
     telegram_approval_control,
 };
@@ -38,6 +38,7 @@ impl ChatFileInput {
 enum IngressSource {
     Chat,
     DiscordCaption,
+    TelegramAttachment,
     WebCommands,
 }
 
@@ -52,6 +53,15 @@ impl Bridge {
             bail!("Discord caption ingress requires a Discord event");
         }
         self.handle_inner(event, sink, IngressSource::DiscordCaption, None).await
+    }
+
+    /// Telegram has already resolved media into prompt text. Retain its input
+    /// provenance even when the attachment has no separate image blocks.
+    pub(crate) async fn handle_telegram_attachment(&self, event: Event, sink: &dyn Sink) -> Result<()> {
+        if event.platform != "telegram" {
+            bail!("Telegram attachment ingress requires a Telegram event");
+        }
+        self.handle_inner(event, sink, IngressSource::TelegramAttachment, None).await
     }
 
     /// Resolve file contents only after the normal Matrix admission reservation.
@@ -126,6 +136,7 @@ impl Bridge {
         let file_input = file_loader.is_some();
         let input = match source {
             IngressSource::DiscordCaption => HumanInput::Attachment,
+            IngressSource::TelegramAttachment => HumanInput::TelegramAttachment,
             _ if file_input => HumanInput::Attachment,
             IngressSource::WebCommands => HumanInput::WebCommands,
             IngressSource::Chat => HumanInput::Chat,
@@ -158,13 +169,7 @@ impl Bridge {
                 .await;
         }
         let config = &self.config[&event.platform];
-        let allow_env = self
-            .env
-            .get(&format!("{}_ALLOWED_USERS", event.platform.to_uppercase()));
-        let allowed = allow_env
-            .map(|value| csv(value))
-            .filter(|list| !list.is_empty())
-            .unwrap_or_else(|| strings(config, "allowedUsers"));
+        let allowed = self.allowed_users(&event.platform);
         if !allowed.is_empty() && !allowed.contains(&event.user) {
             return Ok(());
         }
@@ -184,12 +189,7 @@ impl Bridge {
             }
         }
         let context = self.context(&event);
-        let trigger = self
-            .env
-            .get(&format!("{}_TRIGGER", event.platform.to_uppercase()))
-            .map(String::as_str)
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| string(&self.config, "trigger"));
+        let trigger = self.trigger(&event.platform);
         let trimmed = event.text.trim();
         let matrix_user_id = sink
             .matrix_user_id()
@@ -313,7 +313,28 @@ impl Bridge {
         } else {
             None
         };
-        if event.platform != "matrix" && !self.take_rate(&event, sink).await? {
+        if let Some(slot) = self
+            .handoff_cancel_slot(&event, input.command_text(&event.text))
+            .await
+            && let Some(text) = slot.handoff_control.cancel()
+        {
+            return sink.emit(json!({"type":"response", "text":text})).await;
+        }
+        let command = input
+            .command_text(&event.text)
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let out_of_band = matches!(command.as_str(), "/cancel" | "/status")
+            || (event.platform == "mattermost" && command == "/recover");
+        let explicit_handoff = command == "/backend"
+            && matches!(input.command_text(&event.text).split_whitespace().skip(1).collect::<Vec<_>>().as_slice(), [_, "--carry"]);
+        let non_matrix_gate = event.platform != "matrix"
+            && self.handoff_enabled(&event)
+            && !out_of_band
+            && !(event.platform == "telegram" && matches!(command.as_str(), "/approve" | "/deny"));
+        if event.platform != "matrix" && !non_matrix_gate && !self.take_rate(&event, sink).await? {
             return Ok(());
         }
         let conversation = self.conversation(&event.platform, &context).await?;
@@ -326,12 +347,20 @@ impl Bridge {
                 .emit(json!({"type":"notice","text":"An agent request is already running. Please wait."}))
                 .await;
         }
-        let command = input
-            .command_text(&event.text)
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        // Admit ordinary work concurrently, but fence actual handoffs before
+        // charging cooldown or loading media. A pending acknowledgement refuses work visibly;
+        // that refusal must not consume the next retry's rate budget.
+        let _non_matrix_handoff_gate = if non_matrix_gate {
+            let Some(guard) = conversation.try_handoff_work(explicit_handoff) else {
+                return sink.emit(json!({"type":"response","text":"A request is already running in this conversation. Your message did not run; please retry."})).await;
+            };
+            if !self.take_rate(&event, sink).await? {
+                return Ok(());
+            }
+            Some(guard)
+        } else {
+            None
+        };
         let (mut turn, mut _admission_guard, refusal) = if event.platform == "matrix" {
             let mut admission = conversation.matrix_admission.lock().unwrap();
             if (matrix_control(&command) || matrix_session_change(&command))
@@ -483,6 +512,22 @@ impl Bridge {
             sink.emit(json!({"type":"notice", "text":if decided { "Approval decision recorded." } else { "No matching pending approval for this request." }})).await?;
             return Ok(());
         }
+        // An active prompt can be waiting for a broker decision. Only gate
+        // work which made it past the existing approval and question paths.
+        // Ordinary Matrix turns retain their collector and follow-up admission
+        // through shared guards. A real handoff holds the exclusive guard until
+        // target selection and response settlement finish.
+        let _handoff_gate = if event.platform == "matrix"
+            && self.handoff_enabled(&event)
+            && !out_of_band
+        {
+            let Some(guard) = conversation.try_handoff_work(explicit_handoff) else {
+                return sink.emit(json!({"type":"response","text":"A request is already running in this conversation. Your message did not run; please retry."})).await;
+            };
+            Some(guard)
+        } else {
+            None
+        };
         let result = self
             .process(&event, &context, &conversation, turn, sink, input)
             .await;

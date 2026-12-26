@@ -26,6 +26,12 @@ fn echo_prompt() {
     for line in io::stdin().lock().lines() {
         let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
         let id = &request["id"];
+        if let Some(path) = std::env::var_os("ACP_FIXTURE_RPC_AUDIT") {
+            let mut audit = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+            let mut line = request.to_string();
+            line.push('\n');
+            audit.write_all(line.as_bytes()).unwrap();
+        }
         let result = match request["method"].as_str() {
             Some("initialize") => {
                 json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true},"agentInfo":{"name":"echo-fixture"}})
@@ -258,6 +264,13 @@ fn main() {
                 json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true},"agentInfo":{"name":"offline-fixture"}})
             }
             "session/new" => {
+                if let Ok(started) = std::env::var("ACP_FIXTURE_NEW_STARTED_FILE") {
+                    std::fs::write(started, "started").unwrap();
+                    let release = std::env::var("ACP_FIXTURE_NEW_RELEASE_FILE").unwrap();
+                    while !std::path::Path::new(&release).exists() {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
                 servers = params["mcpServers"].clone();
                 let commands = std::env::var("ACP_FIXTURE_COMMANDS_FILE")
                     .ok()

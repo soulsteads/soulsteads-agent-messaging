@@ -1,6 +1,7 @@
 //! Bridge ownership and entry points; behavior lives in focused runtime modules.
 
 mod bridge_config;
+mod context_handoff;
 mod controls;
 pub(crate) use controls::append_text_command_menu;
 #[cfg(feature = "agent-network")]
@@ -335,6 +336,12 @@ pub trait Sink: Send + Sync {
         self.emit(json!({"type":"response","text":text})).await
     }
 
+    /// Announce a context queue. Connectors whose ordinary sends allow
+    /// ambiguous success must require an affirmative receipt here.
+    async fn emit_handoff_queue(&self, text: &str) -> Result<()> {
+        self.emit(json!({"type":"response","text":text})).await
+    }
+
     /// Trusted in-process identity of the Mattermost server and authenticated bot.
     fn mattermost_receipt_identity(&self, _event: &Event) -> Option<String> {
         None
@@ -532,6 +539,7 @@ enum SessionOpen {
 struct Conversation {
     client: Option<Client>,
     backend: String,
+    handoff: context_handoff::History,
     created_at: Instant,
     last_activity: Instant,
     message_count: usize,
@@ -548,6 +556,8 @@ struct Conversation {
 #[derive(Default)]
 struct ConversationSlot {
     state: Mutex<Conversation>,
+    handoff_gate: tokio::sync::RwLock<()>,
+    handoff_control: context_handoff::Control,
     matrix_admission: std::sync::Mutex<MatrixAdmission>,
     expiry_cleanup: Mutex<Option<Client>>,
     #[cfg(unix)]
@@ -719,6 +729,7 @@ impl Default for Conversation {
         Self {
             client: None,
             backend: String::new(),
+            handoff: context_handoff::History::default(),
             created_at: Instant::now(),
             last_activity: Instant::now(),
             message_count: 0,
@@ -1053,14 +1064,25 @@ impl Bridge {
         }
     }
 
-    pub fn user_allowed(&self, event: &Event) -> bool {
-        let config = &self.config[&event.platform];
-        let allowed = self
-            .env
-            .get(&format!("{}_ALLOWED_USERS", event.platform.to_uppercase()))
+    fn allowed_users(&self, platform: &str) -> Vec<String> {
+        self.env
+            .get(&format!("{}_ALLOWED_USERS", platform.to_uppercase()))
             .map(|value| csv(value))
             .filter(|values| !values.is_empty())
-            .unwrap_or_else(|| strings(config, "allowedUsers"));
+            .unwrap_or_else(|| strings(&self.config[platform], "allowedUsers"))
+    }
+
+    fn trigger(&self, platform: &str) -> &str {
+        self.env
+            .get(&format!("{}_TRIGGER", platform.to_uppercase()))
+            .map(String::as_str)
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| string(&self.config, "trigger"))
+    }
+
+    pub fn user_allowed(&self, event: &Event) -> bool {
+        let config = &self.config[&event.platform];
+        let allowed = self.allowed_users(&event.platform);
         self.conversation_allowed(event)
             && (allowed.is_empty() || allowed.contains(&event.user))
             && !strings(config, "ignoreUsers").contains(&event.user)
@@ -1089,6 +1111,9 @@ impl Bridge {
         if telegram_approval_control(event) {
             return true;
         }
+        if self.scoped_handoff_cancellation(event).await {
+            return true;
+        }
         let rate = format!("{}\0{}", event.platform, event.user);
         let seconds = self.config["rateLimitSeconds"]
             .as_f64()
@@ -1100,6 +1125,16 @@ impl Bridge {
             .await
             .get(&rate)
             .is_some_and(|time| time.elapsed().as_secs_f64() < seconds)
+    }
+    /// A control-lane candidate still needs the connector's ordinary address
+    /// admission. Never reserve permits for unrelated or disallowed users.
+    pub(crate) async fn scoped_handoff_cancellation(&self, event: &Event) -> bool {
+        if !self.user_allowed(event) || !self.handoff_enabled(event) {
+            return false;
+        }
+        let text = event.text.trim();
+        let query = text.strip_prefix(self.trigger(&event.platform)).unwrap_or(text).trim();
+        self.handoff_cancel_slot(event, query).await.is_some()
     }
     pub fn new(config: Value, env: BTreeMap<String, String>, workspace: PathBuf) -> Result<Self> {
         Self::new_with_restart_dispatcher(config, env, workspace, Arc::new(SystemdUserRestart))

@@ -127,6 +127,7 @@ struct SaturatedFixture {
     approval: Arc<Mutex<String>>,
     control_on_next_poll: bool,
     overload_user: i64,
+    handoff_cancel: bool,
 }
 
 async fn saturated_endpoint(
@@ -154,7 +155,13 @@ async fn saturated_endpoint(
                     json!({"update_id":id,"message":{"message_id":id + 100,"chat":{"id":7,"type":"private"},"from":{"id":user},"document":{"file_id":format!("slow-{id}"),"file_name":"file.txt"}}})
                 })
                 .collect();
-            if !state.control_on_next_poll {
+            if state.handoff_cancel {
+                // An unrelated chat and disallowed user must not get the
+                // reserved scoped cancellation lane, while this exact owner does.
+                updates.push(json!({"update_id":66,"message":{"message_id":166,"chat":{"id":999,"type":"private"},"from":{"id":8},"text":"/cancel"}}));
+                updates.push(json!({"update_id":67,"message":{"message_id":167,"chat":{"id":7,"type":"private"},"from":{"id":9},"text":"/cancel"}}));
+                updates.push(json!({"update_id":68,"message":{"message_id":168,"chat":{"id":7,"type":"private"},"from":{"id":8},"text":"/cancel"}}));
+            } else if !state.control_on_next_poll {
                 let approval = state.approval.lock().await.clone();
                 updates.push(json!({"update_id":66,"message":{"message_id":166,"chat":{"id":7,"type":"private"},"from":{"id":8},"text":format!("/approve {approval}"),"document":{"file_id":"slow-control","file_name":"control.txt"}}}));
             }
@@ -368,4 +375,64 @@ async fn telegram_poll_refuses_authorized_overload_before_a_next_poll_approval()
 #[tokio::test]
 async fn telegram_poll_does_not_notify_or_download_for_unauthorized_overload() {
     run_saturated_poll(false, 9).await;
+}
+
+
+#[derive(Default)]
+struct HandoffCapture(Mutex<Vec<Value>>);
+#[async_trait::async_trait]
+impl soulsteads_messaging::runtime::Sink for HandoffCapture {
+    async fn emit(&self, event: Value) -> anyhow::Result<()> {
+        self.0.lock().await.push(event);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn telegram_pending_handoff_cancel_uses_reserved_permit_under_saturation() -> anyhow::Result<()> {
+    let fixture = SaturatedFixture { handoff_cancel: true, overload_user: 8, ..Default::default() };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(axum::serve(listener, Router::new().fallback(any(saturated_endpoint)).with_state(fixture.clone())).into_future());
+    let temp = tempfile::tempdir()?;
+    let config = config::load(&json!({"rateLimitSeconds":0,"sessionStorePath":temp.path().join("store.json"),
+        "telegram":{"allowedUsers":["8"],"threadIsolation":true,"backendContextHandoff":true,"attachments":{"enabled":true}},
+        "acp":{"defaultBackend":"pi","backends":{
+            "pi":{"command":env!("CARGO_BIN_EXE_acp-fixture"),"args":[],"transport":"acp","env":{"ACP_FIXTURE_RPC_AUDIT":temp.path().join("source.jsonl")}},
+            "codex":{"command":env!("CARGO_BIN_EXE_acp-fixture"),"args":[],"transport":"acp","env":{"ACP_FIXTURE_RPC_AUDIT":temp.path().join("target.jsonl")}}
+        }}
+    }).to_string(), &BTreeMap::new())?;
+    let bridge = Arc::new(Bridge::new(config, BTreeMap::new(), temp.path().join("sessions"))?);
+    let source = Platform::new("telegram", &base, "fixture-token", "99", "bridge");
+    let sink = HandoffCapture::default();
+    for (id, text) in [(401, "First text"), (402, "/backend codex --carry")] {
+        let event = source.prepare(&bridge, &json!({"message_id":id,"chat":{"id":7,"type":"private"},"from":{"id":8},"text":text})).await?.expect("admitted fixture control");
+        bridge.handle(event, &sink).await?;
+    }
+    assert!(sink.0.lock().await.iter().any(|row| row["text"].as_str().is_some_and(|t| t.starts_with("Context handoff to codex queued"))));
+    let (shutdown, receiver) = watch::channel(false);
+    let running = tokio::spawn(Platform::new("telegram", &base, "fixture-token", "", "").run(bridge.clone(), receiver));
+    let observed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let requests = fixture.requests.lock().await;
+            let held = requests.iter().filter(|(path, _)| path.ends_with("getFile")).count();
+            let cancelled = requests.iter().any(|(path, body)| path.ends_with("sendMessage") && body["chat_id"] == "7" && body["text"].as_str().is_some_and(|text| text.contains("Queued context handoff cancelled")));
+            if held == 64 && cancelled { break; }
+            drop(requests);
+            tokio::task::yield_now().await;
+        }
+    }).await;
+    shutdown.send(true)?;
+    tokio::time::timeout(Duration::from_secs(2), running).await???;
+    assert!(observed.is_ok(), "scoped cancellation was lost while all ordinary polling permits were held");
+    let requests = fixture.requests.lock().await;
+    let cancels = requests.iter().filter(|(path, body)| path.ends_with("sendMessage") && body["text"].as_str().is_some_and(|text| text.contains("Queued context handoff cancelled"))).collect::<Vec<_>>();
+    assert_eq!(cancels.len(), 1);
+    assert_eq!(cancels[0].1["chat_id"], "7");
+    assert!(requests.iter().any(|(path, body)| path.ends_with("sendMessage") && body["chat_id"] == "999" && body["text"].as_str().is_some_and(|text| text.contains("not accepted or run"))));
+    drop(requests);
+    assert!(!temp.path().join("target.jsonl").exists());
+    bridge.shutdown().await?;
+    server.abort();
+    Ok(())
 }
