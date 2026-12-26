@@ -255,6 +255,19 @@ fn main() {
 #[derive(Debug)]
 struct OneShotRejected;
 
+/// The specific error has already been printed; do not replace it with the
+/// generic bridge failure message.
+#[derive(Debug)]
+struct AlreadyReported;
+
+impl std::fmt::Display for AlreadyReported {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("error already reported")
+    }
+}
+
+impl std::error::Error for AlreadyReported {}
+
 impl std::fmt::Display for OneShotRejected {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("one-shot request failed")
@@ -274,7 +287,7 @@ async fn run_bridge() {
             eprintln!("{failure}");
         } else if let Some(diagnostic) = error.downcast_ref::<config::Diagnostic>() {
             eprintln!("{diagnostic}");
-        } else if !error.is::<OneShotRejected>() && !error.is::<SavedSessionAuditFailed>() {
+        } else if !error.is::<OneShotRejected>() && !error.is::<AlreadyReported>() && !error.is::<SavedSessionAuditFailed>() {
             eprintln!("Chat bridge failed; verify local configuration and connector availability.");
         }
         std::process::exit(1);
@@ -295,9 +308,25 @@ async fn start() -> Result<()> {
             || arguments.no_images
             || !arguments.prompt.is_empty()
         {
-            bail!("administrative commands cannot be combined with gateway execution options");
+            eprintln!(
+                "administrative commands cannot be combined with gateway execution options"
+            );
+            return Err(AlreadyReported.into());
         }
-        return run_command(command, arguments.config).await;
+        // Administrative commands are operator-facing: print the specific
+        // error (missing file, existing unit, invalid option) instead of
+        // collapsing it into the generic bridge failure message. Clap
+        // usage errors keep their own formatting and exit handling.
+        return run_command(command, arguments.config)
+            .await
+            .map_err(|error| {
+                if error.is::<clap::Error>() {
+                    error
+                } else {
+                    eprintln!("Error: {error}");
+                    AlreadyReported.into()
+                }
+            });
     }
     if let Some(adapter) = arguments.acp_adapter {
         return adapter.serve().await;
@@ -307,15 +336,9 @@ async fn start() -> Result<()> {
         .startup(Phase::Configuration, "environment")?;
     let mut configuration =
         if arguments.check_config || arguments.check_startup || arguments.check_session_paths {
-            config::load_for_check(&cwd, arguments.config.as_deref(), &environment).map_err(
-                |error| {
-                    if arguments.check_config || arguments.check_session_paths {
-                        error
-                    } else {
-                        Failure::new(Phase::Configuration, "load-or-resolve").into()
-                    }
-                },
-            )?
+            // Load errors are allowlisted diagnostics naming the file and
+            // the problem; surface them in every check mode.
+            config::load_for_check(&cwd, arguments.config.as_deref(), &environment)?
         } else {
             config::Loader::default()
                 .load(&cwd, arguments.config.as_deref(), &environment)
@@ -334,9 +357,9 @@ async fn start() -> Result<()> {
             || !arguments.prompt.is_empty()
             || arguments.no_images
         {
-            bail!(
-                "Gateway manifests require --serve, --check-config or --check-startup without CLI prompt options"
-            );
+            return Err(config::Diagnostic::message(
+                "Gateway manifests require --serve, --check-config or --check-startup without CLI prompt options",
+            ));
         }
         let explicit_path = arguments.config.as_ref().map(|path| cwd.join(path));
         return start_gateway(
@@ -349,7 +372,9 @@ async fn start() -> Result<()> {
         .await;
     }
     if configuration.get("privateWorkspace").is_some() {
-        bail!("privateWorkspace requires a multi-agent gateway manifest");
+        return Err(config::Diagnostic::message(
+            "privateWorkspace requires a multi-agent gateway manifest (with an agents list)",
+        ));
     }
     config::apply_runtime_overrides(&mut configuration, &environment)
         .startup(Phase::Configuration, "runtime-overrides")?;
@@ -358,26 +383,30 @@ async fn start() -> Result<()> {
             .inspect_err(|error| eprintln!("Configuration: {error}"))
             .startup(Phase::Configuration, "legacy-web-retired")?;
     }
+    if arguments.serve || arguments.check_config || arguments.check_startup {
+        // A passing --check-config must mean --serve can start: known
+        // backend with a command, at least one enabled connector, and
+        // the credentials each enabled connector needs. Unknown keys
+        // warn (forward compatibility) instead of failing.
+        let warnings =
+            config::validate_single_agent_servable(
+                &configuration,
+                &environment,
+                !arguments.serve,
+            )?;
+        for warning in warnings {
+            eprintln!("Configuration warning: {warning}");
+        }
+    }
     // Validate even for --check-config, before connecting any chat service.
-    config::validate_connector_access(&configuration, &environment)
-        .inspect_err(|error| {
-            if arguments.check_config {
-                eprintln!("Connector access configuration: {error}");
-            }
-        })
-        .startup(Phase::Configuration, "connector-access")?;
+    // These messages name settings and platforms only, never values.
+    config::validate_connector_access(&configuration, &environment).map_err(|error| {
+        config::Diagnostic::message(format!("Connector access configuration: {error}"))
+    })?;
     let home = environment
         .get("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| cwd.clone());
-    if (arguments.check_config || arguments.check_startup || arguments.serve)
-        && boolean(&configuration["discord"], "enabled")
-    {
-        config::discord_bot_token(&environment).map_err(|error| {
-            eprintln!("Connector credential configuration: {error}");
-            error
-        })?;
-    }
     let sessions = environment
         .get("SESSION_BASE_DIR")
         .map(PathBuf::from)
@@ -386,6 +415,9 @@ async fn start() -> Result<()> {
         Bridge::new(configuration.clone(), environment.clone(), sessions).map_err(|error| {
             if error.is::<config::Diagnostic>() {
                 error
+            } else if arguments.check_config {
+                eprintln!("Configuration: {error}");
+                AlreadyReported.into()
             } else {
                 Failure::new(Phase::State, "bridge-initialization").into()
             }
@@ -543,10 +575,9 @@ fn verify_backend_executable(bridge: &Bridge, agent: Option<&str>) -> Result<()>
     if bridge.absolute_backend_is_unavailable(bridge.default_backend()) {
         // Only validated gateway IDs and fixed guidance leave this boundary.
         let agent = agent.map_or_else(String::new, |id| format!(" for agent {id}"));
-        eprintln!(
+        return Err(config::Diagnostic::message(format!(
             "Configured backend executable{agent} is unavailable; check the absolute command path in the agent's ACP configuration."
-        );
-        bail!("Configured backend executable is unavailable");
+        )));
     }
     Ok(())
 }
@@ -610,28 +641,31 @@ async fn start_gateway(
         .map(|_| configuration.clone());
     #[cfg(not(unix))]
     let _ = manifest_path;
-    let gateway = Gateway::load(configuration, environment)
-        .inspect_err(|error| {
-            if check_only {
-                eprintln!("Gateway configuration: {error}");
-            } else if let Some(hint) = error.downcast_ref::<config::LegacyWebRetired>() {
-                eprintln!("Gateway configuration: {hint}");
-            } else if error.to_string()
-                == "Workspace socket path is too long; use a shorter privateWorkspace.directory"
-            {
-                eprintln!(
-                    "Workspace socket path is too long; use a shorter privateWorkspace.directory"
-                );
-            }
-        })
-        .map_err(|error| {
-            let category = if error.is::<config::LegacyWebRetired>() {
-                "legacy-web-retired"
-            } else {
-                "gateway-manifest"
-            };
-            Failure::new(Phase::Configuration, category)
-        })?;
+    // Gateway manifest errors name settings, agent IDs, and requirements,
+    // never credential values; surface the specific problem in every mode
+    // instead of a generic category.
+    let gateway = Gateway::load(configuration, environment).map_err(|error| {
+        eprintln!("Gateway configuration: {error}");
+        if error.is::<config::LegacyWebRetired>() {
+            Failure::new(Phase::Configuration, "legacy-web-retired").into()
+        } else {
+            anyhow::Error::from(AlreadyReported)
+        }
+    })?;
+    for agent in &gateway.agents {
+        let warnings = config::validate_config_shape(&agent.config)
+            .and_then(|mut warnings| {
+                warnings.extend(config::validate_backend(&agent.config)?);
+                Ok(warnings)
+            })
+            .map_err(|error| {
+                eprintln!("Gateway configuration: agent {}: {error}", agent.id);
+                anyhow::Error::from(AlreadyReported)
+            })?;
+        for warning in warnings {
+            eprintln!("Configuration warning: agent {}: {warning}", agent.id);
+        }
+    }
     // Do not read or open service stores concurrently with an active gateway.
     // Configuration-only validation retains its existing lock-free behavior.
     let _lock = if check_only {
@@ -724,6 +758,9 @@ async fn start_gateway(
         .map_err(|error| {
             if error.is::<config::Diagnostic>() {
                 error
+            } else if check_only {
+                eprintln!("Gateway configuration: agent {}: {error}", agent.id);
+                AlreadyReported.into()
             } else {
                 Failure::new(Phase::State, "bridge-initialization").into()
             }
@@ -940,6 +977,9 @@ fn connector_settings(
         ),
     };
     if token.is_empty() {
+        eprintln!(
+            "{platform} connector is enabled but its credentials are missing; configure them or disable {platform}"
+        );
         return Err(Failure::new(Phase::Connector(platform), "missing-credentials").into());
     }
     Ok(Some((base, token)))
@@ -947,6 +987,9 @@ fn connector_settings(
 
 fn ensure_service_route(has_connector: bool) -> Result<()> {
     if !has_connector {
+        eprintln!(
+            "No connectors are enabled, so there is nothing to serve; enable a connector or configure Private Workspace"
+        );
         return Err(Failure::new(Phase::Configuration, "no-connectors").into());
     }
     Ok(())
@@ -1374,8 +1417,7 @@ async fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
         } => {
             use soulsteads_messaging::workspace::setup::{self, Mode, Request};
             if config.is_some() {
-                eprintln!("workspace setup takes --directory, not --config");
-                bail!("Unexpected config option");
+                bail!("workspace setup takes --directory, not --config");
             }
             let mode = if prepare {
                 Mode::Prepare
@@ -1393,10 +1435,7 @@ async fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
                 mode,
             })
             .await
-            .map_err(|error| {
-                eprintln!("Workspace setup: {error}");
-                error
-            })
+            .map_err(|error| anyhow::anyhow!("Workspace setup: {error}"))
         }
         #[cfg(unix)]
         Command::Workspace {
@@ -1618,14 +1657,10 @@ async fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
             command: WorkspaceCommand::IssueKey { directory, rotate },
         } => {
             if config.is_some() {
-                eprintln!("workspace issue-key takes --directory, not --config");
-                bail!("Unexpected config option");
+                bail!("workspace issue-key takes --directory, not --config");
             }
             let key = soulsteads_messaging::workspace::issue_access_key(&directory, rotate)
-                .map_err(|error| {
-                    eprintln!("Workspace key: {error}");
-                    error
-                })?;
+                .map_err(|error| anyhow::anyhow!("Workspace key: {error}"))?;
             println!("{key}");
             Ok(())
         }

@@ -29,6 +29,21 @@ pub fn install(request: InstallRequest) -> Result<String> {
 
 pub(crate) fn install_in(request: InstallRequest, current_directory: &Path) -> Result<String> {
     let config = absolute_from(current_directory, &request.config)?;
+    // The generated unit runs `--serve --config <path>`; installing it for
+    // a file that does not exist only defers the failure to service start.
+    // Validate existence (including for --dry-run previews) so the typo is
+    // caught here, naming the path the operator supplied.
+    match fs::metadata(&config) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => bail!(
+            "service install --config path is not a regular file: {}",
+            config.display()
+        ),
+        Err(_) => bail!(
+            "service install --config file does not exist: {} (create it first, or check the path)",
+            config.display()
+        ),
+    }
     let executable = env::current_exe().context("could not determine executable path")?;
     let run_as = match request.scope {
         Scope::User => {
@@ -439,7 +454,7 @@ fn systemd_command_word(path: &Path, label: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     #[test]
     #[cfg(target_os = "linux")]
@@ -472,6 +487,24 @@ mod tests {
         assert!(write_new(&unit, b"replacement").is_err());
         assert_eq!(fs::read(&unit).unwrap(), initial);
         assert_eq!(directory.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn install_rejects_a_missing_config_file_by_name() {
+        let directory = tempfile::tempdir().unwrap();
+        let error = install_in(
+            InstallRequest {
+                scope: Scope::User,
+                run_as: None,
+                dry_run: true,
+                config: PathBuf::from("missing-bridge.json"),
+            },
+            directory.path(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("does not exist"), "{error}");
+        assert!(error.contains("missing-bridge.json"), "{error}");
     }
 
     #[test]

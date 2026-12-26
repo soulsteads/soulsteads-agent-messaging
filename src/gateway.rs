@@ -352,9 +352,20 @@ fn prepare_agent(
         input.pointer("/telegram/skillReviews").is_none(),
         "telegram.skillReviews is not supported in a gateway manifest"
     );
+    // Wrong-typed sections/fields fail with the setting named, before
+    // normalization can coerce them away. Unknown keys only warn at
+    // startup/check time (forward compatibility), so ignore them here.
+    config::validate_config_shape(&input)?;
     let custom_whatsapp_path = input.pointer("/whatsapp/authFolder").is_some();
-    let mut config = config::normalize(input, environment)
-        .map_err(|_| anyhow::anyhow!("Invalid agent settings"))?;
+    let mut config = config::normalize(input, environment).map_err(|error| {
+        // Allowlisted diagnostics (for example a missing {env:NAME}
+        // variable) name the problem without exposing values.
+        if error.is::<config::Diagnostic>() {
+            error
+        } else {
+            anyhow::anyhow!("Invalid agent settings")
+        }
+    })?;
     config::reject_legacy_web(&config)?;
     ensure!(
         private_workspace || PLATFORMS.iter().any(|p| config[*p]["enabled"] == true),

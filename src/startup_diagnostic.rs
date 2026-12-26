@@ -50,10 +50,20 @@ pub trait ResultExt<T> {
     fn startup(self, phase: Phase, category: &'static str) -> Result<T>;
 }
 
-impl<T, E> ResultExt<T> for std::result::Result<T, E> {
+impl<T, E: Into<anyhow::Error>> ResultExt<T> for std::result::Result<T, E> {
     fn startup(self, phase: Phase, category: &'static str) -> Result<T> {
         // Do not attach an underlying error: URLs, paths and response bodies
-        // can appear even in Debug output or nested causes.
-        self.map_err(|_| Failure::new(phase, category).into())
+        // can appear even in Debug output or nested causes. Allowlisted
+        // configuration diagnostics are the exception: they are built only
+        // from setting names, variable names, and file names, and naming
+        // the specific problem is the point of the check.
+        self.map_err(|error| {
+            let error: anyhow::Error = error.into();
+            if error.is::<soulsteads_messaging::config::Diagnostic>() {
+                error
+            } else {
+                Failure::new(phase, category).into()
+            }
+        })
     }
 }

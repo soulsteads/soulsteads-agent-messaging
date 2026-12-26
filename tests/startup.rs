@@ -47,6 +47,12 @@ fn loader_reads_explicit_custom_config_path() {
 #[test]
 fn executable_help_version_and_check_do_not_start_services() {
     let directory = tempfile::tempdir().unwrap();
+    std::fs::write(
+        directory.path().join("soulsteads-messaging.json"),
+        json!({"telegram":{"enabled":true,"token":"1:fixture","allowedUsers":["1"]}})
+            .to_string(),
+    )
+    .unwrap();
     for arguments in [vec!["--help"], vec!["--version"], vec!["--check-config"]] {
         let output = Command::new(env!("CARGO_BIN_EXE_soulsteads-messaging"))
             .args(&arguments)
@@ -66,13 +72,14 @@ fn executable_check_alias_validates_isolated_config_without_starting_backend() {
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(
         directory.path().join("soulsteads-messaging.json"),
-        json!({"acp":{"command":"absent-backend"}}).to_string(),
+        json!({"acp":{"command":"absent-backend"},"telegram":{"enabled":true,"token":"1:fixture","allowedUsers":["1"]}}).to_string(),
     )
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_soulsteads-messaging"))
         .arg("--check")
         .current_dir(directory.path())
         .env_clear()
+        .env("HOME", directory.path())
         .output()
         .unwrap();
     assert!(
@@ -240,10 +247,10 @@ fn live_gateway_startup_reports_fixed_categories_without_leaking_context() {
     fs::write(&path, b"{private-response-marker").unwrap();
     let (status, output) = run("--check-startup");
     assert_eq!(status.code(), Some(1));
-    assert!(
-        output.contains("phase=configuration category=load-or-resolve"),
-        "{output}"
-    );
+    // The specific problem is named (file + parser detail) without
+    // echoing file contents or the full path.
+    assert!(output.contains("gateway.json"), "{output}");
+    assert!(output.contains("valid JSON object"), "{output}");
 }
 
 #[cfg(unix)]
@@ -263,7 +270,7 @@ fn live_and_offline_report_the_same_local_connector_configuration_errors() {
     for (connector, expected) in [
         (
             json!({"telegram":{"enabled":true,"allowedUsers":["1"]}}),
-            "phase=connector platform=telegram category=missing-credentials",
+            "telegram.token is required",
         ),
         (
             json!({"web":{"enabled":true,"port":99999}}),
@@ -271,7 +278,7 @@ fn live_and_offline_report_the_same_local_connector_configuration_errors() {
         ),
         (
             json!({"slack":{"enabled":true,"allowedUsers":["fixture"]}}),
-            "phase=configuration category=no-connectors",
+            "SLACK_BOT_TOKEN is missing",
         ),
     ] {
         let mut settings = connector;

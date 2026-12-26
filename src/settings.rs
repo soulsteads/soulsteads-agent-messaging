@@ -205,6 +205,14 @@ impl Settings {
 
     /// Checks local startup configuration without constructing stores or a Bridge.
     pub fn validate(&self) -> Result<(), Error> {
+        config::validate_config_shape(&self.normalized)
+            .and_then(|_| config::validate_backend(&self.normalized).map(|_| ()))
+            .map_err(|_| {
+                error(
+                    "invalid_shape",
+                    "Check setting types: sections are objects, enabled flags are booleans, and acp.defaultBackend names a known backend with a configured command. Run --check-config for the specific setting.",
+                )
+            })?;
         // Check receipt constraints separately for actionable diagnostics.
         config::mattermost_receipt_dir(&self.normalized)
             .and_then(|path| path.map_or(Ok(()), Disk::validate_directory))

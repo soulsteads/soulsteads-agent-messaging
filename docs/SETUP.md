@@ -88,7 +88,7 @@ The first build downloads dependencies and can take a while.
 - **Check, then run.**
 
   ```sh
-  ./target/release/soulsteads-messaging --check-config   # loads config, starts nothing
+  ./target/release/soulsteads-messaging --check-config   # validates a servable config, starts nothing
   ./target/release/soulsteads-messaging --serve          # starts enabled connectors
   ```
 
@@ -151,7 +151,14 @@ soulsteads-messaging --check-config --config gateway.json
 soulsteads-messaging --serve --config gateway.json
 ```
 
-`--check-config` checks local configuration without starting connectors. The
+`--check-config` checks local configuration without starting connectors. For
+a single-agent configuration, a passing check means `--serve` can start: the
+selected backend is known and has a launch command, at least one connector
+is enabled, and each enabled connector has its credentials. A malformed or
+unreadable configuration file fails by name instead of falling back to
+defaults, a `{env:NAME}` reference to an unset variable is reported by name,
+and unknown settings warn (so newer settings do not break older builds)
+while wrong-typed settings such as `"enabled": "true"` are errors. The
 same manifest can be passed to the [service installer](MANUAL-SERVICE.md).
 Use `--check-config`, not `--settings`, for a gateway manifest. CLI prompts and
 the interactive console still require a single-agent configuration.
@@ -660,9 +667,10 @@ as a bug report.
 
 ### The bridge exits at start-up
 
-Run `--check-config` first. A connector that is enabled but missing its
-credentials stops the bridge, and so does enabling Matrix or WhatsApp in a build
-made with `--no-default-features`.
+Run `--check-config` first; it reports the specific problem (file, setting,
+or missing environment variable) instead of a generic failure. A connector
+that is enabled but missing its credentials stops the bridge, and so does
+enabling Matrix or WhatsApp in a build made with `--no-default-features`.
 
 ### The service is running, but the bot does not reply
 

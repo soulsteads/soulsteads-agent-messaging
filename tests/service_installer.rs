@@ -46,6 +46,7 @@ fn user_dry_run_previews_explicit_gateway_unit_without_writing() {
     let home = temporary.path().join("home");
     let xdg_config_home = temporary.path().join("xdg-config");
     fs::create_dir_all(&work).unwrap();
+    fs::write(work.join("bridge config.json"), "{}").unwrap();
     let output = messaging(
         &[
             "service",
@@ -98,6 +99,7 @@ fn user_install_creates_private_unit_once_and_refuses_conflicts() {
     let home = temporary.path().join("home");
     let xdg_config_home = temporary.path().join("xdg-config");
     fs::create_dir_all(&work).unwrap();
+    fs::write(work.join("bridge.json"), "{}").unwrap();
     let first = messaging(
         &["service", "install", "--user", "--config", "bridge.json"],
         &work,
@@ -190,6 +192,7 @@ fn system_preview_requires_an_explicit_non_root_identity_without_writing() {
     let home = temporary.path().join("home");
     let xdg_config_home = temporary.path().join("xdg-config");
     fs::create_dir_all(&work).unwrap();
+    fs::write(work.join("bridge.json"), "{}").unwrap();
 
     let missing_identity = messaging(
         &[
@@ -265,4 +268,29 @@ fn system_preview_requires_an_explicit_non_root_identity_without_writing() {
     };
     assert!(rendered.contains(user), "{rendered}");
     assert!(!xdg_config_home.exists());
+}
+
+#[test]
+fn service_install_rejects_a_missing_config_file() {
+    let temporary = temporary_directory("service-config-missing-");
+    let work = temporary.path();
+    let output = messaging(
+        &[
+            "service",
+            "install",
+            "--user",
+            "--dry-run",
+            "--config",
+            "does-not-exist.json",
+        ],
+        work,
+        &work.join("home"),
+        &work.join("xdg-config"),
+    );
+    assert!(!output.status.success(), "{}", output_text(&output));
+    assert!(output.stdout.is_empty(), "{}", output_text(&output));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("does not exist"), "{stderr}");
+    assert!(stderr.contains("does-not-exist.json"), "{stderr}");
+    assert!(!stderr.contains("Chat bridge failed"), "{stderr}");
 }

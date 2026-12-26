@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Configuration errors are now specific instead of generic or silent: a
+  malformed auto-discovered `soulsteads-messaging.json` fails by name on
+  `--serve` instead of falling back to defaults, single-agent
+  `--check-config` rejects unservable configs (unknown or command-less
+  `acp.defaultBackend`, an enabled connector without credentials, or no
+  connectors enabled), wrong-typed settings are errors while unknown
+  settings warn by name, a missing `{env:NAME}` variable is reported by
+  name, and `service install` refuses a `--config` file that does not
+  exist. Rerunning `workspace setup` after editing the manifest keeps the
+  edited manifest instead of failing. See [setup guidance](docs/SETUP.md).
+
 - `telegram.nativeCommands` now defaults to `true`. After upgrade, a Telegram
   bot that does not set it syncs the scoped command menu for authorized
   private chats, receives `callback_query` updates and shows model-picker
