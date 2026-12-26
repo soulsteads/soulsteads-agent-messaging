@@ -1,0 +1,103 @@
+name: Pinned native Harness container
+on:
+  workflow_dispatch:
+  pull_request:
+    # The exact parent branch supports qualification of this intentional stack.
+    # Once the parent is merged, main remains the normal target.
+    branches: [main, fix/container-workspace-first-run]
+    paths:
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'compose.yaml'
+      - '.github/workflows/native-harness-container.yml'
+      - 'tests/fixtures/browser-container-workspace.mjs'
+      - 'tests/fixtures/container-enrollment-pty.py'
+      - 'docs/containers.md'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'src/workspace/**'
+      - 'src/workspace.rs'
+      - 'src/main.rs'
+      - 'src/config.rs'
+      - 'src/runtime/bridge_config.rs'
+      - 'assets/workspace*'
+  push:
+    branches: [main]
+    paths:
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'compose.yaml'
+      - '.github/workflows/native-harness-container.yml'
+      - 'tests/fixtures/browser-container-workspace.mjs'
+      - 'tests/fixtures/container-enrollment-pty.py'
+      - 'docs/containers.md'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'src/workspace/**'
+      - 'src/workspace.rs'
+      - 'src/main.rs'
+      - 'src/config.rs'
+      - 'src/runtime/bridge_config.rs'
+      - 'assets/workspace*'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
+
+permissions:
+  contents: read
+jobs:
+  native-harness:
+    name: Native Harness image (Linux amd64, ${{ matrix.engine }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [docker, podman]
+    env:
+      ENGINE: ${{ matrix.engine }}
+      IMAGE: localhost/soulsteads-agent-messaging:smoke-soulsteads
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Confirm native Linux amd64 runner
+        run: test "$(uname -s):$(uname -m)" = Linux:x86_64
+      - name: Install Podman if needed
+        if: matrix.engine == 'podman'
+        run: |
+          if ! command -v podman >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y podman
+          fi
+      - name: Set up Docker Buildx
+        if: matrix.engine == 'docker'
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - name: Warm Docker dependency layers
+        if: matrix.engine == 'docker'
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          target: rust-deps
+          cache-from: type=gha,scope=messaging-rust-deps-linux-amd64-v1
+      - name: Build optional pinned Harness image with Docker
+        if: matrix.engine == 'docker'
+        run: docker buildx build --load --target harnesses-with-soulsteads --tag "$IMAGE" .
+      - name: Build optional pinned Harness image with Podman
+        if: matrix.engine == 'podman'
+        run: podman build --target harnesses-with-soulsteads --tag "$IMAGE" .
+      - name: Existing bundled agents still pass offline smoke
+        run: sh scripts/smoke-harness-container.sh "$ENGINE" "$IMAGE"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Actual native Harness Workspace first reply and container replacement
+        env:
+          PLAYWRIGHT_CHROMIUM_EXECUTABLE: /usr/bin/google-chrome
+        run: |
+          set -euo pipefail
+          browser_dir="$RUNNER_TEMP/messaging-native-harness-browser"
+          npm install --prefix "$browser_dir" --no-save --ignore-scripts --no-audit --no-fund 'playwright@1.65.1'
+          export SOULSTEADS_PLAYWRIGHT_MODULE="$browser_dir/node_modules/playwright/index.mjs"
+          node tests/fixtures/browser-container-workspace.mjs "$ENGINE" "$IMAGE" soulsteads

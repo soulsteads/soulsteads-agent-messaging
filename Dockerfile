@@ -74,4 +74,44 @@ ENV PATH=/opt/harnesses/node_modules/.bin:$PATH \
     XDG_STATE_HOME=/data/home/.local/state XDG_CACHE_HOME=/data/home/.cache
 USER 10001:10001
 
+# Optional fourth backend, pinned to the reviewed public v0.3.0 release assets.
+# Download in a throwaway build stage. Never mix a mutable host install,
+# credential, or unverified archive with the final runtime.
+FROM docker.io/library/debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS native-harness-release
+ARG TARGETARCH
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+# tag v0.3.0, source 83362bfecdc0f75c77616d772f115a5956c30812.
+# These exact published asset digests were checked against SHA256SUMS and the downloaded files.
+RUN set -eu; \
+    case "${TARGETARCH:-$(uname -m)}" in \
+      amd64|x86_64) arch=amd64; sha=aea0deb4513416cb966df64493e5c967e255cf2659fbc7a93290f01877214e6c ;; \
+      arm64|aarch64) arch=arm64; sha=74cc87d0d18832a43b57e123b857b0f5ba45bcece649e8817ca03ab1a6958f62 ;; \
+      *) echo "No pinned native Harness for this architecture" >&2; exit 1 ;; \
+    esac; \
+    archive="soulsteads-harness-0.3.0-linux-$arch.tar.gz"; \
+    curl --fail --location --silent --show-error --retry 3 --proto '=https' --proto-redir '=https' \
+      "https://github.com/soulsteads/soulsteads-agent-harness/releases/download/v0.3.0/$archive" \
+      --output "/tmp/$archive"; \
+    printf '%s  %s\n' "$sha" "/tmp/$archive" | sha256sum --strict --check; \
+    install -d -m 0755 /opt/harness-release/bin /opt/harness-release/doc; \
+    tar -xOzf "/tmp/$archive" -- soulsteads-harness > /opt/harness-release/bin/soulsteads-harness; \
+    chmod 0755 /opt/harness-release/bin/soulsteads-harness; \
+    for member in LICENSE NOTICE THIRD-PARTY-NOTICES THIRD-PARTY-NOTICES.sha256; do \
+      tar -xOzf "/tmp/$archive" -- "$member" > "/opt/harness-release/doc/$member"; \
+      test -s "/opt/harness-release/doc/$member"; \
+      chmod 0644 "/opt/harness-release/doc/$member"; \
+    done; \
+    test "$(/opt/harness-release/bin/soulsteads-harness --version)" = "soulsteads-harness 0.3.0"; \
+    rm "/tmp/$archive"
+
+# Leave both existing variants unchanged. This explicit target adds the
+# release-pinned Soulsteads Harness to Pi, OpenCode and Codex.
+FROM harnesses AS harnesses-with-soulsteads
+USER 0:0
+COPY --from=native-harness-release /opt/harness-release/bin/soulsteads-harness /usr/local/bin/
+COPY --from=native-harness-release /opt/harness-release/doc/ /usr/share/doc/soulsteads-harness/
+USER 10001:10001
+
 FROM base AS runtime

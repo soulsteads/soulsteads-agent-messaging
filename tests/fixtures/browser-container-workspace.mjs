@@ -1,4 +1,4 @@
-// Container acceptance test using actual packaged Messaging and Pi with a local fixture provider.
+// Container acceptance using packaged Messaging and Pi or Soulsteads Harness, with a local fixture provider.
 // No external chat account, provider credential, or untrusted browser origin is used.
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
@@ -8,8 +8,12 @@ import {randomBytes} from 'node:crypto';
 import {resolve} from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 
-const [engine, image] = process.argv.slice(2);
-assert(['docker','podman'].includes(engine) && image);
+const [engine, image, backendKind='pi'] = process.argv.slice(2);
+assert(['docker','podman'].includes(engine) && image && ['pi','soulsteads'].includes(backendKind));
+const nativeHarness=backendKind==='soulsteads';
+const harnessProfile='/data/home/.soulsteads/harness';
+const harnessConfig=harnessProfile+'/agent.toml';
+const harnessHome=harnessProfile+'/state';
 const id = 'messaging-workspace-' + randomBytes(8).toString('hex');
 const compose = engine === 'docker';
 const volume = compose ? id + '_data' : id;
@@ -81,19 +85,38 @@ async function ready(){
   }
   assert.fail('Workspace did not become ready at the printed loopback URL');
 }
-const expectedReply='PI_CONTAINER_WORKSPACE_OK';
+const expectedReply=nativeHarness?'Release notes belong in docs/ (notes.txt).':'PI_CONTAINER_WORKSPACE_OK';
+const expectedRequests=nativeHarness?2:1;
 let providerRequests=0, invalidRequest=false;
 const provider=createServer(async (req,res)=>{
   try {
     assert.equal(req.method,'POST');
     assert.equal(req.url,'/v1/chat/completions');
-    assert.equal(req.headers.authorization,'Bearer disposable-container-fixture');
+    if(nativeHarness)assert.equal(req.headers.authorization,undefined);
+    else assert.equal(req.headers.authorization,'Bearer disposable-container-fixture');
     let input='';
     for await(const bytes of req) input+=bytes.toString();
     const body=JSON.parse(input);
-    assert.equal(body.model,'fixture');
+    assert.equal(body.model,nativeHarness?'qa-fixture':'fixture');
     assert(body.messages.some(m=>m.role==='user' && JSON.stringify(m.content).includes('Container onboarding test')));
     providerRequests++;
+    if(nativeHarness){
+      const tools=body.messages.filter(message=>message.role==='tool');
+      let message;
+      if(providerRequests===1){
+        assert(!tools.length);
+        assert(body.tools.some(t=>t.function?.name==='read_file'));
+        message={role:'assistant',tool_calls:[{id:'container-read',type:'function',
+          function:{name:'read_file',arguments:JSON.stringify({path:'notes.txt'})}}]};
+      }else{
+        assert.equal(providerRequests,2);
+        assert(tools.some(tool=>tool.tool_call_id==='container-read'&&JSON.stringify(tool.content).includes('Release notes belong in docs/.')));
+        message={role:'assistant',content:expectedReply};
+      }
+      res.writeHead(200,{'Content-Type':'application/json'});
+      res.end(JSON.stringify({model:'qa-fixture',choices:[{message,finish_reason:message.tool_calls?'tool_calls':'stop'}]}));
+      return;
+    }
     const chunk=(delta,finish_reason)=>'data: '+JSON.stringify({
       id:'fixture',object:'chat.completion.chunk',created:1,model:'fixture',
       choices:[{index:0,delta,finish_reason}]
@@ -137,7 +160,21 @@ try{
   // A truly empty named volume must work as the shipped UID, with no root chown helper.
   oneshot(['-ec','test "$(id -u)" = 10001; test "$(stat -c "%u:%a" /data)" = 10001:700; test -w "$HOME"'],
     {entrypoint:'sh',label:'Initial volume ownership'});
-  const prepared=oneshot(['workspace','setup','--prepare','--backend','pi','--port',String(port)],{label:'Workspace setup'});
+  const prepareArgs=['workspace','setup','--prepare','--backend',backendKind,'--port',String(port)];
+  if(nativeHarness){
+    oneshot(['-ec','test "$(soulsteads-harness --version)" = "soulsteads-harness 0.3.0"; for notice in LICENSE NOTICE THIRD-PARTY-NOTICES THIRD-PARTY-NOTICES.sha256; do test -s "/usr/share/doc/soulsteads-harness/$notice"; test "$(stat -c "%u:%a" "/usr/share/doc/soulsteads-harness/$notice")" = 0:644; done'],
+      {entrypoint:'sh',label:'Pinned native release and distribution notices'});
+    // Both official release archives contain identical notice bytes.
+    const noticeChecks="64a08eb55feac2fb7296c1b1999392e35852bc2339d978ae7fc893c6ee31d351  /usr/share/doc/soulsteads-harness/LICENSE\n9b44a8eaf99bc3c2209e45c9c1fd86144c35397bb2b587f58c7b9e7218539065  /usr/share/doc/soulsteads-harness/NOTICE\n531900f5170b48d82d94404f2d570c37e8a292800c3cc35dd6bcb1631f8327ec  /usr/share/doc/soulsteads-harness/THIRD-PARTY-NOTICES\n5abf9919ca2829369fa9bc16be65091497351448e0bb313cc4d42d81c3304d97  /usr/share/doc/soulsteads-harness/THIRD-PARTY-NOTICES.sha256\n";
+    oneshot(['-ec','sha256sum --strict --check - >/dev/null'],{entrypoint:'sh',input:noticeChecks,label:'Exact published notice hashes'});
+    const config='[agent]\nid = "reader"\ninstructions = "Use read_file on notes.txt."\n'
+      +'[provider]\nbase_url = "http://127.0.0.1:'+providerPort+'/v1"\nmodel = "qa-fixture"\n'
+      +'[grants]\nworkspace = "/data/workspace"\ntools = ["read_file"]\n';
+    oneshot(['-ec','umask 077; mkdir -p "$1" "$2"; set -C; cat > "$3"; printf "%s\\n" "Release notes belong in docs/." > /data/workspace/notes.txt',
+      'sh',harnessProfile,harnessHome,harnessConfig],{entrypoint:'sh',input:config,label:'Private native Harness fixture profile'});
+    prepareArgs.push('--harness-config',harnessConfig,'--harness-home',harnessHome);
+  }
+  const prepared=oneshot(prepareArgs,{label:'Workspace setup'});
   assert(prepared.includes('Prepared '+origin+'/; nothing started.'), 'Preparation did not print the exact URL');
   oneshot(['-ec','test "$(stat -c "%u:%a" "$1")" = 10001:600; test "$(stat -c "%u:%a" "$2")" = 10001:700','sh',manifest,root+'/workspace'],
     {entrypoint:'sh',label:'Private manifest and state modes'});
@@ -157,7 +194,7 @@ try{
     'value.agents[0].config.acp.backends={pi:{env:{PI_CODING_AGENT_DIR:p,PI_OFFLINE:"1"}}};',
     'fs.writeFileSync(manifest,JSON.stringify(value));'
   ].join('\n');
-  oneshot(['-e',setupProfile,manifest,'http://127.0.0.1:'+providerPort+'/v1'],{entrypoint:'node',label:'Disposable Pi native profile'});
+  if(!nativeHarness)oneshot(['-e',setupProfile,manifest,'http://127.0.0.1:'+providerPort+'/v1'],{entrypoint:'node',label:'Disposable Pi native profile'});
   oneshot(['--check-startup','--config',manifest],{label:'Offline startup preflight'});
   const firstId=start();
   assert(firstId);
@@ -189,17 +226,17 @@ try{
     const agents=view?.agents?.map(a=>({id:a.id,defaultBackend:a.defaultBackend}));
     console.log(label+' configuration status '+response.status()+' agents '+JSON.stringify(agents??[]));
     assert.equal(response.status(),200);
-    assert(agents.some(agent=>agent.id==='local'&&agent.defaultBackend==='pi'));
+    assert(agents.some(agent=>agent.id==='local'&&agent.defaultBackend===backendKind));
   }
   await checkConfiguration('Before first turn');
-  // First reply via the real browser, gateway, ACP adapter, and bundled Pi.
+  // First reply via the real browser, gateway, ACP adapter, and selected bundled native client.
   await selectLocal(first);
-  await first.page.getByRole('textbox',{name:'Message',exact:true}).fill('Container onboarding test');
+  await first.page.getByRole('textbox',{name:'Message',exact:true}).fill(nativeHarness?'Container onboarding test: read notes.txt and report the location.':'Container onboarding test');
   await first.page.getByRole('button',{name:'Send message',exact:true}).click();
   await first.page.getByText(expectedReply,{exact:true}).waitFor({timeout:60000});
-  assert.equal(providerRequests,1,'Exactly one local model request');
+  assert.equal(providerRequests,expectedRequests,'Exact local model request count');
   assert(!invalidRequest,'Unexpected local model request');
-  console.log(engine+': actual owner enrollment/login, visible packaged Pi fixture reply and exactly one loopback model request passed.');
+  console.log(engine+' '+backendKind+': actual owner enrollment/login, visible packaged fixture reply and exact loopback model request count passed.');
   // A rendered streaming reply is not necessarily a completed turn.
   // Require the authoritative terminal state, not just a text fragment.
   let completed=false;
@@ -223,7 +260,7 @@ try{
   const panel=first.page.locator('#workspace-configuration');
   const backend=panel.getByRole('combobox',{name:'Default backend',exact:true});
   try{
-    assert.equal(await backend.inputValue(),'pi');
+    assert.equal(await backend.inputValue(),backendKind);
   }catch(error){
     // All credentials and content in this specific test are disposable fixtures.
     // Report only the UI's bounded status and structural diagnostics, not HTML or response bodies.
@@ -258,11 +295,18 @@ try{
   await second.page.getByRole('button',{name:'Configuration',exact:true}).click();
   const retained=second.page.locator('#workspace-configuration').getByRole('combobox',{name:'Default backend',exact:true});
   assert.equal(await retained.inputValue(),'codex');
-  assert.equal(providerRequests,1,'Recreation must not replay a prompt');
+  assert.equal(providerRequests,expectedRequests,'Recreation must not replay a prompt');
   await second.context.close();
   stop();
+  if(nativeHarness){
+    const sessions=JSON.parse(oneshot(['--config',harnessConfig,'--home',harnessHome,'sessions'],
+      {entrypoint:'soulsteads-harness',label:'Read retained native Harness sessions'}));
+    assert.equal(sessions.agent_id,'reader');
+    assert.equal(sessions.sessions.length,1,'Recreated container keeps the original native Harness session');
+    assert.equal(providerRequests,expectedRequests,'Session read must not replay inference');
+  }
   assert.throws(()=>oneshot(['workspace','issue-enrollment','--directory',root+'/workspace'],{tty:true,label:'Second enrollment'}),'Enrolled owner must not be replaced');
-  console.log(engine+': fresh private volume, exact loopback URL, Chromium owner enrollment, actual bundled Pi local reply, config edit, logout, container replacement, retained transcript/owner/settings, no replay passed.');
+  console.log(engine+' '+backendKind+': fresh private volume, exact loopback URL, Chromium owner enrollment, actual packaged backend local reply, config edit, logout, container replacement, retained transcript/owner/settings, no replay passed.');
 }finally{
   if(browser)await browser.close();
   cleanup();
