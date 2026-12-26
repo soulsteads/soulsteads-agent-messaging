@@ -94,7 +94,10 @@ try{
   await shot(mobile.page,'welcome-mobile');
   await mobile.page.getByRole('button',{name:'Continue setup',exact:true}).click();
   await mobile.page.getByRole('heading',{name:'Connect your first backend',exact:true}).waitFor();
-  assert.match(await mobile.page.locator('#configuration-fields').innerText(),/workspace setup --complete --prepare --backend codex/);
+  const initialSelector=mobile.page.getByRole('combobox',{name:'Backend for your first agent',exact:true});
+  const initialSave=mobile.page.getByRole('button',{name:'Save backend and continue',exact:true});
+  assert.equal(await initialSelector.locator('option[value="codex"]').isDisabled(),true,'An absent launcher must not be selectable');
+  assert.equal(await initialSave.isDisabled(),true,'No backend may be staged without explicit selection');
   assert.equal(await mobile.page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
   await shot(mobile.page,'guide-mobile');
   assert.deepEqual(await readFile(manifest),previous);
@@ -105,6 +108,10 @@ try{
   assert.ok(fixture.includes(marker));
   await writeFile(codex,fixture.replace(marker,marker+'        assert params["cwd"] == '+JSON.stringify(project)+'\n'),{mode:0o700});
   await chmod(codex,0o700);
+  await mobile.page.getByRole('button',{name:'Refresh detected backends',exact:true}).click();
+  await mobile.page.waitForFunction(()=>document.querySelector('#setup-only-backend option[value="codex"]')?.disabled===false);
+  assert.equal(await initialSave.isDisabled(),true,'Detected launcher is not consent to save');
+  assert.deepEqual(await readFile(manifest),previous,'Refreshing candidates must not edit the empty manifest');
   const completion=[...options,'--complete','--backend','codex','--agent-directory',project];
   assert.notEqual(spawnSync(binary,completion,{env,cwd:root}).status,0,'Running setup-only listener excludes completion');
   assert.deepEqual(await readFile(manifest),previous);
