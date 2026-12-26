@@ -209,6 +209,52 @@ fn safe_text(s: &str) -> bool {
     s.len() <= 1024 && !s.chars().any(char::is_control) && !s.contains("{env:")
 }
 
+/// Fixed diagnostic: never include host-controlled field names or values.
+#[derive(Debug)]
+pub(super) struct AttachmentRangeError(pub &'static str);
+impl std::fmt::Display for AttachmentRangeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+impl std::error::Error for AttachmentRangeError {}
+
+struct AttachmentRange {
+    max: u64,
+    error: &'static str,
+    help: &'static str,
+}
+
+fn attachment_range(connector: &str, key: &str) -> Option<AttachmentRange> {
+    use crate::media::{
+        TELEGRAM_MAX_ATTACHMENT_BYTES, TELEGRAM_MAX_ATTACHMENT_FILES,
+        WORKSPACE_MAX_ATTACHMENT_BYTES, WORKSPACE_MAX_ATTACHMENT_FILES,
+    };
+    Some(match (connector, key) {
+        ("web", "attachments.maxFileBytes") => AttachmentRange {
+            max: WORKSPACE_MAX_ATTACHMENT_BYTES as u64,
+            error: "Workspace image size must be a whole number from 1 to 5242880 bytes (5 MiB).",
+            help: "Configured per-image ceiling: 1 to 5242880 bytes (5 MiB). The selected backend can impose lower per-image and combined-byte limits; the composer shows its current limits.",
+        },
+        ("web", "attachments.maxFilesPerMessage") => AttachmentRange {
+            max: WORKSPACE_MAX_ATTACHMENT_FILES as u64,
+            error: "Workspace images per message must be a whole number from 1 to 4.",
+            help: "Configured ceiling: 1 to 4 images per message. The selected backend's combined-byte budget also applies.",
+        },
+        ("telegram", "attachments.maxFileBytes") => AttachmentRange {
+            max: TELEGRAM_MAX_ATTACHMENT_BYTES,
+            error: "Telegram attachment size must be a whole number from 1 to 20971520 bytes (20 MiB).",
+            help: "Configured per-file ceiling: 1 to 20971520 bytes (20 MiB). The connector or provider may reject individual attachments.",
+        },
+        ("telegram", "attachments.maxFilesPerMessage") => AttachmentRange {
+            max: TELEGRAM_MAX_ATTACHMENT_FILES,
+            error: "Telegram attachments per message must be a whole number from 1 to 16.",
+            help: "Configured ceiling: 1 to 16 attachments per message; Telegram and the backend may impose additional limits.",
+        },
+        _ => return None,
+    })
+}
+
 fn valid(kind: &str, value: &Value) -> bool {
     match kind {
         "boolean" => value.is_boolean(),
@@ -273,7 +319,23 @@ pub(super) fn connector_cards(raw: &Value, effective: &Value) -> Value {
                         "text" => json!(""),
                         _ => Value::Null,
                     });
-                json!({"key":key,"label":label,"kind":kind,"value":value})
+                let mut field = json!({"key":key,"label":label,"kind":kind,"value":value});
+                if let Some(range) = attachment_range(id, key) {
+                    field["min"] = json!(1);
+                    field["max"] = json!(range.max);
+                    let mut help = range.help.to_owned();
+                    // Do not silently rewrite a legacy or host-authored value.
+                    // Preserve its previous safe readback, and describe the
+                    // actual runtime clamp separately from saved configuration.
+                    if at(&raw[id], key).and_then(Value::as_u64)
+                        .is_some_and(|saved| saved > range.max || saved == 0)
+                    {
+                        help.push_str(" Existing saved values outside this range are retained until edited. Runtime limits still apply.");
+                        field["savedOutsideRange"] = json!(true);
+                    }
+                    field["help"] = json!(help);
+                }
+                field
             })
             .collect();
         let mut card = json!({"id":id,"fields":settings,"setupGuidance":setup_guidance(id),
@@ -331,6 +393,11 @@ pub(super) fn update_connector(
             !host_managed_list(&raw[connector], key, kind),
             "Unknown or host-managed setting"
         );
+        if let Some(range) = attachment_range(connector, key)
+            && !value.as_u64().is_some_and(|value| (1..=range.max).contains(&value))
+        {
+            return Err(AttachmentRangeError(range.error).into());
+        }
         ensure!(valid(kind, value), "Invalid value for {label}");
     }
     let root = raw
@@ -581,6 +648,51 @@ mod tests {
         );
         update_connector(&mut raw, "telegram", changes(json!({"enabled":true}))).unwrap();
         assert_eq!(raw["telegram"]["allowedUsers"], initial);
+    }
+
+    #[test]
+    fn attachment_ranges_preserve_existing_values_and_reject_new_oversized_edits() {
+        let mut raw = json!({
+            "web": {"attachments":{"enabled":true,"maxFilesPerMessage":5,"maxFileBytes":6291456}},
+            "telegram": {"attachments":{"enabled":true,"maxFilesPerMessage":17,"maxFileBytes":22020096}}
+        });
+        let before = raw.clone();
+        let effective = crate::config::normalize(raw.clone(), &Default::default()).unwrap();
+        let cards = connector_cards(&raw, &effective);
+        let limits = |id: &str, key: &str| {
+            cards.as_array().unwrap().iter().find(|card| card["id"] == id).unwrap()["fields"]
+                .as_array().unwrap().iter().find(|field| field["key"] == key).unwrap()
+        };
+        for (id, key, saved, cap) in [
+            ("web", "attachments.maxFilesPerMessage", 5, 4),
+            ("web", "attachments.maxFileBytes", 6291456, 5242880),
+            ("telegram", "attachments.maxFilesPerMessage", 17, 16),
+            ("telegram", "attachments.maxFileBytes", 22020096, 20971520),
+        ] {
+            let field = limits(id, key);
+            assert_eq!(field["value"], saved);
+            assert_eq!(field["min"], 1);
+            assert_eq!(field["max"], cap);
+            assert_eq!(field["savedOutsideRange"], true);
+            for invalid in [json!(0), json!(cap + 1), json!(1.5)] {
+                let error = update_connector(
+                    &mut raw, id, Map::from_iter([(key.into(), invalid)]),
+                ).unwrap_err();
+                assert!(error.downcast_ref::<AttachmentRangeError>().is_some());
+                assert_eq!(raw, before);
+            }
+        }
+        // Unrelated edits may not rewrite a grandfathered numeric value.
+        update_connector(&mut raw, "web", changes(json!({"attachments.enabled":false}))).unwrap();
+        assert_eq!(raw["web"]["attachments"]["maxFilesPerMessage"], 5);
+        assert_eq!(raw["web"]["attachments"]["maxFileBytes"], 6291456);
+        update_connector(&mut raw, "web",
+            changes(json!({"attachments.maxFilesPerMessage":4,"attachments.maxFileBytes":5242880}))).unwrap();
+        assert_eq!(raw["web"]["attachments"]["maxFilesPerMessage"], 4);
+        assert_eq!(raw["web"]["attachments"]["maxFileBytes"], 5242880);
+        assert_eq!(raw["telegram"], before["telegram"]);
+        update_connector(&mut raw, "telegram",
+            changes(json!({"attachments.maxFilesPerMessage":16,"attachments.maxFileBytes":20971520}))).unwrap();
     }
 
     #[test]

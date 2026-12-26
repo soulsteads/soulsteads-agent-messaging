@@ -1632,6 +1632,13 @@ fn configure_workspace_cli(agent: &str, command: SetupEdit, config: Option<PathB
                         "incomplete or unavailable"
                     }
                 );
+                for limit in connector["attachmentLimits"].as_array().into_iter().flatten() {
+                    println!("    {}: saved {}; supported maximum {}{}",
+                        limit["label"].as_str().unwrap_or("Attachment limit"),
+                        limit["value"].as_u64().map(|value| value.to_string()).unwrap_or_else(|| "unavailable".into()),
+                        limit["max"].as_u64().unwrap_or(0),
+                        if limit["savedOutsideRange"] == true { " (saved value retained; runtime limits apply)" } else { "" });
+                }
             }
         }
         return Ok(());

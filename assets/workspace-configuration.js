@@ -56,12 +56,33 @@
       if (field.kind === 'list') return input.value.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
       return input.value;
     };
+    let baselineValue = field.value, legacyRange = field.savedOutsideRange;
+    const applyBounds = () => {
+      if (field.kind !== 'number' || !Number.isSafeInteger(field.min) || !Number.isSafeInteger(field.max)) return;
+      // Existing above-cap values remain readable and unchanged; an unrelated
+      // valid edit must not be blocked by an untouched legacy number.
+      const sameLegacy = legacyRange && equal(read(), baselineValue);
+      if (sameLegacy) {
+        input.removeAttribute('min');
+        input.removeAttribute('max');
+      } else {
+        input.min = String(field.min);
+        input.max = String(field.max);
+      }
+    };
     const write = (value) => {
       if (field.kind === 'boolean') input.checked = !!value;
       else input.value = field.kind === 'list' ? (value ?? []).join('\n') : (value ?? '');
+      applyBounds();
     };
     write(field.value);
-    return {key: field.key, input, read, write};
+    input.addEventListener('input', applyBounds);
+    const markSaved = () => {
+      baselineValue = read();
+      if (Number.isSafeInteger(baselineValue) && baselineValue >= field.min && baselineValue <= field.max) legacyRange = false;
+      applyBounds();
+    };
+    return {key: field.key, input, read, write, help: field.help, markSaved};
   }
   function addForm(parent, key, fields, makeBody, canSave = () => true) {
     const element = node('form'), fieldset = node('fieldset');
@@ -76,8 +97,9 @@
       const label = node('label');
       if (f.input.type === 'checkbox') label.className = 'configuration-check';
       label.append(node('span', f.label), f.input);
-      if (f.input.tagName === 'TEXTAREA') {
-        const help = node('small', 'One entry per line.');
+      if (f.input.tagName === 'TEXTAREA' || f.help) {
+        const helpText = [f.input.tagName === 'TEXTAREA' ? 'One entry per line.' : '', f.help || ''].filter(Boolean).join(' ');
+        const help = node('small', helpText);
         help.id = `configuration-help-${forms.length}-${fieldset.childElementCount}`;
         f.input.setAttribute('aria-describedby', help.id);
         const field = node('div');
@@ -109,7 +131,7 @@
         if (state.locked) return;
         model = next;
         liveReceivedAt = performance.now();
-        for (const f of fields) baseline.set(f.key, f.read());
+        for (const f of fields) { baseline.set(f.key, f.read()); f.markSaved?.(); }
         retained.delete(key);
         result.textContent = 'Saved. Restart the service to apply.';
         statusText('Saved changes are waiting for a service restart.');
