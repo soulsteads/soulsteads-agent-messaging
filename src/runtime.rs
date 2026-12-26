@@ -336,6 +336,12 @@ pub trait Sink: Send + Sync {
         self.emit(json!({"type":"response","text":text})).await
     }
 
+    /// Announce a context queue. Connectors whose ordinary sends allow
+    /// ambiguous success must require an affirmative receipt here.
+    async fn emit_handoff_queue(&self, text: &str) -> Result<()> {
+        self.emit(json!({"type":"response","text":text})).await
+    }
+
     /// Trusted in-process identity of the Mattermost server and authenticated bot.
     fn mattermost_receipt_identity(&self, _event: &Event) -> Option<String> {
         None

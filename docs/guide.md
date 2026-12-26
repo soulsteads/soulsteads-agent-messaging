@@ -22,6 +22,41 @@
 - [Connect WhatsApp to an agent](WHATSAPP.md)
 - [Run Agent Messaging in a container](containers.md)
 
+## Carry context when switching backends
+
+Context handoff is off by default. Set `backendContextHandoff` to `true` in the
+specific `telegram`, `matrix`, `mattermost`, `slack`, `discord`, or `whatsapp`
+configuration section and allow exactly one user on that connector. This does
+not change who may use the bot or register new app commands.
+
+| Chat app | Scope |
+| --- | --- |
+| Matrix and Mattermost | Same thread; `threadIsolation: true` is required. |
+| Slack | Same thread or an unthreaded DM; `threadIsolation: true` is required. |
+| Telegram | Same topic or non-topic chat; `threadIsolation: true` is required. |
+| Discord | Same channel ID; a Discord thread has its own channel ID. |
+| WhatsApp | Same chat, including the linked account's self-chat. |
+
+After a completed text turn, send `/backend NAME --carry` as an ordinary chat
+message, addressed to the bot as usual (for example, `!oc /backend codex --carry`
+if `!oc` is your trigger). Where the app reserves slash commands, use the
+trigger before the command so the chat app sends it as ordinary text. Then send
+your next plain-text prompt in the same conversation. The switch command does
+not launch the target; the next prompt starts a fresh session in the same
+workspace with bounded excerpts from recent completed user and assistant text.
+Your old backend stays selected unless the target completes a usable text reply.
+If a message arrives while the queue confirmation is still being delivered and
+the bot reports it did not run, send it again after the confirmation settles.
+
+Review which providers may receive those excerpts before enabling this. No
+attachments, tool calls or results, approvals, or private reasoning are carried.
+The queue and excerpts are kept in memory and do not survive a restart. Send
+`/cancel` (addressed as usual) to stop a queued or starting handoff. A cancellation
+cannot retract text already sent to the target. The prior native session is not
+deleted. Ordinary `/backend NAME` is unchanged. OpenCode profile-copy mode and
+targets with Agent Messaging peer tools are not supported by this option. The
+[Private Workspace](PRIVATE-WORKSPACE.md) has its own backend-switch flow.
+
 ## Architecture and verification
 
 - [API qualification boundaries](API-QUALIFICATION.md)

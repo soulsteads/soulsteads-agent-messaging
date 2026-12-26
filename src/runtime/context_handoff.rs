@@ -180,12 +180,26 @@ type Receipt<'a> = (&'a Store, Scope);
 
 impl Bridge {
     pub(super) fn handoff_enabled(&self, event: &Event) -> bool {
-        event.platform == "mattermost"
-            && !event.thread.is_empty()
+        let platform = event.platform.as_str();
+        let config = &self.config[platform];
+        // Discord thread channels and WhatsApp chats already have their own
+        // room IDs. Never fold a provider's explicit thread into a room-wide
+        // handoff, or opt a non-chat runtime into this control.
+        let scoped = match platform {
+            "mattermost" | "matrix" => {
+                !event.thread.is_empty() && config["threadIsolation"] == true
+            }
+            // Disallow room-wide bindings here: a topic or DM-thread reply
+            // would otherwise share the binding of an unthreaded event.
+            "slack" | "telegram" => config["threadIsolation"] == true,
+            "discord" | "whatsapp" => event.thread.is_empty(),
+            _ => false,
+        };
+        scoped
+            && !event.room.is_empty()
             && !event.user.is_empty()
-            && self.config["mattermost"]["threadIsolation"] == true
-            && self.config["mattermost"]["backendContextHandoff"] == true
-            && self.allowed_users("mattermost") == [event.user.as_str()]
+            && config["backendContextHandoff"] == true
+            && self.allowed_users(platform) == [event.user.as_str()]
     }
 
     pub(super) async fn handoff_cancel_slot(
@@ -196,7 +210,7 @@ impl Bridge {
         if !query.eq_ignore_ascii_case("/cancel") || !self.handoff_enabled(event) {
             return None;
         }
-        let key = format!("mattermost\0{}", self.context(event));
+        let key = format!("{}\0{}", event.platform, self.context(event));
         self.sessions
             .lock()
             .await
@@ -207,11 +221,11 @@ impl Bridge {
 
     pub(super) async fn handoff_workspace(
         &self,
+        platform: &str,
         context: &str,
         state: &Conversation,
         target: &str,
     ) -> Result<PathBuf> {
-        const PLATFORM: &str = "mattermost";
         self.backend_switch_status(target)?;
         let source = &state.backend;
         if source == target || !state.handoff.ready() {
@@ -224,10 +238,10 @@ impl Bridge {
         let cwd = client.working_directory();
         let active = client.session_id().await;
         let identity = self.backend_identity(source)?;
-        if self.selected(PLATFORM, context)? != *source
+        if self.selected(platform, context)? != *source
             || !self
                 .store
-                .get(PLATFORM, context, source)?
+                .get(platform, context, source)?
                 .is_some_and(|entry| {
                     entry.backend_id == identity
                         && Path::new(&entry.cwd) == cwd
@@ -237,7 +251,7 @@ impl Bridge {
             bail!("The source binding changed; no context was transferred.");
         }
         #[cfg(feature = "agent-network")]
-        if self.agent_tool_owner(PLATFORM, context, target) {
+        if self.agent_tool_owner(platform, context, target) {
             bail!("Context handoff requires a target without agent-network tools.");
         }
         if target == "opencode"
@@ -248,12 +262,12 @@ impl Bridge {
         }
         let target_root = self
             .agent_home(target)?
-            .unwrap_or_else(|| super::session_dir(&self.workspace, PLATFORM, context));
+            .unwrap_or_else(|| super::session_dir(&self.workspace, platform, context));
         let target_id = self.backend_identity(target)?;
         if std::fs::canonicalize(target_root).ok().as_deref() != Some(cwd)
             || self
                 .store
-                .get(PLATFORM, context, target)?
+                .get(platform, context, target)?
                 .is_some_and(|entry| Path::new(&entry.cwd) != cwd || entry.backend_id != target_id)
         {
             bail!("Context handoff requires the same workspace and an unchanged target binding.");
@@ -282,7 +296,8 @@ impl Bridge {
                     .await;
             }
             (
-                self.handoff_workspace(context, &state, target).await?,
+                self.handoff_workspace(&event.platform, context, &state, target)
+                    .await?,
                 state.handoff.prompt(&event.text),
             )
         };

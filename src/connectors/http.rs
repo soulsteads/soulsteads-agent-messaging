@@ -1472,6 +1472,16 @@ impl Sink for PlatformSink {
         }
     }
 
+    async fn emit_handoff_queue(&self, text: &str) -> Result<()> {
+        let event = self.reply_event();
+        if self.platform.kind == "telegram" {
+            return crate::connectors::telegram::outbound::send_confirmed_reply(&self.platform, &event, text).await;
+        }
+        let id = self.platform.send(&event, text).await?;
+        anyhow::ensure!(!id.is_empty(), "Chat provider did not confirm the handoff notice");
+        Ok(())
+    }
+
     fn mattermost_receipt_identity(&self, event: &Event) -> Option<String> {
         if self.platform.kind != "mattermost"
             || !self.activity_threaded

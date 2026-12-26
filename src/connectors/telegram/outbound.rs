@@ -153,6 +153,13 @@ pub(crate) async fn send_final_answer(
     result.map(|_| ())
 }
 
+pub(crate) async fn send_confirmed_reply(platform: &Platform, event: &Event, text: &str) -> Result<()> {
+    let mut confirmed = None;
+    send_reply(platform, event, text, &mut confirmed).await?;
+    anyhow::ensure!(confirmed == Some(true), "Telegram did not confirm the handoff notice");
+    Ok(())
+}
+
 async fn send_reply(
     platform: &Platform,
     event: &Event,

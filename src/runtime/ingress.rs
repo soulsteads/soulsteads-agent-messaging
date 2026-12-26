@@ -38,6 +38,7 @@ impl ChatFileInput {
 enum IngressSource {
     Chat,
     DiscordCaption,
+    TelegramAttachment,
     WebCommands,
 }
 
@@ -52,6 +53,15 @@ impl Bridge {
             bail!("Discord caption ingress requires a Discord event");
         }
         self.handle_inner(event, sink, IngressSource::DiscordCaption, None).await
+    }
+
+    /// Telegram has already resolved media into prompt text. Retain its input
+    /// provenance even when the attachment has no separate image blocks.
+    pub(crate) async fn handle_telegram_attachment(&self, event: Event, sink: &dyn Sink) -> Result<()> {
+        if event.platform != "telegram" {
+            bail!("Telegram attachment ingress requires a Telegram event");
+        }
+        self.handle_inner(event, sink, IngressSource::TelegramAttachment, None).await
     }
 
     /// Resolve file contents only after the normal Matrix admission reservation.
@@ -126,6 +136,7 @@ impl Bridge {
         let file_input = file_loader.is_some();
         let input = match source {
             IngressSource::DiscordCaption => HumanInput::Attachment,
+            IngressSource::TelegramAttachment => HumanInput::TelegramAttachment,
             _ if file_input => HumanInput::Attachment,
             IngressSource::WebCommands => HumanInput::WebCommands,
             IngressSource::Chat => HumanInput::Chat,
@@ -328,16 +339,6 @@ impl Bridge {
             .next()
             .unwrap_or("")
             .to_ascii_lowercase();
-        let _handoff_gate = if self.handoff_enabled(&event)
-            && !matches!(command.as_str(), "/cancel" | "/status" | "/recover")
-        {
-            let Ok(guard) = conversation.handoff_gate.try_lock() else {
-                return sink.emit(json!({"type":"notice","text":"A request is already running in this thread."})).await;
-            };
-            Some(guard)
-        } else {
-            None
-        };
         let (mut turn, mut _admission_guard, refusal) = if event.platform == "matrix" {
             let mut admission = conversation.matrix_admission.lock().unwrap();
             if (matrix_control(&command) || matrix_session_change(&command))
@@ -489,6 +490,18 @@ impl Bridge {
             sink.emit(json!({"type":"notice", "text":if decided { "Approval decision recorded." } else { "No matching pending approval for this request." }})).await?;
             return Ok(());
         }
+        // An active prompt can be waiting for a broker decision. Only gate
+        // work which made it past the existing approval and question paths.
+        let out_of_band = matches!(command.as_str(), "/cancel" | "/status")
+            || (event.platform == "mattermost" && command == "/recover");
+        let _handoff_gate = if self.handoff_enabled(&event) && !out_of_band {
+            let Ok(guard) = conversation.handoff_gate.try_lock() else {
+                return sink.emit(json!({"type":"response","text":"A request is already running in this conversation. Your message did not run; please retry."})).await;
+            };
+            Some(guard)
+        } else {
+            None
+        };
         let result = self
             .process(&event, &context, &conversation, turn, sink, input)
             .await;

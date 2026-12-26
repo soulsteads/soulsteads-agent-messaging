@@ -193,6 +193,7 @@ struct MatrixFixture {
     members: usize,
     receipt_failure: bool,
     script: Option<&'static str>,
+    pending_events: Option<Arc<tokio::sync::Mutex<std::collections::VecDeque<Value>>>>,
     uploads: Arc<tokio::sync::Mutex<Vec<Vec<u8>>>>,
 }
 async fn matrix_transport(
@@ -259,7 +260,17 @@ async fn matrix_transport(
         } else {
             &state.sender
         };
-        json!({"next_batch":format!("batch-{}",state.syncs.load(std::sync::atomic::Ordering::SeqCst)),"rooms":{"join":{"!room:local":{"state":{"events":events},"timeline":{"events":if first{vec![json!({"type":"m.room.message","event_id":"$initial","sender":sender,"origin_server_ts":chrono::Utc::now().timestamp_millis(),"content":content})]}else{vec![]},"limited":false,"prev_batch":"previous"},"ephemeral":{"events":[]},"account_data":{"events":[]}}}},"device_lists":{"changed":[],"left":[]},"device_one_time_keys_count":{"signed_curve25519":50}})
+        let messages = match &state.pending_events {
+            Some(queue) if state.syncs.load(std::sync::atomic::Ordering::SeqCst) > 1 => {
+                queue.lock().await.pop_front().into_iter().collect()
+            }
+            None if first => vec![
+                json!({"type":"m.room.message","event_id":"$initial","sender":sender,
+                "origin_server_ts":chrono::Utc::now().timestamp_millis(),"content":content}),
+            ],
+            _ => vec![],
+        };
+        json!({"next_batch":format!("batch-{}",state.syncs.load(std::sync::atomic::Ordering::SeqCst)),"rooms":{"join":{"!room:local":{"state":{"events":events},"timeline":{"events":messages,"limited":false,"prev_batch":"previous"},"ephemeral":{"events":[]},"account_data":{"events":[]}}}},"device_lists":{"changed":[],"left":[]},"device_one_time_keys_count":{"signed_curve25519":50}})
     } else if path.contains("/send/") {
         let mut sent = state.sent.lock().await;
         sent.push(serde_json::from_slice(&body).unwrap());
@@ -759,6 +770,96 @@ async fn matrix_text_help_replies_in_the_same_thread_over_real_sync() {
     assert_eq!(sent[0]["m.relates_to"]["m.in_reply_to"]["event_id"], "$root");
     let help = sent[0]["body"].as_str().unwrap();
     assert!(help.contains("!model") && help.contains("!bridge-config"), "{help}");
+}
+
+#[tokio::test]
+async fn matrix_backend_handoff_over_sdk_sync() -> anyhow::Result<()> {
+    use std::time::Duration;
+    let queue = Arc::new(tokio::sync::Mutex::default());
+    let state = MatrixFixture {
+        members: 3,
+        pending_events: Some(queue.clone()),
+        ..Default::default()
+    };
+    let root = tempfile::tempdir()?;
+    let target = root.path().join("target.jsonl");
+    let store = root.path().join("store.json");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let configuration = config::load(&json!({
+        "rateLimitSeconds":0, "sessionStorePath":store, "toolMessages":{"mode":"off"},
+        "matrix":{"homeserver":base,"userId":"@bot:local","deviceId":"LOCAL","accessToken":"fake-token",
+            "threadIsolation":true,"allowedUsers":["@human:local"],"allowedRooms":["!room:local"],"backendContextHandoff":true},
+        "acp":{"command":env!("CARGO_BIN_EXE_acp-fixture"),"args":[],"backends":{"codex":{
+            "command":env!("CARGO_BIN_EXE_acp-fixture"),"args":[],"transport":"acp","env":{"ACP_FIXTURE_RPC_AUDIT":target}
+        }}}
+    }).to_string(),&BTreeMap::new())?;
+    let bridge = Arc::new(Bridge::new(
+        configuration.clone(),
+        BTreeMap::new(),
+        root.path().join("sessions"),
+    )?);
+    let server = tokio::spawn(
+        axum::serve(
+            listener,
+            Router::new()
+                .fallback(any(matrix_transport))
+                .with_state(state.clone()),
+        )
+        .into_future(),
+    );
+    let client = matrix::connect(&configuration["matrix"], &root.path().join("matrix")).await?;
+    let (shutdown, receiver) = tokio::sync::watch::channel(false);
+    let running = tokio::spawn(matrix::run(client, bridge.clone(), receiver));
+    let result = async {
+        let step = |id: &str, text: &str, expected: &str| {
+            let prior = &state;
+            let queue = &queue;
+            let event = json!({"type":"m.room.message","event_id":id,"sender":"@human:local",
+                "origin_server_ts":chrono::Utc::now().timestamp_millis(),"content":{
+                "msgtype":"m.text","body":text,"m.relates_to":{"rel_type":"m.thread",
+                    "event_id":"$test-root","is_falling_back":true,"m.in_reply_to":{"event_id":"$test-root"}}
+            }});
+            let expected = expected.to_owned();
+            async move {
+                let offset = prior.sent.lock().await.len();
+                queue.lock().await.push_back(event);
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        if let Some(receipt) = prior.sent.lock().await.iter().skip(offset).find(|value| {
+                            value["body"].as_str().is_some_and(|body| body.contains(&expected))
+                        }) {
+                            assert_eq!(receipt["m.relates_to"]["event_id"], "$test-root");
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }).await.map_err(|error| anyhow::anyhow!("waiting for {expected}: {error}"))
+            }
+        };
+        step("$carry-seed", "!oc Keep alpine-signal", "hello world").await?;
+        let baseline = std::fs::read(&store)?;
+        step("$carry-queue", "!oc /backend codex --carry", "Context handoff to codex queued").await?;
+        assert!(!target.exists());
+        assert_eq!(std::fs::read(&store)?, baseline);
+        step("$carry-next", "!oc Continue with the signal", "hello world").await?;
+        assert_eq!(bridge.selected("matrix", "!room:local:$test-root")?, "codex");
+        let calls: Vec<Value> = std::fs::read_to_string(&target)?.lines()
+            .map(serde_json::from_str).collect::<Result<_,_>>()?;
+        assert_eq!(calls.iter().filter(|call| call["method"] == "session/new").count(), 1);
+        let prompts: Vec<_> = calls.iter().filter(|call| call["method"] == "session/prompt").collect();
+        assert_eq!(prompts.len(), 1);
+        let text = prompts[0]["params"]["prompt"][0]["text"].as_str().unwrap();
+        assert!(text.contains("Keep alpine-signal") && text.contains("hello world") && text.ends_with("Continue with the signal"));
+        Ok::<_, anyhow::Error>(())
+    }.await;
+    let _ = shutdown.send(true);
+    let joined = tokio::time::timeout(Duration::from_secs(5), running).await;
+    let stopped = bridge.shutdown().await;
+    server.abort();
+    result?;
+    joined???;
+    stopped
 }
 
 #[tokio::test]

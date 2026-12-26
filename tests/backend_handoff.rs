@@ -98,6 +98,35 @@ async fn cancel_beats_dispatch_while_status_owns_the_conversation() -> anyhow::R
     bridge.shutdown().await
 }
 
+#[tokio::test]
+async fn cancel_can_reach_the_queue_before_its_chat_acknowledgement_returns() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let bridge = setup(root, "pi", 0.0);
+    let sink = Capture::default();
+    let gate = StatusGate::default();
+    send(&bridge, &sink, "seed", "", "!agent Remember this").await?;
+    let baseline = std::fs::read(root.join("store.json"))?;
+    let mut queue = std::pin::pin!(send(&bridge, &gate, "queue", "seed", "!agent /backend codex --carry"));
+    tokio::select! {
+        _ = gate.entered.notified() => {},
+        result = &mut queue => panic!("queue did not wait on its chat acknowledgement: {result:?}"),
+    }
+    let cancel = tokio::time::timeout(std::time::Duration::from_secs(1),
+        send(&bridge, &sink, "cancel", "seed", "!agent /cancel")).await;
+    gate.release.notify_one();
+    queue.await?;
+    let cancelled = sink.0.lock().await.iter().any(|event| event["text"] == "Queued context handoff cancelled.");
+    let unchanged = baseline == std::fs::read(root.join("store.json"))?;
+    send(&bridge, &sink, "next", "seed", "!agent Continue on the source").await?;
+    bridge.shutdown().await?;
+    assert!(cancel.is_ok() && cancelled, "cancel missed the already announced queue");
+    cancel??;
+    assert!(unchanged);
+    assert!(audit(root, "codex").is_empty());
+    Ok(())
+}
+
 #[async_trait]
 impl Sink for Capture {
     async fn emit(&self, event: Value) -> anyhow::Result<()> {

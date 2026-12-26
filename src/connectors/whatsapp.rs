@@ -349,8 +349,15 @@ pub async fn run_observed(
 }
 
 #[cfg(test)]
+#[path = "../../tests/support/acp_fixture_path.rs"]
+mod acp_fixture_path;
+
+#[cfg(test)]
 mod tests {
-    use super::{WhatsAppSink, WhatsAppTransport, event_from_message, render_activity, reply_text};
+    use super::{
+        WhatsAppSink, WhatsAppTransport, acp_fixture_path, event_from_message, render_activity,
+        reply_text,
+    };
     use crate::{runtime::Sink, tools::TurnPresenter};
     use anyhow::Result;
     use async_trait::async_trait;
@@ -535,6 +542,72 @@ mod tests {
         assert!(matches!(transport.0.lock().unwrap().as_slice(), [Delivery::Reply(text)]
             if text.contains("Bridge commands:") && text.contains("!bridge-config") && text.contains("!model")));
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn linked_whatsapp_context_handoff_stays_in_the_chat() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("target.jsonl");
+        let store = dir.path().join("sessions.json");
+        let config = crate::config::load(&json!({
+            "rateLimitSeconds":0, "sessionStorePath":store,
+            "trigger":"!oc",
+            "acp":{"command":acp_fixture_path::acp_fixture(),"args":[],"backends":{"codex":{
+                "command":acp_fixture_path::acp_fixture(),"args":[],"transport":"acp",
+                "env":{"ACP_FIXTURE_RPC_AUDIT":target}
+            }}},
+            "whatsapp":{"allowedUsers":[FIXTURE_USER],"respondToOthers":true,"backendContextHandoff":true},
+        }).to_string(), &Default::default())?;
+        let bridge =
+            crate::runtime::Bridge::new(config, Default::default(), dir.path().join("history"))?;
+        let transport = RecordingTransport::default();
+        let sink = WhatsAppSink::new(transport.clone());
+        let send = |id: &str, text: &str, mut metadata: MessageInfo| {
+            metadata.id = id.into();
+            let event = event_from_message(&conversation(text), &metadata, true)
+                .expect("SDK text admitted");
+            let bridge = &bridge;
+            let sink = &sink;
+            async move { bridge.handle(event, sink).await }
+        };
+        let self_chat = || info(true, false, FIXTURE_USER, FIXTURE_USER);
+        let other_chat = || info(false, true, "12025550105", FIXTURE_USER);
+        send("seed", "Keep copper-tulip", self_chat()).await?;
+        let baseline = std::fs::read(&store)?;
+        send("carry", "/backend codex --carry", self_chat()).await?;
+        assert!(transport.0.lock().unwrap().iter().any(|delivery|
+            matches!(delivery, Delivery::Reply(text) if text.contains("Context handoff to codex queued"))));
+        assert!(!target.exists());
+        assert_eq!(std::fs::read(&store)?, baseline);
+        send("unrelated", "!oc Keep unrelated-glacier", other_chat()).await?;
+        assert!(
+            !target.exists(),
+            "a different WhatsApp chat consumed the queue"
+        );
+        send("next", "Continue from this chat", self_chat()).await?;
+        assert_eq!(
+            bridge.selected("whatsapp", &format!("{FIXTURE_USER}@s.whatsapp.net"))?,
+            "codex"
+        );
+        let other_room = other_chat().source.chat.to_string();
+        assert_eq!(bridge.selected("whatsapp", &other_room)?, "opencode");
+        let calls: Vec<Value> = std::fs::read_to_string(target)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        let prompts: Vec<_> = calls
+            .iter()
+            .filter(|call| call["method"] == "session/prompt")
+            .collect();
+        assert_eq!(prompts.len(), 1);
+        let text = prompts[0]["params"]["prompt"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("Keep copper-tulip")
+                && text.contains("hello world")
+                && text.ends_with("Continue from this chat")
+        );
+        assert!(!text.contains("unrelated-glacier"));
+        bridge.shutdown().await
     }
 
     #[test]

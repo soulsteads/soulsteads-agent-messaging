@@ -1004,7 +1004,14 @@ async fn poll_updates(
                                 &bridge.config[&event.platform],
                                 "threadIsolation",
                             ));
-                        let result = bridge.handle(event, &sink).await;
+                        let body = update.get("message").filter(|body| body.is_object()).unwrap_or(&update);
+                        let result = if body["caption"].is_string()
+                            || crate::core::attachments(body).as_array().is_some_and(|files| !files.is_empty())
+                        {
+                            bridge.handle_telegram_attachment(event, &sink).await
+                        } else {
+                            bridge.handle(event, &sink).await
+                        };
                         if result.is_err() {
                             uncertain.store(true, Ordering::Release);
                         }

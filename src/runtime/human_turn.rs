@@ -41,12 +41,13 @@ pub(super) enum HumanInput {
     Chat,
     WebCommands,
     Attachment,
+    TelegramAttachment,
 }
 
 impl HumanInput {
     pub(super) fn command_text(self, text: &str) -> &str {
         match self {
-            Self::Chat | Self::WebCommands => text,
+            Self::Chat | Self::WebCommands | Self::TelegramAttachment => text,
             Self::Attachment => "",
         }
     }
@@ -458,16 +459,24 @@ impl Bridge {
                     .await
                     .map_err(|error| error.context(BackendReplyDelivery::Status));
             }
-            conversation.handoff_control.clear();
             if let [target, "--carry"] = arguments.as_slice() {
-                if !handoff_enabled {
-                    return sink.emit(json!({"type":"response","text":"Context handoff requires an enabled, isolated Mattermost thread with one allowed user."})).await;
+                if !matches!(source, HumanInput::Chat) || !event.images.is_empty() {
+                    return sink.emit(json!({"type":"response","text":"Send the context handoff command as plain text without attachments."})).await;
                 }
-                self.handoff_workspace(context, &state, target).await?;
-                sink.emit(json!({"type":"response","text":format!("Context handoff to {target} queued for your next text message.")})).await?;
+                if !handoff_enabled {
+                    return sink.emit(json!({"type":"response","text":"Context handoff requires connector opt-in, one allowed user, and an isolated thread where applicable."})).await;
+                }
+                self.handoff_workspace(&event.platform, context, &state, target).await?;
                 conversation.handoff_control.enqueue((*target).into());
+                if sink.emit_handoff_queue(&format!("Context handoff to {target} queued for your next text message.")).await.is_err() {
+                    // The work gate still excludes a consuming turn, but a
+                    // cancellation may already have removed this queue.
+                    conversation.handoff_control.clear();
+                    return sink.emit(json!({"type":"response","text":"The queue confirmation could not be confirmed; no context handoff is queued. The previous backend is still selected."})).await;
+                }
                 return Ok(());
             }
+            conversation.handoff_control.clear();
             if arguments.len() != 1 {
                 return Err(BackendSwitchIssue::Usage.into());
             }
@@ -631,7 +640,7 @@ impl Bridge {
             .as_ref()
             .map(|(store, scope)| store.begin(scope))
             .transpose()?;
-        if handoff_enabled {
+        if handoff_enabled && portable_text {
             state.handoff.start();
         }
         drop(state);
