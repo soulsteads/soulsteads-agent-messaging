@@ -34,6 +34,8 @@ pub struct Config {
     owner: String,
     origin: String,
     agents: Vec<String>,
+    #[serde(default, rename = "setupOnly")]
+    setup_only: bool,
     #[serde(default, rename = "backendChoices")]
     backend_choices: BTreeMap<String, Vec<String>>,
     #[cfg(unix)]
@@ -176,6 +178,10 @@ impl Config {
         std::os::unix::net::SocketAddr::from_pathname(self.manager_login_socket())
             .map_err(|_| anyhow::anyhow!("Workspace Manager login socket path is too long"))?;
         Ok(())
+    }
+
+    pub fn setup_only(&self) -> bool {
+        self.setup_only
     }
 
     pub fn configuration_editor_required(&self) -> bool {
@@ -368,6 +374,23 @@ impl Config {
             "privateWorkspace.owner must be an exact, nonempty username"
         );
 
+        // A setup-only listener is explicit and has no Bridge or connector
+        // bindings. Normal manifests still require at least one agent.
+        if self.setup_only {
+            ensure!(
+                self.agents.is_empty() && agents.is_empty()
+                    && self.browser_login && http_port.is_some()
+                    && self.configuration_editor == Some(true)
+                    && !self.tool_approvals && self.manager_login_origin.is_none()
+                    && !self.telegram_live_apply && !self.telegram_credential_write
+                    && !self.network.enabled && self.network.peers.is_empty()
+                    && self.backend_choices.is_empty() && self.goal_status.is_none(),
+                "setupOnly requires an authenticated direct-loopback Workspace with no agents, connectors or integration grants"
+            );
+            #[cfg(unix)]
+            ensure!(self.directory_choices.is_empty(), "setupOnly cannot enroll agent directories");
+            return Ok(http_port);
+        }
         ensure!(
             !self.agents.is_empty()
                 && self.agents.len() <= 32
@@ -479,7 +502,13 @@ impl Config {
     pub fn check_startup_login_readiness(&self) -> Result<()> {
         if self.browser_login {
             let disk = Disk::open(&self.directory, login::VERIFIER_FILE, login::VERIFIER_LIMIT)?;
-            let _ = login::Login::load(&disk)?;
+            let login = login::Login::load(&disk)?;
+            if self.setup_only {
+                ensure!(
+                    matches!(login.owner_mode(), owner::Mode::Enrollment | owner::Mode::Account),
+                    "Issue a one-time owner enrollment code while the setup-only Workspace is stopped"
+                );
+            }
         }
         Ok(())
     }

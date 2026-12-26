@@ -101,6 +101,15 @@ enum WorkspaceCommand {
         /// Loopback port for the Workspace web chat.
         #[arg(long, default_value_t = 8787)]
         port: u16,
+        /// Offer an existing owned, reviewed working directory in web setup (non-Harness backends).
+        #[arg(long, conflicts_with = "setup_only")]
+        agent_directory: Option<PathBuf>,
+        /// Prepare an authenticated empty Workspace without requiring an installed backend.
+        #[arg(long, requires = "prepare", conflicts_with_all = ["backend", "complete", "harness_config", "harness_home"])]
+        setup_only: bool,
+        /// Complete an existing setup-only Workspace after installing and reviewing a backend.
+        #[arg(long, requires_all = ["prepare", "backend"], conflicts_with = "setup_only")]
+        complete: bool,
         /// Create the Workspace without starting a listener or service.
         #[arg(long, conflicts_with = "foreground")]
         prepare: bool,
@@ -1392,6 +1401,8 @@ async fn serve_agents_until(
                     .inspect_err(|error| {
                         // Retain existing operator hints without printing a backend error.
                         let hint = match error.to_string().as_str() {
+                            "Issue a one-time owner enrollment code while the setup-only Workspace is stopped" =>
+                                "Issue a one-time owner enrollment code while the setup-only Workspace is stopped",
                             "Missing workspace access key; run workspace issue-key --directory <privateWorkspace.directory> while stopped" =>
                                 "Missing workspace access key; run workspace issue-key --directory <privateWorkspace.directory> while stopped",
                             "Invalid workspace access-key verifier" => "Invalid workspace access-key verifier",
@@ -1721,6 +1732,9 @@ async fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
                     harness_config,
                     harness_home,
                     port,
+                    agent_directory,
+                    setup_only,
+                    complete,
                     prepare,
                     foreground,
                 },
@@ -1743,6 +1757,9 @@ async fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
                 harness_config,
                 harness_home,
                 port,
+                agent_directory,
+                setup_only,
+                complete,
                 mode,
             })
             .await

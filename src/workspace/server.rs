@@ -653,6 +653,12 @@ impl Workspace {
             .browser_login
             .then(|| Login::load(&disk))
             .transpose()?;
+        if config.setup_only() {
+            ensure!(
+                login.as_ref().is_some_and(|login| matches!(login.owner_mode(), Mode::Enrollment | Mode::Account)),
+                "Issue a one-time owner enrollment code while the setup-only Workspace is stopped"
+            );
+        }
         // Acquire the listener before initializing or recovering the journal.
         // A failed bind must not change conversation state. The guard removes
         // our socket if the journal cannot be admitted.
@@ -1007,6 +1013,12 @@ async fn page(State(app): State<App>) -> Html<String> {
         include_str!("../../assets/workspace.html")
             .replace("<!-- workspace-sign-out -->", sign_out)
             .replace(
+                "<!-- workspace-setup-only -->",
+                if app.config.setup_only() {
+                    r#"<section class="setup-only-welcome" aria-labelledby="setup-only-heading"><h3 id="setup-only-heading">Welcome to Agent Messaging</h3><p>Your private Workspace is ready. Complete host backend setup to start chatting; no agent or external connector is running yet.</p><button id="open-setup-only" type="button" class="primary">Continue setup</button></section>"#
+                } else { "" },
+            )
+            .replace(
                 "<!-- workspace-configuration-entry -->",
                 if app.editor.is_some() {
                     r#"<button id="open-configuration" class="configuration-entry" type="button" aria-controls="workspace-configuration">Configuration</button>"#
@@ -1069,6 +1081,11 @@ async fn sign_in(
     let Some(login) = &app.login else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    // A fresh setup-only environment has no integration clients yet. Only
+    // first-owner enrollment and ordinary owner sign-in are admitted here.
+    if app.config.setup_only() {
+        return login_view(StatusCode::UNAUTHORIZED, INVALID_LOGIN, login.owner_mode());
+    }
     match login.attempt(&input.access_key, &headers) {
         Ok(cookie) => ([("set-cookie", cookie)], Redirect::to("/")).into_response(),
         Err(AttemptError::Invalid) => login_view(StatusCode::UNAUTHORIZED, INVALID_LOGIN, login.owner_mode()),
@@ -1264,7 +1281,7 @@ async fn workspace(State(app): State<App>) -> Json<Value> {
         })
         .collect();
     Json(
-        json!({"agents": app.agents.keys().collect::<Vec<_>>(), "agentOptions": agent_options, "scope":"private workspace"}),
+        json!({"agents": app.agents.keys().collect::<Vec<_>>(), "agentOptions": agent_options, "scope":"private workspace", "setupOnly": app.config.setup_only()}),
     )
 }
 

@@ -54,7 +54,10 @@ impl Gateway {
         let Manifest { state_dir, agents, private_workspace } = serde_json::from_value(value).map_err(|_| {
             anyhow::anyhow!("Expected stateDir, an agents list of {{id, config, homeLink?}} entries, and optional privateWorkspace")
         })?;
-        ensure!(!agents.is_empty(), "agents must not be empty");
+        ensure!(
+            !agents.is_empty() || private_workspace.as_ref().is_some_and(|workspace| workspace.setup_only()),
+            "agents must not be empty"
+        );
         if private_workspace.is_some() {
             crate::workspace::validate_private_directory(&state_dir)?;
         } else {
