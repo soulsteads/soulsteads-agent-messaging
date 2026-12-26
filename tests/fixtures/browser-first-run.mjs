@@ -73,7 +73,7 @@ async function login(view){
   await view.page.getByRole('button',{name:'Sign in',exact:true}).click();
   assert.equal((await response).status(),303);
   await view.page.getByRole('button',{name:'Sign out',exact:true}).waitFor();
-  assert.equal((await view.context.request.get('/api/workspace')).status(),200);
+  assert.equal(await view.page.evaluate(async()=> (await fetch('/api/workspace',{credentials:'same-origin'})).status),200);
 }
 async function openChat(page){
   const agent=page.locator('#agents').getByRole('button',{name:'local',exact:true});
@@ -107,6 +107,8 @@ try{
   await mkdir(project,{mode:0o700});
   const enrolledManifest=JSON.parse(await readFile(manifest,'utf8'));
   enrolledManifest.agents[0].config.acp.backends={
+    // Deterministically unavailable on any host, even one with Claude installed.
+    claude:{command:join(root,'missing-claude'),args:[]},
     soulsteads:{
       command:native,args:['--config',harnessConfig,'--home',harnessHome,'acp'],
       agentHome:harnessCwd,
@@ -147,7 +149,7 @@ try{
   await mobile.page.locator('#welcome').getByRole('button',{name:'Set up this agent',exact:true}).click();
   const panel=mobile.page.locator('#workspace-configuration');
   await panel.getByRole('heading',{name:'Connectors',exact:true}).waitFor();
-  assert.equal(await panel.getByLabel('Default backend').inputValue(),'codex');
+  assert.equal(await panel.getByRole('combobox',{name:'Default backend',exact:true}).inputValue(),'codex');
   const guide = panel.getByRole('region',{name:'Set up this agent'});
   assert.match(await guide.innerText(),/configured.*not verified/i);
   assert.match(await guide.innerText(),/Skip this step if you only use browser chat/);
@@ -156,8 +158,11 @@ try{
   await backendButton.focus();
   await mobile.page.keyboard.press('Enter');
   assert.equal(await panel.getByRole('heading',{name:'Agent backend',exact:true}).evaluate(el=>document.activeElement===el),true);
-  const backend=panel.getByLabel('Default backend');
-  assert.equal(await backend.locator('option[value="claude"]').isDisabled(),true);
+  const backend=panel.getByRole('combobox',{name:'Default backend',exact:true});
+  const choices=await mobile.page.evaluate(async()=>{const r=await fetch('/api/configuration');if(!r.ok)throw Error('Configuration status '+r.status);return (await r.json()).agents[0].backends.map(b=>({id:b.id,available:b.available}))});
+  console.log('Actual backend options:',JSON.stringify(choices));
+  assert.equal(choices.find(b=>b.id==='claude').available,false);
+  assert.equal(await backend.locator('option[value="claude"]').evaluate(el=>el.disabled),true);
   await backend.selectOption('soulsteads');
   const savedBackend=mobile.page.waitForResponse(r=>r.request().method()==='PATCH'&&new URL(r.url()).pathname==='/api/configuration');
   await backend.locator('xpath=ancestor::form').getByRole('button',{name:/Save/}).click();
@@ -176,7 +181,7 @@ try{
   await shot(mobile.page,'model-mobile');
   await guide.getByRole('button',{name:'Review directory',exact:true}).click();
   assert.equal(await panel.getByRole('heading',{name:'Agent directory',exact:true}).evaluate(el=>document.activeElement===el),true);
-  const directory=panel.getByLabel('Agent directory',{exact:true});
+  const directory=panel.getByRole('combobox',{name:'Agent directory',exact:true});
   assert.equal(await directory.inputValue(),'files');
   await directory.selectOption('project');
   const saveDirectory=mobile.page.waitForResponse(r=>r.request().method()==='PATCH'&&new URL(r.url()).pathname==='/api/configuration');
@@ -219,7 +224,7 @@ try{
   await resumed.page.getByRole('button',{name:'Send message'}).click();
   let chat;
   for(let i=0;i<100;i++){
-    chat=await (await resumed.context.request.get('/api/agents/local/chat')).json();
+    chat=await resumed.page.evaluate(async()=>{const r=await fetch('/api/agents/local/chat');if(!r.ok)throw Error('Chat status '+r.status);return r.json()});
     if(chat.turns?.[0]?.state==='completed')break;
     await delay(100);
   }
@@ -246,10 +251,11 @@ try{
   await desktop.page.locator('#transcript').getByText('hello world',{exact:true}).waitFor({timeout:12000});
   await desktop.page.getByRole('button',{name:'Configuration',exact:true}).click();
   await desktop.page.getByRole('heading',{name:'Connectors',exact:true}).waitFor();
-  assert.equal(await desktop.page.getByLabel('Default backend').inputValue(),'soulsteads');
+  assert.equal(await desktop.page.getByRole('combobox',{name:'Default backend',exact:true}).inputValue(),'soulsteads');
   assert.equal(await desktop.page.getByLabel('Endpoint and model preset').inputValue(),'reviewed');
-  assert.equal(await desktop.page.getByLabel('Agent directory',{exact:true}).inputValue(),'project');
-  assert.equal((await (await desktop.context.request.get('/api/configuration')).json()).pendingRestart,false);
+  assert.equal(await desktop.page.getByRole('combobox',{name:'Agent directory',exact:true}).inputValue(),'project');
+  const readyConfig=await desktop.page.evaluate(async()=>{const r=await fetch('/api/configuration');if(!r.ok)throw Error('Configuration status '+r.status);return r.json()});
+  assert.equal(readyConfig.pendingRestart,false);
   await shot(desktop.page,'configuration-desktop');
   assert.deepEqual(await readFile(manifest),original,'Read-only setup inspection must not edit host settings');
   assert.deepEqual(desktop.errors,[]);
