@@ -47,6 +47,15 @@ def run(binary: Path):
         prepared = manifest.read_bytes()
         assert json.loads(prepared)["agents"] == []
         assert json.loads(prepared)["privateWorkspace"]["setupOnly"] is True
+        saved = command([str(binary), "workspace", "configure", "status", "--json", "--config", str(manifest)])
+        summary = json.loads(saved.stdout)
+        assert summary == {"source": "saved_manifest", "setupOnly": True, "connectionVerified": False, "agent": None}
+        connectors = command([str(binary), "workspace", "connectors", "--json", "--config", str(manifest)])
+        assert json.loads(connectors.stdout)["setupOnly"] is True
+        assert json.loads(connectors.stdout)["agents"] == []
+        denied = command([str(binary), "workspace", "configure", "backend", "codex", "--config", str(manifest)], success=False)
+        assert b"setup-only" in denied.stderr and b"--complete" in denied.stderr
+        assert manifest.read_bytes() == prepared
         command([*setup, "--setup-only"])
         assert manifest.read_bytes() == prepared
         # No owner code exists yet. A setup-only listener must not start with
@@ -168,6 +177,10 @@ def run(binary: Path):
             command([*completion, "--agent-directory", str(alias)], success=False)
             assert manifest.read_bytes() == prepared
             command([*completion, "--agent-directory", str(project)])
+            saved = command([str(binary), "workspace", "configure", "status", "--json", "--config", str(manifest)])
+            summary = json.loads(saved.stdout)
+            assert summary["setupOnly"] is False and summary["agent"]["defaultBackend"] == "codex"
+            assert str(project).encode() not in saved.stdout
             completed = json.loads(manifest.read_bytes())
             assert completed["agents"][0]["id"] == "local"
             assert completed["privateWorkspace"].get("setupOnly") is None

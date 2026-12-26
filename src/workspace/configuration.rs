@@ -184,7 +184,7 @@ impl ConfigurationEditor {
                 Some(result)
             }).collect();
         Ok(
-            json!({"source":"saved_manifest","connectionVerified":false,"liveApplySupported":false,"agents":agents}),
+            json!({"source":"saved_manifest","setupOnly":workspace.setup_only(),"connectionVerified":false,"liveApplySupported":false,"agents":agents}),
         )
     }
 
@@ -1261,6 +1261,10 @@ pub fn configure_offline(
             .workspace
             .as_ref()
             .context("Private Workspace is not configured")?;
+        if workspace.setup_only() {
+            stage.set("The Workspace is setup-only. Stop Messaging, then run workspace setup --prepare --complete --backend with the same directory and port before editing agents.");
+            anyhow::bail!("Setup-only Workspace");
+        }
         ensure!(
             workspace.includes(agent),
             "Choose an agent belonging to the Private Workspace"

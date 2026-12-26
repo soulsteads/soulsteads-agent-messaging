@@ -1536,6 +1536,15 @@ fn configure_workspace_cli(agent: &str, command: SetupEdit, config: Option<PathB
         .map_err(|_| {
             anyhow::anyhow!("Check the saved owner-only Workspace manifest and environment")
         })?;
+        if status["setupOnly"] == true {
+            if json {
+                println!("{}", serde_json::json!({"source":"saved_manifest","setupOnly":true,"connectionVerified":false,"agent":null}));
+            } else {
+                println!("Workspace prepared for owner setup; no backend or chat connector is configured.");
+                println!("Stop Messaging, then run workspace setup --prepare --complete --backend with the same directory and port.");
+            }
+            return Ok(());
+        }
         let selected = status["agents"]
             .as_array()
             .into_iter()
@@ -1545,7 +1554,7 @@ fn configure_workspace_cli(agent: &str, command: SetupEdit, config: Option<PathB
         if json {
             println!(
                 "{}",
-                serde_json::json!({"source":"saved_manifest","connectionVerified":false,"agent":selected})
+                serde_json::json!({"source":"saved_manifest","setupOnly":false,"connectionVerified":false,"agent":selected})
             );
         } else {
             println!(
@@ -1638,6 +1647,19 @@ fn configure_workspace_cli(agent: &str, command: SetupEdit, config: Option<PathB
             interactive,
         } => {
             let (mut values, mut details) = if interactive {
+                let status = soulsteads_messaging::workspace::ConfigurationEditor::inspect_setup(
+                    &path, std::env::vars().collect(),
+                ).map_err(|_| anyhow::anyhow!("Check the saved owner-only Workspace manifest and environment"))?;
+                anyhow::ensure!(status["setupOnly"] != true,
+                    "Complete the setup-only Workspace first: stop Messaging, then run workspace setup --prepare --complete --backend with the same directory and port.");
+                let agent_setup = status["agents"].as_array().into_iter().flatten()
+                    .find(|row| row["id"].as_str() == Some(agent)).context("Choose a saved Workspace agent with --agent")?;
+                let connector_setup = agent_setup["connectors"].as_array().into_iter().flatten()
+                    .find(|row| row["id"].as_str() == Some(connector.as_str())).context("Choose a supported connector")?;
+                anyhow::ensure!(connector_setup.get("unavailable").is_none(), "This connector is unavailable in the installed build.");
+                anyhow::ensure!(!connector_setup["setupRequirements"].as_array().into_iter().flatten()
+                    .any(|requirement| requirement["key"] == "allowedUsers" && requirement["hostManaged"] == true),
+                    "This connector has an explicit host allow-all policy. Change that policy on the host before setting a restricted user list.");
                 cli_setup::interactive_connector(&connector)?
             } else {
                 (Map::new(), Map::new())
@@ -1800,6 +1822,8 @@ async fn run_command(command: Command, config: Option<PathBuf>) -> Result<()> {
             })?;
             if json {
                 println!("{status}");
+            } else if status["setupOnly"] == true {
+                println!("Workspace prepared for owner setup; no chat connectors configured. Complete local backend setup first.");
             } else {
                 println!(
                     "{}",
