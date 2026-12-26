@@ -181,6 +181,107 @@ enum Authentication {
     Provided,
 }
 
+fn prepare_harness(
+    root: &Path,
+    launcher: &Launcher,
+    endpoint: &str,
+    input: HarnessInput,
+    host_key: Option<&str>,
+    replacement: Option<harness_generated::Replacement>,
+) -> Result<harness_generated::Prepared> {
+    let key = match (input.authentication, input.api_key.as_deref()) {
+        (Authentication::None, None) => None,
+        (Authentication::Host, None) => {
+            host_key.context("Host model credential is not available")?;
+            Some("{env:HARNESS_API_KEY}")
+        }
+        (Authentication::Provided, Some(value)) if harness_generated::valid_key(value) => {
+            Some(value)
+        }
+        _ => anyhow::bail!("Invalid model credential selection"),
+    };
+    let actual_key = match key {
+        Some("{env:HARNESS_API_KEY}") => host_key,
+        other => other,
+    };
+    ensure!(
+        !actual_key.is_some_and(|key| input.model.contains(key) || endpoint.contains(key)),
+        "Credential cannot be part of model metadata"
+    );
+    harness_generated::prepare(
+        root,
+        &launcher.path,
+        &launcher.search,
+        endpoint,
+        &input.model,
+        input.kind,
+        key,
+        replacement,
+    )
+}
+
+fn replacement_launcher(
+    profile: &Value,
+    environment: &BTreeMap<String, String>,
+    nonce: Uuid,
+) -> Result<(Launcher, String, bool)> {
+    let current = harness_generated::Generated::read(profile)?
+        .context("A generated native Harness profile is required")?;
+    let admitted = endpoint(environment).context("Explicit host model endpoint is missing")?;
+    ensure!(
+        current.endpoint() == admitted,
+        "Current destination is not explicitly approved in the service environment"
+    );
+    let launcher =
+        find("soulsteads", environment, nonce).context("Native Harness launcher is unavailable")?;
+    ensure!(
+        profile["command"].as_str().map(Path::new) == Some(launcher.path.as_path()),
+        "Native launcher identity changed; use a reviewed host profile"
+    );
+    Ok((
+        launcher,
+        admitted.to_owned(),
+        host_key(environment).is_some(),
+    ))
+}
+pub(super) fn replacement_offer(
+    profile: &Value,
+    environment: &BTreeMap<String, String>,
+    nonce: Uuid,
+) -> Value {
+    match replacement_launcher(profile, environment, nonce) {
+        Ok((launcher, endpoint, host)) => {
+            json!({"available":true,"selection":harness_selection(&launcher,&endpoint,host),"providerEndpoint":endpoint,"hostCredentialAvailable":host})
+        }
+        Err(_) => json!({"available":false,"reason":"hostApprovalRequired"}),
+    }
+}
+pub(super) fn prepare_replacement(
+    root: &Path,
+    profile: &Value,
+    selection: &str,
+    input: HarnessInput,
+    previous: Option<Uuid>,
+    environment: &BTreeMap<String, String>,
+    nonce: Uuid,
+) -> Result<harness_generated::Prepared> {
+    let (launcher, endpoint, host) = replacement_launcher(profile, environment, nonce)?;
+    ensure!(
+        harness_selection(&launcher, &endpoint, host) == selection,
+        "Model profile approval changed; review again"
+    );
+    prepare_harness(
+        root,
+        &launcher,
+        &endpoint,
+        input,
+        host_key(environment),
+        Some(harness_generated::Replacement {
+            previous_conversation: previous,
+        }),
+    )
+}
+
 pub(super) struct Completion {
     pub(super) manifest: Value,
     pub(super) generated: Option<tempfile::TempDir>,
@@ -227,35 +328,7 @@ pub(super) fn complete(
             harness_selection(&launcher, endpoint, host_key.is_some()) == selection,
             "Backend or endpoint changed since it was reviewed"
         );
-        let key = match (input.authentication, input.api_key.as_deref()) {
-            (Authentication::None, None) => None,
-            (Authentication::Host, None) => {
-                host_key.context("Host model credential is not available")?;
-                Some("{env:HARNESS_API_KEY}")
-            }
-            (Authentication::Provided, Some(value)) if harness_generated::valid_key(value) => {
-                Some(value)
-            }
-            _ => anyhow::bail!("Invalid model credential selection"),
-        };
-        // A key must not be repeated in model metadata that is shown to the owner.
-        let actual_key = match key {
-            Some("{env:HARNESS_API_KEY}") => host_key,
-            other => other,
-        };
-        ensure!(
-            !actual_key.is_some_and(|key| input.model.contains(key) || endpoint.contains(key)),
-            "Credential cannot be part of model metadata"
-        );
-        let prepared = harness_generated::prepare(
-            root,
-            &launcher.path,
-            &launcher.search,
-            endpoint,
-            &input.model,
-            input.kind,
-            key,
-        )?;
+        let prepared = prepare_harness(root, &launcher, endpoint, input, host_key, None)?;
         profiles.insert(backend.into(), prepared.profile);
         generated = Some(prepared.directory);
     } else {

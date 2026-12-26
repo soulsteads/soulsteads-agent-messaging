@@ -1238,7 +1238,19 @@ function drawExecutionDetails(reset = false) {
   const context = row?.executionContext;
   $('new-backend-chat').hidden = !row || Boolean(row.readOnly) || !row.backendChoices?.length;
   const unavailable = $('backend-choice-notice');
-  unavailable.hidden = !row || Boolean(row.readOnly) || !context?.backendChoiceUnavailable;
+  const modelInterrupted=Boolean(row?.generatedModelProfile && row.turns?.at(-1)?.state==='interrupted');
+  unavailable.hidden = !row || Boolean(row.readOnly) || (!context?.backendChoiceUnavailable&&!modelInterrupted);
+  unavailable.textContent = context?.modelProfilePending
+    ? 'Model profile saved. Restart Messaging or cancel the replacement from Configuration before sending.'
+    : context?.modelProfileRequiresNewChat
+    ? 'This chat belongs to an earlier model profile. Start a new approved chat; its existing history is retained.'
+    : context?.backendChoiceUnavailable
+    ? "This chat's backend is unavailable. Restore the approved configuration or start a new approved chat; history is retained."
+    : 'Model reply interrupted. Open Configuration → Model and endpoint → Correct model or API key to review your saved settings.';
+  const reviewModel=$('review-model-failure'), startModel=$('start-corrected-model-chat');
+  reviewModel.hidden=!row||Boolean(row.readOnly)||!modelInterrupted||Boolean(context?.backendChoiceUnavailable);
+  startModel.hidden=!row||Boolean(row.readOnly)||!context?.modelProfileRequiresNewChat||Boolean(context?.modelProfilePending)||!row.backendChoices?.some(choice=>choice.id==='soulsteads'&&choice.available);
+  $('model-recovery-actions').hidden=reviewModel.hidden&&startModel.hidden;
   $('launch-choices').hidden = !row || Boolean(row.readOnly);
   if ($('launch-preview').open) drawLaunchChoice();
   const binding = {
@@ -1251,7 +1263,7 @@ function drawExecutionDetails(reset = false) {
   const fields = {
     backend: context?.backend,
     transport: context?.transport,
-    binding: context?.backendChoiceUnavailable ? 'Selected backend unavailable; restore configuration or start a new approved chat' : context?.nativeHistoryUnavailable ? 'Saved Codex thread could not be reopened' : binding[context?.binding],
+    binding: context?.modelProfilePending ? 'Model profile saved; restart or cancel' : context?.modelProfileRequiresNewChat ? 'Previous model profile; start a new chat' : context?.backendChoiceUnavailable ? 'Selected backend unavailable; restore configuration or start a new approved chat' : context?.nativeHistoryUnavailable ? 'Saved Codex thread could not be reopened' : binding[context?.binding],
     workspace: context?.workspaceKind === 'conversation' ? 'Conversation workspace' : context?.workspace,
     repository: context?.repository,
     branch: context?.detached ? 'Unavailable (detached HEAD)' : context?.branch,
@@ -1711,7 +1723,7 @@ function backendChatScopeCurrent() {
 
 function backendChatAllowed() {
   return !state.busy && !state.locked && !state.selected?.readOnly && Boolean(state.selected?.backendChoices?.length)
-    && !activeTurn() && !state.writeUnconfirmed && !state.chatReadFailure && !state.directChanged;
+    && !state.selected?.executionContext?.modelProfilePending && !activeTurn() && !state.writeUnconfirmed && !state.chatReadFailure && !state.directChanged;
 }
 
 function openBackendChat(requested) {
@@ -1747,6 +1759,8 @@ function openBackendChat(requested) {
   $('backend-chat-preview').showModal();
 }
 $('new-backend-chat').addEventListener('click', () => openBackendChat());
+$('start-corrected-model-chat').addEventListener('click',()=>openBackendChat('soulsteads'));
+$('review-model-failure').addEventListener('click',()=>openCommandConfiguration({backend:'soulsteads',option:'model',unavailable:'Configuration editing is unavailable. Ask the host to review the model profile.'}));
 $('backend-chat-choice').addEventListener('change', () => syncControls());
 $('backend-chat-preview').addEventListener('close', () => { if (!$('backend-chat-preview').open) state.backendChatPreview = null; });
 $('backend-chat-close').addEventListener('click', () => $('backend-chat-preview').close());
@@ -1879,6 +1893,8 @@ function syncControls() {
   $('launch-close').disabled = false;
   $('backend-chat-close').disabled = false;
   $('new-backend-chat').disabled = !backendChatAllowed();
+  $('start-corrected-model-chat').disabled=!backendChatAllowed();
+  $('review-model-failure').disabled=state.busy||state.locked||active||!state.selected;
   $('backend-chat-start').disabled = !backendChatAllowed() || !backendChatScopeCurrent() || !$('backend-chat-choice').value;
   if ($('backend-chat-preview').open && !backendChatScopeCurrent()) {
     $('backend-chat-explanation').textContent = 'The chat changed. Close this dialog and review the latest chat before choosing a backend.';

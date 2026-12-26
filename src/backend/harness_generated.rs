@@ -39,6 +39,14 @@ pub(crate) struct Generated {
     kind: ProviderKind,
     credential: bool,
     config_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replacement: Option<Replacement>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Replacement {
+    pub(crate) previous_conversation: Option<uuid::Uuid>,
 }
 
 pub(crate) fn valid_key(value: &str) -> bool {
@@ -135,6 +143,7 @@ pub(crate) fn prepare(
     model: &str,
     kind: ProviderKind,
     key: Option<&str>,
+    replacement: Option<Replacement>,
 ) -> Result<Prepared> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let workspace = root.join("files");
@@ -148,6 +157,7 @@ pub(crate) fn prepare(
         kind,
         credential,
         config_sha256: digest(&bytes),
+        replacement,
     };
     let directory = tempfile::Builder::new()
         .prefix("harness-profile-")
@@ -296,6 +306,29 @@ impl Generated {
     pub(crate) fn view(&self) -> Value {
         json!({"endpoint":self.endpoint,"model":self.model,"kind":self.kind,"credentialConfigured":self.credential})
     }
+    pub(crate) fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+    pub(crate) fn binding_key(profile: &Value) -> Result<Option<String>> {
+        let Some(marker) = Self::read(profile)? else {
+            return Ok(None);
+        };
+        Ok(Some(digest(&serde_json::to_vec(&json!([
+            profile["command"],
+            profile["args"],
+            marker.config_sha256
+        ]))?)))
+    }
+    pub(crate) fn replacement_blocks(
+        profile: &Value,
+        conversation: Option<uuid::Uuid>,
+    ) -> Result<bool> {
+        Ok(Self::read(profile)?
+            .and_then(|marker| marker.replacement)
+            .is_some_and(|replacement| {
+                conversation.is_none() || conversation == replacement.previous_conversation
+            }))
+    }
     pub(crate) fn identity_suffix(profile: &Value) -> Result<String> {
         Ok(Self::read(profile)?
             .map(|marker| format!(";harness-generated-sha256:{}", marker.config_sha256))
@@ -328,6 +361,7 @@ mod tests {
             "fixture-model",
             ProviderKind::OpenAiCompat,
             Some(key),
+            None,
         )
         .unwrap();
         assert_eq!(

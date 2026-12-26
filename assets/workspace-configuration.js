@@ -635,7 +635,7 @@
       } else if (preset) {
         describe(profile.detail,'Saved preset: ' + preset.id + ' · ' + preset.model + '. The endpoint is not contacted here.');
       } else if (chosen.harnessGenerated) {
-        describe(profile.detail,'Saved native model: ' + chosen.harnessGenerated.model + ' · ' + chosen.harnessGenerated.kind + '. Provider access is not verified until your first reply.');
+        describe(profile.detail,'Saved native model: ' + chosen.harnessGenerated.model + ' · ' + chosen.harnessGenerated.kind + (chosen.modelReplyVerifiedThisRun?'. Model replied successfully this run.':'. Provider access is not verified until your first reply.'));
       } else if (chosen.id === 'soulsteads') {
         describe(profile.detail,'Native Harness endpoint and model are host-managed until an approved preset is enrolled.');
       } else {
@@ -682,6 +682,71 @@
     }], ({backend}) => ({kind: 'backend', agent: agent.id, backend}));
     parent.append(section);
   }
+  function addModelReplacement(agent,current,section){
+    const offer=current.modelReplacement;
+    if(!offer)return;
+    const status=node('p',current.modelReplyVerifiedThisRun?'Model replied successfully this run':offer.pending?'Saved replacement · not verified':'Model reply not verified this run');
+    status.className='connector-authentication';status.setAttribute('role','status');
+    status.dataset.tone=current.modelReplyVerifiedThisRun?'ready':'neutral';
+    section.append(status);
+    if(!model.credentialOwnerSession){section.append(node('p','Sign in with your owner username and password to replace a model profile.'));return;}
+    if(offer.pending){
+      const card=node('div');card.className='setup-harness-fields';
+      card.append(node('h4','Replacement saved · restart required'),node('p','Messaging cannot send new messages with this pending replacement. Restart from the host, then explicitly start a new chat with Soulsteads Harness. Your previous chat history and native session are retained.'));
+      const cancel=node('button','Cancel saved replacement');cancel.type='button';
+      const help=node('p','Cancel restores the previous model profile and its previous credential before restart. The new saved key is removed from the active configuration.');help.className='configuration-hint';
+      const outcome=node('p');outcome.setAttribute('role','status');
+      card.append(help,cancel,outcome);section.append(card);
+      updateCards.push(()=>{cancel.disabled=busy||stale||state.locked||!model.credentialOwnerSession;});
+      cancel.addEventListener('click',async()=>{
+        if(cancel.disabled)return;busy=saving=true;sync();
+        try{const next=await api(endpoint+'/cancel-model-replacement','POST',{revision:model.revision});if(state.locked)return;model=next;render();statusText('Saved replacement canceled. Previous model profile restored.');document.getElementById('setup-profile-title')?.focus();}
+        catch(error){if(!state.locked){if(error.httpStatus===409)stale=true;outcome.textContent='Cancel could not be confirmed. Reload configuration before continuing.';}}
+        finally{busy=saving=false;sync();}
+      });return;
+    }
+    if(!offer.available){
+      section.append(node('p',offer.reason==='hostApprovalRequired'?'To replace this model profile, restore the same host-approved HARNESS_BASE_URL and trusted Harness launcher in the service environment, then restart.':'Model replacement is available for the dedicated local generated profile when external chat apps, linked profiles and peer tools are not enabled.'));
+      return;
+    }
+    const open=node('button','Correct model or API key');open.type='button';open.dataset.configurationNavigation='';
+    const form=node('form');form.hidden=true;form.className='setup-harness-fields';
+    form.append(node('h4','New dedicated model profile'),node('p','Same reviewed endpoint: '+offer.providerEndpoint),node('p','Save a fresh profile; the current chat cannot send with its replacement. After restarting, start a new chat. This never copies the previous API key.'));
+    const kindLabel=node('label','New provider protocol');const kind=node('select');kind.id='replace-model-kind';kindLabel.htmlFor=kind.id;kind.append(new Option('OpenAI-compatible Chat Completions','openai-compat'),new Option('OpenAI Responses','openai-responses'));kind.value=current.harnessGenerated.kind;
+    const modelLabel=node('label','New model ID');const modelId=node('input');modelId.id='replace-model-id';modelId.type='text';modelId.maxLength=128;modelId.autocomplete='off';modelId.value=current.harnessGenerated.model;modelLabel.htmlFor=modelId.id;
+    const authLabel=node('label','New model API key');const auth=node('select');auth.id='replace-model-auth';authLabel.htmlFor=auth.id;
+    auth.append(new Option('Choose explicitly',''),new Option('No API key required','none'),new Option('Use host credential','host'),new Option('Enter a new API key','provided'));auth.querySelector('option[value="host"]').disabled=!offer.hostCredentialAvailable;
+    const secretHelp=node('p','Use your model server key, not a chat-app bot token. The previous key is never copied.');secretHelp.className='configuration-hint';
+    const secretWrap=node('div');secretWrap.className='setup-harness-secret';secretWrap.hidden=true;
+    const keyLabel=node('label','New API key');const key=node('input');key.type='password';key.autocomplete='new-password';key.maxLength=4096;key.id='replace-model-key';key.dataset.connectorSecret='';keyLabel.htmlFor=key.id;secretWrap.append(keyLabel,key);
+    const confirmLabel=node('label');confirmLabel.className='configuration-confirm';const confirm=node('input');confirm.type='checkbox';confirmLabel.append(confirm,node('span','I understand that I must restart and start a new chat. Existing history is retained.'));
+    const save=node('button','Save replacement profile');save.type='submit';save.className='primary';save.dataset.credentialSubmit='';
+    const close=node('button','Cancel editing');close.type='button';const result=node('p');result.setAttribute('role','status');
+    const actions=node('div');actions.className='configuration-actions';actions.append(save,close,result);
+    form.append(kindLabel,kind,modelLabel,modelId,authLabel,auth,secretHelp,secretWrap,confirmLabel,actions);
+    section.append(open,form);
+    function syncReplacement(){
+      const blocked=busy||stale||state.locked||!model.credentialOwnerSession;
+      open.disabled=blocked;
+      for(const control of [kind,modelId,auth,key,confirm,close])control.disabled=blocked;
+      secretWrap.hidden=auth.value!=='provided';
+      const validModel=/^[A-Za-z0-9._:/@+\-]{1,128}$/.test(modelId.value);
+      const validKey=key.value.length>0&&key.value.length<=4096&&!/[\s{}\p{Cc}]/u.test(key.value);
+      save.disabled=blocked||!confirm.checked||!validModel||!auth.value||(kind.value==='openai-responses'&&auth.value==='none')||(auth.value==='provided'&&!validKey)||(auth.value==='host'&&!offer.hostCredentialAvailable);
+    }
+    updateCards.push(syncReplacement);
+    open.addEventListener('click',()=>{form.hidden=false;open.hidden=true;modelId.focus();syncReplacement();});
+    close.addEventListener('click',()=>{key.value='';confirm.checked=false;auth.value='';form.hidden=true;open.hidden=false;open.focus();syncReplacement();});
+    auth.addEventListener('change',()=>{key.value='';syncReplacement();});kind.addEventListener('change',syncReplacement);modelId.addEventListener('input',syncReplacement);key.addEventListener('input',syncReplacement);confirm.addEventListener('change',syncReplacement);
+    form.addEventListener('submit',async event=>{
+      event.preventDefault();if(save.disabled)return;
+      const harness={kind:kind.value,model:modelId.value,authentication:auth.value};if(auth.value==='provided')harness.apiKey=key.value;
+      key.value='';busy=saving=true;sync();
+      try{const next=await api(endpoint+'/model-replacement','POST',{agent:agent.id,revision:model.revision,selection:offer.selection,harness,confirmed:true});if(state.locked)return;model=next;render();statusText('New model profile saved. Restart Messaging, then start a new chat.');document.getElementById('setup-profile-title')?.focus();}
+      catch(error){if(!state.locked){if(error.httpStatus===409)stale=true;result.textContent='Replacement could not be confirmed. Reload saved configuration and review before trying again.';}}
+      finally{busy=saving=false;sync();}
+    });
+  }
   function addBackendProfile(agent, parent) {
     const ready = agent.backends.filter(backend => backend.available);
     const current = ready.find(backend => backend.id === selectedProfile)
@@ -720,7 +785,8 @@
     if (current.id === 'soulsteads') {
       const generated=current.harnessGenerated;
       if(generated){
-        section.append(node('h4','Native Harness provider'),node('p','Endpoint: '+generated.endpoint),node('p','Model: '+generated.model+' · '+generated.kind),node('p','Model API key: '+(generated.credentialConfigured?'configured, not shown':'none')),node('p','This dedicated first-run profile is pinned to its reviewed endpoint and model. Existing sessions remain bound to it. To change destinations, use a separate reviewed native profile.'));
+        section.append(node('h4','Native Harness provider'),node('p','Endpoint: '+generated.endpoint),node('p','Model: '+generated.model+' · '+generated.kind),node('p','Model API key: '+(generated.credentialConfigured?'configured, not shown':'none')),node('p','This dedicated profile is pinned to its reviewed endpoint and model. Existing sessions remain bound to it. To change destinations, use a separate reviewed native profile.'));
+        addModelReplacement(agent,current,section);
         parent.append(section);return;
       }
       const provider = current.harnessProvider;
