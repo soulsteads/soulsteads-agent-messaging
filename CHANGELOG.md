@@ -20,6 +20,9 @@
   [Mattermost](docs/MATTERMOST.md).
 - Separate connector setup completeness from observed live health in the
   Workspace configuration view.
+- Native model pickers on Telegram, Slack and Discord now say when a request is
+  running instead of ignoring the selection, and Workspace slash commands
+  explain why they cannot run.
 - Grouped chat command previews require explicit opt-in with
   `toolMessages.showCommandPreview: true`. Existing explicit opt-outs and the
   Telegram OpenCode-only opt-in are respected. The display-only preview masks

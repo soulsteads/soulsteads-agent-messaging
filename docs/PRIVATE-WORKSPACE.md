@@ -497,7 +497,9 @@ valid for its established trusted integration/CLI path; the enrollment code
 cannot be used as that key. Normal browser sign-in uses username/password
 after enrollment, but the sign-in page still accepts the access key, so a leaked
 key still gives a full browser session without the password. If the key may
-have leaked, stop the gateway and rotate it with `issue-key --rotate`. This
+have leaked, stop the gateway and rotate it with `issue-key --rotate`. Keeping
+the key valid is deliberate: there is no browser password reset, so the key is
+the host operator's recovery path if the owner password is lost. This
 does not configure an agent, chat-app credential or external account. The setup installer still prepares the existing access
 key; owner enrollment is an explicit separate step in this increment.
 
