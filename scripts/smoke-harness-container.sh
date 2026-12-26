@@ -110,10 +110,12 @@ JS
     < "$script_dir/smoke-pi-provider.cjs"
 }
 
-volume_10001=$("$engine" volume create)
+suffix=$(od -An -N 8 -tx1 /dev/urandom | tr -d " \n")
+# Explicit names survive --rm in both Docker and Podman.
+volume_10001=$("$engine" volume create "messaging-harness-10001-$suffix")
 prepare 10001 "$volume_10001"
 check 10001 "$volume_10001"
 
-volume_11001=$("$engine" volume create)
+volume_11001=$("$engine" volume create "messaging-harness-11001-$suffix")
 prepare 11001 "$volume_11001"
 check 11001 "$volume_11001"

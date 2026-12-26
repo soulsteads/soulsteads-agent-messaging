@@ -6,8 +6,108 @@ Build a Linux image from this repository with Docker or Podman. Run these
 commands from the root of a Git checkout that contains `Dockerfile`. You need
 a running container engine and network access for the public build dependencies.
 No registry account or host language toolchain is required; the build pulls
-public base images. Use `engine=podman` in place of `engine=docker` for all
-commands below.
+public base images. The direct CLI examples support both engines; the Compose
+recipe specifically uses Docker Compose v2.
+
+Choose the private web Workspace for guided browser setup, or skip to the
+minimal-image recipe for a headless connector-only deployment.
+
+## Start with the private web Workspace (native Linux)
+
+Use **Docker Compose v2** if you want to chat from a browser on the same trusted
+Linux host. The optional harness image below includes Pi, OpenCode, and Codex,
+but the lightweight default image does not include these clients.
+
+```sh
+docker compose build
+docker compose run --rm --no-deps messaging workspace setup --prepare --backend pi
+docker compose run --rm --no-deps messaging workspace issue-enrollment --directory /data/home/.soulsteads/messaging/workspace/workspace
+docker compose up -d --no-build
+```
+
+1. Choose `pi`, `codex` or `opencode` in the preparation command. This
+   creates the private Workspace in a named volume and prints its URL.
+2. Run the enrollment command in a private terminal. Visit
+   **http://127.0.0.1:8787/** and enter the one-time enrollment code, choose
+   your username/password, then sign in. Save your separately generated
+   Workspace access key privately as a recovery/integration credential; it
+   lives in the named volume at
+   `/data/home/.soulsteads/messaging/workspace/login-key`. In a private terminal,
+   retrieve it with `docker compose run --rm --no-deps --entrypoint cat messaging /data/home/.soulsteads/messaging/workspace/login-key`.
+   Do not send it to chat or logs; remove the key file only after safely storing it,
+   as the setup CLI instructs.
+3. Open **Configuration** to inspect connectors and available backends.
+   Configure the chosen native client's account/provider inside the container
+   under its persistent runtime HOME, not on the host. A ready Workspace or
+   installed backend does not establish that a model is connected.
+4. Check status with `docker compose ps` and
+   `docker compose logs messaging`. Send a short message only after your
+   chosen backend is configured; a real reply is the readiness check.
+
+This recipe intentionally runs the container with the Linux host network:
+the authenticated Workspace listens on **127.0.0.1 only**. Do not add `ports:`,
+a public listener or a TCP relay, and do not expose this HTTP origin to a
+LAN or tailnet. Host networking shares the host's network namespace; run only
+on a trusted host and use the connector-only bridge-network recipe below when
+no browser is needed. Docker Desktop and virtual-machine engines do not
+necessarily share the browser host's loopback and are not qualified by this
+recipe. Use the [private HTTPS ingress guide](PRIVATE-WORKSPACE.md#configure-a-private-https-ingress)
+for a separate reviewed deployment from other devices; the Configuration
+editor is currently direct-loopback only.
+
+If the port is already occupied, choose a different `--port` during first
+preparation and open the exact URL printed by the CLI. The service uses the
+saved manifest, not a hard-coded port. If preparation reports existing
+different settings, preserve them and use the existing service instead of
+reinitializing the volume.
+
+**Restart and upgrade without redoing onboarding:**
+
+```sh
+docker compose stop
+docker compose start
+# To rebuild and replace the container, keeping the same project and data volume:
+docker compose down
+docker compose build
+docker compose up -d --no-build
+```
+
+Do not run setup again on an edited manifest; start with the saved manifest.
+Do not use `docker compose down -v` (that removes the data volume). Back up
+the stopped volume and any dedicated mounted state before updating. To supply
+provider or connector environment variables, explicitly configure a private
+runtime env file on the service; never commit the file or include values in
+the image build.
+
+### Equivalent native Linux Podman commands
+
+Choose a distinct private volume and container name (the commands below assume
+neither exists). This also works with the Docker CLI if you prefer not to use
+Compose.
+
+```sh
+engine=podman
+image=localhost/soulsteads-agent-messaging:harnesses
+volume=soulsteads-messaging-workspace
+"$engine" build --target harnesses --tag "$image" .
+"$engine" volume create "$volume"
+"$engine" run --rm --network none --read-only --tmpfs /tmp -v "$volume:/data" "$image" \
+  workspace setup --prepare --backend pi
+"$engine" run --rm -it --network none --read-only --tmpfs /tmp -v "$volume:/data" "$image" \
+  workspace issue-enrollment --directory /data/home/.soulsteads/messaging/workspace/workspace
+"$engine" run -d --name soulsteads-messaging-workspace --init --network host \
+  --read-only --tmpfs /tmp -v "$volume:/data" "$image" \
+  --serve --config /data/home/.soulsteads/messaging/workspace/workspace.json
+```
+
+Visit the printed URL, enroll the owner, and configure the selected client as
+above. Stop and remove the container (not the named volume) before recreating
+it with the same final `run` command. For other host ports, pass `--port` at
+first preparation; the saved manifest controls the listener.
+
+## Build the minimal image for connector-only use
+
+Skip this build if you already chose the Workspace recipe above.
 
 ```sh
 engine=docker                   # or: engine=podman
@@ -147,12 +247,10 @@ published host ports:
 
 Use one bridge per bot/account. Do not reuse a bot still connected to a host
 service. Validate the selected chat/harness separately with a dedicated test
-conversation. The optional web chat has no login; it is deliberately not
-published here. If you need local web chat on native Linux, follow the Web
-interface section of [Setup](SETUP.md#web-interface) to bind explicitly to
-`127.0.0.1` and set specific origins, then add `--network host` and no `-p` to
-`run`. This shares the host's network namespace; do not use it for connectors
-that only need outbound access. Never publish unauthenticated web chat.
+conversation. For the authenticated browser Workspace, use the dedicated native-Linux
+recipe above. The separate legacy Web connector has no login and is not used
+for onboarding. Never publish unauthenticated web chat or forward the direct
+Workspace loopback port.
 
 ## Move an existing native bridge into a container
 
