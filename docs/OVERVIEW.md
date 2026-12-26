@@ -52,7 +52,7 @@ Messaging by name. It also prints the exact CLI path for future sessions.
 
 | | Supported |
 |---|---|
-| Agent runtimes | Claude Code, Codex, OpenCode, Pi, and GitHub Copilot CLI |
+| Agent runtimes | Claude Code, Codex, OpenCode, Pi, GitHub Copilot CLI, and the opt-in Soulsteads Harness |
 | Built-in web chat | [Private Workspace](#web-chat-private-workspace) |
 | Chat connectors | Telegram, Matrix, Mattermost, Slack, Discord, and WhatsApp |
 | Other runtimes | Compatible [Agent Client Protocol](https://agentclientprotocol.com) (ACP) servers via a custom command |

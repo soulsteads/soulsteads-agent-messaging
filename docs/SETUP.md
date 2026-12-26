@@ -8,7 +8,7 @@ For your first reply, use a private chat or test channel, allow only intended
 users, and keep tokens out of version control.
 
 **Prefer help from your agent?** Start with the
-[setup prompt in the README](../README.md#the-easy-way-ask-your-agent).
+[setup prompt](install-and-deploy.md#the-easy-way-ask-your-agent).
 
 ## Find your platform
 
@@ -51,14 +51,18 @@ The first build downloads dependencies and can take a while.
 - **Configuration file.** The bridge reads `soulsteads-messaging.json` from the
   directory it runs in, or the file you pass with `--config`. Anything you omit
   falls back to the [configuration defaults](../src/defaults.json), which list
-  every option.
+  the core options; gateway, Private Workspace, and other opt-in sections are
+  documented in their own guides and are not all present there.
 - **Secrets.** Keep tokens out of the configuration file. Put them in an
   environment file and refer to them as `"{env:NAME}"`. The bridge reads `.env`
   and `.env.local` from its working directory, and real environment variables
-  take precedence. [`.env.example`](../.env.example) lists every variable the
-  bridge understands. Never commit real values.
+  take precedence. [`.env.example`](../.env.example) lists the common
+  connector and session variables; backend- and feature-specific variables are
+  documented with those features. Never commit real values.
 - **Choose an agent.** `acp.defaultBackend` selects the agent. Built-in backends
-  are `claude`, `codex`, `pi` and `copilot`; the default is `opencode`. For example,
+  are `opencode` (the default), `claude`, `codex`, `pi`, `copilot`, and the
+  opt-in `soulsteads` native harness (see
+  [Soulsteads native harness](#soulsteads-native-harness-opt-in-acp) below). For example,
   `{"acp": {"defaultBackend": "claude"}}`.
 - **Use an existing agent home (optional).** Set `acp.agentHome` to an absolute
   directory or `~/…` path to run new ACP and native sessions in that exact
