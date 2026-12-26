@@ -1,0 +1,18 @@
+# Native Linux, trusted host only. Workspace binds to host loopback; no port publishing.
+services:
+  messaging:
+    image: "${MESSAGING_IMAGE:-localhost/soulsteads-agent-messaging:harnesses}"
+    build:
+      context: .
+      target: harnesses
+    pull_policy: never
+    init: true
+    network_mode: host
+    read_only: true
+    tmpfs:
+      - /tmp
+    volumes:
+      - data:/data
+    command: ["--serve", "--config", "/data/home/.soulsteads/messaging/workspace/workspace.json"]
+volumes:
+  data:
