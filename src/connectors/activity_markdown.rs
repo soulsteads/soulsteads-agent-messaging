@@ -69,7 +69,7 @@ mod tests {
     fn notices_are_literal_and_commands_render_as_code() {
         let body = render(&json!({"kind":"chat_tool_activity","rows":[
             {"kind":"terminal","status":"completed","command":"printf hello"},
-            {"kind":"terminal","status":"failed","command":"print-tool git@github.com:org/repo `uname` '@channel <strong> ```'"},
+            {"kind":"terminal","status":"failed","command":"print-tool git@source.example.invalid:org/repo `uname` '@channel <strong> ```'"},
             {"kind":"terminal","status":"running","command":null},
             {"kind":"notice","text":"📖 Reading [dev](https://example.invalid) <script> @all"},
         ]}))
@@ -96,7 +96,7 @@ mod tests {
                 Event::End(pulldown_cmark::TagEnd::CodeBlock) => inside_code = false,
                 Event::Text(text) if text.contains("@channel") => {
                     assert!(inside_code, "command mention must stay fenced");
-                    assert!(text.contains("git@github.com:org/repo"));
+                    assert!(text.contains("git@source.example.invalid:org/repo"));
                     assert!(text.contains("`uname`"));
                     assert!(!text.contains("```"));
                     preserved = true;

@@ -239,6 +239,8 @@ fn native_endpoint_enrollment_retains_baseline_credentials_and_never_probes() {
     success(prepared);
     let path = manifest(&root);
     let original = fs::read(&path).unwrap();
+    let userinfo_username = "fixture-url-user";
+    let userinfo_password = "fixture-url-password";
     let configure_endpoint = |args: &[&str], input: Option<&str>| {
         let mut cmd = command(&root);
         let mut child = cmd
@@ -266,6 +268,10 @@ fn native_endpoint_enrollment_retains_baseline_credentials_and_never_probes() {
                     && !text.contains(baseline)
                     && !text.contains("unexpected-launch")
             );
+            assert!(
+                !text.contains(userinfo_username) && !text.contains(userinfo_password),
+                "endpoint CLI output exposed synthetic URL userinfo"
+            );
         }
         out
     };
@@ -280,9 +286,12 @@ fn native_endpoint_enrollment_retains_baseline_credentials_and_never_probes() {
         Some(&json!({"baseUrl":baseline,"model":"fixture-model"}).to_string()),
     ));
     let after = fs::read(&path).unwrap();
+    let mut url_with_userinfo = url::Url::parse("https://example.invalid/v1").unwrap();
+    url_with_userinfo.set_username(userinfo_username).unwrap();
+    url_with_userinfo.set_password(Some(userinfo_password)).unwrap();
     for url in [
         "http://example.invalid/v1",
-        "https://user:synthetic_private@example.invalid/v1",
+        url_with_userinfo.as_str(),
         "https://example.invalid/v1?key=synthetic_private",
     ] {
         let output = configure_endpoint(

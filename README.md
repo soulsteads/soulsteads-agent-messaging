@@ -136,4 +136,4 @@ Licensed under the [Apache License 2.0](LICENSE).
 
 Part of [Soulsteads](https://github.com/soulsteads), team agent infrastructure — see the [full lineup](https://github.com/soulsteads/soulsteads#what-you-can-do).
 
-<!-- Soulsteads project concept and direction: Scott Glover (scottgl@gmail.com). -->
+<!-- Soulsteads project concept and direction: Scott Glover. -->
