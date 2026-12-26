@@ -128,7 +128,10 @@ async fn verify_bot(platform: &Platform) -> std::result::Result<VerifiedBot, Rea
         .unwrap_or(Err(Readiness::CredentialOrConnectionFailed))
 }
 
-pub(super) async fn check_readiness(platform: &Platform) -> Readiness {
+// Fixture for the unchanged same-identity rotation transport, not the
+// public saved-credential readiness probe (now owned by Chat Connector).
+#[cfg(test)]
+async fn check_readiness(platform: &Platform) -> Readiness {
     match verify_bot(platform).await {
         Ok(_) => Readiness::VerifiedForPolling,
         Err(reason) => reason,
@@ -1118,7 +1121,7 @@ mod retirement_tests {
     }
 
     #[tokio::test]
-    async fn readiness_is_non_consuming_and_requires_verified_bot_and_webhook_state() {
+    async fn rotation_verification_is_non_consuming_and_requires_verified_bot_and_webhook_state() {
         for (identity, webhook, expected, count) in [
             (
                 json!({"ok":true,"result":{"is_bot":true,"id":11}}),

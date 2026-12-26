@@ -148,6 +148,16 @@ impl Authentication {
     }
 }
 
+fn telegram_authentication(result: crate::connectors::http::TelegramReadiness) -> Authentication {
+    use crate::connectors::http::TelegramReadiness;
+    match result {
+        TelegramReadiness::MissingCredential => Authentication::Missing,
+        TelegramReadiness::CredentialOrConnectionFailed => Authentication::InvalidOrUnreachable,
+        TelegramReadiness::VerifiedForPolling => Authentication::Authenticated,
+        TelegramReadiness::WebhookConflict => Authentication::AuthenticatedWebhookConflict,
+    }
+}
+
 const MAX_IDENTITY_RESPONSE: usize = 32 * 1024;
 
 async fn response_json(request: reqwest::RequestBuilder) -> Option<Value> {
@@ -174,6 +184,11 @@ impl Probe {
         if self.credentials.iter().any(|v| v.is_empty() || v.contains("{env:")) {
             return Authentication::Missing;
         }
+        if self.id == "telegram" {
+            return telegram_authentication(
+                crate::connectors::http::test_telegram_readiness(&self.credentials[0]).await,
+            );
+        }
         // All tests are bounded identity-only GET/POST requests with
         // redirects disabled. Do not emit request URLs/errors/provider bodies.
         // Slack auth.test verifies the bot token only; app-level token is
@@ -199,7 +214,6 @@ impl Probe {
 
     async fn verify_with(&self, client: &reqwest::Client, #[cfg_attr(not(test), allow(unused_variables))] fixture: Option<&str>) -> Authentication {
         let base = match self.id.as_str() {
-            "telegram" => "https://api.telegram.org".to_owned(),
             "slack" => "https://slack.com".to_owned(),
             "discord" => "https://discord.com".to_owned(),
             "matrix" | "mattermost" => {
@@ -211,29 +225,6 @@ impl Probe {
         #[cfg(test)]
         let base = fixture.map_or(base, str::to_owned);
         let token = &self.credentials[0];
-        if self.id == "telegram" {
-            if !crate::connectors::http::valid_telegram_token(token) {
-                return Authentication::InvalidOrUnreachable;
-            }
-            let Some(identity) = response_json(client.post(format!("{base}/bot{token}/getMe"))).await else {
-                return Authentication::InvalidOrUnreachable;
-            };
-            if identity["ok"] != true || identity["result"]["is_bot"] != true
-                || !identity["result"]["id"].as_i64().is_some_and(|id| id>0) {
-                return Authentication::InvalidOrUnreachable;
-            }
-            let Some(webhook) = response_json(client.post(format!("{base}/bot{token}/getWebhookInfo"))).await else {
-                return Authentication::InvalidOrUnreachable;
-            };
-            if webhook["ok"] != true {
-                return Authentication::InvalidOrUnreachable;
-            }
-            return match webhook["result"]["url"].as_str() {
-                Some("") => Authentication::Authenticated,
-                Some(_) => Authentication::AuthenticatedWebhookConflict,
-                None => Authentication::InvalidOrUnreachable,
-            };
-        }
         let result = match self.id.as_str() {
             "slack" => response_json(client.post(format!("{base}/api/auth.test")).bearer_auth(token))
                 .await.map(|value| value["ok"] == true && nonempty(&value,"user_id")),
@@ -291,13 +282,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn telegram_readiness_maps_to_enrollment_without_consumer_or_network_on_invalid_token() {
+        use crate::connectors::http::TelegramReadiness;
+        for (readiness, expected, can_enable) in [
+            (TelegramReadiness::MissingCredential, Authentication::Missing, false),
+            (TelegramReadiness::CredentialOrConnectionFailed, Authentication::InvalidOrUnreachable, false),
+            (TelegramReadiness::VerifiedForPolling, Authentication::Authenticated, true),
+            (TelegramReadiness::WebhookConflict, Authentication::AuthenticatedWebhookConflict, false),
+        ] {
+            assert_eq!(telegram_authentication(readiness), expected);
+            assert_eq!(expected.can_enable(), can_enable);
+        }
+        assert_eq!(probe("telegram", &["0:synthetic"]).verify().await, Authentication::InvalidOrUnreachable);
+        assert_eq!(probe("telegram", &[""]).verify().await, Authentication::Missing);
+        assert_eq!(probe("telegram", &["{env:PRIVATE}"]).verify().await, Authentication::Missing);
+    }
+
+    #[tokio::test]
     async fn fixed_identity_fixtures_authenticate_or_refuse_without_redirect() {
         let requests=Arc::new(AtomicUsize::new(0));
         let router=Router::new()
-            .route("/bot123:synthetic/getMe", post(|| async {Json(json!({"ok":true,"result":{"id":123,"is_bot":true}}))}))
-            .route("/bot123:synthetic/getWebhookInfo", post(|| async {Json(json!({"ok":true,"result":{"url":""}}))}))
-            .route("/bot124:synthetic/getMe", post(|| async {Json(json!({"ok":true,"result":{"id":124,"is_bot":true}}))}))
-            .route("/bot124:synthetic/getWebhookInfo", post(|| async {Json(json!({"ok":true,"result":{"url":"https://webhook.invalid"}}))}))
             .route("/api/auth.test", post(|headers:HeaderMap| async move {
                 if headers["authorization"]=="Bearer synthetic-bot" {Json(json!({"ok":true,"user_id":"Ufixture"})).into_response()}
                 else {(StatusCode::UNAUTHORIZED,"synthetic denied").into_response()}
@@ -325,8 +329,6 @@ mod tests {
         let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin=format!("http://{}",listener.local_addr().unwrap());
         let server=tokio::spawn(async move { axum::serve(listener,router).await.unwrap(); });
-        assert_eq!(probe("telegram",&["123:synthetic"]).verify_fixture(&origin).await,Authentication::Authenticated);
-        assert_eq!(probe("telegram",&["124:synthetic"]).verify_fixture(&origin).await,Authentication::AuthenticatedWebhookConflict);
         assert_eq!(probe("slack",&["synthetic-bot","synthetic-app"]).verify_fixture(&origin).await,Authentication::BotAuthenticatedAppPending);
         assert_eq!(probe("discord",&["synthetic-bot"]).verify_fixture(&origin).await,Authentication::Authenticated);
         assert_eq!(probe("matrix",&["synthetic-matrix"]).verify_fixture(&origin).await,Authentication::Authenticated);

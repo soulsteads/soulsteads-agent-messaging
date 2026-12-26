@@ -708,6 +708,51 @@ fn all_connector_setup_paths_are_staged_and_never_claim_verified_delivery() {
         missing,
         json!({"source":"saved_manifest","status":"missing","readyToEnable":false,"consumerStarted":false})
     );
+    // The saved token has the existing path-safe syntax but a secret beyond
+    // Connector's limit. Its real constructor must reject locally, without
+    // starting an external consumer or touching saved credentials.
+    let incompatible = json!({"token":format!("123:synthetic_private_{}", "a".repeat(129))}).to_string();
+    success(configure(
+        &root,
+        &[
+            "connector",
+            "telegram",
+            "--disable",
+            "--allow-user",
+            "123",
+            "--details-stdin",
+        ],
+        Some(&incompatible),
+    ));
+    let before = fs::read(&path).unwrap();
+    let invalid = configure(&root, &["test", "telegram", "--json"], None);
+    assert!(!invalid.status.success());
+    let result: Value = serde_json::from_slice(&invalid.stdout).unwrap();
+    assert_eq!(
+        result,
+        json!({"source":"saved_manifest","status":"invalid_or_unreachable","readyToEnable":false,"consumerStarted":false})
+    );
+    assert_eq!(fs::read(&path).unwrap(), before);
+    let legacy_probe = run(
+        &root,
+        &[
+            "workspace",
+            "test-telegram",
+            "--agent",
+            "local",
+            "--json",
+            "--config",
+            path.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(!legacy_probe.status.success());
+    let result: Value = serde_json::from_slice(&legacy_probe.stdout).unwrap();
+    assert_eq!(
+        result,
+        json!({"source":"saved_manifest","status":"credential_or_connection_failed","consumerStarted":false})
+    );
+    assert_eq!(fs::read(&path).unwrap(), before);
     // The effective Matrix default does not count as host-reviewed setup.
     success(configure(
         &root,

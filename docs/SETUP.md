@@ -477,6 +477,12 @@ or read/acknowledge messages. A successful check does not mean a consumer is
 active or that messages have been delivered. Credential entry and activation
 without restarting remain separate work under #274. The CLI returns a nonzero
 exit status if the credential or polling readiness cannot be verified.
+Both saved-credential checks require a positive numeric bot ID (at most 20
+digits, within the signed 64-bit range) matching the verified Bot API identity
+and a nonempty ASCII bot-token secret of at most 128 characters (letters, digits,
+underscores or hyphens). Invalid or incompatible
+credentials remain unverified; no saved credential or webhook is modified.
+Readiness and same-identity live credential rotation remain separate operations.
 
 ### Apply an already-saved Telegram token without restarting (opt-in)
 

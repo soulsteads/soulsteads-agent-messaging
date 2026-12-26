@@ -4,6 +4,10 @@ use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
+use soulsteads_chat_connector::{
+    Error as ConnectorError,
+    telegram::{Telegram, TelegramReadiness as ConnectorTelegramReadiness},
+};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{Mutex, Semaphore, mpsc, watch};
 use unicode_segmentation::UnicodeSegmentation;
@@ -140,11 +144,34 @@ pub async fn test_telegram_readiness(token: &str) -> TelegramReadiness {
     if token.is_empty() {
         return TelegramReadiness::MissingCredential;
     }
-    if !valid_telegram_token(token) {
+    let Some(client) = telegram_readiness_client(token) else {
         return TelegramReadiness::CredentialOrConnectionFailed;
+    };
+    classify_telegram_readiness(client.check_readiness().await)
+}
+
+// Preserve the existing digit-only credential format and signed positive
+// identity range. Connector's tighter secret-length and identity binding
+// requirements are deliberately fail-closed; saved configuration is untouched.
+fn telegram_readiness_client(token: &str) -> Option<Telegram> {
+    if !valid_telegram_token(token)
+        || !token
+            .split_once(':')
+            .is_some_and(|(id, _)| id.parse::<i64>().is_ok_and(|id| id > 0))
+    {
+        return None;
     }
-    let platform = Platform::new("telegram", "https://api.telegram.org", token, "", "");
-    crate::connectors::telegram::check_readiness(&platform).await
+    Telegram::new(token).ok()
+}
+
+fn classify_telegram_readiness(
+    result: std::result::Result<ConnectorTelegramReadiness, ConnectorError>,
+) -> TelegramReadiness {
+    match result {
+        Ok(ConnectorTelegramReadiness::PollingReady) => TelegramReadiness::VerifiedForPolling,
+        Ok(ConnectorTelegramReadiness::ActiveWebhook) => TelegramReadiness::WebhookConflict,
+        _ => TelegramReadiness::CredentialOrConnectionFailed,
+    }
 }
 
 // Fixed Telegram credential path syntax; never send a path-shaped token.
@@ -1065,6 +1092,58 @@ pub(super) async fn connect_socket(
         _ => SocketConnectFailure::Protocol,
     })?;
     Ok(socket)
+}
+
+#[cfg(test)]
+mod telegram_readiness_adapter_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn typed_readiness_statuses_and_constructor_boundaries_are_fail_closed() {
+        assert_eq!(
+            classify_telegram_readiness(Ok(ConnectorTelegramReadiness::PollingReady)),
+            TelegramReadiness::VerifiedForPolling
+        );
+        assert_eq!(
+            classify_telegram_readiness(Ok(ConnectorTelegramReadiness::ActiveWebhook)),
+            TelegramReadiness::WebhookConflict
+        );
+        for error in [
+            ConnectorError::Configuration,
+            ConnectorError::Payload,
+            ConnectorError::Authentication,
+            ConnectorError::Transport,
+            ConnectorError::ProviderRejected,
+            ConnectorError::Rejected(401),
+            ConnectorError::RateLimited {
+                retry_after_seconds: Some(5),
+            },
+        ] {
+            assert_eq!(
+                classify_telegram_readiness(Err(error)),
+                TelegramReadiness::CredentialOrConnectionFailed
+            );
+        }
+        // The real upstream constructor makes no request. Exercise the positive
+        // boundary and call the actual entrypoint only with rejected inputs.
+        assert!(telegram_readiness_client(&format!("1:{}", "a".repeat(128))).is_some());
+        for invalid in [
+            "0:synthetic".to_owned(),
+            "9223372036854775808:synthetic".to_owned(),
+            "+123:synthetic".to_owned(),
+            format!("123:{}", "a".repeat(129)),
+        ] {
+            assert!(telegram_readiness_client(&invalid).is_none());
+            assert_eq!(
+                test_telegram_readiness(&invalid).await,
+                TelegramReadiness::CredentialOrConnectionFailed
+            );
+        }
+        assert_eq!(
+            test_telegram_readiness("").await,
+            TelegramReadiness::MissingCredential
+        );
+    }
 }
 
 #[cfg(test)]
