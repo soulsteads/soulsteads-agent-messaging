@@ -125,6 +125,31 @@ conversation that installed it. New conversation directories are created beneath
 Bridge configuration, conversation bindings, platform state, and native harness
 history are separate things. Preserve all relevant stores for continuity.
 
+### Claude Code as a backend
+
+Use the built-in `claude` adapter with the native Claude Code CLI. If the service
+can't find `claude` on its `PATH`, set `CLAUDE_CODE_EXECUTABLE` to an absolute path
+in `acp.backends.claude.env`. Set `acp.backends.claude.agentHome` to an existing
+project directory to use that project's `CLAUDE.md` and skills. Keep Claude's
+native profile and session history available to the service account. If you set
+`CLAUDE_CONFIG_DIR`, keep it stable across restarts. Pass any explicit API
+credential via an environment reference, not a literal value in JSON.
+
+The adapter runs Claude non-interactively. Direct ACP clients can respond to
+supported native tool-approval requests; an individual connector or Workspace
+may offer a narrower set of decisions. Terminal-only commands and interactive
+questions aren't part of this integration.
+
+To qualify your CLI version without live credentials, build the adapter and run
+the following in a disposable, loopback-only environment. The test drives the
+adapter directly, including model controls, native tool calls, interruption, and
+resume; it does not require a browser or active connector.
+
+```sh
+cargo build --locked --bin claude-acp-rust
+node tests/fixtures/claude-backend.mjs target/debug/claude-acp-rust /path/to/claude
+```
+
 ### Optional Agent Home
 
 **Agent Home is not required for this setup.** Home defines an agent, the harness
@@ -137,6 +162,17 @@ that option is an OpenCode-specific profile-copy mechanism, not a universal Home
 contract. Only use Home preparation instructions that match your installed Home
 and harness versions. Do not substitute an extra chat prompt for actual harness
 configuration, or silently fall back to another identity when preparation fails.
+
+### Claude Code Auto permission mode
+
+To start the built-in Claude adapter in native Auto permission mode, add
+`"CLAUDE_PERMISSION_MODE": "auto"` to the agent's `acp.backends.claude.env`
+map. Unset or `manual` keeps the normal approval prompts. The setting applies
+to new or resumed Claude processes for that backend, across the agent's
+connectors. If Claude does not confirm Auto at startup, the session fails to
+open instead of silently using another mode. Auto uses Claude's permission
+classifier; it is not permission bypass. Chat commands cannot turn Auto on for
+a session that started in another mode.
 
 ## 3. Create private directories
 

@@ -172,20 +172,82 @@ coding agent through this same Telegram setup.
 
 ## Optional Telegram settings
 
-Set `telegram.nativeCommands` to `true` to publish `/help`, `/status`,
-`/backend`, and `/model` in Telegram’s command menu. This defaults to `false`.
-Send a message in an authorized private chat to trigger registration. The
-gateway replaces the command list for that chat only; it does not change the
-bot-wide menu or group menus. This setting does not grant access or change how
-commands run. Turning it off stops synchronization but does not remove a menu
-already registered with Telegram.
+`telegram.nativeCommands` defaults to `true`. Send a message in an authorized
+private chat to make `/help`, `/status`, `/backend`, `/bridge_config`, and
+`/model` available in Telegram's command menu. The gateway writes only for
+that chat and its reported ISO 639-1 language, and only when it confirms
+there is no existing chat, all-private, or bot-wide menu for that language.
+When Telegram doesn't supply a supported language or an existing menu takes
+precedence, the gateway leaves registration untouched. You can still type the
+commands. Registration never changes access, group menus, or approval policy.
 
-The default grouped events view shows a shortened first line of command text
-and status, including OpenCode. **Command text is not redacted and may contain
-credentials.** For shared or sensitive rooms, set
-`toolMessages.showCommandPreview: false` to hide commands while keeping status,
-or set `toolMessages.showOpenCodeCommandPreview: false` to hide only the
-Telegram OpenCode previews.
+The default menu works with separately enrolled [live credential rotation](PRIVATE-WORKSPACE.md).
+If a menu sync, model selection, or chat turn is still running, wait for it to
+finish before retrying rotation. Rotation does not enable credential writes for
+unenrolled agents or change the bot's menu settings.
+
+### Recover from an unconfirmed credential write
+
+If replacing the token from Workspace reports that publication could not be
+confirmed, Telegram stops polling for safety while other connectors keep
+running, and the Workspace asks you not to retry. The gateway manifest may now
+hold either the old or the new token. On the host:
+
+1. Check that the owner-only gateway manifest is still valid JSON with
+   owner-only permissions. Do not paste the token into chat, logs or tickets.
+2. Restart Messaging. Telegram resumes with whichever token the manifest holds.
+3. Reload Workspace configuration. If the old token is still saved, repeat the
+   replacement once.
+
+### Choose a model in a private chat
+
+Select `/model` from the native command menu or send it without arguments.
+Messaging reads the active backend's advertised models and, in a private chat,
+shows up to 24 choices as Telegram buttons. The current model has a check mark.
+Tap a button to change only this chat's active session. The original message
+shows confirmation after the backend confirms the change. If Telegram
+explicitly refuses to edit that message, Messaging sends the result in the
+same chat or topic without retrying the model change. Use `/model` again if a
+button no longer responds: choices expire after two minutes, are consumed on
+selection, and are invalidated by subsequent chat requests or a restart. Only
+the user and chat/topic that opened the picker can use it. If the backend has
+disconnected, `/model` reports that settings are unavailable instead of showing
+cached choices or starting a new session.
+
+You can still use `/model <id>` or `/models` for the backend's full list.
+Other chats and the global default are unchanged. Model buttons never grant
+tool permissions. An existing Telegram command menu need not be changed: you
+can type `/model` to open the picker.
+
+Set `telegram.nativeCommands` to `false` and restart Messaging to stop menu
+writes and use the text-only model list. That does not remove menus already
+saved by Telegram. Telegram's Bot
+API does not offer a conditional write. Complete the restart before editing
+menus externally to avoid a concurrent change between a read and write.
+
+### Approve or deny a tool request
+
+When `telegram.interactivePermissions` is enabled, supported shell requests
+show the working directory and command. Tap **Approve once** or **Deny** under
+the preview. Only the user who requested the operation can decide, in the
+original chat and topic. Each request accepts one decision and expires after
+45 minutes or when the turn ends. The buttons do not change tool permissions.
+
+You can still type `/approve <id>` or `/deny <id>` as shown in the notice. Use
+these commands for long previews, when the original message was deleted, or
+when `telegram.nativeCommands` is off. If Telegram does not confirm delivery of
+the button preview or its replacement after a deleted message, that request
+cannot be approved.
+
+### Tool activity
+
+In private Telegram chats, terminal activity shows a shortened preview of the
+reported command alongside its status by default. Groups still require
+`toolMessages.showCommandPreview: true`. Set it to `false` for status only.
+Recognizable credentials are masked on a best-effort basis; unrecognized
+secrets may still appear. The older `toolMessages.showOpenCodeCommandPreview`
+setting still applies only to Telegram OpenCode; either explicit `false`
+suppresses previews for that backend.
 Separate tool output is off unless selected with `toolMessages.showOutputFor`;
 previews do not enable it or expose general tool arguments.
 

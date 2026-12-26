@@ -43,12 +43,18 @@ pub struct Config {
     pub(crate) tool_approvals: bool,
     #[serde(default, rename = "browserLogin")]
     browser_login: bool,
+    #[serde(default, rename = "managerLoginOrigin")]
+    manager_login_origin: Option<String>,
     #[serde(
         default,
         rename = "configurationEditor",
         deserialize_with = "optional_configuration_editor"
     )]
     configuration_editor: Option<bool>,
+    #[serde(default, rename = "telegramLiveApply")]
+    telegram_live_apply: bool,
+    #[serde(default, rename = "telegramCredentialWrite")]
+    telegram_credential_write: bool,
     #[serde(default, rename = "agentNetwork")]
     network: NetworkConfig,
     #[serde(default, rename = "goalStatus")]
@@ -146,6 +152,32 @@ impl Config {
         Ok(())
     }
 
+    fn manager_login_socket(&self) -> PathBuf {
+        self.directory.join("manager-launch.sock")
+    }
+
+    fn validate_manager_login(&self, address: Option<SocketAddrV4>) -> Result<()> {
+        let Some(origin) = &self.manager_login_origin else {
+            return Ok(());
+        };
+        let url = url::Url::parse(origin).context("Invalid Workspace Manager login origin")?;
+        ensure!(
+            self.browser_login
+                && address.is_some()
+                && url.origin().ascii_serialization() == *origin
+                && url.scheme() == "http"
+                && url.host() == Some(url::Host::Ipv4(Ipv4Addr::LOCALHOST))
+                && url
+                    .port()
+                    .is_some_and(|p| p >= 1024 && Some(p) != address.map(|a| a.port())),
+            "Workspace Manager login requires a distinct direct loopback HTTP Manager origin"
+        );
+        #[cfg(unix)]
+        std::os::unix::net::SocketAddr::from_pathname(self.manager_login_socket())
+            .map_err(|_| anyhow::anyhow!("Workspace Manager login socket path is too long"))?;
+        Ok(())
+    }
+
     pub fn configuration_editor_required(&self) -> bool {
         self.configuration_editor == Some(true)
     }
@@ -154,6 +186,14 @@ impl Config {
         Ok(self.configuration_editor != Some(false)
             && self.browser_login
             && self.listener_address()?.is_some())
+    }
+
+    pub fn telegram_live_apply_enabled(&self) -> Result<bool> {
+        Ok(self.telegram_live_apply && self.configuration_editor_enabled()?)
+    }
+
+    pub fn telegram_credential_write_enabled(&self) -> Result<bool> {
+        Ok(self.telegram_credential_write && self.telegram_live_apply_enabled()?)
     }
 
     pub fn agent_network(&self) -> &NetworkConfig {
@@ -242,11 +282,16 @@ impl Config {
     }
 
     fn approved_backend_choices(&self, agent: &str) -> &[String] {
-        self.backend_choices.get(agent).map(Vec::as_slice).unwrap_or_default()
+        self.backend_choices
+            .get(agent)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
     }
 
     fn approves_backend(&self, agent: &str, backend: &str) -> bool {
-        self.approved_backend_choices(agent).iter().any(|id| id == backend)
+        self.approved_backend_choices(agent)
+            .iter()
+            .any(|id| id == backend)
     }
 
     fn goal_status(&self, agent: &str) -> Option<&GoalStatusConfig> {
@@ -283,6 +328,7 @@ impl Config {
                 "privateWorkspace.origin must be an exact HTTPS origin or http://127.0.0.1:PORT"
             ),
         };
+        self.validate_manager_login(address)?;
         validate_private_directory(&self.directory)?;
         #[cfg(unix)]
         if address.is_none() {
@@ -362,19 +408,34 @@ impl Config {
             }
         }
         if !self.backend_choices.is_empty() {
-            ensure!(self.browser_login && http_port.is_some() && !self.network.enabled,
-                "Workspace backend choices require authenticated direct loopback without Agent Network");
+            ensure!(
+                self.browser_login && http_port.is_some() && !self.network.enabled,
+                "Workspace backend choices require authenticated direct loopback without Agent Network"
+            );
             for (id, choices) in &self.backend_choices {
-                let agent = agents.iter().find(|agent| &agent.id == id && self.includes(id))
+                let agent = agents
+                    .iter()
+                    .find(|agent| &agent.id == id && self.includes(id))
                     .context("Workspace backend choices must name an enabled agent")?;
-                ensure!(agent.home_link.is_none() && self.goal_status(id).is_none()
-                    && agent.config["agentMessaging"]["enabled"] != true,
-                    "Workspace backend choices require a direct agent without linked Home, goal status or peer enrollment");
-                ensure!(!choices.is_empty() && choices.len() <= 6 && choices.iter().enumerate().all(|(index, backend)| {
-                    matches!(backend.as_str(), "opencode" | "codex" | "claude" | "pi" | "copilot" | "soulsteads")
-                        && !choices[..index].contains(backend)
-                        && (agent.config["acp"]["backends"][backend].is_object() || backend == "opencode")
-                }), "Workspace backend choices must list distinct configured backend IDs");
+                ensure!(
+                    agent.home_link.is_none()
+                        && self.goal_status(id).is_none()
+                        && agent.config["agentMessaging"]["enabled"] != true,
+                    "Workspace backend choices require a direct agent without linked Home, goal status or peer enrollment"
+                );
+                ensure!(
+                    !choices.is_empty()
+                        && choices.len() <= 6
+                        && choices.iter().enumerate().all(|(index, backend)| {
+                            matches!(
+                                backend.as_str(),
+                                "opencode" | "codex" | "claude" | "pi" | "copilot" | "soulsteads"
+                            ) && !choices[..index].contains(backend)
+                                && (agent.config["acp"]["backends"][backend].is_object()
+                                    || backend == "opencode")
+                        }),
+                    "Workspace backend choices must list distinct configured backend IDs"
+                );
             }
         }
         if let Some(goal) = &self.goal_status {
@@ -471,6 +532,10 @@ pub(crate) mod directory_choices;
 pub use configuration::ConfigurationEditor;
 #[cfg(unix)]
 mod login;
+#[cfg(unix)]
+mod owner;
+#[cfg(unix)]
+pub use owner::issue_enrollment;
 #[cfg(unix)]
 pub(crate) mod recovery;
 #[cfg(unix)]

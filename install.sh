@@ -75,4 +75,7 @@ main() {
   exec "$binary" workspace setup "$@"
 }
 
-main "$@"
+# Parse the complete final invocation block before starting setup.
+{
+  main "$@"
+}

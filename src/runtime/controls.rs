@@ -17,14 +17,10 @@ pub(super) fn telegram_model_view(options: &[Value]) -> String {
         text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(64).collect()
     }
 
-    fn choices(option: &Value) -> &[Value] {
-        option["options"].as_array().map(Vec::as_slice).unwrap_or_default()
-    }
-
     fn current(option: &Value) -> Option<String> {
         let value = option["currentValue"].as_str()?;
-        let label = choices(option)
-            .iter()
+        let label = config_choices(&option["options"])
+            .into_iter()
             .find(|choice| choice["value"].as_str() == Some(value))
             .and_then(|choice| choice["name"].as_str())
             .unwrap_or(value);
@@ -46,8 +42,8 @@ pub(super) fn telegram_model_view(options: &[Value]) -> String {
     if let Some(effort) = find("thought_level").or_else(|| find("reasoning_effort")).and_then(current) {
         lines.push(format!("Reasoning effort: {effort}"));
     }
-    let available: Vec<_> = choices(model)
-        .iter()
+    let available: Vec<_> = config_choices(&model["options"])
+        .into_iter()
         .filter_map(|choice| {
             let value = choice["value"].as_str()?;
             if value.is_empty() || value.len() > 96 || value.chars().any(|c| c.is_whitespace() || c.is_control()) {
@@ -308,7 +304,7 @@ pub(super) fn matrix_query(command: &str) -> bool {
         && !matrix_session_change(command)
         && !matches!(command, "/status" | "/help" | "/h" | "/cancel" | "/restart" | "/bridge-config" | "/bridge_config")
 }
-pub(super) const MATRIX_COMMAND_MENU: &str = "Matrix commands:
+const MATRIX_COMMAND_MENU: &str = "Matrix commands:
 - /backend [name] - Show or switch this thread’s backend; histories remain separate
 - /bridge-config [backend] - Choose a backend and configuration option
 - /help - Show this quick reference
@@ -323,7 +319,13 @@ pub(super) const MATRIX_COMMAND_MENU: &str = "Matrix commands:
 - /clear - Reset this binding and request deletion of current session history
 - /reset - Alias of clear; starts a fresh session
 - /restart - Restart the configured service when idle (if enabled)";
-fn config_choices(options: &Value) -> Vec<&Value> {
+
+pub(super) fn matrix_command_menu() -> String {
+    let mut menu = MATRIX_COMMAND_MENU.to_owned();
+    append_text_command_menu(&mut menu);
+    menu
+}
+pub(super) fn config_choices(options: &Value) -> Vec<&Value> {
     fn collect<'a>(options: &'a Value, choices: &mut Vec<&'a Value>, depth: usize) {
         if depth > 32 {
             return;
@@ -345,7 +347,7 @@ pub(super) async fn matrix_session_control(client: &Client, command: &str, argum
     let arguments: Vec<_> = argument.split_whitespace().collect();
     if command == "/commands" {
         if arguments.is_empty() {
-            return Ok(MATRIX_COMMAND_MENU.into());
+            return Ok(matrix_command_menu());
         }
         let arguments = if arguments[0] == "all" {
             &arguments[1..]
@@ -490,6 +492,70 @@ fn backend_command_label(backend: &str) -> &str {
     }
 }
 
+fn uses_text_command_menu(platform: &str) -> bool {
+    matches!(
+        platform,
+        "matrix" | "slack" | "mattermost" | "discord" | "whatsapp"
+    )
+}
+
+fn text_command_name(name: &str) -> &str {
+    if name == "bridge_config" {
+        "bridge-config"
+    } else {
+        name
+    }
+}
+
+pub(crate) fn append_text_command_menu(text: &mut String) {
+    text.push_str("\n\nPlain-text commands (address the bot as usual):\n");
+    for &(command, description) in BRIDGE_CHAT_COMMANDS {
+        text.push_str(&format!(
+            "- !{} - {description}\n",
+            text_command_name(command)
+        ));
+    }
+}
+
+// Match only the published bridge catalog, never arbitrary backend commands,
+// permission decisions or destructive maintenance aliases. Call after normal
+// addressing and access checks: an alias is not another way to address a bot.
+pub(super) fn text_command_alias(platform: &str, query: &str) -> Option<String> {
+    if !uses_text_command_menu(platform) {
+        return None;
+    }
+    let alias = query.strip_prefix('!')?;
+    let (first, rest) = alias.split_at(alias.find(char::is_whitespace).unwrap_or(alias.len()));
+    BRIDGE_CHAT_COMMANDS.iter().find_map(|&(name, _)| {
+        (first.eq_ignore_ascii_case(text_command_name(name))
+            && (name != "help" || rest.trim().is_empty()))
+            .then(|| format!("/{name}{rest}"))
+    })
+}
+
+#[test]
+fn text_command_aliases_are_exact_and_do_not_add_sensitive_controls() {
+    for platform in ["matrix", "slack", "mattermost", "discord", "whatsapp"] {
+        assert_eq!(
+            text_command_alias(platform, "!HELP").as_deref(),
+            Some("/help")
+        );
+        assert_eq!(
+            text_command_alias(platform, "!model provider/model").as_deref(),
+            Some("/model provider/model")
+        );
+        for text in [
+            "!helpful", "Explain !model", "`!help`", "!help arbitrary text",
+            "!approve request", "!deny request", "!restart", "!reset", "!skill:test",
+        ] {
+            assert!(text_command_alias(platform, text).is_none(), "{platform}: {text}");
+        }
+    }
+    for platform in ["telegram", "web", "cli"] {
+        assert!(text_command_alias(platform, "!help").is_none());
+    }
+}
+
 impl Bridge {
     pub(super) fn picker_enabled(&self, platform: &str) -> bool {
         let picker = &self.config["sessionPicker"];
@@ -557,6 +623,9 @@ impl Bridge {
                     ));
                 }
             }
+        }
+        if uses_text_command_menu(&event.platform) {
+            append_text_command_menu(&mut text);
         }
         text.push_str(&format!("\nUsage: {trigger} <your question>"));
         text

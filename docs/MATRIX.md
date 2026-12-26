@@ -153,6 +153,14 @@ are held in memory, not restored on restart. See the
 [service guide](MANUAL-SERVICE.md#operate-upgrade-and-remove) for backup and
 restart instructions.
 
+## Find commands in Element
+
+Send `!oc !help` (replace `!oc` with your configured trigger). The reply
+shows plain-text forms including `!status`, `!bridge-config`, and `!model`.
+For example, `!oc !model` reports the current model when the backend
+advertises one. These commands go through normal room and sender checks and
+do not rely on Element forwarding a client-side slash command.
+
 ## Switch backends without losing the current session
 
 Use `/backend list` to see the current backend and the configured launchers.

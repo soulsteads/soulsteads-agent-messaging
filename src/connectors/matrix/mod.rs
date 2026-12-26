@@ -316,9 +316,18 @@ mod configuration_menu_tests {
         assert_eq!(formatted["format"], "org.matrix.custom.html");
         let rich = formatted["formatted_body"].as_str().unwrap();
         assert_eq!(rich.matches("<li>").count(), 2, "{rich}");
-        assert!(rich.contains("<code>/bridge-config pi model</code>"), "{rich}");
-        assert!(rich.contains("<code>/bridge-config pi endpoint</code>"), "{rich}");
-        assert_eq!(formatted["body"], "Configure pi\n\n- Model — /bridge-config pi model\n- Endpoint — /bridge-config pi endpoint");
+        assert!(
+            rich.contains("<code>/bridge-config pi model</code>"),
+            "{rich}"
+        );
+        assert!(
+            rich.contains("<code>/bridge-config pi endpoint</code>"),
+            "{rich}"
+        );
+        assert_eq!(
+            formatted["body"],
+            "Configure pi\n\n- Model — /bridge-config pi model\n- Endpoint — /bridge-config pi endpoint"
+        );
     }
 }
 
@@ -760,7 +769,9 @@ impl Sink for MatrixSink {
                 if native_edit {
                     // Do not turn a failed or ambiguous edit into a second
                     // activity bubble. A later update can still edit this ID.
-                    return result.map(|_| ()).context("Cannot update Matrix tool notice");
+                    return result
+                        .map(|_| ())
+                        .context("Cannot update Matrix tool notice");
                 }
                 if result.is_ok() {
                     return Ok(());
@@ -864,6 +875,7 @@ pub async fn run(
     let accepting = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let incoming_queries = queries.clone();
     let incoming_accepting = accepting.clone();
+    let health_bridge = bridge.clone();
     let handler = client.add_event_handler(
         move |raw: matrix_sdk::ruma::serde::Raw<OriginalSyncRoomMessageEvent>, room: Room| {
             let bridge = bridge.clone();
@@ -998,6 +1010,7 @@ pub async fn run(
                 _=shutdown.changed()=>return Ok(()),
                 result=client.sync_once(SyncSettings::default())=>{
                     let response=result?;
+                    health_bridge.observe_connector("matrix", crate::runtime::ConnectorHealth::Connected);
                     if boolean(&policy,"autoJoin"){
                         for room_id in response.rooms.invited.keys(){
                             if crate::core::room_allowed(&policy,room_id.as_str()) {
@@ -1019,6 +1032,14 @@ pub async fn run(
     let mut queries = queries.lock().await;
     queries.abort_all();
     while queries.join_next().await.is_some() {}
+    health_bridge.observe_connector(
+        "matrix",
+        if result.is_ok() {
+            crate::runtime::ConnectorHealth::Stopped
+        } else {
+            crate::runtime::ConnectorHealth::Degraded
+        },
+    );
     result
 }
 

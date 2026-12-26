@@ -61,10 +61,21 @@ pub fn run() {
     assert!(args.iter().any(|arg| arg == "--print"));
     assert!(args.iter().any(|arg| arg == "stdio"));
     assert!(!args.iter().any(|arg| arg.contains("skip-permissions")));
-    assert!(
-        args.windows(2)
-            .any(|pair| pair == ["--permission-mode", "manual"])
-    );
+    let permission_modes = args
+        .windows(2)
+        .filter(|pair| pair[0] == "--permission-mode")
+        .collect::<Vec<_>>();
+    assert_eq!(permission_modes.len(), 1);
+    let requested_mode = permission_modes[0][1].as_str();
+    assert!(matches!(requested_mode, "manual" | "auto"));
+    let reported_mode = std::env::var("CLAUDE_FIXTURE_REPORTED_MODE").unwrap_or_else(|_| {
+        if requested_mode == "manual" {
+            "default"
+        } else {
+            "auto"
+        }
+        .to_owned()
+    });
     let session = args
         .windows(2)
         .find(|pair| matches!(pair[0].as_str(), "--session-id" | "--resume"))
@@ -83,6 +94,8 @@ pub fn run() {
     }
     let mut active = String::new();
     let mut pending = String::new();
+    let mut late_model_init = false;
+    let mut model = std::env::var("CLAUDE_FIXTURE_ACTIVE_MODEL").ok();
     for line in io::stdin().lock().lines() {
         let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
         writeln!(audit, "{message}").unwrap();
@@ -93,8 +106,28 @@ pub fn run() {
                 match message["request"]["subtype"].as_str().unwrap() {
                     "initialize" => control(
                         id,
-                        json!({"models":[{"value":"default","displayName":"Default","description":"Fixture","supportedEffortLevels":["low","high"]},{"value":"haiku","displayName":"Haiku","description":"Fixture"}],"commands":[{"name":"compact","description":"Compact context"}],"current_permission_mode":"manual"}),
+                        json!({"models":[
+                            {"value":"default","displayName":"Default (recommended)","resolvedModel":"claude-opus-5-6","description":"Fixture","supportedEffortLevels":["low","high"]},
+                            {"value":"sonnet","displayName":"Sonnet","resolvedModel":"claude-sonnet-5-6","description":"Fixture"},
+                            {"value":"haiku","displayName":"Haiku","description":"No resolved model on older CLI versions"},
+                            {"value":"custom","displayName":"Custom","resolvedModel":"Not a model ID"}
+                        ],"commands":[{"name":"compact","description":"Compact context"}],"current_permission_mode":reported_mode}),
                     ),
+                    "set_model" if model.is_some() => {
+                        model = Some(
+                            match message["request"]["model"].as_str().unwrap() {
+                                "default" => "claude-opus-5-6",
+                                "sonnet" => "claude-sonnet-5-6",
+                                other => panic!("Unexpected model selector {other}"),
+                            }
+                            .into(),
+                        );
+                        match std::env::var("CLAUDE_FIXTURE_SET_MODEL_READBACK").as_deref() {
+                            Ok("") => control(id, json!({})),
+                            Ok(id_override) => control(id, json!({"model":id_override})),
+                            Err(_) => control(id, json!({"model":model})),
+                        }
+                    }
                     "set_model" | "set_permission_mode" | "apply_flag_settings" => {
                         control(id, json!({}))
                     }
@@ -102,6 +135,12 @@ pub fn run() {
                         assert_eq!(message["request"]["cancel_queued"], true);
                         control(id, json!({"cancelled":[],"still_queued":[]}));
                         if !active.is_empty() {
+                            if late_model_init {
+                                send(
+                                    json!({"type":"system","subtype":"init","session_id":session,
+                                    "model":"stale-after-cancel","user_message_uuids":[active]}),
+                                );
+                            }
                             result(&session, &active, "", false);
                             active.clear();
                         }
@@ -115,6 +154,18 @@ pub fn run() {
                 let prompt = message["message"]["content"][0]["text"]
                     .as_str()
                     .unwrap_or("image");
+                late_model_init = prompt == "hold-model-init";
+                if prompt == "uncorrelated-model-init" {
+                    send(
+                        json!({"type":"system","subtype":"init","session_id":session,
+                        "model":"stale-uncorrelated"}),
+                    );
+                } else if let Some(model) = &model {
+                    send(
+                        json!({"type":"system","subtype":"init","session_id":session,"model":model,
+                        "user_message_uuids":[active]}),
+                    );
+                }
                 match prompt {
                     "chat-shell-activity" => {
                         for (id, command) in [
@@ -164,7 +215,7 @@ pub fn run() {
                         reply(&session, &active, "final shell fixture answer");
                         active.clear();
                     }
-                    "hold" => {}
+                    "hold" | "hold-model-init" => {}
                     "crash" => return,
                     "fail" => {
                         result(&session, &active, "Native fixture failure", true);

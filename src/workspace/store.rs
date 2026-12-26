@@ -86,6 +86,10 @@ fn connect(path: &Path) -> Result<Connection> {
 }
 
 impl Store {
+    pub(super) fn owner_disk(&self) -> &Disk {
+        &self.disk
+    }
+
     pub(super) fn open(disk: Disk, directory: &Path, initial: Document) -> Result<Self> {
         disk.rebind()?;
         check_companions(directory)?;

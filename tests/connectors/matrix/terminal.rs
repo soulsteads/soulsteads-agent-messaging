@@ -552,13 +552,15 @@ async fn native_tool_group_is_edited_in_place_and_final_response_stays_separate(
 
 #[tokio::test]
 async fn default_events_show_one_group_with_command_outcomes_and_separate_final() {
-    for (backend, enabled) in [
-        ("pi", true),
-        ("opencode", true),
-        ("codex", true),
-        ("claude", true),
-        ("pi", false),
+    for (backend, visibility) in [
+        ("pi", Some(true)),
+        ("opencode", Some(true)),
+        ("codex", Some(true)),
+        ("claude", Some(true)),
+        ("pi", Some(false)),
+        ("pi", None),
     ] {
+        let enabled = visibility == Some(true);
         let fixture = Fixture::start().await;
         let dir = tempfile::tempdir().unwrap();
         let sink = fixture.sink(&dir.path().join("sdk"), true).await;
@@ -590,7 +592,7 @@ async fn default_events_show_one_group_with_command_outcomes_and_separate_final(
             {"sessionUpdate":"tool_call","toolCallId":"successful","title":success_title,
                 "kind":"execute","status":"in_progress","rawInput":{"command":success_command}},
             {"sessionUpdate":"tool_call","toolCallId":"failed","title":failure_title,
-                "kind":"execute","status":"in_progress","rawInput":{"command":"false"}},
+                "kind":"execute","status":"in_progress","rawInput":{"command":"false --token='fixture-preview-credential'"}},
             {"sessionUpdate":"tool_call_update","toolCallId":"successful","status":"completed","rawOutput":{"output":"COMMANDSTDOUTSENTINEL COMMANDSTDERRSENTINEL"}},
             failure,
             {"sessionUpdate":"tool_call","toolCallId":"read","title":"read","kind":"read",
@@ -606,8 +608,8 @@ async fn default_events_show_one_group_with_command_outcomes_and_separate_final(
             "matrix":{"respondToAllMessages":true,"allowedUsers":["@human:local"]},
             "acp":{"defaultBackend":backend,"backends":{(backend):command}}
         });
-        if !enabled {
-            supplied["toolMessages"]["showCommandPreview"] = json!(false);
+        if let Some(visibility) = visibility {
+            supplied["toolMessages"]["showCommandPreview"] = json!(visibility);
         }
         let cfg = crate::config::load(&supplied.to_string(), &Default::default()).unwrap();
         let bridge = Bridge::new(cfg, Default::default(), dir.path().join("workspace")).unwrap();
@@ -661,7 +663,7 @@ async fn default_events_show_one_group_with_command_outcomes_and_separate_final(
             "{backend}: {rich}"
         );
         assert_eq!(
-            rich.contains("failed\n<code>false</code></pre>"),
+            rich.contains("failed\n<code>false --token=[redacted]</code></pre>"),
             enabled,
             "{backend}: {rich}"
         );
@@ -679,6 +681,7 @@ async fn default_events_show_one_group_with_command_outcomes_and_separate_final(
                 .iter()
                 .any(|row| row.to_string().contains("fixture-literal-secret")
                     || row.to_string().contains("/fixture/private")
+                    || row.to_string().contains("fixture-preview-credential")
                     || row.to_string().contains("COMMANDSTD"))
         );
         if std::env::var_os("SHELL_ACTIVITY_FIXTURE_EVIDENCE").is_some() {
@@ -738,7 +741,7 @@ async fn grouped_matrix_updates_one_repeated_tool_notice() {
             "env":{"TERMINAL_UPDATES":updates.to_string()}});
         let supplied = json!({
             "rateLimitSeconds":0,"sessionStorePath":dir.path().join("store.json"),
-            "toolMessages":{"showArguments":show_arguments},
+            "toolMessages":{"showArguments":show_arguments,"showCommandPreview":true},
             "matrix":{"respondToAllMessages":true,"allowedUsers":["@human:local"],"showFullPaths":full_paths},
             "acp":{"defaultBackend":"codex","backends":{"codex":command}}
         });

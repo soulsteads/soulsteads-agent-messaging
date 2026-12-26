@@ -8,6 +8,59 @@ use crate::backend::{Client, PromptControl};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
+/// Private Telegram chats default to previews. Shared chats and other
+/// connectors keep their opt-in. Either applicable explicit false wins.
+fn chat_command_preview(options: &Value, platform: &str, backend: &str, direct: bool) -> bool {
+    let global = options.get("showCommandPreview");
+    let legacy = if platform == "telegram" && backend == "opencode" {
+        options.get("showOpenCodeCommandPreview")
+    } else {
+        None
+    };
+    match (global, legacy) {
+        (Some(Value::Bool(false)), _) | (_, Some(Value::Bool(false))) => false,
+        (Some(Value::Bool(true)), _) | (_, Some(Value::Bool(true))) => true,
+        (None, None) => platform == "telegram" && direct,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn grouped_command_preview_defaults_to_private_telegram_only_and_preserves_overrides() {
+    for platform in [
+        "matrix",
+        "mattermost",
+        "telegram",
+        "discord",
+        "slack",
+        "whatsapp",
+    ] {
+        for backend in ["pi", "opencode", "codex", "claude"] {
+            for direct in [false, true] {
+                let enabled = |options| chat_command_preview(&options, platform, backend, direct);
+                let default = platform == "telegram" && direct;
+                let legacy = platform == "telegram" && backend == "opencode";
+                assert_eq!(enabled(json!({})), default);
+                assert_eq!(enabled(json!({"showArguments":true})), default);
+                assert!(!enabled(json!({"showCommandPreview":"false"})));
+                assert!(enabled(json!({"showCommandPreview":true})));
+                assert!(!enabled(
+                    json!({"showCommandPreview":false,"showOpenCodeCommandPreview":true})
+                ));
+                assert_eq!(
+                    enabled(json!({"showOpenCodeCommandPreview":true})),
+                    legacy || default
+                );
+                assert_eq!(
+                    enabled(json!({"showCommandPreview":true,"showOpenCodeCommandPreview":false})),
+                    !legacy
+                );
+            }
+        }
+    }
+}
+
 impl Bridge {
     pub(super) async fn resolve_human_prompt<'a>(
         &'a self,
@@ -47,12 +100,12 @@ impl Bridge {
                 event.platform.as_str(),
                 "matrix" | "mattermost" | "telegram" | "discord" | "slack" | "whatsapp"
             )
-            .then_some(
-                self.config["toolMessages"]["showCommandPreview"] != false
-                    && (event.platform != "telegram"
-                        || backend != "opencode"
-                        || self.config["toolMessages"]["showOpenCodeCommandPreview"] != false),
-            ),
+            .then_some(chat_command_preview(
+                &self.config["toolMessages"],
+                &event.platform,
+                backend,
+                event.direct,
+            )),
         };
         Ok(ResolvedPrompt::human(
             &event.text,

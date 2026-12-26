@@ -103,6 +103,7 @@ struct Approval {
 }
 struct Settings {
     model: String,
+    observed_model: Option<String>,
     effort: String,
     mode: String,
 }
@@ -221,6 +222,12 @@ impl State {
         if self.sessions.lock().await.len() >= 32 {
             bail!("Claude open session limit exceeded");
         }
+        let permission_mode = match std::env::var("CLAUDE_PERMISSION_MODE") {
+            Err(std::env::VarError::NotPresent) => "manual",
+            Ok(mode) if mode == "manual" => "manual",
+            Ok(mode) if mode == "auto" => "auto",
+            _ => bail!("CLAUDE_PERMISSION_MODE must be manual or auto"),
+        };
         let mut args = vec![
             "--print".into(),
             "--input-format".into(),
@@ -233,7 +240,7 @@ impl State {
             "--permission-prompt-tool".into(),
             "stdio".into(),
             "--permission-mode".into(),
-            "manual".into(),
+            permission_mode.into(),
             if load {
                 "--resume".into()
             } else {
@@ -251,6 +258,7 @@ impl State {
             native: OnceCell::new(),
             settings: Mutex::new(Settings {
                 model: "default".into(),
+                observed_model: None,
                 effort: "default".into(),
                 mode: "default".into(),
             }),
@@ -286,6 +294,13 @@ impl State {
                 return Err(error);
             }
         };
+        if permission_mode == "auto" {
+            if initialized["current_permission_mode"] != "auto" {
+                native.shutdown().await?;
+                bail!("Claude did not confirm Auto permission mode");
+            }
+            session.settings.lock().await.mode = "auto".into();
+        }
         let models = initialized["models"]
             .as_array()
             .context("Claude initialization omitted models")?
@@ -402,11 +417,12 @@ impl State {
                     session.native()?.request(json!({"subtype":"apply_flag_settings","settings":{"effortLevel":null}})).await?;
                     settings.effort = "default".into();
                 }
-                session
+                let confirmed = session
                     .native()?
                     .request(json!({"subtype":"set_model","model":value}))
                     .await?;
                 settings.model = value.into();
+                settings.observed_model = model_id(&confirmed["model"]).map(str::to_owned);
             }
             "reasoning_effort" => {
                 let model = catalog
@@ -427,6 +443,10 @@ impl State {
                 let mode = match value {
                     "default" => "manual",
                     "plan" => "plan",
+                    // Auto is a host startup policy, not a grant chat can add.
+                    "auto" if settings.mode == "auto" => {
+                        return Ok(json!({"configOptions":config_options(&settings, &catalog)}));
+                    }
                     _ => bail!("Unknown Claude permission mode"),
                 };
                 session
@@ -627,6 +647,36 @@ impl State {
             return Ok(());
         }
         match message["type"].as_str() {
+            Some("system") if message["subtype"] == "init" => {
+                // Claude emits the effective model at turn start, not in the
+                // initialize catalog. Result usage can include other models.
+                if message["session_id"] == session.id
+                    && message["user_message_uuids"]
+                        .as_array()
+                        .is_some_and(|ids| ids.iter().any(|id| id == &turn.uuid))
+                    && let Some(model) = model_id(&message["model"])
+                {
+                    let mut settings = session.settings.lock().await;
+                    let catalog = session.catalog.lock().await;
+                    // Order publication against cancellation without holding a
+                    // turn guard across an await or the native interrupt.
+                    let cancelled = turn.cancelled.borrow();
+                    if !*cancelled
+                        && turn.live.load(Ordering::SeqCst)
+                        && settings.observed_model.as_deref() != Some(model)
+                    {
+                        settings.observed_model = Some(model.into());
+                        update(
+                            self.client()?,
+                            &session.id,
+                            json!({
+                                "sessionUpdate":"config_option_update",
+                                "configOptions":config_options(&settings, &catalog),
+                            }),
+                        )?;
+                    }
+                }
+            }
             Some("stream_event") => self.stream(session, &turn, &message["event"]).await?,
             Some("assistant") => {
                 if let Some(uuid) = message["uuid"].as_str() {
@@ -1086,7 +1136,7 @@ pub async fn run() -> Result<()> {
 async fn session_info(session: &Session) -> Value {
     let settings = session.settings.lock().await;
     let catalog = session.catalog.lock().await;
-    let models=catalog.iter().map(|model|json!({"modelId":model["value"],"name":model["displayName"],"description":model["description"]})).collect::<Vec<_>>();
+    let models=catalog.iter().map(|model|json!({"modelId":model["value"],"name":model_label(&settings,model),"description":model["description"]})).collect::<Vec<_>>();
     json!({"sessionId":session.id,"modes":modes(&settings.mode),"models":{"currentModelId":settings.model,"availableModels":models},"configOptions":config_options(&settings,&catalog)})
 }
 

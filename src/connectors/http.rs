@@ -48,6 +48,19 @@ impl DiscordGatewayPhase {
     }
 }
 
+fn invalidate_discord_session(
+    session_id: &mut String,
+    sequence: &mut Value,
+    interactions: Option<&mut super::discord_help::NativeInteractions>,
+) {
+    session_id.clear();
+    *sequence = Value::Null;
+    if let Some(help) = interactions {
+        // Retain interaction claims independent of the Gateway session.
+        help.invalidate_session();
+    }
+}
+
 fn discord_gateway_address(discovered: &str) -> Result<String> {
     let mut url =
         url::Url::parse(discovered).map_err(|_| anyhow::anyhow!("Invalid Discord Gateway URL"))?;
@@ -119,6 +132,44 @@ pub struct Platform {
     pub(super) slack_app_id: Option<String>,
 }
 
+pub use crate::connectors::telegram::Readiness as TelegramReadiness;
+
+/// Test a saved token only against Telegram's official API. No caller-supplied
+/// endpoint, credential echo or consuming startup operation is accepted.
+pub async fn test_telegram_readiness(token: &str) -> TelegramReadiness {
+    if token.is_empty() {
+        return TelegramReadiness::MissingCredential;
+    }
+    if !valid_telegram_token(token) {
+        return TelegramReadiness::CredentialOrConnectionFailed;
+    }
+    let platform = Platform::new("telegram", "https://api.telegram.org", token, "", "");
+    crate::connectors::telegram::check_readiness(&platform).await
+}
+
+// Fixed Telegram credential path syntax; never send a path-shaped token.
+pub(crate) fn valid_telegram_token(token: &str) -> bool {
+    token.len() <= 512
+        && token.split_once(':').is_some_and(|(id, key)| {
+            !id.is_empty()
+                && id.bytes().all(|b| b.is_ascii_digit())
+                && !key.is_empty()
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        })
+}
+
+pub use crate::connectors::telegram::{
+    ApplyOutcome as TelegramApplyOutcome, Control as TelegramControl,
+    ControlReceiver as TelegramControlReceiver, ControlStatus as TelegramControlStatus,
+    CredentialPublication, control_channel as telegram_control_channel,
+};
+
+pub fn telegram_control_supported(bridge: &Bridge) -> Result<bool> {
+    crate::connectors::telegram::control_supported(bridge)
+}
+
 impl Platform {
     async fn admit(&self, bridge: &Bridge, message: &Value) -> Result<Option<Event>> {
         if self.kind == "telegram" {
@@ -174,7 +225,8 @@ impl Platform {
                 && bridge
                     .has_active_session("mattermost", &bridge.context(&event))
                     .await?;
-            if (event.text.trim().is_empty() && super::mattermost_attachment::file_ids(&body).is_none())
+            if (event.text.trim().is_empty()
+                && super::mattermost_attachment::file_ids(&body).is_none())
                 || !(event.direct
                     || event.mentioned
                     || config["respondToAllMessages"] == true
@@ -683,6 +735,15 @@ impl Platform {
         slack::run_with_token(self, bridge, shutdown, &app_token).await
     }
 
+    pub async fn run_identified_telegram_controlled(
+        self,
+        bridge: Arc<Bridge>,
+        shutdown: watch::Receiver<bool>,
+        control: TelegramControlReceiver,
+    ) -> Result<()> {
+        crate::connectors::telegram::run_controlled(self, bridge, shutdown, control).await
+    }
+
     pub async fn run_identified(
         self,
         bridge: Arc<Bridge>,
@@ -694,6 +755,7 @@ impl Platform {
         let capacity = Arc::new(Semaphore::new(64));
         let mut tasks = tokio::task::JoinSet::new();
         if self.kind == "telegram" {
+            let health_bridge = bridge.clone();
             let result = crate::connectors::telegram::poll(
                 self,
                 bridge,
@@ -703,12 +765,25 @@ impl Platform {
             )
             .await;
             tasks.abort_all();
+            health_bridge.observe_connector(
+                "telegram",
+                if result.is_ok() {
+                    crate::runtime::ConnectorHealth::Stopped
+                } else {
+                    crate::runtime::ConnectorHealth::Degraded
+                },
+            );
             return result;
         }
         {
             let mut failures = 0u32;
             let mut session_id = String::new();
             let mut sequence = Value::Null;
+            let mut interactions = if self.kind == "discord" {
+                super::discord_help::NativeInteractions::new(&bridge.config["discord"])?
+            } else {
+                None
+            };
             loop {
                 if *shutdown.borrow() {
                     break;
@@ -723,11 +798,13 @@ impl Platform {
                         &mut session_id,
                         &mut sequence,
                         &mut discord_phase,
+                        interactions.as_mut(),
                     )
                     .await;
                 if *shutdown.borrow() {
                     break;
                 }
+                bridge.observe_connector(&self.kind, crate::runtime::ConnectorHealth::Reconnecting);
                 if self.kind == "discord"
                     && let Err(error) = &result
                 {
@@ -754,6 +831,7 @@ impl Platform {
             }
         }
         tasks.abort_all();
+        bridge.observe_connector(&self.kind, crate::runtime::ConnectorHealth::Stopped);
         Ok(())
     }
     async fn socket_once(
@@ -765,6 +843,7 @@ impl Platform {
         session_id: &mut String,
         sequence: &mut Value,
         discord_phase: &mut DiscordGatewayPhase,
+        mut interactions: Option<&mut super::discord_help::NativeInteractions>,
     ) -> Result<()> {
         let address = match self.kind.as_str() {
             "mattermost" => {
@@ -804,6 +883,8 @@ impl Platform {
         );
         let mut awaiting_ack = false;
         let mut hello_received = self.kind != "discord";
+        let mut mattermost_authenticated = false;
+        let mut native_ready = false;
         let (typing_tx, mut typing_rx) = mpsc::channel::<MattermostTyping>(64);
         let mut typing_seq = 2u64; // 1 is reserved for authentication.
         loop {
@@ -834,12 +915,19 @@ impl Platform {
                             let phase = discord_phase.label();
                             if let Some(frame) = frame {
                                 let code: u16 = frame.code.into();
+                                // Invalid sequence and timed-out session require IDENTIFY.
+                                if matches!(code, 4007 | 4009) {
+                                    invalidate_discord_session(session_id, sequence, interactions.as_deref_mut());
+                                }
                                 eprintln!("Discord Gateway: close code={code} at stage={phase}; reconnecting");
                             } else {
                                 eprintln!("Discord Gateway: close without code at stage={phase}; reconnecting");
                             }
                         }
                         return Ok(());
+                    }
+                    if message.is_pong() && mattermost_authenticated {
+                        bridge.observe_connector("mattermost", crate::runtime::ConnectorHealth::Connected);
                     }
                     if !message.is_text(){continue;}
                     if message.len()>2*1024*1024{bail!("Platform event too large");}
@@ -855,30 +943,79 @@ impl Platform {
                                 eprintln!("Discord Gateway: HELLO received; sending {action}");
                                 let payload=if identify{json!({"op":2,"d":{"token":self.token,"intents":37377,"properties":{"os":"linux","browser":"soulsteads-messaging-rust","device":"soulsteads-messaging-rust"}}})}else{json!({"op":6,"d":{"token":self.token,"session_id":session_id,"seq":sequence}})};
                                 socket.send(payload.to_string().into()).await?;
+                                // Discord replays missed dispatches before RESUMED. Admit them
+                                // only after sending RESUME for a previously verified session.
+                                native_ready = !identify && interactions.as_deref()
+                                    .is_some_and(|help| help.session_verified(session_id));
                             },
-                            11=>awaiting_ack=false,
+                            11=>{
+                                awaiting_ack=false;
+                                if matches!(*discord_phase, DiscordGatewayPhase::Ready) {
+                                    bridge.observe_connector("discord", crate::runtime::ConnectorHealth::Connected);
+                                }
+                            },
                             1=>{socket.send(json!({"op":1,"d":sequence}).to_string().into()).await?;awaiting_ack=true;},
                             7=>{eprintln!("Discord Gateway: server requested reconnect");return Ok(());},
-                            9=>{eprintln!("Discord Gateway: invalid session; reconnecting");session_id.clear();return Ok(());},
+                            9=>{
+                                if value["d"] == true && !session_id.is_empty() && sequence.is_u64() {
+                                    eprintln!("Discord Gateway: session may resume; reconnecting");
+                                } else {
+                                    eprintln!("Discord Gateway: invalid session; reconnecting");
+                                    invalidate_discord_session(session_id, sequence, interactions.as_deref_mut());
+                                }
+                                return Ok(());
+                            },
                             _=>{}
                         }
                         if !value["s"].is_null(){*sequence=value["s"].clone();}
                         if value["t"]=="READY" {
                             *session_id = value["d"]["session_id"].as_str()
                                 .filter(|id| !id.is_empty()).context("Discord READY missing session ID")?.to_owned();
+                            if let Some(help) = interactions.as_deref_mut() {
+                                help.invalidate_session();
+                                if matches!(discord_phase, DiscordGatewayPhase::Identify) {
+                                    help.ready(&value, session_id, &self.bot);
+                                }
+                                native_ready = help.session_verified(session_id);
+                            }
                             *discord_phase = DiscordGatewayPhase::Ready;
+                            bridge.observe_connector("discord", crate::runtime::ConnectorHealth::Connected);
                             eprintln!("Discord Gateway: READY; session established");
                         } else if value["t"]=="RESUMED" {
                             *discord_phase = DiscordGatewayPhase::Ready;
+                            bridge.observe_connector("discord", crate::runtime::ConnectorHealth::Connected);
                             eprintln!("Discord Gateway: RESUMED; session established");
+                        }
+                        if value["t"] == "INTERACTION_CREATE" {
+                            if native_ready && let Some(help) = interactions.as_deref_mut() {
+                                help.dispatch(&value, self, &bridge, tasks);
+                            }
+                            while tasks.try_join_next().is_some() {}
+                            continue;
+                        }
+                    }
+                    if self.kind == "mattermost" && value["seq_reply"] == 1 {
+                        if value["status"] == "OK" {
+                            mattermost_authenticated = true;
+                            bridge.observe_connector("mattermost", crate::runtime::ConnectorHealth::Connected);
+                        } else {
+                            bridge.observe_connector("mattermost", crate::runtime::ConnectorHealth::Degraded);
+                            mattermost_authenticated = false;
                         }
                     }
                     let event = self.prepare(&bridge, &value).await?;
                     if let Some(event)=event{
                         let mattermost = self.kind == "mattermost";
+                        let input = if mattermost {
+                            super::mattermost_attachment::posted_files(&value)
+                                .map_or(SocketInput::Chat, SocketInput::MattermostFiles)
+                        } else if discord_attachment_caption(&value) {
+                            SocketInput::DiscordCaption
+                        } else {
+                            SocketInput::Chat
+                        };
                         spawn_event(self.clone(),bridge.clone(),event,capacity,tasks,
-                            mattermost.then(|| typing_tx.clone()),
-                            mattermost.then(|| super::mattermost_attachment::posted_files(&value)).flatten())?;
+                            mattermost.then(|| typing_tx.clone()), input)?;
                     }
                     while tasks.try_join_next().is_some(){}
                 }
@@ -1052,6 +1189,7 @@ mod tls_tests {
                     &mut session_id,
                     &mut sequence,
                     &mut discord_phase,
+                    None, // Mattermost does not use Discord interactions.
                 ),
                 witness
             )
@@ -1095,6 +1233,7 @@ fn mattermost_image_filename(caption: &str, extension: &str) -> String {
 pub struct PlatformSink {
     pub platform: Platform,
     pub event: Event,
+    telegram_approval_buttons: bool,
     activities: Mutex<std::collections::HashMap<String, Activity>>,
     activity_threaded: bool,
     typing_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -1105,6 +1244,7 @@ impl PlatformSink {
         Self {
             platform,
             event,
+            telegram_approval_buttons: false,
             activities: Mutex::new(std::collections::HashMap::new()),
             activity_threaded: true,
             typing_task: Mutex::new(None),
@@ -1113,6 +1253,10 @@ impl PlatformSink {
     }
     pub fn with_thread_isolation(mut self, enabled: bool) -> Self {
         self.activity_threaded = enabled;
+        self
+    }
+    pub(super) fn with_telegram_approval_buttons(mut self, enabled: bool) -> Self {
+        self.telegram_approval_buttons = enabled;
         self
     }
     fn reply_event(&self) -> Event {
@@ -1288,6 +1432,29 @@ impl Drop for PlatformSink {
 
 #[async_trait]
 impl Sink for PlatformSink {
+    async fn emit_approval_request(
+        &self,
+        id: &str,
+        text: String,
+    ) -> Result<Option<crate::runtime::ApprovalMenuReceipt>> {
+        use super::telegram::approval_menu::{self, Delivery};
+        if self.telegram_approval_buttons {
+            match approval_menu::send(&self.platform, &self.event, id, &text).await? {
+                Delivery::Inline(receipt) => return Ok(Some(receipt)),
+                Delivery::Typed => return Ok(None),
+                Delivery::UseLegacyNotice => {}
+            }
+        }
+        self.emit_approval_notice(text).await?;
+        Ok(None)
+    }
+
+    async fn send_model_menu(
+        &self, text: &str, buttons: &[crate::runtime::ModelMenuButton],
+    ) -> Result<Option<crate::runtime::ModelMenuReceipt>> {
+        super::telegram::model_menu::send(&self.platform, &self.event, text, buttons).await
+    }
+
     async fn finish_typing(&self) {
         self.stop_typing().await;
     }
@@ -1381,7 +1548,8 @@ impl Sink for PlatformSink {
 
     fn owned(&self) -> Option<Arc<dyn Sink>> {
         let mut sink = Self::new(self.platform.clone(), self.event.clone())
-            .with_thread_isolation(self.activity_threaded);
+            .with_thread_isolation(self.activity_threaded)
+            .with_telegram_approval_buttons(self.telegram_approval_buttons);
         sink.mattermost_typing = self.mattermost_typing.clone();
         Some(Arc::new(sink))
     }
@@ -1547,6 +1715,21 @@ impl Sink for PlatformSink {
         Ok(())
     }
 }
+enum SocketInput {
+    Chat,
+    DiscordCaption,
+    MattermostFiles(Vec<Value>),
+}
+
+fn discord_attachment_caption(payload: &Value) -> bool {
+    payload["t"] == "MESSAGE_CREATE"
+        && match &payload["d"]["attachments"] {
+            Value::Null => false,
+            Value::Array(files) => !files.is_empty(),
+            _ => true,
+        }
+}
+
 fn spawn_event(
     platform: Platform,
     bridge: Arc<Bridge>,
@@ -1554,7 +1737,7 @@ fn spawn_event(
     capacity: &Arc<Semaphore>,
     tasks: &mut tokio::task::JoinSet<()>,
     mattermost_typing: Option<mpsc::Sender<MattermostTyping>>,
-    mattermost_files: Option<Vec<Value>>,
+    input: SocketInput,
 ) -> Result<()> {
     let permit = capacity
         .clone()
@@ -1566,13 +1749,16 @@ fn spawn_event(
             crate::config::boolean(&bridge.config[&event.platform], "threadIsolation"),
         );
         sink.mattermost_typing = mattermost_typing;
-        if let Some(ids) = mattermost_files {
-            let file_origin = event.clone();
-            let loader = Box::pin(super::mattermost_attachment::load(&platform, &file_origin, ids));
-            let _ = bridge.handle_mattermost_files(event, &sink, loader).await;
-        } else {
-            let _ = bridge.handle(event, &sink).await;
-        }
+        let _ = match input {
+            SocketInput::Chat => bridge.handle(event, &sink).await,
+            SocketInput::DiscordCaption => bridge.handle_discord_caption(event, &sink).await,
+            SocketInput::MattermostFiles(ids) => {
+                let file_origin = event.clone();
+                let loader = Box::pin(super::mattermost_attachment::load(&platform, &file_origin, ids));
+                bridge.handle_mattermost_files(event, &sink, loader).await
+            }
+        };
+
     });
     Ok(())
 }
@@ -1659,6 +1845,14 @@ pub(super) async fn read_json(response: reqwest::Response) -> Result<Value> {
     if response.status().as_u16() == 204 {
         return Ok(Value::Null);
     }
+    let bytes = read_response_body(response).await?;
+    if bytes.is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_slice(&bytes).context("Platform returned invalid JSON")
+}
+
+pub(super) async fn read_response_body(response: reqwest::Response) -> Result<Vec<u8>> {
     let mut stream = response.bytes_stream();
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
@@ -1668,8 +1862,5 @@ pub(super) async fn read_json(response: reqwest::Response) -> Result<Value> {
         }
         bytes.extend_from_slice(&chunk);
     }
-    if bytes.is_empty() {
-        return Ok(Value::Null);
-    }
-    serde_json::from_slice(&bytes).context("Platform returned invalid JSON")
+    Ok(bytes)
 }

@@ -19,6 +19,8 @@ use std::{
 };
 use tokio::sync::{Mutex, broadcast, mpsc, watch};
 
+const BOUND_SESSION_READ_TIMEOUT: Duration = Duration::from_secs(1);
+
 #[derive(Default)]
 struct State {
     session: Option<String>,
@@ -261,7 +263,26 @@ impl Client {
         options
     }
     pub async fn commands(&self) -> Vec<Value> {
-        self.inner.state.lock().await.commands.clone()
+        self.with_commands(<[Value]>::to_vec).await
+    }
+    pub(crate) async fn with_commands<T>(&self, read: impl FnOnce(&[Value]) -> T) -> T {
+        read(&self.inner.state.lock().await.commands)
+    }
+    #[cfg(unix)]
+    pub(crate) fn same_transport(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+    #[cfg(unix)]
+    pub(crate) async fn with_bound_commands<T: Default>(
+        &self,
+        session: &str,
+        read: impl FnOnce(&[Value]) -> T,
+    ) -> T {
+        let state = self.inner.state.lock().await;
+        if self.inner.closed.load(Ordering::SeqCst) || state.session.as_deref() != Some(session) {
+            return T::default();
+        }
+        read(&state.commands)
     }
     pub async fn queued_inputs(&self) -> Result<Vec<Value>> {
         let session = self.session().await?;
@@ -308,10 +329,7 @@ impl Client {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 }
-                let mut selected = json!({"providerID":default["providerID"].as_str().context("Native default model is unavailable")?,"id":default["id"].as_str().context("Native default model has no ID")?});
-                if let Some(variant) = default["variant"].as_str() {
-                    selected["variant"] = variant.into();
-                }
+                let selected = model_reference(&default)?;
                 let snapshot = self.api(reqwest::Method::GET, &format!("/api/model?{query}"), None).await?;
                 let models: Vec<Value> = snapshot["data"].as_array().context("Invalid native models catalog")?.iter().filter(|model| model["enabled"] == true).cloned().collect();
                 let current_present = models.iter().any(|model| model["providerID"] == selected["providerID"] && model["id"] == selected["id"]);
@@ -382,6 +400,52 @@ impl Client {
             bail!("Native session identity mismatch");
         }
         Ok(result["data"].clone())
+    }
+
+    /// Read the exact attached session without refreshing model or command caches.
+    #[cfg(unix)]
+    pub(crate) async fn probe_bound_session(&self, session: &str) -> bool {
+        if self.session_id().await.as_deref() != Some(session) {
+            return false;
+        }
+        matches!(
+            tokio::time::timeout(BOUND_SESSION_READ_TIMEOUT, self.info(session)).await,
+            Ok(Ok(_))
+        )
+    }
+
+    pub(crate) async fn refresh_bound_model(&self, session: &str) -> bool {
+        // A live child and cached choices are not a current model receipt.
+        // Read the exact session once, within the interaction deadline.
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return false;
+        }
+        let read = async {
+            let info = self.info(session).await?;
+            let model = if info["model"].is_null() {
+                // Native sessions can inherit the project's default until a model is set.
+                let query = self.location_query()?;
+                self.api(
+                    reqwest::Method::GET,
+                    &format!("/api/model/default?{query}"),
+                    None,
+                )
+                .await?["data"]
+                    .clone()
+            } else {
+                info["model"].clone()
+            };
+            model_reference(&model)
+        };
+        let Ok(Ok(model)) = tokio::time::timeout(BOUND_SESSION_READ_TIMEOUT, read).await else {
+            return false;
+        };
+        let mut state = self.inner.state.lock().await;
+        if self.inner.closed.load(Ordering::SeqCst) || state.session.as_deref() != Some(session) {
+            return false;
+        }
+        state.model = model;
+        true
     }
     async fn messages(&self, session: &str) -> Result<Vec<Value>> {
         let mut rows = vec![];
@@ -1621,6 +1685,16 @@ impl Client {
                     {
                         bail!("Model was not advertised");
                     }
+                    // A concurrent native UI change can reach the requested model
+                    // after the menu checked it. Preserve the current variant.
+                    if model["providerID"] == provider && model["id"] == name {
+                        return self
+                            .config_options()
+                            .await
+                            .into_iter()
+                            .find(|option| option["id"] == id && option["currentValue"] == value)
+                            .context("Native configuration selection was not confirmed");
+                    }
                     model = json!({"providerID":provider,"id":name});
                 }
                 "effort" => {
@@ -1801,6 +1875,19 @@ fn message_text(row: &Value) -> String {
         .filter_map(|part| part["text"].as_str())
         .collect()
 }
+fn model_reference(model: &Value) -> Result<Value> {
+    let mut reference = json!({
+        "providerID": model["providerID"].as_str().filter(|id| !id.is_empty())
+            .context("Native model has no provider ID")?,
+        "id": model["id"].as_str().filter(|id| !id.is_empty())
+            .context("Native model has no ID")?,
+    });
+    if let Some(variant) = model["variant"].as_str() {
+        reference["variant"] = variant.into();
+    }
+    Ok(reference)
+}
+
 fn model_name(model: &Value) -> String {
     match (model["providerID"].as_str(), model["id"].as_str()) {
         (Some(provider), Some(id)) => format!("{provider}/{id}"),

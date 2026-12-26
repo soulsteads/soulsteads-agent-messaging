@@ -18,7 +18,11 @@
 
 </div>
 
-Self-hosted Messaging connects the agent already running on your machine to Telegram, Slack, Discord, other supported chat apps, or a private browser workspace. Ask it about a project, follow its reported tool activity, and download generated text files without sitting at its terminal. Your agent keeps its existing host permissions.
+Self-hosted Messaging connects the agent already running on your machine to
+Telegram, Slack, Discord, other supported chat apps, or a private browser
+workspace that needs no chat bot. Ask it about a project, follow its reported
+tool activity, and download generated text files without sitting at its terminal.
+Your agent keeps its existing host permissions.
 
 ![Soulsteads Messaging showing the operations chat, a generated release-notes file, and a collapsed summary of two tool actions](assets/private-workspace-demo.png)
 
@@ -48,21 +52,34 @@ and the full checklist are in [Before you start](docs/OVERVIEW.md#before-you-sta
 | 🧭 **Another chat app** | [Choose a setup](docs/SETUP.md#find-your-platform) |
 
 <a name="homebrew-macos-and-linux"></a><a name="private-workspace-installer-linux"></a>
-**macOS and Linux:** [Install with Homebrew](docs/install-and-deploy.md#homebrew-macos-and-linux) on Apple Silicon or Intel Macs, or on x86-64 or ARM64 Linux with glibc 2.39+. Homebrew installs the Messaging CLI; it does not configure connectors or start the gateway.
+**macOS and Linux:** [Install with Homebrew](docs/install-and-deploy.md#homebrew-macos-and-linux)
+on Apple Silicon or Intel Macs, or on x86-64 or ARM64 Linux with glibc 2.39+.
+Homebrew installs the Messaging CLI; it does not configure connectors or start the gateway.
 
-**Linux quickstart:** The [Private Workspace installer](docs/install-and-deploy.md#private-workspace-installer-linux) is a separate setup path. On x86-64 Linux (glibc 2.39+) with a systemd user session, after installing
-your agent, [download and inspect the installer](https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh)
+**Linux quickstart:** The [Private Workspace installer](docs/install-and-deploy.md#private-workspace-installer-linux)
+is a separate setup path. On x86-64 Linux (glibc 2.39+) with a systemd user session,
+install and sign in to your agent first. [Download and inspect the installer](https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh)
 before running it with Bash, or use this quickstart:
 
 ```bash
-(set -o pipefail; curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh | bash)
+curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh | bash
 ```
+
+Open the printed Workspace URL and sign in using the key from the indicated
+file. If no URL is displayed, check the installer output before continuing.
+If the download fails before Bash receives any bytes, this interactive pipeline
+can still return zero. For setup without systemd or automation that must wait
+for a successful download before running the installer, see the
+[Workspace setup guide](docs/PRIVATE-WORKSPACE.md#quickstart-private-browser-no-chat-bot).
+
+If the installer prints an `export PATH` command, run it before using
+Messaging by name. It also prints the exact CLI path for future sessions.
 
 ## What works with it?
 
 | | Supported |
 |---|---|
-| Agent runtimes | Claude Code, Codex, OpenCode, Pi, and GitHub Copilot CLI |
+| Agent runtimes | Claude Code, Codex, OpenCode, Pi, GitHub Copilot CLI, and the opt-in Soulsteads Harness |
 | Built-in web chat | [Private Workspace](#web-chat-private-workspace) |
 | Chat connectors | Telegram, Matrix, Mattermost, Slack, Discord, and WhatsApp |
 | Other runtimes | Compatible [Agent Client Protocol](https://agentclientprotocol.com) (ACP) servers via a custom command |
@@ -82,7 +99,9 @@ Sign in, choose an agent, and continue the same direct conversation without
 starting over. Read Markdown replies, download generated text files, follow
 tool activity, and approve supported tool actions from chat.
 [How it works](docs/OVERVIEW.md#web-chat-private-workspace) ·
-[Setup](docs/PRIVATE-WORKSPACE.md)
+[Setup](docs/PRIVATE-WORKSPACE.md) ·
+[One-time owner enrollment](docs/PRIVATE-WORKSPACE.md#optional-one-time-owner-enrollment)
+(builds with `workspace issue-enrollment`)
 
 > [!CAUTION]
 > **Your agent keeps its machine permissions.** This bridge is not a sandbox.

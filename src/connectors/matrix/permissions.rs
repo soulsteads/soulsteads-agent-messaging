@@ -1,4 +1,7 @@
-use crate::{acp::PermissionRequest, runtime::Sink};
+use crate::{
+    acp::PermissionRequest,
+    runtime::{ApprovalMenuReceipt, Sink},
+};
 use futures_util::FutureExt;
 use regex::Regex;
 use serde_json::{Value, json};
@@ -24,6 +27,7 @@ pub(crate) struct Scope {
 struct Pending {
     scope: Scope,
     ready: bool,
+    menu: Option<ApprovalMenuReceipt>,
     expires: tokio::time::Instant,
     current: Arc<AtomicBool>,
     decision: oneshot::Sender<bool>,
@@ -141,6 +145,28 @@ pub(crate) fn native_options(params: &Value) -> Option<(String, Option<String>)>
 }
 impl Broker {
     pub(crate) fn decide(&self, scope: &Scope, id: &str, approve: bool, event_id: &str) -> bool {
+        self.decide_inner(scope, id, approve, event_id, None)
+    }
+
+    pub(crate) fn decide_menu(
+        &self,
+        scope: &Scope,
+        id: &str,
+        approve: bool,
+        event_id: &str,
+        receipt: &ApprovalMenuReceipt,
+    ) -> bool {
+        self.decide_inner(scope, id, approve, event_id, Some(receipt))
+    }
+
+    fn decide_inner(
+        &self,
+        scope: &Scope,
+        id: &str,
+        approve: bool,
+        event_id: &str,
+        receipt: Option<&ApprovalMenuReceipt>,
+    ) -> bool {
         let mut pending = self.0.lock().unwrap();
         let Some(entry) = pending.get(id) else {
             return false;
@@ -151,6 +177,7 @@ impl Broker {
         }
         if event_id.is_empty()
             || !entry.ready
+            || receipt.is_some_and(|receipt| entry.menu.as_ref() != Some(receipt))
             || entry.scope.sender != scope.sender
             || entry.scope.room != scope.room
             || entry.scope.thread != scope.thread
@@ -213,6 +240,7 @@ impl Broker {
                 Pending {
                     scope,
                     ready: false,
+                    menu: None,
                     expires,
                     current: request.current.clone(),
                     decision,
@@ -224,11 +252,16 @@ impl Broker {
             "Approval required — one operation only\n{display}\n\n{prefix}approve {id}\n{prefix}deny {id}\nExpires in 45 minutes. Reply in the same room/thread from the requesting account."
         );
         let result = async {
-            sink.emit_approval_notice(body).await.ok()?;
+            let menu = sink.emit_approval_request(&id, body).await.ok()?;
             if !request.current.load(Ordering::SeqCst) {
                 return None;
             }
-            self.0.lock().unwrap().get_mut(&id)?.ready = true;
+            {
+                let mut pending = self.0.lock().unwrap();
+                let entry = pending.get_mut(&id)?;
+                entry.menu = menu;
+                entry.ready = true;
+            }
             outcome.await.ok()
         }
         .boxed();

@@ -22,6 +22,7 @@ fn update(session: &str, kind: &str, content: Value) {
 fn echo_prompt() {
     let mut sessions = std::collections::HashSet::new();
     let mut held = None;
+    let advertised_command = std::env::var("ACP_ECHO_FIXTURE_COMMAND").ok();
     for line in io::stdin().lock().lines() {
         let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
         let id = &request["id"];
@@ -51,6 +52,21 @@ fn echo_prompt() {
                 let session = request["params"]["sessionId"].as_str().unwrap();
                 assert!(sessions.contains(session));
                 let prompt = request["params"]["prompt"][0]["text"].as_str().unwrap();
+                if let Some(name) = &advertised_command {
+                    send(
+                        json!({"method":"session/update","params":{"sessionId":"foreign-fixture-session","update":{
+                        "sessionUpdate":"available_commands_update","availableCommands":[{"name":"foreign-command","description":"Not for this chat"}]}}}),
+                    );
+                    send(
+                        json!({"method":"session/update","params":{"sessionId":session,"update":{
+                        "sessionUpdate":"available_commands_update","availableCommands":[
+                            {"name":name,"description":"A backend fixture command","input":{"hint":"fixture argument"}},
+                            {"name":"STATUS","description":"Conflicts with a Workspace control"},
+                            {"name":"model","description":"Conflicts with the Workspace model editor"},
+                            {"name":"foo/bar","description":"Is not a command token"},
+                            {"name":name,"description":"Duplicate"}]}}}),
+                    );
+                }
                 update(
                     session,
                     "agent_message_chunk",
@@ -167,7 +183,11 @@ fn main() {
                 .create(true)
                 .open(path)
                 .unwrap();
-            writeln!(file, "{request}").unwrap();
+            // One write per record: concurrent fixtures append to this file, and
+            // `writeln!` on an unbuffered file issues several writes that interleave.
+            let mut record = request.to_string();
+            record.push('\n');
+            file.write_all(record.as_bytes()).unwrap();
         }
         if matches!(
             request["method"].as_str(),
@@ -284,7 +304,13 @@ fn main() {
                 if let Some(options) = config_options.as_array_mut() {
                     for option in options {
                         if option["id"] == params["configId"] {
-                            option["currentValue"] = params["value"].clone();
+                            option["currentValue"] = if option["category"] == "model"
+                                && let Ok(effective) = std::env::var("ACP_FIXTURE_EFFECTIVE_MODEL")
+                            {
+                                json!(effective)
+                            } else {
+                                params["value"].clone()
+                            };
                         }
                     }
                     json!({"configOptions":config_options})

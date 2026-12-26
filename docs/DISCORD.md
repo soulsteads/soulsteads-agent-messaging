@@ -67,6 +67,81 @@ also send the same trigger-prefixed message in a DM to the bot if
 - **Can't DM the bot:** An explicit `allowedChannels` policy disables DMs.
   If it is omitted, check your Discord DM settings.
 
+## Find commands in a conversation
+
+In a channel or thread that the bot can already answer in, mention it with
+`!help` (for example, `@YourBot !help`). The reply lists plain-text forms
+such as `!status`, `!bridge-config`, and `!model`. These are ordinary
+messages, not Discord application commands, and do not install or replace
+anything in a server's slash menu.
+
+Send commands without attachments. Captions on messages with files are
+ordinary prompts, not controls; Discord file contents are not downloaded.
+
+## Use native `/messaging_help` in a provisioned server
+
+Plain-text commands need no additional setup. For a native entry in Discord’s
+slash menu, an operator can provision a **guild-scoped chat-input command**
+called `messaging_help`, with no options, for the bot's existing Discord
+application. Keep the command's Discord integration permissions aligned with
+who should see it. Do not register it globally. Leave **Interactions Endpoint
+URL** unset for this application if it already uses Gateway delivery;
+Discord delivers interactions to either that endpoint or the Gateway, not both.
+Agent Messaging does not change either setting or register commands itself.
+
+Add the exact IDs from that registration to the existing `discord` block and
+restart Agent Messaging:
+
+```json
+"nativeHelp": {
+  "applicationId": "111111111111111111",
+  "guildId": "222222222222222222",
+  "commandId": "333333333333333333"
+}
+```
+
+This requires a nonempty `discord.allowedChannels` list. Both the guild where
+the command was registered and the guild where it was invoked must match the
+binding, as must the app and command IDs. The physical channel or thread and
+sender must pass the existing access rules. The command sends a private help reply to its invoker;
+it cannot open an ACP session, select a model, or approve a tool. Removing
+`nativeHelp` and restarting stops replies, but leaves Discord's registered
+command untouched. In-conversation `!help` remains available.
+
+To verify with the official client, invoke `/messaging_help` in an allowed
+channel and check that its reply is visible only to the invoker. Then verify
+it produces no Agent Messaging reply in a channel or for a sender excluded
+by the local policy. The automated Gateway replay does not certify this
+client behavior.
+
+## Choose a model privately with `/messaging_model`
+
+To enable a native picker, provision a separate **guild-scoped chat-input command**
+named `messaging_model`, with no options, for the same Gateway-delivered application.
+Set its exact registration IDs in the `discord` block and restart Agent Messaging:
+
+```json
+"nativeModel": {
+  "applicationId": "111111111111111111",
+  "guildId": "222222222222222222",
+  "commandId": "444444444444444444"
+}
+```
+
+This is optional and independent of `nativeHelp`. It uses the existing bot identity,
+Gateway connection, and user and channel allowlists. It does not register a command,
+change permissions, or enable an HTTP interactions listener. It refuses global
+registrations and DMs, and requires a nonempty `allowedChannels` list. List the
+actual thread ID if you want the picker there; the parent channel is not a substitute.
+
+The requester sees model choices only if that channel or thread already has a live
+session with a model catalog. Opening the picker does not start a session or send
+a prompt. A selection is applied only to that session. The picker is private,
+expires after two minutes, and reports the result privately. Run `/messaging_model`
+again to check the current choice. The existing addressed `!model` text control
+remains available. Removing `nativeModel` disables the picker on restart without
+removing the command from Discord.
+
 ## Diagnose a bot that stays offline
 
 A running bridge process and a successful REST identity check do not mean

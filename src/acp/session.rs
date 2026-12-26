@@ -36,7 +36,10 @@ impl Client {
         self.inner.state.lock().await.config_options.clone()
     }
     pub async fn commands(&self) -> Vec<Value> {
-        self.inner.state.lock().await.commands.clone()
+        self.with_commands(<[Value]>::to_vec).await
+    }
+    pub(crate) async fn with_commands<T>(&self, read: impl FnOnce(&[Value]) -> T) -> T {
+        read(&self.inner.state.lock().await.commands)
     }
     pub async fn modes(&self) -> Value {
         self.inner.state.lock().await.modes.clone()
@@ -172,9 +175,9 @@ impl Client {
         let confirmed = options
             .iter()
             .find(|item| item["id"] == id && item["currentValue"] == value)
-            .context("Configuration switch was not confirmed")?
-            .clone();
+            .cloned();
+        // The response describes the session even if it didn't apply this value.
         replace_config_options(&mut *self.inner.state.lock().await, options.clone());
-        Ok(confirmed)
+        confirmed.context("Configuration switch was not confirmed")
     }
 }

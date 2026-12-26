@@ -1,6 +1,7 @@
 use super::{
     Config,
     login::{AttemptError, Login},
+    owner::Mode,
     recovery,
 };
 use crate::{
@@ -41,6 +42,9 @@ use activity::{ActivityLog, append_limited};
 
 #[path = "server/execution.rs"]
 mod execution;
+
+#[path = "server/manager_login.rs"]
+mod manager_login;
 
 #[path = "help.rs"]
 mod help;
@@ -173,8 +177,14 @@ impl Document {
         let mut native_bindings = BTreeSet::new();
         for row in &self.conversations {
             if let Some(backend) = &row.backend {
-                ensure!(row.home_link.is_none() && matches!(backend.as_str(), "opencode" | "codex" | "claude" | "pi" | "copilot" | "soulsteads"),
-                    "Invalid explicit Workspace backend binding");
+                ensure!(
+                    row.home_link.is_none()
+                        && matches!(
+                            backend.as_str(),
+                            "opencode" | "codex" | "claude" | "pi" | "copilot" | "soulsteads"
+                        ),
+                    "Invalid explicit Workspace backend binding"
+                );
             }
             if let Some(link) = &row.home_link {
                 link.validate()?;
@@ -269,11 +279,41 @@ fn workspace_control_prompt(text: &str) -> bool {
     };
     matches!(
         token.to_ascii_lowercase().as_str(),
-        "/" | "/search" | "/file" | "/status" | "/backend" | "/bridge-config" | "/bridge_config"
-        | "/stop" | "/cancel" | "/help" | "/commands" | "/h" | "/model" | "/models" | "/effort"
-        | "/mode" | "/agent" | "/config" | "/compact" | "/clear" | "/reset" | "/restart"
-        | "/p" | "/projects" | "/s" | "/sessions" | "/m" | "/mirror" | "/r" | "/reload"
-        | "/d" | "/detach" | "/resume" | "/recover" | "/approve" | "/deny"
+        "/" | "/search"
+            | "/file"
+            | "/status"
+            | "/backend"
+            | "/bridge-config"
+            | "/bridge_config"
+            | "/stop"
+            | "/cancel"
+            | "/help"
+            | "/commands"
+            | "/h"
+            | "/model"
+            | "/models"
+            | "/effort"
+            | "/mode"
+            | "/agent"
+            | "/config"
+            | "/compact"
+            | "/clear"
+            | "/reset"
+            | "/restart"
+            | "/p"
+            | "/projects"
+            | "/s"
+            | "/sessions"
+            | "/m"
+            | "/mirror"
+            | "/r"
+            | "/reload"
+            | "/d"
+            | "/detach"
+            | "/resume"
+            | "/recover"
+            | "/approve"
+            | "/deny"
     )
 }
 
@@ -283,9 +323,17 @@ fn workspace_reserves_shared_bridge_commands_at_both_boundaries() {
     for &(name, _) in crate::runtime::BRIDGE_CHAT_COMMANDS {
         let command = format!("/{name}");
         assert!(workspace_control_prompt(&command), "{command}");
-        assert!(script.contains(&format!("'{command}'")), "{command} missing in Workspace UI");
+        assert!(
+            script.contains(&format!("'{command}'")),
+            "{command} missing in Workspace UI"
+        );
     }
-    for prompt in ["/fixture-native argument", "/some/path", "Explain /backend", "/backend-other"] {
+    for prompt in [
+        "/fixture-native argument",
+        "/some/path",
+        "Explain /backend",
+        "/backend-other",
+    ] {
         assert!(!workspace_control_prompt(prompt), "{prompt}");
     }
 }
@@ -304,6 +352,7 @@ struct App {
 struct Core {
     config: Arc<Config>,
     editor: Option<Arc<super::ConfigurationEditor>>,
+    telegram_controls: BTreeMap<String, crate::connectors::http::TelegramControl>,
     login: Option<Login>,
     agents: Arc<BTreeMap<String, Arc<Bridge>>>,
     cooldowns: BTreeMap<String, Arc<Mutex<Option<Instant>>>>,
@@ -521,6 +570,7 @@ pub struct Workspace {
     core: Arc<Core>,
     listener: Listener,
     socket: Option<SocketPath>,
+    manager_login: Option<(manager_login::SameUserListener, SocketPath)>,
 }
 
 /// Older releases saved Home selections beside ACP sessions, outside SQLite.
@@ -533,8 +583,17 @@ fn migrate_home_links(
     let mut document = tx.load(&config.owner)?;
     let mut migrated = BTreeSet::new();
     for row in &mut document.conversations {
-        if config.agent_network().enabled && config.agent_network().peers.iter().any(|peer| peer.conversation == row.id) {
-            ensure!(!row.archived && row.backend.is_none(), "Workspace peer enrollment requires an active legacy direct chat");
+        if config.agent_network().enabled
+            && config
+                .agent_network()
+                .peers
+                .iter()
+                .any(|peer| peer.conversation == row.id)
+        {
+            ensure!(
+                !row.archived && row.backend.is_none(),
+                "Workspace peer enrollment requires an active legacy direct chat"
+            );
         }
         if row.home_link.is_some() || row.backend.is_some() {
             continue;
@@ -629,6 +688,11 @@ impl Workspace {
             fs::set_permissions(&socket.path, fs::Permissions::from_mode(0o600))?;
             (Listener::Unix(listener), Some(socket))
         };
+        let manager_login = config
+            .manager_login_origin
+            .as_ref()
+            .map(|_| manager_login::bind(config.manager_login_socket()))
+            .transpose()?;
         let disk = Store::open(
             disk,
             &config.directory,
@@ -649,6 +713,7 @@ impl Workspace {
             core: Arc::new(Core {
                 config: Arc::new(config),
                 editor: None,
+                telegram_controls: BTreeMap::new(),
                 login,
                 cooldowns: agents
                     .keys()
@@ -664,6 +729,7 @@ impl Workspace {
             }),
             listener,
             socket,
+            manager_login,
         })
     }
 
@@ -671,6 +737,16 @@ impl Workspace {
         Arc::get_mut(&mut self.core)
             .expect("Workspace has not started")
             .editor = Some(Arc::new(editor));
+        self
+    }
+
+    pub fn with_telegram_controls(
+        mut self,
+        controls: BTreeMap<String, crate::connectors::http::TelegramControl>,
+    ) -> Self {
+        Arc::get_mut(&mut self.core)
+            .expect("Workspace has not started")
+            .telegram_controls = controls;
         self
     }
 
@@ -684,8 +760,11 @@ impl Workspace {
             .route("/", get(page))
             .route("/help", get(help::page))
             .route("/login", get(login_page).post(sign_in))
+            .route("/owner/enroll", post(enroll_owner).layer(DefaultBodyLimit::max(4096)))
+            .route("/owner/login", post(sign_in_owner).layer(DefaultBodyLimit::max(4096)))
             .route("/login.css", get(login_styles))
             .route("/logout", post(sign_out))
+            .route(manager_login::REDEEM, post(manager_login::redeem))
             .route("/workspace.js", get(script))
             .route("/workspace.css", get(styles))
             .route("/favicon.svg", get(crate::web::favicon))
@@ -696,6 +775,22 @@ impl Workspace {
                 get(gateway_configuration)
                     .patch(save_gateway_configuration)
                     .layer(DefaultBodyLimit::max(32 * 1024)),
+            )
+            .route(
+                "/api/configuration/live-status",
+                get(gateway_live_connector_status),
+            )
+            .route(
+                "/api/configuration/test-telegram",
+                post(test_telegram_configuration).layer(DefaultBodyLimit::max(4096)),
+            )
+            .route(
+                "/api/configuration/apply-telegram",
+                post(apply_telegram_configuration).layer(DefaultBodyLimit::max(4096)),
+            )
+            .route(
+                "/api/configuration/rotate-telegram",
+                post(rotate_telegram_configuration).layer(DefaultBodyLimit::max(4096)),
             )
             .route("/api/attention", get(attention))
             .route("/api/agents/{agent}/chat", get(chat))
@@ -731,8 +826,11 @@ impl Workspace {
             .layer(DefaultBodyLimit::max(16 * 1024))
             .layer(middleware::from_fn_with_state(app.clone(), admit))
             .with_state(app.clone());
+        let (manager_listener, manager_socket) = self.manager_login.unzip();
+        let manager_app = app.clone();
+        let manager_stop = stop.clone();
         let shutdown = wait_for_stop(stop.clone());
-        let server = async move {
+        let http = async move {
             match self.listener {
                 Listener::Local(listener) => {
                     axum::serve(listener, router)
@@ -744,6 +842,14 @@ impl Workspace {
                         .with_graceful_shutdown(shutdown)
                         .await
                 }
+            }
+        };
+        let server = async move {
+            if let Some(listener) = manager_listener {
+                let issuer = manager_login::serve(listener, manager_app, manager_stop);
+                tokio::try_join!(http, issuer).map(|_| ())
+            } else {
+                http.await
             }
         };
         tokio::pin!(server);
@@ -778,6 +884,9 @@ impl Workspace {
                     anyhow::anyhow!("Could not settle private workspace turns on shutdown")
                 })
             });
+        let manager_socket = manager_socket
+            .as_ref()
+            .map_or(Ok(()), SocketPath::remove_owned);
         if settlement.is_err() {
             eprintln!("Could not settle private workspace turns on shutdown");
         }
@@ -790,6 +899,7 @@ impl Workspace {
                     .and_then(|result| result.map_err(Into::into)),
             )
             .and(socket)
+            .and(manager_socket)
     }
 }
 
@@ -807,8 +917,18 @@ fn exact_header(headers: &HeaderMap, name: &'static str, expected: &str) -> bool
 
 async fn admit(State(app): State<App>, request: Request, next: Next) -> Response {
     let safe_method = matches!(*request.method(), Method::GET | Method::HEAD);
-    let origin_allowed =
-        safe_method || exact_header(request.headers(), "origin", &app.config.origin);
+    let path = request.uri().path();
+    let manager_redeem =
+        path == manager_login::REDEEM && !safe_method && app.config.manager_login_origin.is_some();
+    let origin = if manager_redeem {
+        app.config
+            .manager_login_origin
+            .as_deref()
+            .unwrap_or(&app.config.origin)
+    } else {
+        &app.config.origin
+    };
+    let origin_allowed = safe_method || exact_header(request.headers(), "origin", origin);
     // Only the direct listener checks Host. The Unix socket remains behind a
     // trusted proxy and does not derive identity from any forwarded header here.
     let host_allowed = app
@@ -818,14 +938,13 @@ async fn admit(State(app): State<App>, request: Request, next: Next) -> Response
         .is_none_or(|host| {
             exact_header(request.headers(), "host", host) && request.uri().authority().is_none()
         });
-    let path = request.uri().path();
-    let browser_document = matches!(path, "/" | "/login");
+    let browser_document = matches!(path, "/" | "/login" | "/owner/enroll" | "/owner/login");
     let mut response = if *app.stop.borrow() || app.stop.has_changed().is_err() {
         (StatusCode::SERVICE_UNAVAILABLE, "Workspace is stopping").into_response()
     } else if !host_allowed {
         (StatusCode::FORBIDDEN, "Workspace host denied").into_response()
     } else if let Some(login) = &app.login {
-        let public = matches!(path, "/login" | "/login.css" | "/logout");
+        let public = manager_redeem || matches!(path, "/login" | "/login.css" | "/logout" | "/owner/enroll" | "/owner/login");
         let admitted = !public && login.admitted(request.headers());
         if !origin_allowed {
             (StatusCode::FORBIDDEN, "Workspace origin denied").into_response()
@@ -898,22 +1017,30 @@ async fn page(State(app): State<App>) -> Html<String> {
     )
 }
 
-fn login_view(status: StatusCode, message: &'static str) -> Response {
+fn login_view(status: StatusCode, message: &'static str, mode: Mode) -> Response {
+    let (title, description, fields) = match mode {
+        Mode::Legacy => ("Sign in", "Enter the access key generated for this private workspace.", include_str!("../../assets/workspace-login-key.html")),
+        Mode::Enrollment => ("Create the first owner account", "Enter the one-time enrollment code from the Messaging host to create your username and password.", include_str!("../../assets/workspace-owner-enroll.html")),
+        Mode::Account => ("Sign in", "Sign in with your owner username and password.", include_str!("../../assets/workspace-owner-login.html")),
+        Mode::Unavailable => ("Sign-in unavailable", "The private owner state could not be confirmed. Ask the local host operator to check it before retrying.", ""),
+    };
     (
         status,
         Html(
             include_str!("../../assets/workspace-login.html")
-                .replace("<!-- login-feedback -->", message),
+                .replace("<!-- login-title -->", title)
+                .replace("<!-- login-description -->", description)
+                .replace("<!-- login-feedback -->", message)
+                .replace("<!-- login-fields -->", fields),
         ),
-    )
-        .into_response()
+    ).into_response()
 }
 
 async fn login_page(State(app): State<App>, headers: HeaderMap) -> Response {
     match &app.login {
         None => StatusCode::NOT_FOUND.into_response(),
         Some(login) if login.admitted(&headers) => Redirect::to("/").into_response(),
-        Some(_) => login_view(StatusCode::OK, ""),
+        Some(login) => login_view(StatusCode::OK, "", login.owner_mode()),
     }
 }
 
@@ -944,12 +1071,94 @@ async fn sign_in(
     };
     match login.attempt(&input.access_key, &headers) {
         Ok(cookie) => ([("set-cookie", cookie)], Redirect::to("/")).into_response(),
-        Err(AttemptError::Invalid) => login_view(StatusCode::UNAUTHORIZED, INVALID_LOGIN),
+        Err(AttemptError::Invalid) => login_view(StatusCode::UNAUTHORIZED, INVALID_LOGIN, login.owner_mode()),
 
         Err(AttemptError::Unavailable) => login_view(
             StatusCode::SERVICE_UNAVAILABLE,
             r#"<p role="alert">Sign-in is temporarily unavailable.</p>"#,
+            login.owner_mode(),
         ),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnerEnrollment {
+    code: String,
+    username: String,
+    password: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnerCredentials {
+    username: String,
+    password: String,
+}
+
+const BUSY_AUTH: &str = r#"<p role="alert">Please wait a moment and try again.</p>"#;
+const OWNER_UNAVAILABLE: &str = r#"<p role="alert">Owner sign-in is temporarily unavailable. Check private host setup.</p>"#;
+
+async fn enroll_owner(State(app): State<App>, Form(input): Form<OwnerEnrollment>) -> Response {
+    let Some(login) = &app.login else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if login.owner_mode() != Mode::Enrollment {
+        return login_view(StatusCode::CONFLICT, r#"<p role="alert">First-owner enrollment is not available. Check the local host setup or sign in.</p>"#, login.owner_mode());
+    }
+    let Some(slot) = login.owner_slot().await else {
+        return login_view(StatusCode::TOO_MANY_REQUESTS, BUSY_AUTH, login.owner_mode());
+    };
+    let core = app.core.clone();
+    let prepared = tokio::task::spawn_blocking(move || {
+        let value = core.login.as_ref().ok_or(AttemptError::Unavailable)
+            .and_then(|login| login.prepare_owner(&input.code, &input.username, &input.password));
+        (slot, value)
+    }).await;
+    let (slot, pending, account) = match prepared {
+        Ok((slot, Ok((pending, account)))) => (slot, pending, account),
+        Ok((_, Err(AttemptError::Invalid))) => return login_view(StatusCode::UNAUTHORIZED,
+            r#"<p role="alert">Enrollment was not accepted. Check your code, username and password. If the code expired, the host operator can issue another before an owner exists.</p>"#, login.owner_mode()),
+        _ => return login_view(StatusCode::SERVICE_UNAVAILABLE, OWNER_UNAVAILABLE, login.owner_mode()),
+    };
+    // Only the short publication transaction needs the existing durable
+    // workspace writer. Once started it retains its permit and owned guard.
+    let disk = app.disk.clone().lock_owned().await;
+    if app.stopping.load(Ordering::Acquire) || *app.stop.borrow() {
+        return login_view(StatusCode::SERVICE_UNAVAILABLE, OWNER_UNAVAILABLE, login.owner_mode());
+    }
+    let core = app.core.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let _keep_slot = slot;
+        let login = core.login.as_ref().ok_or(AttemptError::Unavailable)?;
+        login.commit_owner(disk.owner_disk(), pending, account)
+    }).await;
+    match result {
+        Ok(Ok(())) => Redirect::to("/login").into_response(),
+        _ => login_view(StatusCode::SERVICE_UNAVAILABLE, OWNER_UNAVAILABLE, login.owner_mode()),
+    }
+}
+
+async fn sign_in_owner(State(app): State<App>, headers: HeaderMap, Form(input): Form<OwnerCredentials>) -> Response {
+    let Some(login) = &app.login else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if login.owner_mode() != Mode::Account {
+        return login_view(StatusCode::CONFLICT, r#"<p role="alert">Owner sign-in is not configured.</p>"#, login.owner_mode());
+    }
+    let Some(slot) = login.owner_slot().await else {
+        return login_view(StatusCode::TOO_MANY_REQUESTS, BUSY_AUTH, login.owner_mode());
+    };
+    let core = app.core.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let _keep_slot = slot;
+        let login = core.login.as_ref().ok_or(AttemptError::Unavailable)?;
+        login.attempt_password(&input.username, &input.password, &headers)
+    }).await;
+    match result {
+        Ok(Ok(cookie)) => ([("set-cookie", cookie)], Redirect::to("/")).into_response(),
+        Ok(Err(AttemptError::Invalid)) => login_view(StatusCode::UNAUTHORIZED,
+            r#"<p role="alert">Username or password not accepted.</p>"#, login.owner_mode()),
+        _ => login_view(StatusCode::SERVICE_UNAVAILABLE, OWNER_UNAVAILABLE, login.owner_mode()),
     }
 }
 
@@ -1021,7 +1230,12 @@ fn workspace_image_budget(
     )
 }
 
-fn image_options(bridge: &Bridge, id: Option<Uuid>, home: Option<&WorkspaceHomeLink>, backend: Option<&str>) -> Value {
+fn image_options(
+    bridge: &Bridge,
+    id: Option<Uuid>,
+    home: Option<&WorkspaceHomeLink>,
+    backend: Option<&str>,
+) -> Value {
     let limits = &bridge.config["web"]["attachments"];
     if limits["enabled"] != true {
         return Value::Null;
@@ -1042,7 +1256,12 @@ async fn workspace(State(app): State<App>) -> Json<Value> {
     let agent_options: BTreeMap<_, _> = app
         .agents
         .iter()
-        .map(|(id, bridge)| (id, json!({"images": image_options(bridge, None, None, None)})))
+        .map(|(id, bridge)| {
+            (
+                id,
+                json!({"images": image_options(bridge, None, None, None)}),
+            )
+        })
         .collect();
     Json(
         json!({"agents": app.agents.keys().collect::<Vec<_>>(), "agentOptions": agent_options, "scope":"private workspace"}),
@@ -1127,6 +1346,44 @@ async fn network_candidates(app: &App, value: &mut Value) -> Result<(), Error> {
     Ok(())
 }
 
+fn decorate_connector_health(app: &App, value: &mut Value) {
+    for agent in value["agents"].as_array_mut().into_iter().flatten() {
+        let Some(bridge) = agent["id"].as_str().and_then(|id| app.agents.get(id)) else {
+            continue;
+        };
+        for connector in agent["connectors"].as_array_mut().into_iter().flatten() {
+            let Some(id) = connector["id"].as_str() else {
+                continue;
+            };
+            // A signed-in browser inherently proves Workspace access, not a
+            // model provider turn or the external legacy Web connector.
+            let live = if id == "web" {
+                json!({"state":"workspace_available","connectionVerified":true})
+            } else {
+                bridge.connector_health(id)
+            };
+            connector["connectionVerified"] = live["connectionVerified"].clone();
+            connector["liveStatus"] = live;
+        }
+    }
+}
+
+fn decorate_telegram_controls(app: &App, value: &mut Value) {
+    if value["telegramLiveApplyEnrolled"] != true {
+        return;
+    }
+    for agent in value["agents"].as_array_mut().into_iter().flatten() {
+        if let Some(control) = agent["id"]
+            .as_str()
+            .and_then(|id| app.telegram_controls.get(id))
+        {
+            agent["telegramLiveApply"] = json!(control.status());
+        } else {
+            agent["telegramCredentialWriteAllowed"] = false.into();
+        }
+    }
+}
+
 async fn gateway_configuration(State(app): State<App>) -> Api<Json<Value>> {
     let editor = app.editor.clone().ok_or(EDITOR_DISABLED)?;
     let mut value = tokio::task::spawn_blocking(move || editor.get())
@@ -1134,7 +1391,185 @@ async fn gateway_configuration(State(app): State<App>) -> Api<Json<Value>> {
         .map_err(|_| STORAGE)?
         .map_err(configuration_failure)?;
     network_candidates(&app, &mut value).await?;
+    decorate_connector_health(&app, &mut value);
+    decorate_telegram_controls(&app, &mut value);
     Ok(Json(value))
+}
+
+/// Read only the process-local observations. Recheck the same owner and
+/// enrollment through the configuration editor; no provider call or edit.
+async fn gateway_live_connector_status(State(app): State<App>) -> Api<Json<Value>> {
+    let editor = app.editor.clone().ok_or(EDITOR_DISABLED)?;
+    let mut value = tokio::task::spawn_blocking(move || editor.get())
+        .await
+        .map_err(|_| STORAGE)?
+        .map_err(configuration_failure)?;
+    decorate_connector_health(&app, &mut value);
+    decorate_telegram_controls(&app, &mut value);
+    let agents: Vec<_> = value["agents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|agent| {
+            let connectors: Vec<_> = agent["connectors"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|connector| json!({"id":connector["id"],"liveStatus":connector["liveStatus"]}))
+                .collect();
+            let mut row = json!({"id":agent["id"],"connectors":connectors});
+            if let Some(control) = agent.get("telegramLiveApply") {
+                row["telegramLiveApply"] = control.clone();
+            }
+            row
+        })
+        .collect();
+    Ok(Json(json!({"revision":value["revision"],"agents":agents})))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TelegramProbe {
+    agent: String,
+    revision: String,
+}
+
+async fn test_telegram_configuration(
+    State(app): State<App>,
+    Json(input): Json<TelegramProbe>,
+) -> Api<Json<Value>> {
+    if app.stopping.load(Ordering::SeqCst) {
+        return Err(STOPPING);
+    }
+    let editor = app.editor.clone().ok_or(EDITOR_DISABLED)?;
+    let check = editor.clone();
+    let agent = input.agent.clone();
+    let revision = input.revision.clone();
+    let token = tokio::task::spawn_blocking(move || check.telegram_probe_token(&agent, &revision))
+        .await
+        .map_err(|_| STORAGE)?
+        .map_err(configuration_failure)?;
+    let status = crate::connectors::http::test_telegram_readiness(&token).await;
+    // Do not label newer settings with a test of an older credential.
+    tokio::task::spawn_blocking(move || editor.telegram_probe_token(&input.agent, &input.revision))
+        .await
+        .map_err(|_| STORAGE)?
+        .map_err(configuration_failure)?;
+    Ok(Json(
+        json!({"source":"saved_manifest","status":status,"consumerStarted":false}),
+    ))
+}
+
+async fn apply_telegram_configuration(
+    State(app): State<App>,
+    Json(input): Json<TelegramProbe>,
+) -> Api<Json<Value>> {
+    if app.stopping.load(Ordering::SeqCst) {
+        return Err(STOPPING);
+    }
+    let editor = app.editor.clone().ok_or(EDITOR_DISABLED)?;
+    let control = app.telegram_controls.get(&input.agent).cloned().ok_or((
+        StatusCode::NOT_FOUND,
+        "Live Telegram apply is not enrolled for this running connector.",
+    ))?;
+    let bridge = app.agents.get(&input.agent).ok_or((
+        StatusCode::NOT_FOUND,
+        "The agent is not configured for this workspace.",
+    ))?;
+    let policy = bridge.config["telegram"].clone();
+    let checker = editor.clone();
+    let agent = input.agent.clone();
+    let revision = input.revision.clone();
+    let current = policy.clone();
+    let token = tokio::task::spawn_blocking(move || {
+        checker.telegram_apply_candidate(&agent, &revision, &current)
+    })
+    .await
+    .map_err(|_| STORAGE)?
+    .map_err(configuration_failure)?;
+    // The request body holds only the enrolled agent and revision. The
+    // running consumer owns the handoff if the browser disconnects.
+    let still_current = Arc::new(move || {
+        editor
+            .telegram_apply_candidate(&input.agent, &input.revision, &policy)
+            .is_ok()
+    });
+    let outcome = control.apply_saved(token, still_current).await;
+    Ok(Json(
+        json!({"outcome":outcome,"connection":control.status(),"source":"saved_manifest"}),
+    ))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TelegramRotation {
+    agent: String,
+    revision: String,
+    token: String,
+}
+
+async fn rotate_telegram_configuration(
+    State(app): State<App>,
+    input: std::result::Result<Json<TelegramRotation>, axum::extract::rejection::JsonRejection>,
+) -> Api<Json<Value>> {
+    let Json(input) = input.map_err(|_| {
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Invalid Telegram credential request",
+        )
+    })?;
+    if app.stopping.load(Ordering::SeqCst) {
+        return Err(STOPPING);
+    }
+    let editor = app.editor.clone().ok_or(EDITOR_DISABLED)?;
+    let control = app.telegram_controls.get(&input.agent).cloned().ok_or((
+        StatusCode::NOT_FOUND,
+        "Live Telegram apply is not enrolled for this running connector.",
+    ))?;
+    let bridge = app.agents.get(&input.agent).ok_or((
+        StatusCode::NOT_FOUND,
+        "The agent is not configured for this workspace.",
+    ))?;
+    let policy = bridge.config["telegram"].clone();
+    let check_editor = editor.clone();
+    let check_agent = input.agent.clone();
+    let check_revision = input.revision.clone();
+    let check_token = input.token.clone();
+    let check_policy = policy.clone();
+    tokio::task::spawn_blocking(move || {
+        check_editor.validate_telegram_rotation(
+            &check_agent,
+            &check_revision,
+            &check_policy,
+            &check_token,
+        )
+    })
+    .await
+    .map_err(|_| STORAGE)?
+    .map_err(configuration_failure)?;
+    let current_editor = editor.clone();
+    let current_agent = input.agent.clone();
+    let current_revision = input.revision.clone();
+    let current_policy = policy.clone();
+    let current_token = input.token.clone();
+    let still_current = Arc::new(move || {
+        current_editor
+            .validate_telegram_rotation(
+                &current_agent,
+                &current_revision,
+                &current_policy,
+                &current_token,
+            )
+            .is_ok()
+    });
+    let publish_token = input.token.clone();
+    let publish = Box::new(move || {
+        editor.publish_telegram_rotation(&input.agent, &input.revision, &policy, &publish_token)
+    });
+    let outcome = control.apply_new(input.token, still_current, publish).await;
+    Ok(Json(
+        json!({"outcome":outcome,"connection":control.status(),"source":"owner_credential_rotation"}),
+    ))
 }
 
 async fn save_gateway_configuration(
@@ -1174,6 +1609,8 @@ async fn save_gateway_configuration(
         .map_err(|_| STORAGE)?
         .map_err(configuration_failure)?;
     network_candidates(&app, &mut value).await?;
+    decorate_connector_health(&app, &mut value);
+    decorate_telegram_controls(&app, &mut value);
     Ok(Json(value))
 }
 
@@ -1328,9 +1765,10 @@ async fn chat(
     Path(agent): Path<String>,
     headers: HeaderMap,
 ) -> Api<Response> {
-    let bridge = app.agents.get(&agent).ok_or(NOT_FOUND)?.clone();
+    let catalog_bridge = app.agents.get(&agent).ok_or(NOT_FOUND)?;
+    let bridge = catalog_bridge.clone();
     let config = app.config.clone();
-    let Json(row) = detail(&app, move |doc, tx| {
+    let Json(mut row) = detail(&app, move |doc, tx| {
         let existing = direct_chat(doc, &agent);
         let (mut value, latest) = if let Some(row) = existing {
             conversation_detail(tx, row)?
@@ -1353,11 +1791,21 @@ async fn chat(
                 }).collect::<Vec<_>>());
             }
         }
-        if let Some(backend) = backend && (!config.approves_backend(&agent, backend)
-            || !bridge.workspace_backend_choice_available(backend)
-            || !bridge.workspace_execution(id, home, Some(backend)).is_ok_and(|execution| !matches!(execution.binding, crate::runtime::WorkspaceBinding::Unverified))) {
+        if let Some(backend) = backend
+            && (!config.approves_backend(&agent, backend)
+                || !bridge.workspace_backend_choice_available(backend)
+                || !bridge
+                    .workspace_execution(id, home, Some(backend))
+                    .is_ok_and(|execution| {
+                        !matches!(
+                            execution.binding,
+                            crate::runtime::WorkspaceBinding::Unverified
+                        )
+                    }))
+        {
             value["imageLimits"] = Value::Null;
-            value["executionContext"] = json!({"backend":backend,"binding":"unverified","backendChoiceUnavailable":true});
+            value["executionContext"] =
+                json!({"backend":backend,"binding":"unverified","backendChoiceUnavailable":true});
         } else {
             value["imageLimits"] = image_options(&bridge, id, home, backend);
             value["executionContext"] = execution::view(&bridge, id, home, backend);
@@ -1365,6 +1813,20 @@ async fn chat(
         Ok((value, latest))
     })
     .await?;
+
+    let context = &row["executionContext"];
+    if context["binding"] == "saved"
+        && context["homeLink"].is_null()
+        && let Some(id) = row["id"].as_str().and_then(|id| Uuid::parse_str(id).ok())
+        && let Some(backend) = context["backend"].as_str()
+    {
+        let commands = catalog_bridge
+            .workspace_command_catalog(id, backend, execution::command_catalog)
+            .await;
+        if !commands.is_empty() {
+            row["nativeCommands"] = json!(commands);
+        }
+    }
 
     // Admission revisions can stay the same while a turn settles or its live
     // progress, tools, cancellation, or approvals change. Validate the exact
@@ -1390,10 +1852,14 @@ async fn chat(
     Ok(response)
 }
 
-const BACKEND_CHOICE_DENIED: Error = (StatusCode::UNPROCESSABLE_ENTITY,
-    "Choose an existing host-approved Workspace backend.");
-const BACKEND_CHOICE_REVOKED: Error = (StatusCode::FAILED_DEPENDENCY,
-    "Message not sent. This chat's selected backend is no longer approved or available. Restore its configuration or explicitly start a new approved chat; history is retained.");
+const BACKEND_CHOICE_DENIED: Error = (
+    StatusCode::UNPROCESSABLE_ENTITY,
+    "Choose an existing host-approved Workspace backend.",
+);
+const BACKEND_CHOICE_REVOKED: Error = (
+    StatusCode::FAILED_DEPENDENCY,
+    "Message not sent. This chat's selected backend is no longer approved or available. Restore its configuration or explicitly start a new approved chat; history is retained.",
+);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1571,7 +2037,9 @@ async fn home_change(
     app.journal_with(move |doc, tx| {
         let row = direct_chat(doc, &agent);
         let current = row.map(|row| row.id);
-        if row.is_some_and(|row| row.backend.is_some()) { return Err(HOME_DIRECT_HISTORY); }
+        if row.is_some_and(|row| row.backend.is_some()) {
+            return Err(HOME_DIRECT_HISTORY);
+        }
         if input.conversation != current
             || input.revision != row.map_or(0, |row| row.revision)
             || tx
@@ -2265,7 +2733,8 @@ async fn send(
         return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
             "Workspace control commands must be handled in the Workspace UI. Use its command menu.",
-        ).into());
+        )
+            .into());
     }
     let cooldown = app.cooldowns.get(&agent).ok_or(NOT_FOUND)?.clone();
     // Give a known, definitely-unsent rejection priority over worker capacity.
@@ -2315,12 +2784,23 @@ async fn send(
             &core,
             agent,
             bridge.config["web"]["attachments"].clone(),
-            move |id, selection, backend| workspace_image_budget(&budget_bridge, id, selection, backend),
+            move |id, selection, backend| {
+                workspace_image_budget(&budget_bridge, id, selection, backend)
+            },
             turn_id,
             input,
             move |conversation, selection, approved_backend| {
-                if approved_backend.is_some_and(|backend| !check_backend.workspace_backend_choice_available(backend)
-                    || !check_backend.workspace_execution(conversation, selection, Some(backend)).is_ok_and(|execution| !matches!(execution.binding, crate::runtime::WorkspaceBinding::Unverified))) {
+                if approved_backend.is_some_and(|backend| {
+                    !check_backend.workspace_backend_choice_available(backend)
+                        || !check_backend
+                            .workspace_execution(conversation, selection, Some(backend))
+                            .is_ok_and(|execution| {
+                                !matches!(
+                                    execution.binding,
+                                    crate::runtime::WorkspaceBinding::Unverified
+                                )
+                            })
+                }) {
                     return Err(BACKEND_CHOICE_REVOKED);
                 }
                 let backend = check_backend
@@ -2343,7 +2823,10 @@ async fn send(
                 *last = Some(Instant::now());
                 drop(last);
                 let _ = ack.send(Ok((StatusCode::ACCEPTED, Json(turn.clone()))));
-                run_turn(worker, turn, bridge, images, selection, backend, &sink, receiver).await;
+                run_turn(
+                    worker, turn, bridge, images, selection, backend, &sink, receiver,
+                )
+                .await;
             }
             Err(error) => {
                 let _ = ack.send(Err(error.into()));
@@ -2363,7 +2846,9 @@ async fn reserve(
     + 'static,
     turn_id: Uuid,
     input: NewTurn,
-    check_backend: impl FnOnce(Option<Uuid>, Option<&WorkspaceHomeLink>, Option<&str>) -> Api<()> + Send + 'static,
+    check_backend: impl FnOnce(Option<Uuid>, Option<&WorkspaceHomeLink>, Option<&str>) -> Api<()>
+    + Send
+    + 'static,
 ) -> Api<(Turn, Vec<Value>, Option<WorkspaceHomeLink>, Option<String>)> {
     let config = core.config.clone();
     core.journal_with(move |doc, tx| {

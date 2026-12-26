@@ -19,12 +19,51 @@ pub(super) fn canonical_directory(path: &str) -> Result<PathBuf> {
     Ok(path)
 }
 pub(super) fn modes(current: &str) -> Value {
-    json!({"currentModeId":current,"availableModes":[{"id":"default","name":"Default","description":"Claude's manual permission mode with approve-once prompts"},{"id":"plan","name":"Plan","description":"Read-only planning"}]})
+    json!({"currentModeId":current,"availableModes":mode_choices(current)})
+}
+fn mode_choices(current: &str) -> Vec<Value> {
+    let mut choices = vec![
+        json!({"id":"default","name":"Default","description":"Claude's manual permission mode with approve-once prompts"}),
+        json!({"id":"plan","name":"Plan","description":"Read-only planning"}),
+    ];
+    if current == "auto" {
+        choices.push(json!({"id":"auto","name":"Auto","description":"Claude's native permission classifier, selected at startup"}));
+    }
+    choices
+}
+pub(super) fn model_id(value: &Value) -> Option<&str> {
+    value.as_str().filter(|id| {
+        !id.is_empty()
+            && id.len() <= 128
+            && !id.chars().any(|c| c.is_whitespace() || c.is_control())
+    })
+}
+pub(super) fn model_label(settings: &Settings, model: &Value) -> String {
+    let label = model["displayName"]
+        .as_str()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| model["value"].as_str().unwrap_or_default());
+    let resolved = if model["value"] == settings.model {
+        settings.observed_model.as_deref()
+    } else if model["value"] == "default" {
+        // The catalog's recommendation is not the effective startup default.
+        None
+    } else {
+        model_id(&model["resolvedModel"])
+    };
+    match resolved {
+        Some(id) if id != label => format!("{label} · {id}"),
+        _ => label.to_owned(),
+    }
 }
 pub(super) fn config_options(settings: &Settings, catalog: &[Value]) -> Value {
+    let permission_modes = mode_choices(&settings.mode)
+        .into_iter()
+        .map(|mode| json!({"value":mode["id"],"name":mode["name"]}))
+        .collect::<Vec<_>>();
     let mut options = vec![
-        json!({"id":"model","name":"Model","category":"model","type":"select","currentValue":settings.model,"options":catalog.iter().map(|model|json!({"value":model["value"],"name":model["displayName"],"description":model["description"]})).collect::<Vec<_>>()}),
-        json!({"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":settings.mode,"options":[{"value":"default","name":"Default"},{"value":"plan","name":"Plan"}]}),
+        json!({"id":"model","name":"Model","category":"model","type":"select","currentValue":settings.model,"options":catalog.iter().map(|model|json!({"value":model["value"],"name":model_label(settings,model),"description":model["description"]})).collect::<Vec<_>>()}),
+        json!({"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":settings.mode,"options":permission_modes}),
     ];
     if let Some(levels) = catalog
         .iter()

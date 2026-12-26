@@ -9,7 +9,7 @@ const state = {
   directChanged: false,
   activityKey: '', activityTurn: '', approvalKey: '', submittedApprovals: new Map(), liveUnavailable: false, streamText: '',
   history: historyWindow(null, null), latestTurns: [], pastActivity: new Map(),
-  commandsDismissed: false, statusNotice: null, pollValidator: null,
+  commandsDismissed: false, commandsFromLauncher: false, statusNotice: null, pollValidator: null,
   draftFiles: [],
   homePreview: null,
   homePreviewRequest: null,
@@ -1229,7 +1229,6 @@ function drawProgress() {
   drawApprovals(live, approvals);
   if (atBottom) scroller.scrollTop = scroller.scrollHeight;
   if (!live) state.submittedApprovals.clear();
-  $('cancel-turn').hidden = !live || Boolean(cancellation);
   syncControls();
 }
 
@@ -1698,6 +1697,7 @@ function clearDraft() {
   $('message').value = '';
   $('images').value = '';
   state.draftFiles = [];
+  state.commandsFromLauncher = false;
   syncDraftWarning();
   drawCommands();
 }
@@ -1805,9 +1805,22 @@ function syncDraftWarning() {
 // cached page, or add a separate browser reload confirmation to that action.
 document.querySelector('.sign-out')?.addEventListener('submit', () => clearWorkspace());
 
+function localComposerCommand() {
+  return $('message').value.trim() === '/' || Boolean(workspaceCommand($('message').value));
+}
+
 function syncSend(active = Boolean(activeTurn())) {
-  const local = $('message').value.trim() === '/' || Boolean(workspaceCommand($('message').value));
-  $('send').disabled = state.busy || !draftAgent() || (!local && (active || state.chatReadFailure || state.writeUnconfirmed || state.directChanged || !homeReady()));
+  const button = $('send');
+  const cancellation = active && Boolean(state.selected?.progress?.cancellation);
+  button.dataset.mode = active ? 'stop' : 'send';
+  button.setAttribute('aria-label', active ? (cancellation ? 'Stopping generation' : 'Stop generation') : 'Send message');
+  $('send-label').textContent = active ? (cancellation ? 'Stopping' : 'Stop') : 'Send';
+  // These are SVG elements; toggle the real attribute, not an HTML-only property.
+  $('send-icon').toggleAttribute('hidden', active);
+  $('stop-icon').toggleAttribute('hidden', !active);
+  button.disabled = state.busy || !draftAgent() || (active ? cancellation :
+    (!localComposerCommand() && (state.chatReadFailure || state.writeUnconfirmed || state.directChanged || !homeReady())));
+  drawCommands();
 }
 
 const liveReadFailure = 'Live updates unavailable. The turn may still be running.';
@@ -2016,11 +2029,51 @@ function drawAttachments() {
   const names = state.draftFiles.map(file => file.name);
   $('image-names').textContent = names.join(', ');
   $('image-selection').hidden = !names.length;
+  const previews = $('image-previews');
+  previews.replaceChildren();
+  const limits = attachmentLimits();
+  // The File objects remain in the in-memory draft. Only small enrolled
+  // raster files are decoded for a local preview, never uploaded or cached.
+  // Larger/unsupported files still get a name and size for easy removal.
+  state.draftFiles.forEach((file, index) => {
+    const row = node('li', 'image-preview');
+    const thumb = node('span', 'image-preview-thumb', 'IMG');
+    thumb.setAttribute('aria-hidden', 'true');
+    const text = node('span', 'image-preview-details');
+    text.append(node('strong', '', file.name), node('span', '', imageBytes(file.size)));
+    const remove = node('button', 'image-preview-remove', '×');
+    remove.type = 'button';
+    remove.setAttribute('aria-label', `Remove ${file.name}`);
+    remove.addEventListener('click', () => {
+      if (state.locked || state.busy || state.draftFiles[index] !== file) return;
+      state.draftFiles = state.draftFiles.filter((_, at) => at !== index);
+      $('images').value = '';
+      drawAttachments();
+      const next = previews.children[Math.min(index, previews.children.length - 1)]?.querySelector('button');
+      (next ?? $('images')).focus();
+    });
+    row.append(thumb, text, remove);
+    previews.append(row);
+    if (index >= (limits?.maxFiles ?? 0) || file.size > Math.min(limits?.maxBytes ?? 0, 1024 * 1024)
+      || !limits?.mimeTypes.includes(file.type) || !['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (state.locked || !row.isConnected || state.draftFiles[index] !== file || typeof reader.result !== 'string' || !reader.result.startsWith(`data:${file.type};base64,`)) return;
+      const image = node('img', '');
+      image.alt = '';
+      image.src = reader.result;
+      image.addEventListener('error', () => { if (thumb.isConnected) thumb.textContent = 'IMG'; }, {once: true});
+      thumb.replaceChildren(image);
+    };
+    reader.readAsDataURL(file);
+  });
   syncDraftWarning();
+  syncCommandLauncher();
 }
 
 $('images').addEventListener('change', () => {
   state.draftFiles = [...$('images').files];
+  if (state.commandsFromLauncher) dismissCommands();
   drawAttachments();
 });
 
@@ -2050,7 +2103,8 @@ const workspaceCommands = [
   {name: '/search', detail: 'Find chats or agents'},
   {name: '/file', detail: 'Draft a request for a downloadable file'},
   {name: '/status', detail: 'Show the current turn status'},
-  {name: '/backend', detail: 'Show or choose a backend for a new chat'},
+  {name: '/backend', detail: 'Choose a backend for a new chat or configure defaults'},
+  {name: '/model', alias: '/models', detail: 'Configure the model for new sessions'},
   {name: '/bridge-config', alias: '/bridge_config', detail: 'Configure this agent’s backend and model'},
   {name: '/stop', alias: '/cancel', detail: 'Stop the active turn in this chat'},
   {name: '/help', alias: '/commands', detail: 'Show this command menu'},
@@ -2061,7 +2115,7 @@ const workspaceCommands = [
 // connector-only operation. Keep unknown native commands and file paths as
 // ordinary prompts, and mirror the reserved names at the HTTP admission edge.
 const unsupportedWorkspaceCommands = new Map([
-  ...['/model', '/models', '/effort'].map(name => [name, 'Changing or listing a live session’s model or reasoning effort is not supported in Workspace chat. Use /bridge-config <backend> model to configure defaults for new sessions.']),
+  ['/effort', 'Changing or listing a live session’s reasoning effort is not supported in Workspace chat. Use /bridge-config <backend> model to configure defaults for new sessions.'],
   ...['/mode', '/agent', '/config'].map(name => [name, 'Native session controls are not available in Workspace chat. Use /bridge-config to open the authenticated configuration editor.']),
   ['/compact', 'Compaction cannot be requested with a Workspace slash command. Use the backend’s native client.'],
   ...['/clear', '/reset'].map(name => [name, 'Workspace does not delete or reset chat history via slash commands. Use /backend to explicitly start a new approved chat and keep the original history.']),
@@ -2069,6 +2123,13 @@ const unsupportedWorkspaceCommands = new Map([
   ...['/p', '/projects', '/s', '/sessions', '/m', '/mirror', '/r', '/reload', '/d', '/detach', '/resume', '/recover'].map(name => [name, 'This connector session-picker or recovery command is not available in Workspace. Use the chat sidebar or the native client.']),
   ...['/approve', '/deny'].map(name => [name, 'Use the approval controls on the active Workspace turn. Slash commands cannot confirm a decision here.']),
 ]);
+
+// Command feedback must be visible even when the composer is scrolled far
+// below the status line; a silent command looks like a broken one.
+function commandStatus(text) {
+  status(text);
+  $('status')?.scrollIntoView?.({block: 'nearest', inline: 'nearest'});
+}
 
 function workspaceCommand(text) {
   const value = text.trim().toLowerCase();
@@ -2092,60 +2153,164 @@ function workspaceCommand(text) {
       invalid: (tokens.length > 2 && !option) || (tokens.length === 2 && ![...allowed, 'status', 'list'].includes(backend))
     };
   }
+  if (['/model', '/models'].includes(tokens[0])) {
+    return {...workspaceCommands.find(command => command.name === '/model'),
+      modelStatus: tokens.length === 2 && tokens[1] === 'status',
+      invalid: tokens.length > 1 && !(tokens.length === 2 && tokens[1] === 'status')};
+  }
   if (unsupportedWorkspaceCommands.has(tokens[0])) {
     return {name: tokens[0], unsupported: unsupportedWorkspaceCommands.get(tokens[0])};
   }
   const command = workspaceCommands.find(command => command.name === tokens[0] ||
     command.alias === tokens[0] || (command.name === '/help' && tokens[0] === '/h'));
-  return command && {...command, invalid: tokens.length > 1};
+  const all = tokens.length === 2 && tokens[0] === '/commands' && tokens[1] === 'all';
+  return command && {...command, all, invalid: tokens.length > 1 && !all};
+}
+
+const commandPrefix = /^\/[a-z0-9_.:-]*$/i;
+const matchesCommand = (button, value) => [button.dataset.command, button.dataset.alias]
+  .some(name => name?.toLowerCase().startsWith(value));
+
+function syncCommandLauncher() {
+  const launcher = $('command-launcher');
+  const value = $('message').value.trim().toLowerCase();
+  launcher.disabled = state.locked || state.busy || !draftAgent() || Boolean(state.draftFiles.length)
+    || Boolean(value && (!commandPrefix.test(value) || ![...$('command-options').children].some(button => matchesCommand(button, value))));
+  launcher.setAttribute('aria-expanded', String(!$('workspace-commands').hidden));
+}
+$('command-launcher').addEventListener('click', () => {
+  if ($('command-launcher').disabled) return;
+  if (!$('workspace-commands').hidden) {
+    dismissCommands();
+    return;
+  }
+  const input = $('message');
+  // The launcher is a view state, not a character in the unsent draft.
+  state.commandsFromLauncher = !input.value.trim();
+  state.commandsDismissed = false;
+  drawCommands();
+  input.focus({preventScroll: true});
+});
+
+function dismissCommands() {
+  state.commandsFromLauncher = false;
+  state.commandsDismissed = true;
+  drawCommands();
+}
+
+function nativeMenuCommands() {
+  if (state.locked || !draftAgent() || state.chatReadFailure || state.directChanged || state.writeUnconfirmed) return [];
+  return state.selected?.nativeCommands ?? [];
+}
+
+let nativeMenuKey = '[]';
+function syncNativeCommandOptions() {
+  const commands = nativeMenuCommands();
+  const key = JSON.stringify(commands);
+  if (key === nativeMenuKey) return;
+  nativeMenuKey = key;
+  const options = $('command-options');
+  for (const button of [...options.children]) {
+    if (button.dataset.native) button.remove();
+  }
+  for (const command of commands) {
+    const button = node('button', 'command-option');
+    button.type = 'button';
+    button.dataset.command = command.name;
+    button.dataset.native = 'true';
+    const detail = ['Backend', command.description, command.hint].filter(Boolean).join(' · ');
+    button.append(node('code', '', command.name), node('span', '', detail));
+    button.addEventListener('click', () => {
+      if (state.busy || state.draftFiles.length || !nativeMenuCommands().some(current => current.name === command.name)) return;
+      const input = $('message');
+      input.value = command.name + (command.hint ? ' ' : '');
+      syncDraftWarning();
+      dismissCommands();
+      syncSend();
+      input.focus();
+    });
+    options.append(button);
+  }
 }
 
 function drawCommands() {
-  const value = $('message').value.trim().toLowerCase();
-  const show = !state.commandsDismissed && /^\/[a-z_-]*$/.test(value);
+  syncNativeCommandOptions();
+  const input = $('message').value.trim().toLowerCase();
+  const value = !input && state.commandsFromLauncher ? '/' : input;
+  const show = !state.commandsDismissed && commandPrefix.test(value);
   let found = false;
   for (const button of $('command-options').children) {
-    button.hidden = !show || ![button.dataset.command, button.dataset.alias].some(name => name?.startsWith(value));
+    button.hidden = !show || !matchesCommand(button, value);
+    if (button.dataset.native) button.disabled = state.busy || Boolean(state.draftFiles.length);
     found ||= !button.hidden;
   }
   $('workspace-commands').hidden = !found;
+  syncCommandLauncher();
 }
 
 function updateCommandInput() {
   syncDraftWarning();
+  state.commandsFromLauncher = false;
   state.commandsDismissed = false;
   drawCommands();
   syncSend();
 }
 
+function openCommandConfiguration({backend, option, unavailable}) {
+  const entry = $('open-configuration');
+  if (!entry || entry.hidden) {
+    commandStatus(unavailable);
+    $('message').focus();
+    return;
+  }
+  // Only navigate to the authenticated revision-checked editor. No config
+  // edit, credential, prompt or new conversation is submitted by this action.
+  document.dispatchEvent(new CustomEvent('workspace-configuration-request', {
+    detail: {agent: draftAgent(), backend, option}
+  }));
+}
+
 function runWorkspaceCommand(command) {
-  if (state.busy || state.locked || !draftAgent()) return;
+  if (state.locked) return;
+  if (state.busy) {
+    commandStatus('Wait for the current request to finish, then run the command again.');
+    return;
+  }
+  if (!draftAgent()) {
+    commandStatus('Commands are unavailable in a read-only or archived chat. Open an active chat first.');
+    return;
+  }
   const input = $('message');
 
   if (command.name === '/file' && !command.invalid) { useStarter($('file-starter'), true); return; }
   input.value = command.name === '/help' && !command.invalid ? '/' : '';
   updateCommandInput();
   if (command.unsupported) {
-    status(command.unsupported);
+    commandStatus(command.unsupported);
     input.focus();
     return;
   }
   if (command.name === '/backend') {
     if (command.invalid) {
-      status('Usage: /backend [status|list|name]. Use /backend list to see the host-approved choices.');
+      commandStatus('Usage: /backend [status|list|name]. Use /backend list to see the host-approved choices.');
       input.focus();
       return;
     }
     const context = state.selected?.executionContext;
     const current = context?.backend ?? 'not established';
     if (state.chatReadFailure || state.directChanged || state.writeUnconfirmed) {
-      status('The current chat could not be confirmed. Refresh it before selecting or checking a backend.');
+      commandStatus('The current chat could not be confirmed. Refresh it before selecting or checking a backend.');
     } else if (command.backend === 'status') {
-      status(`Backend: ${current}. ${context?.backendChoiceUnavailable ? 'The selected backend is unavailable.' : 'Workspace does not verify account or model readiness.'} ${state.selected?.backendChoices?.length ? 'Use /backend list to see host-approved choices.' : 'No host-approved backend choices for this chat.'}`);
+      commandStatus(`Backend: ${current}. ${context?.backendChoiceUnavailable ? 'The selected backend is unavailable.' : 'Workspace does not verify account or model readiness.'} ${state.selected?.backendChoices?.length ? 'Use /backend list to see host-approved choices.' : 'No host-approved backend choices for this chat.'}`);
     } else if (!state.selected?.backendChoices?.length) {
-      status(`Backend: ${current}. No host-approved backend choices for this chat. Ask the Messaging operator to configure choices.`);
+      if (!command.backend || command.backend === 'list') {
+        openCommandConfiguration({option: 'backend',
+          unavailable: `Backend: ${current}. No host-approved backend choices for this chat. Configuration editing is disabled by the host; ask the Messaging operator to configure choices.`});
+        return;
+      }
+      commandStatus(`Backend: ${current}. No host-approved backend choices for this chat. Use /backend to configure the default for new sessions, or ask the Messaging operator to enroll choices.`);
     } else if (!backendChatAllowed()) {
-      status('Wait for the current turn or refresh this chat before starting a new backend chat.');
+      commandStatus('Wait for the current turn or refresh this chat before starting a new backend chat.');
     } else {
       openBackendChat(command.backend === 'list' ? undefined : command.backend);
       return;
@@ -2153,15 +2318,42 @@ function runWorkspaceCommand(command) {
     input.focus();
     return;
   }
+  if (command.name === '/model') {
+    const context = state.selected?.executionContext;
+    const backend = context?.backend;
+    if (command.invalid) {
+      commandStatus('Changing or listing a live session’s model is not supported in Workspace chat. Use /model to configure the default for new sessions.');
+      input.focus();
+      return;
+    }
+    if (state.chatReadFailure || state.directChanged || state.writeUnconfirmed || !backend || context?.backendChoiceUnavailable) {
+      commandStatus('The current backend could not be confirmed. Refresh this chat or restore its host configuration before configuring the model.');
+      input.focus();
+      return;
+    }
+    if (context.homeLink) {
+      commandStatus('The model for this chat is managed by its Home profile, not the direct backend defaults. Review the Home profile or ask the Messaging operator to update it.');
+      input.focus();
+      return;
+    }
+    if (command.modelStatus) {
+      commandStatus('Workspace does not verify the active session’s model. Use /model to inspect or configure defaults for new sessions.');
+      input.focus();
+      return;
+    }
+    openCommandConfiguration({backend, option: 'model',
+      unavailable: 'Configuration editing is disabled by the host. Ask the Messaging operator to configure the model; existing sessions keep their settings.'});
+    return;
+  }
   if (command.name === '/bridge-config') {
     if (command.invalid) {
-      status('Usage: /bridge-config [backend]. Do not enter credentials in chat.');
+      commandStatus('Usage: /bridge-config [backend]. Do not enter credentials in chat.');
       input.focus();
       return;
     }
     if (command.option === 'auth' || command.option === 'launcher' ||
       (command.option === 'endpoint' && command.backend !== 'soulsteads')) {
-      status('Provider sign-in, endpoints and launchers are managed by the host for this backend. Ask the Messaging operator; do not enter credentials or launcher commands in chat.');
+      commandStatus('Provider sign-in, endpoints and launchers are managed by the host for this backend. Ask the Messaging operator; do not enter credentials or launcher commands in chat.');
       input.focus();
       return;
     }
@@ -2169,33 +2361,24 @@ function runWorkspaceCommand(command) {
       const backend = command.backend;
       const choice = state.selected?.backendChoices?.find(choice => choice.id === backend);
       if (state.chatReadFailure || state.directChanged || state.writeUnconfirmed) {
-        status('The current chat could not be confirmed. Refresh it before checking a backend.');
+        commandStatus('The current chat could not be confirmed. Refresh it before checking a backend.');
       } else if (!choice) {
-        status(`${backend}: launcher status is not available among this chat’s host-approved backend choices.`);
+        commandStatus(`${backend}: launcher status is not available among this chat’s host-approved backend choices.`);
       } else if (!choice.launcherStatus) {
-        status(`${backend}: launcher status is unknown. Refresh the chat or ask the Messaging operator.`);
+        commandStatus(`${backend}: launcher status is unknown. Refresh the chat or ask the Messaging operator.`);
       } else {
-        status(`${backend}: ${choice.launcherStatus}. Launcher status does not verify an account or model.`);
+        commandStatus(`${backend}: ${choice.launcherStatus}. Launcher status does not verify an account or model.`);
       }
       input.focus();
       return;
     }
-    const entry = $('open-configuration');
-    if (!entry || entry.hidden) {
-      status('Configuration editing is disabled by the host. Ask the Messaging operator to configure this backend.');
-      input.focus();
-      return;
-    }
-    // Navigate within the signed-in owner UI only. No prompt, mutation,
-    // credential, endpoint URL or native launcher is sent by this command.
-    document.dispatchEvent(new CustomEvent('workspace-configuration-request', {
-      detail: {agent: draftAgent(), backend: command.backend, option: command.option}
-    }));
+    openCommandConfiguration({backend: command.backend, option: command.option,
+      unavailable: 'Configuration editing is disabled by the host. Ask the Messaging operator to configure this backend.'});
     return;
   }
   if (command.invalid) {
-    status(command.name === '/help'
-      ? 'Use /help without arguments for Workspace commands. Browsing backend-native commands is not supported here.'
+    commandStatus(command.name === '/help'
+      ? 'Use /help for Workspace commands or /commands all to include commands advertised by this backend.'
       : `Use ${command.name} without arguments.`);
     input.focus();
     return;
@@ -2205,8 +2388,11 @@ function runWorkspaceCommand(command) {
     return;
   }
   input.focus();
+  if (command.all && !nativeMenuCommands().length) {
+    commandStatus('No additional backend commands are available for this chat yet. The menu still shows Workspace commands.');
+  }
   if (command.name === '/stop') stopTurn();
-  if (command.name === '/status') status($('turn-state').textContent || 'No turns in this chat yet.');
+  if (command.name === '/status') commandStatus($('turn-state').textContent || 'No turns in this chat yet.');
 }
 
 for (const command of workspaceCommands) {
@@ -2235,8 +2421,7 @@ $('message').addEventListener('compositionend', updateCommandInput);
 $('message').addEventListener('focus', drawCommands);
 $('prompt').addEventListener('focusout', event => {
   if (event.relatedTarget && !$('prompt').contains(event.relatedTarget)) {
-    state.commandsDismissed = true;
-    drawCommands();
+    dismissCommands();
   }
 });
 $('prompt').addEventListener('keydown', event => {
@@ -2247,8 +2432,7 @@ $('prompt').addEventListener('keydown', event => {
   if (!$('workspace-commands').hidden) {
     if (event.key === 'Escape') {
       event.preventDefault();
-      state.commandsDismissed = true;
-      drawCommands();
+      dismissCommands();
       input.focus();
       return;
     }
@@ -2269,7 +2453,12 @@ $('prompt').addEventListener('keydown', event => {
   }
   if (event.key !== 'Enter') return;
   event.preventDefault();
-  if (!event.repeat && !$('send').disabled) $('prompt').requestSubmit($('send'));
+  if (event.repeat) return;
+  // Enter in the composer never acts as a click on Stop. Local slash
+  // commands still work during a run; ordinary drafts stay unsent.
+  if (activeTurn()) {
+    if (!state.busy && draftAgent() && localComposerCommand()) $('prompt').requestSubmit();
+  } else if (!$('send').disabled) $('prompt').requestSubmit($('send'));
 });
 
 const chatSearch = $('conversation-search');
@@ -2382,7 +2571,13 @@ function refreshChat() {
 
 $('prompt').addEventListener('submit', event => {
   event.preventDefault();
-  if (state.busy || state.locked || !draftAgent()) return;
+  if (state.locked) return;
+  if (state.busy || !draftAgent()) {
+    // A command typed while sending or in a read-only chat gets an explanation.
+    const attempted = workspaceCommand($('message').value);
+    if (attempted) runWorkspaceCommand(attempted);
+    return;
+  }
   const text = $('message').value;
   const command = workspaceCommand(text);
   if (command || text.trim() === '/') {
@@ -2522,7 +2717,33 @@ function stopTurn() {
     void readAttention();
   });
 }
-$('cancel-turn').addEventListener('click', stopTurn);
+let composerPress;
+const composerAction = () => ({
+  mode: $('send').dataset.mode,
+  chat: chatViewKey(state.selected),
+  turn: activeTurn()?.id,
+});
+$('send').addEventListener('pointerdown', event => {
+  if (event.button === 0) composerPress = composerAction();
+});
+$('send').addEventListener('pointercancel', () => { composerPress = undefined; });
+$('send').addEventListener('keydown', event => {
+  if (!event.repeat && ['Enter',' '].includes(event.key)) composerPress = composerAction();
+});
+$('send').addEventListener('click', event => {
+  const current = composerAction();
+  const intended = composerPress ?? current;
+  composerPress = undefined;
+  // A turn can settle while a finger or keyboard key is held. Never
+  // reinterpret a press on Stop as Send (or vice versa), or act on a new chat.
+  if (intended.mode !== current.mode || intended.chat !== current.chat || intended.turn !== current.turn) {
+    event.preventDefault();
+    return;
+  }
+  if (current.mode !== 'stop') return;
+  event.preventDefault();
+  if (!$('send').disabled && activeTurn()) stopTurn();
+});
 $('settings').addEventListener('submit', event => {
   event.preventDefault();
   if (!state.settings) return;

@@ -1,9 +1,12 @@
 //! Human connector admission before command or prompt dispatch.
+#[path = "mattermost_native.rs"]
+mod mattermost_native;
+
 
 use super::human_turn::{HumanInput, RequestStage};
 use super::{
     Bridge, Event, MatrixAdmissionGuard, MatrixTurn, RequestAdmissionGuard, Sink,
-    controls::{matrix_control, matrix_query, matrix_session_change},
+    controls::{matrix_control, matrix_query, matrix_session_change, text_command_alias},
     csv, matrix_read,
     sessions::{BackendReplyDelivery, BackendSwitchIssue, CHAT_BACKENDS, StoredBackendMismatch},
     telegram_approval_control,
@@ -31,9 +34,24 @@ impl ChatFileInput {
     }
 }
 
+#[derive(Clone, Copy)]
+enum IngressSource {
+    Chat,
+    DiscordCaption,
+    WebCommands,
+}
+
 impl Bridge {
     pub async fn handle(&self, event: Event, sink: &dyn Sink) -> Result<()> {
-        self.handle_inner(event, sink, false, None).await
+        self.handle_inner(event, sink, IngressSource::Chat, None).await
+    }
+
+    /// Preserve Discord's text-only caption path without aliasing it to a control.
+    pub(crate) async fn handle_discord_caption(&self, event: Event, sink: &dyn Sink) -> Result<()> {
+        if event.platform != "discord" {
+            bail!("Discord caption ingress requires a Discord event");
+        }
+        self.handle_inner(event, sink, IngressSource::DiscordCaption, None).await
     }
 
     /// Resolve file contents only after the normal Matrix admission reservation.
@@ -50,7 +68,7 @@ impl Bridge {
         self.handle_inner(
             event,
             sink,
-            false,
+            IngressSource::Chat,
             Some(Box::pin(
                 async move { loader.await.map(ChatFileInput::text) },
             )),
@@ -71,7 +89,7 @@ impl Bridge {
         self.handle_inner(
             event,
             sink,
-            false,
+            IngressSource::Chat,
             Some(Box::pin(
                 async move { loader.await.map(ChatFileInput::text) },
             )),
@@ -88,24 +106,30 @@ impl Bridge {
         if event.platform != "mattermost" {
             bail!("Mattermost file ingress requires a Mattermost event");
         }
-        self.handle_inner(event, sink, false, Some(loader)).await
+        self.handle_inner(event, sink, IngressSource::Chat, Some(loader)).await
     }
 
     pub async fn handle_web(&self, event: Event, sink: &dyn Sink) -> Result<()> {
         if event.platform != "web" {
             bail!("Web ingress requires a Web event");
         }
-        self.handle_inner(event, sink, true, None).await
+        self.handle_inner(event, sink, IngressSource::WebCommands, None).await
     }
 
     async fn handle_inner(
         &self,
         mut event: Event,
         sink: &dyn Sink,
-        source_web_commands: bool,
+        source: IngressSource,
         file_loader: Option<futures_util::future::BoxFuture<'_, Result<ChatFileInput>>>,
     ) -> Result<()> {
         let file_input = file_loader.is_some();
+        let input = match source {
+            IngressSource::DiscordCaption => HumanInput::Attachment,
+            _ if file_input => HumanInput::Attachment,
+            IngressSource::WebCommands => HumanInput::WebCommands,
+            IngressSource::Chat => HumanInput::Chat,
+        };
         if ![
             "matrix",
             "mattermost",
@@ -241,6 +265,11 @@ impl Bridge {
         .then(|| query.clone());
         event.text = if file_input {
             "Chat attachment".into()
+        } else if matches!(input, HumanInput::Chat)
+            && event.images.is_empty()
+            && let Some(command) = text_command_alias(&event.platform, &query)
+        {
+            command
         } else {
             query
         };
@@ -264,8 +293,8 @@ impl Bridge {
             dedup.insert(key, Instant::now());
         }
         if event.platform == "matrix"
-            && event
-                .text
+            && input
+                .command_text(&event.text)
                 .split_whitespace()
                 .next()
                 .is_some_and(|command| command.eq_ignore_ascii_case("/restart"))
@@ -297,8 +326,8 @@ impl Bridge {
                 .emit(json!({"type":"notice","text":"An agent request is already running. Please wait."}))
                 .await;
         }
-        let command = event
-            .text
+        let command = input
+            .command_text(&event.text)
             .split_whitespace()
             .next()
             .unwrap_or("")
@@ -454,15 +483,8 @@ impl Bridge {
             sink.emit(json!({"type":"notice", "text":if decided { "Approval decision recorded." } else { "No matching pending approval for this request." }})).await?;
             return Ok(());
         }
-        let source = if file_input {
-            HumanInput::Attachment
-        } else if source_web_commands {
-            HumanInput::WebCommands
-        } else {
-            HumanInput::Chat
-        };
         let result = self
-            .process(&event, &context, &conversation, turn, sink, source)
+            .process(&event, &context, &conversation, turn, sink, input)
             .await;
         // Dispatch may end without finish_response (for example on ACP failure).
         sink.finish_typing().await;
