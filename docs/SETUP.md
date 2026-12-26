@@ -35,7 +35,7 @@ configure it from the local terminal.
 
 ```sh
 soulsteads-messaging workspace setup --prepare --backend codex
-soulsteads-messaging workspace configure --help
+soulsteads-messaging workspace configure wizard
 soulsteads-messaging workspace configure status
 ```
 
@@ -46,6 +46,27 @@ Run setup edits while Messaging is stopped and from its service working
 directory if you rely on a local `.env` file. Edits validate and save the
 configuration atomically; they do not start clients, authenticate against a
 provider, or change a running conversation.
+
+**Guided terminal setup.** The optional `wizard` opens a menu for choosing an
+installed backend and its new-session model/reasoning-effort IDs, selecting or
+enrolling a reviewed native Harness endpoint preset, choosing an approved agent
+working directory, and staging a chat connector with hidden credential input.
+Each stage is separately confirmed and saved. Skip a stage or use `:cancel`
+to exit without saving the current stage; earlier confirmed stages remain.
+The summary reports how many stages were confirmed. The wizard does not
+discover remote models, test credentials, start services, or change an existing
+conversation. Start or restart Messaging separately after review.
+
+If you prepared an empty Workspace with `workspace setup --prepare --setup-only`,
+issue its first-owner enrollment code as shown by the setup command, install
+your chosen backend, and run `workspace configure wizard` while stopped. Its
+first stage completes the existing Workspace with that reviewed backend and
+optional directory (native Harness requires its existing reviewed config and
+home). Owner state is retained. No browser is needed for these local edits;
+browser owner enrollment is still required to use the browser UI.
+
+For non-interactive automation, use `workspace configure --help` and the
+individual scriptable commands below, not the wizard.
 
 **Connect a chat app.** For an interactive terminal, choose a connector and
 follow the prompts. Credentials are not echoed, and cancelling or declining

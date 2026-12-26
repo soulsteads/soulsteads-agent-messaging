@@ -113,16 +113,22 @@ impl ConfigurationEditor {
     /// Read only the saved connector setup metadata for a locally owned gateway.
     /// Never acquires the editor writer lock, creates clients, or returns secrets.
     pub fn inspect_connectors(path: &Path, environment: BTreeMap<String, String>) -> Result<Value> {
-        Self::inspect_saved(path, environment, false)
+        Self::inspect_saved(path, environment, false).map(|(view, _)| view)
     }
 
     /// Saved first-run readiness only. Backend launcher availability is not
     /// provider authentication, and preset IDs never expose endpoint URLs.
     pub fn inspect_setup(path: &Path, environment: BTreeMap<String, String>) -> Result<Value> {
+        Self::inspect_saved(path, environment, true).map(|(view, _)| view)
+    }
+
+    /// Host-only snapshot for multi-prompt setup; keep the digest local, never
+    /// print it or expose it through the HTTP API.
+    pub fn inspect_setup_revision(path: &Path, environment: BTreeMap<String, String>) -> Result<(Value, [u8; 32])> {
         Self::inspect_saved(path, environment, true)
     }
 
-    fn inspect_saved(path: &Path, environment: BTreeMap<String, String>, setup: bool) -> Result<Value> {
+    fn inspect_saved(path: &Path, environment: BTreeMap<String, String>, setup: bool) -> Result<(Value, [u8; 32])> {
         Self::validate_manifest_path(path)?;
         let parent = path
             .parent()
@@ -194,9 +200,10 @@ impl ConfigurationEditor {
                 }
                 Some(result)
             }).collect();
-        Ok(
+        Ok((
             json!({"source":"saved_manifest","setupOnly":workspace.setup_only(),"connectionVerified":false,"liveApplySupported":false,"agents":agents}),
-        )
+            setup_revision(&bytes, &environment),
+        ))
     }
 
     /// The optional live CLI view uses the same enrolled owner API as
@@ -1455,6 +1462,41 @@ pub fn configure_offline(
     agent: &str,
     edit: OfflineChange,
 ) -> Result<()> {
+    configure_offline_impl(path, ambient, agent, edit, None)
+}
+
+/// Same stopped host transaction, bound to the exact settings reviewed before
+/// interactive prompts. The revision is an in-memory local capability only.
+pub fn configure_offline_reviewed(
+    path: &Path,
+    ambient: BTreeMap<String, String>,
+    agent: &str,
+    edit: OfflineChange,
+    reviewed: [u8; 32],
+) -> Result<()> {
+    configure_offline_impl(path, ambient, agent, edit, Some(reviewed))
+}
+
+fn setup_revision(bytes: &[u8], environment: &BTreeMap<String, String>) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update((bytes.len() as u64).to_le_bytes());
+    hash.update(bytes);
+    for (key, value) in environment {
+        for part in [key, value] {
+            hash.update((part.len() as u64).to_le_bytes());
+            hash.update(part.as_bytes());
+        }
+    }
+    hash.finalize().into()
+}
+
+fn configure_offline_impl(
+    path: &Path,
+    ambient: BTreeMap<String, String>,
+    agent: &str,
+    edit: OfflineChange,
+    reviewed: Option<[u8; 32]>,
+) -> Result<()> {
     let stage = std::cell::Cell::new(
         "Check the owner-only Workspace manifest (0600) and private parent directory (0700).",
     );
@@ -1467,7 +1509,11 @@ pub fn configure_offline(
             .context("Invalid manifest name")?;
         let bytes = Disk::read_snapshot(parent, name, LIMIT)?.context("Missing manifest")?;
         let mut raw = crate::settings::parse_object(std::str::from_utf8(&bytes)?)?;
-        let environment = crate::config::settings_environment(&std::env::current_dir()?, ambient)?;
+        let cwd = std::env::current_dir()?;
+        let environment = crate::config::settings_environment(&cwd, ambient.clone())?;
+        stage.set("Saved setup or environment changed while you reviewed it. No stage saved; rerun the wizard.");
+        ensure!(reviewed.is_none_or(|revision| revision == setup_revision(&bytes, &environment)),
+            "Reviewed setup changed");
         stage.set("Check the saved gateway configuration, selected agent and environment.");
         let initial = Gateway::load(raw.clone(), &environment)?;
         let before = raw.clone();
@@ -1674,6 +1720,11 @@ pub fn configure_offline(
             disk.read()?.as_deref() == Some(bytes.as_slice()),
             "Manifest changed; retry"
         );
+        if let Some(reviewed) = reviewed {
+            stage.set("Saved setup or environment changed while you reviewed it. No stage saved; rerun the wizard.");
+            ensure!(reviewed == setup_revision(&bytes, &crate::config::settings_environment(&cwd, ambient)?),
+                "Reviewed environment changed");
+        }
         stage.set("Save outcome uncertain. Inspect the saved configuration before retrying.");
         disk.write(&saved, false)?;
         Ok(())

@@ -63,7 +63,7 @@ impl Drop for HiddenTerminal {
 }
 
 fn cancelled() -> anyhow::Error {
-    anyhow::anyhow!("Setup cancelled; no settings saved.")
+    anyhow::anyhow!("Setup cancelled; current stage was not saved.")
 }
 
 fn read_line(terminal: &mut File, hidden: bool) -> Result<String> {
@@ -74,7 +74,7 @@ fn read_line(terminal: &mut File, hidden: bool) -> Result<String> {
         let n = match terminal.read(&mut byte) {
             Ok(n) => n,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => bail!("Cannot read terminal input; no settings saved."),
+            Err(_) => bail!("Cannot read terminal input; current stage was not saved."),
         };
         if n == 0 {
             return Err(cancelled());
@@ -99,10 +99,10 @@ fn read_line(terminal: &mut File, hidden: bool) -> Result<String> {
     }
     ensure!(
         !overflow,
-        "Terminal input exceeds the size limit; no settings saved."
+        "Terminal input exceeds the size limit; current stage was not saved."
     );
     let text = String::from_utf8(data)
-        .map_err(|_| anyhow::anyhow!("Invalid terminal input; no settings saved."))?;
+        .map_err(|_| anyhow::anyhow!("Invalid terminal input; current stage was not saved."))?;
     if text == ":cancel" {
         return Err(cancelled());
     }
@@ -118,11 +118,14 @@ fn prompt(terminal: &mut File, label: &str) -> Result<String> {
 }
 
 fn secret(terminal: &mut File, label: &str) -> Result<String> {
+    hidden_input(terminal, label, "hidden; blank keeps saved value")
+}
+
+fn hidden_input(terminal: &mut File, label: &str, hint: &str) -> Result<String> {
     // Disable echo before displaying the prompt. Flush typeahead so a token
     // cannot be consumed from text entered before the hidden prompt.
     let mut guard = HiddenTerminal::new(terminal)?;
-    write!(terminal, "{label} (hidden; blank keeps saved value): ")
-        .context("Cannot write local terminal prompt")?;
+    write!(terminal, "{label} ({hint}): ").context("Cannot write local terminal prompt")?;
     terminal
         .flush()
         .context("Cannot write local terminal prompt")?;
@@ -137,7 +140,7 @@ fn yes(terminal: &mut File, label: &str) -> Result<bool> {
     match answer.trim().to_ascii_lowercase().as_str() {
         "y" | "yes" => Ok(true),
         "" | "n" | "no" => Ok(false),
-        _ => bail!("Enter yes or no; no settings saved."),
+        _ => bail!("Enter yes or no; current stage was not saved."),
     }
 }
 
@@ -171,7 +174,9 @@ pub(crate) fn interactive_connector(
         ),
         "whatsapp" if cfg!(feature = "platform-sdks") => ("WhatsApp", None, &[]),
         "matrix" | "whatsapp" => {
-            bail!("This build does not include the requested connector; no settings saved.")
+            bail!(
+                "This build does not include the requested connector; current stage was not saved."
+            )
         }
         _ => bail!("Choose a supported chat connector; browser owner enrollment is separate."),
     };
@@ -201,7 +206,7 @@ pub(crate) fn interactive_connector(
     let users: Vec<_> = users.split(',').map(str::trim).collect();
     ensure!(
         !users.is_empty() && users.iter().all(|user| !user.is_empty()),
-        "Enter explicit allowed user IDs; no settings saved."
+        "Enter explicit allowed user IDs; current stage was not saved."
     );
     let mut details = Map::new();
     if let Some((key, label)) = server {
@@ -222,11 +227,203 @@ pub(crate) fn interactive_connector(
     )?;
     ensure!(
         yes(&mut terminal, "Save these settings? [y/N]")?,
-        "Setup cancelled; no settings saved."
+        "Setup cancelled; current stage was not saved."
     );
     let values = Map::from_iter([
         ("allowedUsers".into(), json!(users)),
         ("enabled".into(), json!(enabled)),
     ]);
     Ok((values, details))
+}
+
+/// Guided host setup uses the exact typed stopped writer used by script flags.
+/// Every stage is separately confirmed; no hidden service start or probe.
+pub(crate) async fn wizard(path: &std::path::Path, agent: &str) -> Result<()> {
+    use soulsteads_messaging::workspace::{
+        ConfigurationEditor, OfflineChange, configure_offline_reviewed,
+        setup::{self, Backend, Mode, Request},
+    };
+    use std::path::PathBuf;
+
+    ensure!(
+        std::io::stdin().is_terminal(),
+        "Guided setup requires a local terminal; use workspace setup and workspace configure --help for scripts."
+    );
+    let mut tty = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .map_err(|_| anyhow::anyhow!("Guided setup requires a local controlling terminal."))?;
+    writeln!(
+        tty,
+        "Welcome to headless Workspace setup. Stop Messaging before saving. Each confirmed stage is saved separately. Skip or :cancel leaves the current unsaved stage unchanged; earlier saved stages remain. No backend or connector will start, and no provider will be contacted."
+    )?;
+    let mut saved = 0;
+    let result: Result<()> = async {
+        loop {
+            let (status, reviewed) = ConfigurationEditor::inspect_setup_revision(path, std::env::vars().collect())
+                .map_err(|_| anyhow::anyhow!("Check the owner-only Workspace manifest. To prepare a new Workspace, run workspace setup --prepare --setup-only, then rerun this wizard."))?;
+            if status["setupOnly"] == true {
+                ensure!(agent == "local" && path.file_name().and_then(|name| name.to_str()) == Some("workspace.json"),
+                    "Complete this setup-only Workspace using the original workspace setup directory and explicit --backend.");
+                writeln!(tty, "First, choose your installed backend. Completion preserves owner enrollment and starts nothing.")?;
+                writeln!(tty, "codex, claude, opencode, pi, copilot, soulsteads (native Harness with reviewed config/home)")?;
+                let choice = prompt(&mut tty, "Backend ID (blank to finish)")?;
+                let backend = match choice.trim() {
+                    "" => break,
+                    "codex" => Backend::Codex,
+                    "claude" => Backend::Claude,
+                    "opencode" => Backend::Opencode,
+                    "pi" => Backend::Pi,
+                    "copilot" => Backend::Copilot,
+                    "soulsteads" => Backend::Soulsteads,
+                    _ => bail!("Choose a listed backend; this stage was not saved."),
+                };
+                let (harness_config, harness_home, agent_directory) = if backend == Backend::Soulsteads {
+                    let config = prompt(&mut tty, "Reviewed native Harness configuration path")?;
+                    let home = prompt(&mut tty, "Reviewed private native Harness state directory")?;
+                    ensure!(!config.is_empty() && !home.is_empty(), "Native Harness requires both reviewed paths.");
+                    (Some(PathBuf::from(config)), Some(PathBuf::from(home)), None)
+                } else {
+                    let directory = prompt(&mut tty, "Existing reviewed agent directory (absolute path; blank uses dedicated files directory)")?;
+                    (None, None, (!directory.trim().is_empty()).then(|| PathBuf::from(directory.trim())))
+                };
+                if !yes(&mut tty, "Save reviewed backend and complete first setup? [y/N]")? { break; }
+                setup::run(Request {
+                    directory: path.parent().map(PathBuf::from), backend: Some(backend),
+                    harness_config, harness_home, port: None, agent_directory,
+                    setup_only: false, complete: true, mode: Mode::Prepare, no_browser: true,
+                }).await.map_err(|_| anyhow::anyhow!("Setup could not complete. Stop Messaging, issue the first-owner enrollment code if not already issued, check the installed backend and reviewed directory/configuration, then inspect saved status before retrying."))?;
+                saved += 1;
+                continue;
+            }
+            let selected = status["agents"].as_array().into_iter().flatten()
+                .find(|row| row["id"].as_str() == Some(agent)).context("Choose a saved Workspace agent with --agent")?;
+            writeln!(tty, "\nSaved default backend: {}. No live connection checked.",
+                selected["defaultBackend"].as_str().unwrap_or("unconfigured"))?;
+            writeln!(tty, "1. Backend, model and reasoning effort\n2. Native Harness endpoint preset\n3. Agent working directory\n4. Chat connector\n5. Finish")?;
+            let choice = prompt(&mut tty, "Choose a stage [1-5] (blank finishes)")?;
+            let edit = match choice.trim() {
+                "" | "5" => break,
+                "1" => {
+                    writeln!(tty, "Installed launchers (not provider sign-in):")?;
+                    for backend in selected["backends"].as_array().into_iter().flatten()
+                        .filter(|row| row["launcherAvailable"] == true) {
+                        writeln!(tty, "  {}", backend["id"].as_str().unwrap_or_default())?;
+                    }
+                    let backend = prompt(&mut tty, "Backend ID (blank skips this stage)")?;
+                    if backend.trim().is_empty() { continue; }
+                    let backend = backend.trim().to_owned();
+                    let profile = selected["backends"].as_array().into_iter().flatten()
+                        .find(|row| row["id"].as_str() == Some(&backend) && row["launcherAvailable"] == true)
+                        .context("Choose an installed backend; this stage was not saved.")?;
+                    let mut values = Map::new();
+                    if backend == "soulsteads" && profile.get("endpointPresets").is_some() {
+                        writeln!(tty, "Model is bound to the reviewed endpoint preset. Use stage 2 to change it.")?;
+                    } else {
+                        writeln!(tty, "Optional new-session IDs are validated by the backend when a real session starts; this wizard does not discover remote models.")?;
+                        for (key, label) in [("model", "Model ID (blank keeps saved; :default clears)"),
+                            ("reasoningEffort", "Reasoning effort ID (blank keeps saved; :default clears)")] {
+                            let value = prompt(&mut tty, label)?;
+                            if value == ":default" { values.insert(key.into(), Value::Null); }
+                            else if !value.trim().is_empty() { values.insert(key.into(), json!(value.trim())); }
+                        }
+                    }
+                    if !yes(&mut tty, "Save this backend/defaults? [y/N]")? { continue; }
+                    OfflineChange::Backend { backend, values }
+                }
+                "2" => {
+                    let profile = selected["backends"].as_array().into_iter().flatten()
+                        .find(|row| row["id"] == "soulsteads" && row["launcherAvailable"] == true);
+                    let Some(profile) = profile else {
+                        writeln!(tty, "No admitted native Harness launcher. Configure its reviewed local profile first; other backends manage endpoints in their own runtime.")?;
+                        continue;
+                    };
+                    let catalog = &profile["endpointPresets"];
+                    writeln!(tty, "Reviewed native Harness presets (saved only):")?;
+                    for preset in catalog["presets"].as_array().into_iter().flatten() {
+                        writeln!(tty, "  {}{}", preset["id"].as_str().unwrap_or_default(),
+                            if preset["id"] == catalog["selected"] { " (selected)" } else { "" })?;
+                    }
+                    let preset = prompt(&mut tty, "Preset ID, :enroll for a new reviewed preset, or blank to skip")?;
+                    if preset.trim().is_empty() { continue; }
+                    if preset == ":enroll" {
+                        writeln!(tty, "Future selection can send existing provider credentials and prompts to this host-reviewed destination. The first preset must exactly match the current native endpoint and model; additional presets are enrolled without selecting them.")?;
+                        let id = prompt(&mut tty, "New preset ID")?;
+                        let endpoint = hidden_input(&mut tty, "Reviewed endpoint URL", "hidden; required")?;
+                        let model = prompt(&mut tty, "Model ID (required)")?;
+                        ensure!(!id.trim().is_empty() && !endpoint.is_empty() && !model.trim().is_empty(), "Preset ID, endpoint and model are required; this stage was not saved.");
+                        if !yes(&mut tty, "Enroll this reviewed endpoint preset? [y/N]")? { continue; }
+                        OfflineChange::EnrollEndpoint { preset: id.trim().into(), details: Map::from_iter([
+                            ("baseUrl".into(), json!(endpoint)), ("model".into(), json!(model.trim()))
+                        ]) }
+                    } else {
+                        ensure!(catalog["presets"].as_array().into_iter().flatten()
+                            .any(|row| row["id"].as_str() == Some(preset.trim())), "Choose a reviewed preset ID; this stage was not saved.");
+                        if !yes(&mut tty, "Select this reviewed preset for future native sessions? [y/N]")? { continue; }
+                        OfflineChange::SelectEndpoint { preset: preset.trim().into() }
+                    }
+                }
+                "3" => {
+                    writeln!(tty, "Approved directory labels (paths are not printed):")?;
+                    for directory in selected["directory"]["choices"].as_array().into_iter().flatten()
+                        .filter(|row| row["available"] == true) {
+                        writeln!(tty, "  {}{}", directory["id"].as_str().unwrap_or_default(),
+                            if directory["id"] == selected["directory"]["selected"] { " (selected)" } else { "" })?;
+                    }
+                    let choice = prompt(&mut tty, "Directory label, @default, :enroll for a reviewed path, or blank to skip")?;
+                    if choice.trim().is_empty() { continue; }
+                    let (choice, path, working_directory) = if choice == ":enroll" {
+                        let label = prompt(&mut tty, "New directory label")?;
+                        let path = prompt(&mut tty, "Existing canonical absolute directory")?;
+                        let working = prompt(&mut tty, "Separate reviewed canonical working directory for a profile (blank if not needed)")?;
+                        ensure!(!label.trim().is_empty() && !path.trim().is_empty(), "Label and existing path required.");
+                        (label.trim().to_owned(), Some(PathBuf::from(path.trim())), (!working.trim().is_empty()).then(|| PathBuf::from(working.trim())))
+                    } else {
+                        (choice.trim().to_owned(), None, None)
+                    };
+                    let confirmed = yes(&mut tty, "Explicitly confirm use even if the directory type cannot be identified? [y/N]")?;
+                    if !yes(&mut tty, "Save this reviewed working directory? [y/N]")? { continue; }
+                    OfflineChange::Directory { choice, path, working_directory, confirmed }
+                }
+                "4" => {
+                    writeln!(tty, "Optional chat connectors (saved status; not authenticated):")?;
+                    for row in selected["connectors"].as_array().into_iter().flatten()
+                        .filter(|row| row["id"] != "web" && row.get("unavailable").is_none()) {
+                        writeln!(tty, "  {}: {}", row["id"].as_str().unwrap_or_default(),
+                            if row["enabledInConfig"] == true { "enabled" } else { "disabled" })?;
+                    }
+                    let connector = prompt(&mut tty, "Connector ID (blank to skip)")?;
+                    let connector = connector.trim().to_owned();
+                    if connector.is_empty() { continue; }
+                    let card = selected["connectors"].as_array().into_iter().flatten()
+                        .find(|row| row["id"].as_str() == Some(&connector) && connector != "web" && row.get("unavailable").is_none())
+                        .context("Choose an available chat connector.")?;
+                    ensure!(!card["setupRequirements"].as_array().into_iter().flatten().any(|requirement|
+                        requirement["key"] == "allowedUsers" && requirement["hostManaged"] == true),
+                        "This connector has an explicit host allow-all policy. Change that policy on the host first.");
+                    let (values, details) = interactive_connector(&connector)?;
+                    OfflineChange::Connector { connector, values, details }
+                }
+                _ => {
+                    writeln!(tty, "Choose 1 through 5.")?;
+                    continue;
+                }
+            };
+            configure_offline_reviewed(path, std::env::vars().collect(), agent, edit, reviewed)?;
+            saved += 1;
+            writeln!(tty, "Stage saved. Start or restart Messaging separately.")?;
+        }
+        Ok(())
+    }.await;
+    writeln!(
+        tty,
+        "{saved} confirmed stage(s) saved during this wizard.{}",
+        if saved > 0 {
+            " Earlier saved stages remain. Start or restart Messaging separately; no live connection was tested."
+        } else {
+            " No stage was saved by the wizard."
+        }
+    )?;
+    result
 }

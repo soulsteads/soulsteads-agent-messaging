@@ -176,6 +176,8 @@ enum WorkspaceCommand {
 #[cfg(unix)]
 #[derive(Subcommand)]
 enum SetupEdit {
+    /// Guided local terminal for reviewed backend, endpoint, directory and chat setup.
+    Wizard,
     /// Show saved readiness, backend launcher and endpoint-preset choices (no live connection check).
     Status {
         #[arg(long)]
@@ -1538,6 +1540,9 @@ async fn configure_workspace_cli(
         Some(path) => std::env::current_dir()?.join(path),
         None => default_workspace_manifest()?,
     };
+    if let SetupEdit::Wizard = command {
+        return cli_setup::wizard(&path, agent).await;
+    }
     if let SetupEdit::Test { connector, json } = &command {
         use soulsteads_messaging::workspace::ConfigurationEditor;
         let setup = ConfigurationEditor::inspect_setup(&path, std::env::vars().collect())
@@ -1745,7 +1750,7 @@ async fn configure_workspace_cli(
         return Ok(());
     }
     let edit = match command {
-        SetupEdit::Status { .. } | SetupEdit::Test { .. } => unreachable!("handled above"),
+        SetupEdit::Wizard | SetupEdit::Status { .. } | SetupEdit::Test { .. } => unreachable!("handled above"),
         SetupEdit::Connector {
             connector,
             enable,

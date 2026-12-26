@@ -892,9 +892,24 @@ struct SetupTerminal {
     slave: fs::File,
     child: std::process::Child,
     transcript: Vec<u8>,
+    cursor: usize,
 }
 impl SetupTerminal {
     fn start(root: &Path) -> Self {
+        Self::start_args(
+            root,
+            &[
+                "workspace",
+                "configure",
+                "connector",
+                "telegram",
+                "--interactive",
+            ],
+            &[],
+        )
+    }
+
+    fn start_args(root: &Path, args: &[&str], env: &[(&str, &str)]) -> Self {
         use std::os::fd::FromRawFd;
         use std::os::unix::process::CommandExt;
         let mut master = -1;
@@ -923,16 +938,11 @@ impl SetupTerminal {
             );
         }
         let mut cmd = command(root);
-        cmd.args([
-            "workspace",
-            "configure",
-            "connector",
-            "telegram",
-            "--interactive",
-        ])
-        .stdin(Stdio::from(slave.try_clone().unwrap()))
-        .stdout(Stdio::from(slave.try_clone().unwrap()))
-        .stderr(Stdio::from(slave.try_clone().unwrap()));
+        cmd.args(args)
+            .envs(env.iter().copied())
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave.try_clone().unwrap()));
         // SAFETY: only async-signal-safe syscalls run in pre_exec. Assign the
         // new child a controlling disposable terminal for /dev/tty prompts.
         unsafe {
@@ -948,6 +958,7 @@ impl SetupTerminal {
             slave,
             child: cmd.spawn().unwrap(),
             transcript: Vec::new(),
+            cursor: 0,
         };
         assert!(
             terminal.echo_enabled(),
@@ -997,6 +1008,33 @@ impl SetupTerminal {
                 "interactive setup exited before safe prompt {prompt}"
             );
         }
+    }
+
+    fn next(&mut self, prompt: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            if let Some(index) = self.transcript[self.cursor..]
+                .windows(prompt.len())
+                .position(|slice| slice == prompt.as_bytes())
+            {
+                self.cursor += index + prompt.len();
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for safe wizard prompt {prompt}"
+            );
+            self.read_available(100);
+            assert!(
+                self.child.try_wait().unwrap().is_none(),
+                "wizard exited before prompt {prompt}"
+            );
+        }
+    }
+
+    fn step(&mut self, prompt: &str, answer: &[u8]) {
+        self.next(prompt);
+        self.answer(answer);
     }
 
     fn answer(&mut self, data: &[u8]) {
@@ -1238,4 +1276,236 @@ async fn cli_explicit_identity_probe_accepts_resolved_host_reference_and_refuses
     assert_eq!(requests.load(Ordering::SeqCst), 3);
     assert_eq!(fs::read(&path).unwrap(), frozen);
     service.abort();
+}
+
+#[test]
+fn guided_headless_setup_completes_empty_workspace_and_keeps_confirmed_stages_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    executable(&root.join("codex"));
+    executable(&root.join("pi"));
+    let project = root.join("project");
+    fs::create_dir(&project).unwrap();
+    fs::set_permissions(&project, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir(project.join(".git")).unwrap();
+    assert!(!configure(&root, &["wizard"], None).status.success());
+    success(run(
+        &root,
+        &["workspace", "setup", "--prepare", "--setup-only"],
+        None,
+    ));
+    let path = manifest(&root);
+    let initial = fs::read(&path).unwrap();
+    const WIZARD: &[&str] = &["workspace", "configure", "wizard"];
+    let mut decline = SetupTerminal::start_args(&root, WIZARD, &[]);
+    decline.step("Backend ID (blank to finish)", b"pi\n");
+    decline.step("Existing reviewed agent directory", b"\n");
+    decline.step("Save reviewed backend", b"n\n");
+    assert!(decline.finish().success());
+    assert_eq!(initial, fs::read(&path).unwrap());
+    // Owner code is issued in the fixture's own private controlling terminal;
+    // no code enters logs or assertions. Save requires an existing owner record.
+    let owner = path.parent().unwrap().join("workspace");
+    let mut issuer = SetupTerminal::start_args(
+        &root,
+        &[
+            "workspace",
+            "issue-enrollment",
+            "--directory",
+            owner.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(issuer.finish().success());
+    let owner_file = owner.join("workspace-owner.json");
+    let owner_bytes = fs::read(&owner_file).unwrap();
+    let key = fs::read(path.parent().unwrap().join("login-key")).unwrap();
+
+    let mut wizard = SetupTerminal::start_args(&root, WIZARD, &[]);
+    wizard.step("Backend ID (blank to finish)", b"pi\n");
+    wizard.step("Existing reviewed agent directory", b"\n");
+    wizard.step("Save reviewed backend", b"y\n");
+    wizard.step("Choose a stage", b"1\n");
+    wizard.step("Backend ID (blank skips", b"codex\n");
+    wizard.step("Model ID (blank keeps", b"fixture-model\n");
+    wizard.step("Reasoning effort ID", b"high\n");
+    wizard.step("Save this backend/defaults", b"y\n");
+    wizard.step("Choose a stage", b"3\n");
+    wizard.step("Directory label", b":enroll\n");
+    wizard.step("New directory label", b"project\n");
+    wizard.next("Existing canonical absolute directory");
+    wizard.answer(format!("{}\n", project.display()).as_bytes());
+    wizard.step("Separate reviewed canonical working", b"\n");
+    wizard.step("Explicitly confirm use", b"y\n");
+    wizard.step("Save this reviewed working directory", b"y\n");
+    wizard.step("Choose a stage", b"4\n");
+    wizard.step("Connector ID", b"telegram\n");
+    wizard.step("Allowed user IDs", b"123\n");
+    wizard.next("Bot token (hidden");
+    assert!(!wizard.echo_enabled());
+    wizard.answer(b"123:synthetic_private_wizard\n");
+    wizard.step("Enable this connector", b"n\n");
+    wizard.step("Save these settings", b"y\n");
+    wizard.step("Choose a stage", b"5\n");
+    assert!(wizard.finish().success());
+    let transcript = String::from_utf8_lossy(&wizard.transcript);
+    assert!(transcript.contains("4 confirmed stage(s) saved"));
+    assert!(
+        !transcript.contains("synthetic_private_wizard")
+            && !transcript.contains("unexpected-launch")
+    );
+    let current = read(&path);
+    let config = &current["agents"][0]["config"];
+    assert_eq!(config["acp"]["defaultBackend"], "codex");
+    assert_eq!(
+        config["acp"]["backends"]["codex"]["sessionDefaults"],
+        json!({"model":"fixture-model","reasoningEffort":"high"})
+    );
+    assert_eq!(config["acp"]["agentHome"], project.to_str().unwrap());
+    assert_eq!(config["telegram"]["enabled"], false);
+    assert_eq!(config["telegram"]["token"], "123:synthetic_private_wizard");
+    assert_eq!(
+        fs::read(path.parent().unwrap().join("login-key")).unwrap(),
+        key
+    );
+    assert_eq!(fs::read(owner_file).unwrap(), owner_bytes);
+
+    let frozen = fs::read(&path).unwrap();
+    let mut cancel = SetupTerminal::start_args(&root, WIZARD, &[]);
+    cancel.step("Choose a stage", b"4\n");
+    cancel.step("Connector ID", b"telegram\n");
+    cancel.step("Allowed user IDs", b"456\n");
+    cancel.next("Bot token (hidden");
+    cancel.answer(b"\x04");
+    assert!(!cancel.finish().success());
+    assert_eq!(fs::read(&path).unwrap(), frozen);
+    assert!(String::from_utf8_lossy(&cancel.transcript).contains("0 confirmed stage(s) saved"));
+
+    let mut stale = SetupTerminal::start_args(&root, WIZARD, &[]);
+    stale.step("Choose a stage", b"1\n");
+    stale.step("Backend ID (blank skips", b"pi\n");
+    stale.step("Model ID (blank keeps", b"stale-model\n");
+    stale.step("Reasoning effort ID", b"\n");
+    stale.next("Save this backend/defaults");
+    success(configure(
+        &root,
+        &["backend", "codex", "--model", "other-reviewed"],
+        None,
+    ));
+    let changed = fs::read(&path).unwrap();
+    stale.answer(b"y\n");
+    assert!(!stale.finish().success());
+    assert!(String::from_utf8_lossy(&stale.transcript).contains("changed while you reviewed"));
+    assert_eq!(fs::read(&path).unwrap(), changed);
+
+    // A local .env changed after review likewise cannot publish an edit.
+    let mut stale_env = SetupTerminal::start_args(&root, WIZARD, &[]);
+    stale_env.step("Choose a stage", b"1\n");
+    stale_env.step("Backend ID (blank skips", b"pi\n");
+    stale_env.step("Model ID (blank keeps", b"stale-model\n");
+    stale_env.step("Reasoning effort ID", b"\n");
+    stale_env.next("Save this backend/defaults");
+    fs::write(root.join(".env"), "GUIDED_FIXTURE=changed\n").unwrap();
+    stale_env.answer(b"y\n");
+    assert!(!stale_env.finish().success());
+    assert!(String::from_utf8_lossy(&stale_env.transcript).contains("changed while you reviewed"));
+    assert_eq!(fs::read(&path).unwrap(), changed);
+
+    // Earlier confirmed stages persist when a later stage is cancelled.
+    let mut partial = SetupTerminal::start_args(&root, WIZARD, &[]);
+    partial.step("Choose a stage", b"1\n");
+    partial.step("Backend ID (blank skips", b"pi\n");
+    partial.step("Model ID (blank keeps", b"reviewed-model\n");
+    partial.step("Reasoning effort ID", b"\n");
+    partial.step("Save this backend/defaults", b"y\n");
+    partial.step("Choose a stage", b"4\n");
+    let saved = fs::read(&path).unwrap();
+    assert_ne!(saved, changed);
+    partial.step("Connector ID", b"telegram\n");
+    partial.step("Allowed user IDs", b"789\n");
+    partial.next("Bot token (hidden");
+    partial.answer(b"\x04");
+    assert!(!partial.finish().success());
+    assert!(String::from_utf8_lossy(&partial.transcript).contains("1 confirmed stage(s) saved"));
+    assert_eq!(fs::read(&path).unwrap(), saved);
+}
+
+#[test]
+fn guided_headless_native_presets_enroll_and_select_without_revealing_destination() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    executable(&root.join("soulsteads-harness"));
+    let home = root.join("harness-home");
+    let project = root.join("project");
+    for dir in [&home, &project] {
+        fs::create_dir(dir).unwrap();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let config = root.join("harness.toml");
+    fs::write(&config, format!("[provider]\nbase_url_env = \"HARNESS_BASE_URL\"\nmodel = \"fixture-model\"\napi_key_env = \"QA_KEY\"\n[grants]\nworkspace = {:?}\n", project)).unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    let baseline = "http://127.0.0.1:18899/v1";
+    let next = "http://127.0.0.1:19999/v1";
+    let env = [
+        ("HARNESS_BASE_URL", baseline),
+        ("QA_KEY", "synthetic_private_headless"),
+    ];
+    success(
+        command(&root)
+            .envs(env)
+            .args([
+                "workspace",
+                "setup",
+                "--prepare",
+                "--backend",
+                "soulsteads",
+                "--harness-config",
+                config.to_str().unwrap(),
+                "--harness-home",
+                home.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap(),
+    );
+    let mut terminal =
+        SetupTerminal::start_args(&root, &["workspace", "configure", "wizard"], &env);
+    for (id, url, model) in [
+        ("baseline", baseline, "fixture-model"),
+        ("next", next, "next-model"),
+    ] {
+        terminal.step("Choose a stage", b"2\n");
+        terminal.step("Preset ID, :enroll", b":enroll\n");
+        terminal.next("New preset ID");
+        terminal.answer(format!("{id}\n").as_bytes());
+        terminal.next("Reviewed endpoint URL (hidden");
+        assert!(!terminal.echo_enabled());
+        terminal.answer(format!("{url}\n").as_bytes());
+        terminal.next("Model ID (required)");
+        terminal.answer(format!("{model}\n").as_bytes());
+        terminal.step("Enroll this reviewed endpoint preset", b"y\n");
+    }
+    terminal.step("Choose a stage", b"2\n");
+    terminal.step("Preset ID, :enroll", b"next\n");
+    terminal.step("Select this reviewed preset", b"y\n");
+    terminal.step("Choose a stage", b"5\n");
+    assert!(terminal.finish().success());
+    let transcript = String::from_utf8_lossy(&terminal.transcript);
+    assert!(transcript.contains("3 confirmed stage(s) saved"));
+    for hidden in [
+        baseline,
+        next,
+        "synthetic_private_headless",
+        "unexpected-launch",
+    ] {
+        assert!(!transcript.contains(hidden));
+    }
+    let cfg = read(&manifest(&root));
+    let native = &cfg["agents"][0]["config"]["acp"]["backends"]["soulsteads"];
+    assert_eq!(native["env"]["HARNESS_BASE_URL"], next);
+    assert_eq!(native["env"]["QA_KEY"], "{env:QA_KEY}");
+    assert_eq!(native["workspaceHarnessProvider"]["selected"], "next");
+    assert_eq!(native["sessionDefaults"]["model"], "next-model");
+    assert!(fs::read_dir(home).unwrap().next().is_none());
 }

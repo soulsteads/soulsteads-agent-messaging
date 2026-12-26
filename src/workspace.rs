@@ -585,7 +585,7 @@ mod connector_enrollment;
 #[cfg(unix)]
 pub(crate) mod directory_choices;
 #[cfg(unix)]
-pub use configuration::{ConfigurationEditor, OfflineChange, configure_offline, parse_setup_details};
+pub use configuration::{ConfigurationEditor, OfflineChange, configure_offline, configure_offline_reviewed, parse_setup_details};
 #[cfg(unix)]
 mod login;
 #[cfg(unix)]
