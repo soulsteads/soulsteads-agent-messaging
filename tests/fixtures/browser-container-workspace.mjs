@@ -15,6 +15,12 @@ const compose = engine === 'docker';
 const volume = compose ? id + '_data' : id;
 const root = '/data/home/.soulsteads/messaging/workspace';
 const manifest = root + '/workspace.json';
+const endpointFixture='/data/home/.soulsteads/container-endpoint-fixture';
+const endpointA='http://127.0.0.1:18191/v1', endpointB='http://127.0.0.1:18192/v1';
+// Intentionally synthetic values. These are staged only; the disabled connectors
+// are never authenticated or started, and the native endpoint fixture must not launch.
+const telegramFixtureToken='123:synthetic_private_container';
+const discordFixtureToken='synthetic-container-discord';
 const project = ['compose','-p',id,'-f',fileURLToPath(new URL('../../compose.yaml',import.meta.url))];
 const env = {...process.env,MESSAGING_IMAGE:image};
 const common = ['--read-only','--tmpfs','/tmp','-v',volume+':/data'];
@@ -130,19 +136,63 @@ async function logIn(view){
   await view.page.getByRole('button',{name:'Sign in',exact:true}).click();
   assert.equal((await result).status(),303);
   await view.page.getByRole('button',{name:'Sign out',exact:true}).waitFor();
-  assert.equal((await view.context.request.get('/api/workspace')).status(),200);
+  assert.equal(await view.page.evaluate(async()=> (await fetch('/api/workspace')).status),200);
 }
 try{
   if(!compose)cli(['volume','create',volume],{label:'Create Podman test volume'});
   // A truly empty named volume must work as the shipped UID, with no root chown helper.
   oneshot(['-ec','test "$(id -u)" = 10001; test "$(stat -c "%u:%a" /data)" = 10001:700; test -w "$HOME"'],
     {entrypoint:'sh',label:'Initial volume ownership'});
-  const prepared=oneshot(['workspace','setup','--prepare','--backend','pi','--port',String(port)],{label:'Workspace setup'});
-  assert(prepared.includes('Prepared '+origin+'/; nothing started.'), 'Preparation did not print the exact URL');
+  const prepared=oneshot(['workspace','setup','--setup-only','--prepare','--port',String(port)],{label:'Empty Workspace setup'});
+  assert(prepared.includes('Prepared setup-only Workspace at '+origin+'/; no backend, connector or listener started.'),'Preparation did not print the exact setup-only URL');
+  const initialManifest=oneshot(['-ec','sha256sum "$1"','sh',manifest],{entrypoint:'sh',label:'Empty manifest digest'});
+  const initial=JSON.parse(oneshot(['workspace','configure','status','--json'],{label:'Empty setup status'}));
+  assert.deepEqual(initial,{source:'saved_manifest',setupOnly:true,connectionVerified:false,agent:null});
   oneshot(['-ec','test "$(stat -c "%u:%a" "$1")" = 10001:600; test "$(stat -c "%u:%a" "$2")" = 10001:700','sh',manifest,root+'/workspace'],
     {entrypoint:'sh',label:'Private manifest and state modes'});
   let code=oneshot(['workspace','issue-enrollment','--directory',root+'/workspace'],{tty:true,label:'Owner enrollment terminal'}).trim();
   assert(/^swe_[A-Za-z0-9_-]{43}$/.test(code),'Owner enrollment CLI did not issue a code');
+
+  const setupId=start();
+  assert(setupId);
+  await ready();
+  const modulePath=process.env.SOULSTEADS_PLAYWRIGHT_MODULE;
+  const {chromium}=await import(modulePath?pathToFileURL(resolve(modulePath)).href:'playwright');
+  browser=await chromium.launch({executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,chromiumSandbox:true});
+  const setupView=await newPage(), setupErrors=[];
+  setupView.page.on('pageerror',error=>setupErrors.push(error.name));
+  assert.equal(await setupView.page.evaluate(async()=> (await fetch('/api/workspace')).status),401);
+  await setupView.page.getByRole('heading',{name:'Create the first owner account',exact:true}).waitFor();
+  await setupView.page.getByLabel('One-time enrollment code',{exact:true}).fill(code);
+  await setupView.page.getByLabel('Username',{exact:true}).fill('fixture-owner');
+  await setupView.page.getByLabel('Password',{exact:true}).fill(password);
+  const enrolled=setupView.page.waitForResponse(r=>r.request().method()==='POST'&&new URL(r.url()).pathname==='/owner/enroll');
+  await setupView.page.getByRole('button',{name:'Create account',exact:true}).click();
+  assert.equal((await enrolled).status(),303);
+  code=''; // Do not retain the already consumed enrollment code.
+  await delay(550);
+  await logIn(setupView);
+  await setupView.page.getByRole('heading',{name:'Welcome to Agent Messaging',exact:true}).waitFor();
+  assert.equal(await setupView.page.getByRole('textbox',{name:'Message',exact:true}).isVisible(),false);
+  await setupView.page.getByRole('button',{name:'Continue setup',exact:true}).click();
+  await setupView.page.getByRole('heading',{name:'Connect your first backend',exact:true}).waitFor();
+  assert.match(await setupView.page.locator('#configuration-fields').innerText(),/workspace setup --complete --prepare --backend codex/);
+  assert.equal(providerRequests,0,'Setup-only browser must not call a model');
+  const completion=['workspace','setup','--complete','--prepare','--backend','pi','--port',String(port)];
+  assert.throws(()=>oneshot(completion,{label:'Reject live setup completion'}),'A running setup-only container excludes completion');
+  assert.equal(oneshot(['-ec','sha256sum "$1"','sh',manifest],{entrypoint:'sh',label:'Unchanged empty manifest'}),initialManifest);
+  const ownerBefore=oneshot(['-ec','sha256sum "$1"','sh',root+'/workspace/workspace-owner.json'],{entrypoint:'sh',label:'Owner verifier digest'});
+  assert.deepEqual(setupErrors,[]);
+  await setupView.context.close();
+  stop();
+  const completedSetup=oneshot(completion,{label:'Stopped promotion to bundled Pi'});
+  assert(completedSetup.includes('Saved the reviewed backend. Owner state retained. Start Messaging with --serve --config '+manifest+'.'));
+  const promoted=JSON.parse(oneshot(['workspace','configure','status','--json'],{label:'Promoted saved Workspace status'}));
+  assert.equal(promoted.setupOnly,false);
+  assert.equal(promoted.agent.defaultBackend,'pi');
+  assert.notEqual(oneshot(['-ec','sha256sum "$1"','sh',manifest],{entrypoint:'sh',label:'Promoted manifest digest'}),initialManifest);
+  assert.equal(oneshot(['-ec','sha256sum "$1"','sh',root+'/workspace/workspace-owner.json'],{entrypoint:'sh',label:'Unchanged owner verifier'}),ownerBefore);
+  console.log(engine+': actual empty-volume setup-only browser guide, enrolled owner, blocked live completion, stopped promotion passed.');
   // Configure a disposable native Pi profile in the persistent runtime HOME,
   // not a mocked Messaging executable. The shared host network lets the real
   // native client reach this test-only loopback model.
@@ -154,17 +204,38 @@ try{
     'fs.writeFileSync(path.join(p,"models.json"),JSON.stringify({providers:{"owned-local":{baseUrl:base,api:"openai-completions",apiKey:"disposable-container-fixture",models:[{id:"fixture",name:"Fixture",reasoning:false,input:["text"],cost:{input:0,output:0,cacheRead:0,cacheWrite:0},contextWindow:10000,maxTokens:1024}]}}}));',
     'fs.writeFileSync(path.join(p,"settings.json"),JSON.stringify({defaultProvider:"owned-local",defaultModel:"fixture",defaultThinkingLevel:"off",packages:[],autoUpdate:"off"}));',
     'const value=JSON.parse(fs.readFileSync(manifest,"utf8"));',
-    'value.agents[0].config.acp.backends={pi:{env:{PI_CODING_AGENT_DIR:p,PI_OFFLINE:"1"}}};',
+    // The optional native Harness image is qualified separately. This inert
+    // executable only makes a host-reviewed endpoint profile available for
+    // staging/selection; its marker catches any accidental invocation.
+    'const h=path.join(process.env.HOME,".soulsteads","container-endpoint-fixture");',
+    'fs.mkdirSync(h,{recursive:true,mode:0o700});',
+    'fs.mkdirSync(path.join(h,"state"),{mode:0o700});',
+    'fs.writeFileSync(path.join(h,"soulsteads-harness"),"#!/bin/sh\\nprintf unexpected-launch > "+JSON.stringify(path.join(h,"unexpected-launch"))+"\\nexit 91\\n",{mode:0o700});',
+    'fs.writeFileSync(path.join(h,"agent.toml"),"[provider]\\nbase_url_env = \\"HARNESS_BASE_URL\\"\\nmodel = \\"baseline-model\\"\\n[grants]\\nworkspace = \\"/data/workspace\\"\\ntools = []\\n");',
+    'value.agents[0].config.acp.backends={pi:{env:{PI_CODING_AGENT_DIR:p,PI_OFFLINE:"1"}},soulsteads:{command:path.join(h,"soulsteads-harness"),args:["--config",path.join(h,"agent.toml"),"--home",path.join(h,"state"),"acp"],agentHome:"/data/workspace",env:{HARNESS_BASE_URL:"http://127.0.0.1:18191/v1"}}};',
     'fs.writeFileSync(manifest,JSON.stringify(value));'
   ].join('\n');
   oneshot(['-e',setupProfile,manifest,'http://127.0.0.1:'+providerPort+'/v1'],{entrypoint:'node',label:'Disposable Pi native profile'});
+  // Exercise the actual stopped-host CLI with private stdin. The Telegram
+  // binding stays disabled; the endpoint catalog belongs to an inert native
+  // fixture profile, not the real Pi client that will answer the chat.
+  const staged=oneshot(['workspace','configure','connector','telegram','--disable','--allow-user','123','--details-stdin'],{
+    input:JSON.stringify({token:telegramFixtureToken}),label:'CLI staged disabled Telegram'
+  });
+  assert(!staged.includes(telegramFixtureToken));
+  oneshot(['workspace','configure','backend','codex'],{label:'CLI choose installed Codex'});
+  assert.equal(JSON.parse(oneshot(['workspace','configure','status','--json'],{label:'CLI read saved default'})).agent.defaultBackend,'codex');
+  oneshot(['workspace','configure','backend','pi'],{label:'CLI choose installed Pi'});
+  for(const [preset,baseUrl,model] of [['baseline',endpointA,'baseline-model'],['reviewed',endpointB,'reviewed-model']]){
+    const saved=oneshot(['workspace','configure','endpoint',preset,'--enroll-stdin'],{input:JSON.stringify({baseUrl,model}),label:'CLI enroll approved endpoint'});
+    assert(!saved.includes(baseUrl));
+  }
+  const selected=oneshot(['workspace','configure','endpoint','reviewed'],{label:'CLI select approved endpoint'});
+  assert(!selected.includes(endpointA)&&!selected.includes(endpointB));
   oneshot(['--check-startup','--config',manifest],{label:'Offline startup preflight'});
   const firstId=start();
-  assert(firstId);
+  assert(firstId&&firstId!==setupId,'Completed Workspace uses a new container');
   await ready();
-  const modulePath=process.env.SOULSTEADS_PLAYWRIGHT_MODULE;
-  const {chromium}=await import(modulePath?pathToFileURL(resolve(modulePath)).href:'playwright');
-  browser=await chromium.launch({executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,chromiumSandbox:true});
   const first=await newPage();
   const errors=[], configResponses=[];
   first.page.on('pageerror',error=>errors.push({type:error.name,message:error.message.slice(0,180)}));
@@ -172,26 +243,38 @@ try{
     if(new URL(response.url()).pathname==='/api/configuration')
       configResponses.push({method:response.request().method(),status:response.status()});
   });
-  assert.equal((await first.context.request.get('/api/workspace')).status(),401);
-  await first.page.getByRole('heading',{name:'Create the first owner account',exact:true}).waitFor();
-  await first.page.getByLabel('One-time enrollment code',{exact:true}).fill(code);
-  await first.page.getByLabel('Username',{exact:true}).fill('fixture-owner');
-  await first.page.getByLabel('Password',{exact:true}).fill(password);
-  const enrolled=first.page.waitForResponse(r=>r.request().method()==='POST'&&new URL(r.url()).pathname==='/owner/enroll');
-  await first.page.getByRole('button',{name:'Create account',exact:true}).click();
-  assert.equal((await enrolled).status(),303);
-  code=''; // Do not retain the already consumed enrollment code.
-  await delay(550);
   await logIn(first);
-  async function checkConfiguration(label){
-    const response=await first.context.request.get('/api/configuration');
-    const view=response.ok()?await response.json():null;
-    const agents=view?.agents?.map(a=>({id:a.id,defaultBackend:a.defaultBackend}));
-    console.log(label+' configuration status '+response.status()+' agents '+JSON.stringify(agents??[]));
-    assert.equal(response.status(),200);
-    assert(agents.some(agent=>agent.id==='local'&&agent.defaultBackend==='pi'));
+  async function checkConfiguration(view,label,expectedBackend,expectedPreset,discord=false){
+    const response=await view.page.evaluate(async()=>{
+      const r=await fetch('/api/configuration',{credentials:'same-origin'});
+      return {status:r.status,text:await r.text()};
+    });
+    assert.equal(response.status,200);
+    for(const hidden of [telegramFixtureToken,discordFixtureToken,endpointA,endpointB,endpointFixture])
+      assert(!response.text.includes(hidden),'Configuration response must not expose credential or host endpoint/path');
+    const model=JSON.parse(response.text);
+    const agent=model.agents.find(a=>a.id==='local');
+    assert(agent&&agent.defaultBackend===expectedBackend&&!model.setupOnly);
+    const telegram=agent.connectors.find(c=>c.id==='telegram');
+    assert.equal(telegram.fields.find(f=>f.key==='enabled').value,false);
+    assert.deepEqual(telegram.fields.find(f=>f.key==='allowedUsers').value,['123']);
+    assert.equal(telegram.credentialConfigured,true);
+    assert.equal(telegram.connectionVerified,false);
+    assert.equal(telegram.liveStatus.state,'not_running');
+    const next=agent.backends.find(b=>b.id==='soulsteads')?.harnessProvider;
+    assert.equal(next?.selected,expectedPreset);
+    assert.deepEqual(next?.presets,[{id:'baseline',model:'baseline-model'},{id:'reviewed',model:'reviewed-model'}]);
+    if(discord){
+      const staged=agent.connectors.find(c=>c.id==='discord');
+      assert.equal(staged.fields.find(f=>f.key==='enabled').value,false);
+      assert.deepEqual(staged.fields.find(f=>f.key==='allowedUsers').value,['456']);
+      assert.equal(staged.credentialConfigured,true);
+      assert.equal(staged.connectionVerified,false);
+      assert.equal(staged.liveStatus.state,'not_running');
+    }
+    console.log(label+' configuration 200, default '+agent.defaultBackend+', native preset '+next.selected+', disabled connector setup retained.');
   }
-  await checkConfiguration('Before first turn');
+  await checkConfiguration(first,'Before first turn','pi','reviewed');
   // First reply via the real browser, gateway, ACP adapter, and bundled Pi.
   await selectLocal(first);
   await first.page.getByRole('textbox',{name:'Message',exact:true}).fill('Container onboarding test');
@@ -204,9 +287,7 @@ try{
   // Require the authoritative terminal state, not just a text fragment.
   let completed=false;
   for(let i=0;i<100;i++){
-    const response=await first.context.request.get('/api/agents/local/chat');
-    assert.equal(response.status(),200);
-    const chat=await response.json();
+    const chat=await first.page.evaluate(async()=>{const response=await fetch('/api/agents/local/chat');if(!response.ok)throw Error('Chat status '+response.status);return response.json();});
     const turn=chat.turns?.[0];
     if(turn && turn.state!=='running'){
       assert.equal(turn.state,'completed');
@@ -217,7 +298,7 @@ try{
     await delay(100);
   }
   assert(completed,'Actual first turn did not reach terminal completion');
-  await checkConfiguration('After completed first turn');
+  await checkConfiguration(first,'After completed first turn','pi','reviewed');
   // A configuration save must survive container replacement without repeating setup.
   await first.page.getByRole('button',{name:'Configuration',exact:true}).click();
   const panel=first.page.locator('#workspace-configuration');
@@ -243,9 +324,38 @@ try{
   const saved=first.page.waitForResponse(r=>r.request().method()==='PATCH'&&new URL(r.url()).pathname==='/api/configuration');
   await panel.locator('section').filter({has:first.page.getByRole('heading',{name:'Agent backend',exact:true})}).getByRole('button',{name:'Save changes',exact:true}).click();
   assert.equal((await saved).status(),200);
+  // Browser selects a different host-enrolled preset without contacting it.
+  await panel.getByRole('combobox',{name:'Backend profile',exact:true}).selectOption('soulsteads');
+  const endpointSelect=panel.getByRole('combobox',{name:'Endpoint and model preset',exact:true});
+  assert.equal(await endpointSelect.inputValue(),'reviewed');
+  await endpointSelect.selectOption('baseline');
+  const endpointSaved=first.page.waitForResponse(r=>r.request().method()==='PATCH'&&new URL(r.url()).pathname==='/api/configuration');
+  await endpointSelect.locator('xpath=ancestor::form').getByRole('button',{name:'Save changes',exact:true}).click();
+  assert.equal((await endpointSaved).status(),200);
+  // Independently stage a second, disabled connector through the actual
+  // owner's write-only browser credential UI. Never use the live test/enable control.
+  await panel.getByRole('button',{name:'Configure Discord',exact:true}).click();
+  await panel.getByRole('heading',{name:'Discord',exact:true}).waitFor();
+  const credentials=panel.locator('.connector-credential-setup');
+  const token=credentials.getByLabel('Bot token',{exact:true});
+  assert.equal(await token.getAttribute('type'),'password');
+  await token.fill(discordFixtureToken);
+  const credentialSaved=first.page.waitForResponse(r=>r.request().method()==='POST'&&new URL(r.url()).pathname==='/api/configuration/stage-credentials');
+  await credentials.getByRole('button',{name:'Save credentials',exact:true}).click();
+  const receipt=await credentialSaved;
+  assert.equal(receipt.status(),200);
+  assert(!(await receipt.text()).includes(discordFixtureToken));
+  await credentials.getByRole('button',{name:'Check saved authentication',exact:true}).waitFor();
+  assert.equal(await token.inputValue(),'');
+  const users=panel.getByRole('textbox',{name:'Allowed users',exact:true});
+  await users.fill('456');
+  const usersSaved=first.page.waitForResponse(r=>r.request().method()==='PATCH'&&new URL(r.url()).pathname==='/api/configuration');
+  await users.locator('xpath=ancestor::form').getByRole('button',{name:'Save changes',exact:true}).click();
+  assert.equal((await usersSaved).status(),200);
+  await checkConfiguration(first,'After web edits','codex','baseline',true);
   await first.page.getByRole('button',{name:'Sign out',exact:true}).click();
   await first.page.getByRole('heading',{name:'Sign in',exact:true}).waitFor();
-  assert.equal((await first.context.request.get('/api/workspace')).status(),401);
+  assert.equal(await first.page.evaluate(async()=> (await fetch('/api/workspace')).status),401);
   await first.context.close();
   stop();
   const secondId=start();
@@ -258,11 +368,30 @@ try{
   await second.page.getByRole('button',{name:'Configuration',exact:true}).click();
   const retained=second.page.locator('#workspace-configuration').getByRole('combobox',{name:'Default backend',exact:true});
   assert.equal(await retained.inputValue(),'codex');
+  const secondPanel=second.page.locator('#workspace-configuration');
+  await secondPanel.getByRole('combobox',{name:'Backend profile',exact:true}).selectOption('soulsteads');
+  assert.equal(await secondPanel.getByRole('combobox',{name:'Endpoint and model preset',exact:true}).inputValue(),'baseline');
+  await checkConfiguration(second,'After container replacement','codex','baseline',true);
   assert.equal(providerRequests,1,'Recreation must not replay a prompt');
   await second.context.close();
   stop();
+  // Verify the actual persisted private values without exposing them in stdout.
+  const persistedCheck=[
+    'const fs=require("node:fs"),path=require("node:path"),assert=require("node:assert/strict");',
+    'const [manifest,fixture]=process.argv.slice(1);',
+    'const cfg=JSON.parse(fs.readFileSync(manifest,"utf8")).agents[0].config;',
+    'assert.equal(cfg.acp.defaultBackend,"codex");',
+    'assert.equal(cfg.acp.backends.soulsteads.workspaceHarnessProvider.selected,"baseline");',
+    'assert.equal(cfg.acp.backends.soulsteads.env.HARNESS_BASE_URL,"http://127.0.0.1:18191/v1");',
+    'assert.equal(cfg.acp.backends.soulsteads.sessionDefaults.model,"baseline-model");',
+    'assert.equal(cfg.telegram.enabled,false); assert.deepEqual(cfg.telegram.allowedUsers,["123"]); assert.equal(cfg.telegram.token,"123:synthetic_private_container");',
+    'assert.equal(cfg.discord.enabled,false); assert.deepEqual(cfg.discord.allowedUsers,["456"]); assert.equal(cfg.discord.botToken,"synthetic-container-discord");',
+    'assert(!fs.existsSync(path.join(fixture,"unexpected-launch")));'
+  ].join('\n');
+  oneshot(['-e',persistedCheck,manifest,endpointFixture],{entrypoint:'node',label:'Persisted connector and endpoint verification; inert native fixture not launched'});
+  assert.deepEqual(errors,[]);
   assert.throws(()=>oneshot(['workspace','issue-enrollment','--directory',root+'/workspace'],{tty:true,label:'Second enrollment'}),'Enrolled owner must not be replaced');
-  console.log(engine+': fresh private volume, exact loopback URL, Chromium owner enrollment, actual bundled Pi local reply, config edit, logout, container replacement, retained transcript/owner/settings, no replay passed.');
+  console.log(engine+': fresh private volume, setup-only guide and stopped promotion, Chromium owner enrollment, actual bundled Pi local reply, disabled CLI/browser connector setup, approved staged endpoint and backend selection, logout, container replacement, retained transcript/owner/settings, no replay or native fixture launch passed.');
 }finally{
   if(browser)await browser.close();
   cleanup();

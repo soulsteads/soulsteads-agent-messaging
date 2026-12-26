@@ -91,7 +91,7 @@ jobs:
         run: sh scripts/smoke-container.sh "$ENGINE" "$IMAGE"
       - name: Build optional Docker agent image
         if: matrix.engine == 'docker'
-        run: docker buildx build --load --target harnesses --tag "${IMAGE}-harnesses" .
+        run: MESSAGING_IMAGE="${IMAGE}-harnesses" docker compose build
       - name: Build optional Podman agent image
         if: matrix.engine == 'podman'
         run: podman build --target harnesses --tag "${IMAGE}-harnesses" .
