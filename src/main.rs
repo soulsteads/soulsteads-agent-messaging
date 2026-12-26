@@ -215,6 +215,12 @@ enum SetupEdit {
         #[arg(long)]
         reasoning_effort: Option<String>,
     },
+    /// Set the local message interval for this agent (0 disables only the interval).
+    Cooldown {
+        /// Whole seconds, 0 through 600. Restart Messaging to apply.
+        #[arg(long)]
+        seconds: u64,
+    },
     /// Select a reviewed agent working directory or enroll a local host-approved choice.
     Directory {
         /// An existing choice label, a new label with --path, or @default.
@@ -1655,6 +1661,15 @@ async fn configure_workspace_cli(
                     .as_str()
                     .unwrap_or("unconfigured")
             );
+            if let Some(cooldown) = selected.get("messageCooldown") {
+                if cooldown["hostManaged"] == true {
+                    println!("Message cooldown: host managed");
+                } else {
+                    println!("Message cooldown: saved {} seconds (supported range 0–600; 0 disables only the local interval){}",
+                        cooldown["value"],
+                        if cooldown["savedOutsideRange"] == true { " (legacy setting retained)" } else { "" });
+                }
+            }
             for backend in selected["backends"].as_array().into_iter().flatten() {
                 println!(
                     "  {}: {}",
@@ -1840,6 +1855,7 @@ async fn configure_workspace_cli(
             }
             OfflineChange::Backend { backend, values }
         }
+        SetupEdit::Cooldown { seconds } => OfflineChange::Cooldown { seconds },
         SetupEdit::Directory {
             choice,
             path,

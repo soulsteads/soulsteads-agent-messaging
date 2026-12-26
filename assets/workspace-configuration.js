@@ -754,6 +754,22 @@
     parent.append(section);
   }
 
+  function addAgentCooldown(agent, parent) {
+    const field = agent.messageCooldown;
+    if (!field) return;
+    const section = node('section');
+    section.className = 'panel configuration-card';
+    section.append(node('h3','Message cooldown'));
+    if (field.hostManaged) {
+      section.append(node('p',field.help));
+    } else {
+      section.append(node('p','Advanced agent setting. Applies to this agent, not other agents or provider limits.'));
+      addForm(section, JSON.stringify([agent.id,'message-cooldown']), [{...control(field),label:field.label}],
+        ({seconds}) => ({kind:'agentCooldown',agent:agent.id,seconds}));
+    }
+    parent.append(section);
+  }
+
   function addAgentNetwork(parent) {
     const section = node('section');
     section.className = 'panel configuration-card configuration-backend';
@@ -1138,6 +1154,7 @@
       connectors.append(connectorsTitle,node('p','Add only the chat apps this agent needs. Leave the others off.'));
       addConnectorCards(agent, connectors);
       container.append(connectors);
+      addAgentCooldown(agent, container);
       addAgentNetwork(container);
     }
     for (const form of forms) {

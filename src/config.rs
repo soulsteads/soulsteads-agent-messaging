@@ -12,6 +12,9 @@ pub fn defaults() -> Value {
     serde_json::from_str(include_str!("defaults.json")).expect("embedded default configuration")
 }
 
+pub(crate) const DEFAULT_MESSAGE_COOLDOWN_SECONDS: u64 = 5;
+pub(crate) const MAX_MESSAGE_COOLDOWN_SECONDS: u64 = 600;
+
 const CONFIG_FILENAME: &str = "soulsteads-messaging.json";
 pub(crate) const AGENT_NETWORK_GUIDANCE: &str = "Enabled agentMessaging.tools requires the agent-network build feature. Use a feature-enabled build or set agentMessaging.tools.enabled to false.";
 
