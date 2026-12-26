@@ -2,13 +2,14 @@ name: Container smoke
 on:
   workflow_dispatch:
   pull_request:
-    branches: [main]
+    branches: [main, integration/messaging-native-container-round2]
     paths:
       - 'Dockerfile'
       - '.dockerignore'
       - 'compose.yaml'
       - '.github/workflows/container.yml'
       - 'scripts/smoke-*container*'
+      - 'scripts/container-workspace-quickstart.sh'
       - 'scripts/smoke-pi-provider.cjs'
       - 'tests/fixtures/browser-container-workspace.mjs'
       - 'tests/fixtures/container-enrollment-pty.py'
@@ -29,6 +30,7 @@ on:
       - 'compose.yaml'
       - '.github/workflows/container.yml'
       - 'scripts/smoke-*container*'
+      - 'scripts/container-workspace-quickstart.sh'
       - 'scripts/smoke-pi-provider.cjs'
       - 'tests/fixtures/browser-container-workspace.mjs'
       - 'tests/fixtures/container-enrollment-pty.py'
@@ -109,3 +111,4 @@ jobs:
           npm install --prefix "$browser_dir" --no-save --ignore-scripts --no-audit --no-fund 'playwright@1.65.1'
           export SOULSTEADS_PLAYWRIGHT_MODULE="$browser_dir/node_modules/playwright/index.mjs"
           node tests/fixtures/browser-container-workspace.mjs "$ENGINE" "${IMAGE}-harnesses"
+          node tests/fixtures/browser-container-workspace.mjs "$ENGINE" "${IMAGE}-harnesses" --quickstart

@@ -8,8 +8,9 @@ import {randomBytes} from 'node:crypto';
 import {resolve} from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 
-const [engine, image] = process.argv.slice(2);
-assert(['docker','podman'].includes(engine) && image);
+const [engine, image, mode] = process.argv.slice(2);
+assert(['docker','podman'].includes(engine) && image && (!mode || mode==='--quickstart'));
+const quickstart=mode==='--quickstart';
 const id = 'messaging-workspace-' + randomBytes(8).toString('hex');
 const compose = engine === 'docker';
 const volume = compose ? id + '_data' : id;
@@ -139,23 +140,51 @@ async function logIn(view){
   assert.equal(await view.page.evaluate(async()=> (await fetch('/api/workspace')).status),200);
 }
 try{
-  if(!compose)cli(['volume','create',volume],{label:'Create Podman test volume'});
+  let code, setupId;
+  const helper=['scripts/container-workspace-quickstart.sh',engine,'--name',id,'--port',String(port),'--skip-build'];
+  const currentContainer=()=>compose?cli([...project,'ps','-q','messaging'],{label:'Compose current container ID'}).trim():
+    cli(['inspect','--format','{{.Id}}',id],{label:'Podman current container ID'}).trim();
+  if(quickstart){
+    // Non-TTY invocation must fail before creating a volume or emitting a code.
+    assert.throws(()=>invoke('sh',helper,{label:'Reject non-interactive quickstart'}));
+    assert(!cli(['volume','ls','--format','{{.Name}}'],{label:'Fresh volume check'}).split(/\r?\n/).includes(volume));
+    // Prebuilt image was built by the actual engine earlier in this job. The
+    // exact documented quickstart executes its preparation, isolated private
+    // TTY enrollment and real start. The PTY helper never logs the transcript.
+    code=invoke('python3',['tests/fixtures/container-enrollment-pty.py','sh',...helper],{label:'Private terminal quickstart'}).trim();
+    setupId=currentContainer();
+    assert(setupId);
+    await ready();
+    assert(!cli(['logs',setupId],{label:'Check serving logs contain no enrollment code'}).includes(code));
+  }else{
+    if(!compose)cli(['volume','create',volume],{label:'Create Podman test volume'});
+  }
   // A truly empty named volume must work as the shipped UID, with no root chown helper.
   oneshot(['-ec','test "$(id -u)" = 10001; test "$(stat -c "%u:%a" /data)" = 10001:700; test -w "$HOME"'],
     {entrypoint:'sh',label:'Initial volume ownership'});
-  const prepared=oneshot(['workspace','setup','--setup-only','--prepare','--port',String(port)],{label:'Empty Workspace setup'});
-  assert(prepared.includes('Prepared setup-only Workspace at '+origin+'/; no backend, connector or listener started.'),'Preparation did not print the exact setup-only URL');
+  if(!quickstart){
+    const prepared=oneshot(['workspace','setup','--setup-only','--prepare','--port',String(port)],{label:'Empty Workspace setup'});
+    assert(prepared.includes('Prepared setup-only Workspace at '+origin+'/; no backend, connector or listener started.'),'Preparation did not print the exact setup-only URL');
+  }
   const initialManifest=oneshot(['-ec','sha256sum "$1"','sh',manifest],{entrypoint:'sh',label:'Empty manifest digest'});
   const initial=JSON.parse(oneshot(['workspace','configure','status','--json'],{label:'Empty setup status'}));
   assert.deepEqual(initial,{source:'saved_manifest',setupOnly:true,connectionVerified:false,agent:null});
   oneshot(['-ec','test "$(stat -c "%u:%a" "$1")" = 10001:600; test "$(stat -c "%u:%a" "$2")" = 10001:700','sh',manifest,root+'/workspace'],
     {entrypoint:'sh',label:'Private manifest and state modes'});
-  let code=oneshot(['workspace','issue-enrollment','--directory',root+'/workspace'],{tty:true,label:'Owner enrollment terminal'}).trim();
+  if(quickstart){
+    // The existing-volume guard runs before any preparation, enrollment or
+    // container start. Repeating the helper cannot rotate the enrollment.
+    assert.throws(()=>invoke('python3',['tests/fixtures/container-enrollment-pty.py','sh',...helper],{label:'Reject repeated quickstart'}));
+    assert.equal(currentContainer(),setupId);
+    assert.equal(oneshot(['-ec','sha256sum "$1"','sh',manifest],{entrypoint:'sh',label:'Unchanged manifest after repeated quickstart'}),initialManifest);
+    console.log(engine+': actual private-terminal quickstart started a fresh workspace; non-TTY and repeat rejected, service log contains no code.');
+  }else{
+    code=oneshot(['workspace','issue-enrollment','--directory',root+'/workspace'],{tty:true,label:'Owner enrollment terminal'}).trim();
+    setupId=start();
+    assert(setupId);
+    await ready();
+  }
   assert(/^swe_[A-Za-z0-9_-]{43}$/.test(code),'Owner enrollment CLI did not issue a code');
-
-  const setupId=start();
-  assert(setupId);
-  await ready();
   const modulePath=process.env.SOULSTEADS_PLAYWRIGHT_MODULE;
   const {chromium}=await import(modulePath?pathToFileURL(resolve(modulePath)).href:'playwright');
   browser=await chromium.launch({executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,chromiumSandbox:true});
