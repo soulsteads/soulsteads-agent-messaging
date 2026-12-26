@@ -46,9 +46,19 @@ and the full checklist are in [Before you start](docs/OVERVIEW.md#before-you-sta
 | 🌐 **Private browser chat** | [Try it without a bot](docs/PRIVATE-WORKSPACE.md#quickstart-private-browser-no-chat-bot) |
 | 🧭 **Another chat app** | [Choose a setup](docs/SETUP.md#find-your-platform) |
 
-<a name="homebrew-macos-and-linux"></a><a name="private-workspace-installer-linux"></a>
-[Install with Homebrew](docs/install-and-deploy.md#homebrew-macos-and-linux) · [Private Workspace installer](docs/install-and-deploy.md#private-workspace-installer-linux)
+<a name="homebrew-macos-and-linux"></a>
+**Homebrew (macOS and Linux):** Install the Messaging CLI on Apple Silicon or
+Intel Macs, or on x86-64 or ARM64 Linux with glibc 2.39 or newer.
 
+```sh
+brew tap soulsteads/messaging https://github.com/soulsteads/soulsteads-agent-messaging.git && brew install soulsteads/messaging/soulsteads-agent-messaging
+```
+
+Homebrew installs the CLI only; it does not start the gateway. See the
+[Homebrew setup guide](docs/install-and-deploy.md#homebrew-macos-and-linux) for next steps.
+
+<a name="private-workspace-installer-linux"></a>
+**[Private Workspace quickstart (Linux)](docs/install-and-deploy.md#private-workspace-installer-linux):**
 On x86-64 Linux (glibc 2.39+) with a systemd user session, install and sign in
 to your agent first. [Download and inspect the installer](https://raw.githubusercontent.com/soulsteads/soulsteads-agent-messaging/main/install.sh)
 before running it with Bash, or use this quickstart:
