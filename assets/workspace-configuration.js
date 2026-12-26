@@ -15,7 +15,8 @@
   const request = (method = 'GET', body) => api(endpoint, method, body);
   let model, busy = false, saving = false, stale = false, attempted = false;
   let forms = [], updateCards = [], selectedAgent, selectedConnector, selectedProfile;
-  let requiredTarget, activeLoad;
+  let requiredTarget, activeLoad, liveRead, liveFailures = 0;
+  let liveReceivedAt = performance.now();
   function retireLoad() {
     if (!activeLoad) return;
     activeLoad = undefined;
@@ -28,6 +29,7 @@
   };
   const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   const statusText = (message) => { notice.textContent = message; };
+  const clearCredentialInput = () => { const input=container.querySelector('#telegram-replacement-token'); if (input) input.value=''; const submit=container.querySelector('#telegram-rotate-token'); if (submit) submit.disabled=true; };
   function sync() {
     container.setAttribute('aria-busy', String(busy));
     refresh.disabled = busy || state.locked;
@@ -106,6 +108,7 @@
         const next = await request('PATCH', {revision: model.revision, ...makeBody(edits)});
         if (state.locked) return;
         model = next;
+        liveReceivedAt = performance.now();
         for (const f of fields) baseline.set(f.key, f.read());
         retained.delete(key);
         result.textContent = 'Saved. Restart the service to apply.';
@@ -136,18 +139,116 @@
   };
   const collectDrafts = () => new Map(forms.map(form => [form.key, form.changes()])
     .filter(([, edits]) => Object.keys(edits).length));
+  // Use the server's monotonic observation age plus elapsed browser time;
+  // do not compare clocks. A cached green indicator must expire.
+  function observedLive(connector) {
+    const source = connector.liveStatus || {};
+    const age = typeof source.ageSeconds === 'number'
+      ? source.ageSeconds + Math.max(0, (performance.now()-liveReceivedAt)/1000) : undefined;
+    const expired = source.state==='connected' && (age===undefined || age>120);
+    return {...source, age, state:expired?'unverified':source.state,
+      connectionVerified:!expired && source.connectionVerified===true};
+  }
+  async function refreshConnectorHealth() {
+    if (!model || panel.hidden || document.hidden || state.locked || busy || liveRead) return;
+    const captured = model;
+    const read = liveRead = {};
+    try {
+      const snapshot = await api(endpoint+'/live-status');
+      if (liveRead!==read || captured!==model || panel.hidden || state.locked || busy) return;
+      // Status-only reads never change the saved manifest revision or a draft.
+      // If it changed on the host, make the next write require explicit reload.
+      if (snapshot.revision !== model.revision) {
+        stale = true;
+        statusText('Saved configuration changed. Reload before saving; your edits are retained.');
+      }
+      for (const agent of model.agents) {
+        const current = snapshot.agents?.find(row=>row.id===agent.id);
+        for (const connector of agent.connectors) {
+          connector.liveStatus = current?.connectors?.find(row=>row.id===connector.id)?.liveStatus || {state:'unknown',connectionVerified:false};
+        }
+        if (agent.telegramLiveApply) {
+          if (current?.telegramLiveApply) Object.assign(agent.telegramLiveApply,current.telegramLiveApply,{unavailable:false});
+          else agent.telegramLiveApply.unavailable = true;
+        }
+      }
+      liveReceivedAt = performance.now();
+      liveFailures = 0;
+      sync();
+    } catch {
+      if (liveRead!==read || captured!==model || panel.hidden || state.locked || busy) return;
+      // One missed poll (a network blip or a restart) must not disable the
+      // controls while an owner is typing; the last observation expires on its own.
+      if (++liveFailures < 2) return;
+      for (const agent of model.agents) {
+        for (const connector of agent.connectors)
+          connector.liveStatus={state:'unknown',connectionVerified:false};
+        if (agent.telegramLiveApply) agent.telegramLiveApply.unavailable=true;
+      }
+      sync();
+    } finally {
+      if (liveRead===read) liveRead=undefined;
+    }
+  }
   function connectorStatus(connector) {
     if (connector.unavailable || !connector.fields?.length) return ['Unavailable', 'muted'];
     if (connector.id === 'web') return ['Built in', 'ready'];
-    if (connector.fields.find(field => field.key === 'enabled')?.value) return ['Enabled in config', 'ready'];
-    return connector.id === 'whatsapp' || connector.credentialConfigured ? ['Off', 'muted'] : ['Needs setup', 'attention'];
+    if (!connector.setupConfigured) return ['Needs setup', 'attention'];
+    if (connector.usesPairing && !observedLive(connector).connectionVerified) return ['Pairing check', 'muted'];
+    return ['Configured', 'ready'];
   }
+  function connectionStatus(connector) {
+    const live = observedLive(connector);
+    const enabled = connector.fields?.find(field => field.key === 'enabled')?.value;
+    const saved = connector.id === 'web' ? 'Built in' : enabled ? 'Enabled' : 'Off';
+    const labels = {
+      connected:'Connected', starting:'Connecting', reconnecting:'Reconnecting',
+      degraded:'Degraded', awaiting_connection:'Awaiting connection / pairing',
+      stopped:'Stopped', not_running:'Not running', not_checked:'Not checked',
+      unverified:'Last connection check is stale', unknown:'Unknown',
+      workspace_available:'Available',
+    };
+    return 'Saved: ' + saved + ' · Live: ' + (labels[live?.state] || 'Not checked') + (live.age===undefined ? '' : ' · Observed '+Math.floor(live.age)+'s ago');
+  }
+  function liveDetail(connector) {
+    const live = observedLive(connector);
+    const verified = live?.connectionVerified
+      ? (connector.id === 'web' ? 'This signed-in Workspace is available. Model delivery is separate.' : 'The running transport acknowledged a connection. Message delivery is not verified by this status.')
+      : 'A saved configuration is not proof that the running connection works.';
+    return connectionStatus(connector) + '. ' + verified + ' Connection status refreshes while this panel is open.';
+  }
+  // Original service marks, bundled locally. See docs/CONNECTOR-LOGOS.md.
+  const connectorLogos = Object.freeze({
+    slack: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACMAAAAiCAMAAADiW5DOAAABDlBMVEUAAAD/xgD/swD/xgD/wgDgCnDrCmxIt1hDtFrjB2o+ulrkB2tEu13mBmr5wQbkBWdCuFdBtFr6vwUAsv8Asf8AtP8Asv8As/8AtP9AuFb7vwTnB23/vgMAsv//wANBtVdBtVnmBmwAs//8wQMAtP8As//jBWsAs//jB2xDtVf6wAUAsv/lBmnmBmxDt1nmB2vkB2pBt1gAtP/9wgNCt1n8wAP8wANCtlgAs/8AtP8Atf8Atv8At/8AuP9BtlhBt1hCuFlCuVlCuVpCulpDu1pDvFtEvVxEvlzjBmrkBmrkBmvlBmvnBmzoBmzqBm3rBm7tBm/8wAP9wQP/wgP/wwP/xAP/xQP/xgP/xwP/yAN1pSH6AAAAOHRSTlMACQoSFRkaICIkJSYpKS0vMjM4PD5BQkNERERLS0xNT1ZaXmJjZWZsbW9xfn6Cio2OkZaam6qutiE9PJgAAAEnSURBVDjLrdBnV8MgFAbg1733qHvvvSWNiaMOqq2WVq3+/z8i3EgCiuegx/fLvQeehAtAlqGIRcOqmSvEN51wZZSp5ID1WKXbZUIyIUAkvnYZlkSb2GUCD7PpYXDgYXT+aHIhS5NfsMzReXzVL+sIs7JkmFOq7UBkm7xhknqbPl2ab+YCOLNJoLcKurkDxmyzDOzT1rg2bXLo6cD4y6q66Y48YPbzgpcD+MesFbmMbHZl2VMrxyJLdUouzHOemC2q28CJsDIIlLW5p1oEbCLeAK5N2nwxNeBJf56aqm3qQAftrBhm0TYNcuiuR16ehGEw82JM02S+QWZ+zq8MnXHoYcSGh3n2MMJlSkRK+g3rLtNHpgeYINPsHLq18lBpUU3ve+21MVv/AMnhmxQ0lrxLAAAAAElFTkSuQmCC',
+    discord: 'data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iNjUiIGhlaWdodD0iNDgiIHZpZXdCb3g9IjAgMCA2NSA0OCIgZmlsbD0ibm9uZSIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj4KPHBhdGggZD0iTTQxLjIzNTEgMEM0MC42MTY0IDEuMDk4NjYgNDAuMDYwNyAyLjIzNTIgMzkuNTU1NiAzLjM5N0MzNC43NTY5IDIuNjc3MTkgMjkuODY5NyAyLjY3NzE5IDI1LjA1ODQgMy4zOTdDMjQuNTY1OCAyLjIzNTIgMjMuOTk3NiAxLjA5ODY2IDIzLjM3ODggMEMxOC44NzA1IDAuNzcwMzI0IDE0LjQ3NTkgMi4xMjE1NSAxMC4zMDg1IDQuMDI4NDFDMi4wNDk2NyAxNi4yNjUyIC0wLjE4NTUzMSAyOC4xODYzIDAuOTI1NzU1IDM5Ljk0MzJDNS43NjIzOCA0My41MTcgMTEuMTc5OSA0Ni4yNDQ3IDE2Ljk1MSA0Ny45ODc0QzE4LjI1MTcgNDYuMjQ0NyAxOS40MDA5IDQ0LjM4ODMgMjAuMzg1OSA0Mi40NTYyQzE4LjUxNjkgNDEuNzYxNiAxNi43MTExIDQwLjg5MDMgMTQuOTgxIDM5Ljg4QzE1LjQzNTYgMzkuNTUxNyAxNS44Nzc2IDM5LjIxMDcgMTYuMzA3IDM4Ljg4MjRDMjYuNDQ3NSA0My42NTU5IDM4LjE5MTcgNDMuNjU1OSA0OC4zNDQ5IDM4Ljg4MjRDNDguNzc0MiAzOS4yMzYgNDkuMjE2MiAzOS41NzcgNDkuNjcwOCAzOS44OEM0Ny45NDA4IDQwLjkwMjkgNDYuMTM0OSA0MS43NjE2IDQ0LjI1MzMgNDIuNDY4OEM0NS4yMzgzIDQ0LjQwMDkgNDYuMzg3NSA0Ni4yNTczIDQ3LjY4ODIgNDhDNTMuNDU5MyA0Ni4yNTczIDU4Ljg3NjggNDMuNTQyMiA2My43MTM0IDM5Ljk2ODRDNjUuMDI2OCAyNi4zMjk5IDYxLjQ2NTYgMTQuNTA5OSA1NC4zMDU0IDQuMDQxMDRDNTAuMTUwNyAyLjEzNDE4IDQ1Ljc1NjEgMC43ODI5NTIgNDEuMjQ3OCAwLjAyNTI1NjVMNDEuMjM1MSAwWk0yMS44MDAzIDMyLjcwNzJDMTguNjgxMSAzMi43MDcyIDE2LjA5MjMgMjkuODc4NSAxNi4wOTIzIDI2LjM4MDRDMTYuMDkyMyAyMi44ODI0IDE4LjU4MDEgMjAuMDQxIDIxLjc4NzYgMjAuMDQxQzI0Ljk5NTIgMjAuMDQxIDI3LjU0NjEgMjIuODk1IDI3LjQ5NTYgMjYuMzgwNEMyNy40NDUxIDI5Ljg2NTggMjQuOTgyNiAzMi43MDcyIDIxLjgwMDMgMzIuNzA3MlpNNDIuODM4OSAzMi43MDcyQzM5LjcwNzEgMzIuNzA3MiAzNy4xNDM2IDI5Ljg3ODUgMzcuMTQzNiAyNi4zODA0QzM3LjE0MzYgMjIuODgyNCAzOS42MzE0IDIwLjA0MSA0Mi44Mzg5IDIwLjA0MUM0Ni4wNDY1IDIwLjA0MSA0OC41ODQ4IDIyLjg5NSA0OC41MzQzIDI2LjM4MDRDNDguNDgzOCAyOS44NjU4IDQ2LjAyMTMgMzIuNzA3MiA0Mi44Mzg5IDMyLjcwNzJaIiBmaWxsPSIjNTg2NUYyIi8+Cjwvc3ZnPgo=',
+    telegram: 'data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPHN2ZyB3aWR0aD0iMTAwMHB4IiBoZWlnaHQ9IjEwMDBweCIgdmlld0JveD0iMCAwIDEwMDAgMTAwMCIgdmVyc2lvbj0iMS4xIiB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHhtbG5zOnhsaW5rPSJodHRwOi8vd3d3LnczLm9yZy8xOTk5L3hsaW5rIj4KICAgIDwhLS0gR2VuZXJhdG9yOiBTa2V0Y2ggNTMuMiAoNzI2NDMpIC0gaHR0cHM6Ly9za2V0Y2hhcHAuY29tIC0tPgogICAgPHRpdGxlPkFydGJvYXJkPC90aXRsZT4KICAgIDxkZXNjPkNyZWF0ZWQgd2l0aCBTa2V0Y2guPC9kZXNjPgogICAgPGRlZnM+CiAgICAgICAgPGxpbmVhckdyYWRpZW50IHgxPSI1MCUiIHkxPSIwJSIgeDI9IjUwJSIgeTI9Ijk5LjI1ODM0MDQlIiBpZD0ibGluZWFyR3JhZGllbnQtMSI+CiAgICAgICAgICAgIDxzdG9wIHN0b3AtY29sb3I9IiMyQUFCRUUiIG9mZnNldD0iMCUiPjwvc3RvcD4KICAgICAgICAgICAgPHN0b3Agc3RvcC1jb2xvcj0iIzIyOUVEOSIgb2Zmc2V0PSIxMDAlIj48L3N0b3A+CiAgICAgICAgPC9saW5lYXJHcmFkaWVudD4KICAgIDwvZGVmcz4KICAgIDxnIGlkPSJBcnRib2FyZCIgc3Ryb2tlPSJub25lIiBzdHJva2Utd2lkdGg9IjEiIGZpbGw9Im5vbmUiIGZpbGwtcnVsZT0iZXZlbm9kZCI+CiAgICAgICAgPGNpcmNsZSBpZD0iT3ZhbCIgZmlsbD0idXJsKCNsaW5lYXJHcmFkaWVudC0xKSIgY3g9IjUwMCIgY3k9IjUwMCIgcj0iNTAwIj48L2NpcmNsZT4KICAgICAgICA8cGF0aCBkPSJNMjI2LjMyODQxOSw0OTQuNzIyMDY5IEMzNzIuMDg4NTczLDQzMS4yMTY2ODUgNDY5LjI4NDgzOSwzODkuMzUwMDQ5IDUxNy45MTcyMTYsMzY5LjEyMjE2MSBDNjU2Ljc3MjUzNSwzMTEuMzY3NDMgNjg1LjYyNTQ4MSwzMDEuMzM0ODE1IDcwNC40MzE0MjcsMzAxLjAwMzUzMiBDNzA4LjU2NzYyMSwzMDAuOTMwNjcgNzE3LjgxNTgzOSwzMDEuOTU1NzQzIDcyMy44MDY0NDYsMzA2LjgxNjcwNyBDNzI4Ljg2NDc5NywzMTAuOTIxMjEgNzMwLjI1NjU1MiwzMTYuNDY1ODEgNzMwLjkyMjU1MSwzMjAuMzU3MzI5IEM3MzEuNTg4NTUxLDMyNC4yNDg4NDggNzMyLjQxNzg3OSwzMzMuMTEzODI4IDczMS43NTg2MjYsMzQwLjA0MDY2NiBDNzI0LjIzNDAwNyw0MTkuMTAyNDg2IDY5MS42NzUxMDQsNjEwLjk2NDY3NCA2NzUuMTEwOTgyLDY5OS41MTUyNjcgQzY2OC4xMDIwOCw3MzYuOTg0MzQyIDY1NC4zMDEzMzYsNzQ5LjU0NzUzMiA2NDAuOTQwNjE4LDc1MC43NzcwMDYgQzYxMS45MDQ2ODQsNzUzLjQ0ODkzOCA1ODkuODU2MTE1LDczMS41ODgwMzUgNTYxLjczMzM5Myw3MTMuMTUzMjM3IEM1MTcuNzI2ODg2LDY4NC4zMDY0MTYgNDkyLjg2NjAwOSw2NjYuMzQ5MTgxIDQ1MC4xNTAwNzQsNjM4LjIwMDAxMyBDNDAwLjc4NDQyLDYwNS42Njg3OCA0MzIuNzg2MTE5LDU4Ny43ODkwNDggNDYwLjkxOTQ2Miw1NTguNTY4NTYzIEM0NjguMjgyMDkxLDU1MC45MjE0MjMgNTk2LjIxNTA4LDQzNC41NTY0NzkgNTk4LjY5MTIyNyw0MjQuMDAwMzU1IEM1OTkuMDAwOTEsNDIyLjY4MDEzNSA1OTkuMjg4MzEyLDQxNy43NTg5ODEgNTk2LjM2NDc0LDQxNS4xNjA0MzEgQzU5My40NDExNjgsNDEyLjU2MTg4MSA1ODkuMTI2MjI5LDQxMy40NTA0ODQgNTg2LjAxMjQ0OCw0MTQuMTU3MTk4IEM1ODEuNTk4NzU4LDQxNS4xNTg5NDMgNTExLjI5Nzc5Myw0NjEuNjI1Mjc0IDM3NS4xMDk1NTMsNTUzLjU1NjE4OSBDMzU1LjE1NDg1OCw1NjcuMjU4NjIzIDMzNy4wODA1MTUsNTczLjkzNDkwOCAzMjAuODg2NTI0LDU3My41ODUwNDYgQzMwMy4wMzM5NDgsNTczLjE5OTM1MSAyNjguNjkyNzU0LDU2My40OTA5MjggMjQzLjE2MzYwNiw1NTUuMTkyNDA4IEMyMTEuODUxMDY3LDU0NS4wMTM5MzYgMTg2Ljk2NDQ4NCw1MzkuNjMyNTA0IDE4OS4xMzE1NDcsNTIyLjM0NjMwOSBDMTkwLjI2MDI4Nyw1MTMuMzQyNTg5IDIwMi42NTkyNDQsNTA0LjEzNDUwOSAyMjYuMzI4NDE5LDQ5NC43MjIwNjkgWiIgaWQ9IlBhdGgtMyIgZmlsbD0iI0ZGRkZGRiI+PC9wYXRoPgogICAgPC9nPgo8L3N2Zz4=',
+    mattermost: 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAzMiAzMiIgZmlsbD0ibm9uZSI+CiAgPCEtLSBSb3lhbCBkaXNjIHNvIHRoZSBtYXJrIHN0YXlzIHZpc2libGUgb24gZGFyayBicm93c2VyIGNocm9tZSAoc2l6ZXM9ImFueSIgU1ZHKS4gLS0+CiAgPGNpcmNsZQogICAgY3g9IjE2IgogICAgY3k9IjE2IgogICAgcj0iMTYiCiAgICBmaWxsPSIjMWM1OGQ5IgogIC8+CiAgPGcKICAgIHRyYW5zZm9ybT0idHJhbnNsYXRlKDQgNCkiCiAgICBmaWxsPSIjZmZmIgogICAgZmlsbC1ydWxlPSJldmVub2RkIgogICAgY2xpcC1ydWxlPSJldmVub2RkIgogID4KICAgIDxwYXRoCiAgICAgIGQ9Ik0xOS4wMzk5IDIuMjkwMzVMMTkuMTY2MSA0LjgzNzRDMjEuMjI5NyA3LjExODYgMjIuMDQ0MiAxMC4zNDkzIDIxLjAxNyAxMy4zODU2QzE5LjQ4MzYgMTcuOTE4MiAxNC40MjcyIDIwLjMwMDggOS43MjMzMyAxOC43MDc0QzUuMDE5NDIgMTcuMTE0IDIuNDQ5MjMgMTIuMTQ4IDMuOTgyNjQgNy42MTU0MkM1LjAxMzI5IDQuNTY4OTYgNy42MzU0OCAyLjQ5Mzc1IDEwLjY3MjQgMS45NDQyNkwxMi4zMTMyIDAuMDA0MzU5MTJDNy4xOTQwMyAtMC4xMzQzMTEgMi4zNjQzNSAzLjA0NTI0IDAuNjM2MzIyIDguMTUzMDVDLTEuNDg2ODcgMTQuNDI4OSAxLjg3NjMxIDIxLjIzODcgOC4xNDgyIDIzLjM2MzNDMTQuNDIwMSAyNS40ODc4IDIxLjIyNTYgMjIuMTIyNSAyMy4zNDg4IDE1Ljg0NjdDMjUuMDc0MSAxMC43NDcgMjMuMTc2NyA1LjI5NDgyIDE5LjAzOTkgMi4yOTAzNVoiCiAgICAvPgogICAgPHBhdGgKICAgICAgZD0iTTE2LjA5OTYgOS44MDU4NkwxNi4wMTI3IDYuMjQ1MTZMMTUuOTQzIDQuMTk2MjNMMTUuODk1OCAyLjQyMTE4QzE1Ljg5NTggMi40MjExOCAxNS45MDU3IDEuNTY1MjUgMTUuODc1OCAxLjM2NDExQzE1Ljg2OTUgMS4zMjE3NSAxNS44NTYyIDEuMjg3MzIgMTUuODQwNCAxLjI1NzI3QzE1LjgzODUgMS4yNTMwMiAxNS44MzY2IDEuMjQ4ODQgMTUuODM0NCAxLjI0NDY5QzE1LjgzMjIgMS4yNDA4NiAxNS44Mjk5IDEuMjM3MzEgMTUuODI3NiAxLjIzMzY3QzE1Ljc5NDggMS4xNzcxOCAxNS43NDMyIDEuMTMxMjggMTUuNjc2NSAxLjEwODY5QzE1LjYwODIgMS4wODU1NyAxNS41Mzc2IDEuMDkxMjUgMTUuNDc2MyAxLjExNzc3QzE1LjQ3NSAxLjExODI1IDE1LjQ3MzggMS4xMTg3IDE1LjQ3MjUgMS4xMTkyMUMxNS40NjUyIDEuMTIyNDggMTUuNDU4MiAxLjEyNjE4IDE1LjQ1MTMgMS4xMzAwN0MxNS40MjIyIDEuMTQ0MjIgMTUuMzkyNiAxLjE2MjU2IDE1LjM2MzcgMS4xOTA2NEMxNS4yMTc5IDEuMzMyMjQgMTQuNzA2MSAyLjAxODE3IDE0LjcwNjEgMi4wMTgxN0wxMy41OTExIDMuMzk5NTVMMTIuMjkxOSA0Ljk4NDc4TDEwLjA2MTMgNy43NjA0N0MxMC4wNjEzIDcuNzYwNDcgOS4wMzc3NiA5LjAzODc2IDkuMjYzOTQgMTAuNjEyMkM5LjQ5MDEzIDEyLjE4NTcgMTAuNjU5MiAxMi45NTIyIDExLjU2NjEgMTMuMjU5NEMxMi40NzMgMTMuNTY2NiAxMy44NjcgMTMuNjY4MyAxNS4wMDE5IDEyLjU1NTlDMTYuMTM2NyAxMS40NDM1IDE2LjA5OTYgOS44MDU4NiAxNi4wOTk2IDkuODA1ODZaIgogICAgLz4KICA8L2c+Cjwvc3ZnPgo=',
+    matrix: 'data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiPz4KPCEtLSBHZW5lcmF0b3I6IEFkb2JlIElsbHVzdHJhdG9yIDE5LjEuMCwgU1ZHIEV4cG9ydCBQbHVnLUluIC4gU1ZHIFZlcnNpb246IDYuMDAgQnVpbGQgMCkgIC0tPgo8c3ZnIHZlcnNpb249IjEuMSIgaWQ9IkxheWVyXzEiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgeG1sbnM6eGxpbms9Imh0dHA6Ly93d3cudzMub3JnLzE5OTkveGxpbmsiIHg9IjBweCIgeT0iMHB4IgoJIHZpZXdCb3g9IjAgMCA1MjAgNTIwIiBzdHlsZT0iZW5hYmxlLWJhY2tncm91bmQ6bmV3IDAgMCA1MjAgNTIwOyIgeG1sOnNwYWNlPSJwcmVzZXJ2ZSI+CjxwYXRoIGQ9Ik0xMy43LDExLjl2NDk2LjJoMzUuN1Y1MjBIMFYwaDQ5LjR2MTEuOUgxMy43eiIvPgo8cGF0aCBkPSJNMTY2LjMsMTY5LjJ2MjUuMWgwLjdjNi43LTkuNiwxNC44LTE3LDI0LjItMjIuMmM5LjQtNS4zLDIwLjMtNy45LDMyLjUtNy45YzExLjcsMCwyMi40LDIuMywzMi4xLDYuOAoJYzkuNyw0LjUsMTcsMTIuNiwyMi4xLDI0YzUuNS04LjEsMTMtMTUuMywyMi40LTIxLjVjOS40LTYuMiwyMC42LTkuMywzMy41LTkuM2M5LjgsMCwxOC45LDEuMiwyNy4zLDMuNmM4LjQsMi40LDE1LjUsNi4yLDIxLjUsMTEuNQoJYzYsNS4zLDEwLjYsMTIuMSwxNCwyMC42YzMuMyw4LjUsNSwxOC43LDUsMzAuN3YxMjQuMWgtNTAuOVYyNDkuNmMwLTYuMi0wLjItMTIuMS0wLjctMTcuNmMtMC41LTUuNS0xLjgtMTAuMy0zLjktMTQuMwoJYy0yLjItNC4xLTUuMy03LjMtOS41LTkuN2MtNC4yLTIuNC05LjktMy42LTE3LTMuNmMtNy4yLDAtMTMsMS40LTE3LjQsNC4xYy00LjQsMi44LTcuOSw2LjMtMTAuNCwxMC44Yy0yLjUsNC40LTQuMiw5LjQtNSwxNS4xCgljLTAuOCw1LjYtMS4zLDExLjMtMS4zLDE3djEwMy4zaC01MC45di0xMDRjMC01LjUtMC4xLTEwLjktMC40LTE2LjNjLTAuMi01LjQtMS4zLTEwLjMtMy4xLTE0LjljLTEuOC00LjUtNC44LTguMi05LTEwLjkKCWMtNC4yLTIuNy0xMC4zLTQuMS0xOC41LTQuMWMtMi40LDAtNS42LDAuNS05LjUsMS42Yy0zLjksMS4xLTcuOCwzLjEtMTEuNSw2LjFjLTMuNywzLTYuOSw3LjMtOS41LDEyLjljLTIuNiw1LjYtMy45LDEzLTMuOSwyMi4xCgl2MTA3LjZoLTUwLjlWMTY5LjJIMTY2LjN6Ii8+CjxwYXRoIGQ9Ik01MDYuMyw1MDguMVYxMS45aC0zNS43VjBINTIwdjUyMGgtNDkuNHYtMTEuOUg1MDYuM3oiLz4KPC9zdmc+Cg==',
+  });
   function connectorMark(id) {
-    const mark = node('span', summaries[id]?.[0] || '•');
+    const logo = Object.hasOwn(connectorLogos, id) ? connectorLogos[id] : undefined;
+    const mark = node('span', logo ? undefined : summaries[id]?.[0] || '•');
     mark.className = 'connector-mark';
+    if (logo) {
+      const img = node('img');
+      img.alt = '';
+      img.src = logo;
+      mark.append(img);
+      mark.classList.add('connector-logo');
+    }
     mark.dataset.connector = id;
     mark.setAttribute('aria-hidden', 'true');
     return mark;
+  }
+  function connectorAttribution() {
+    const note = node('p', 'Service marks identify integrations only; no endorsement is implied. Mattermost is a trademark of Mattermost, Inc. Matrix mark: ');
+    note.className = 'connector-attribution';
+    const link = node('a', 'The Matrix.org Foundation');
+    link.href = 'https://matrix.org/';
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    note.append(link, '.');
+    return note;
   }
   function addConnectorCards(agent, parent) {
     const cards = node('div');
@@ -161,7 +262,9 @@
       chip.className = 'connector-chip';
       top.append(connectorMark(connector.id), chip);
       const label = connectorLabels.get(connector.id) || connector.id;
-      card.append(top, node('h4', label), node('p', summaries[connector.id]?.[1] || 'Chat connector.'));
+      const live = node('p');
+      live.className = 'connector-live-status';
+      card.append(top, node('h4', label), node('p', summaries[connector.id]?.[1] || 'Chat connector.'), live);
       if (!connector.unavailable && connector.fields?.length) {
         const edit = node('button', 'Configure');
         edit.type = 'button';
@@ -180,10 +283,13 @@
         const [text, tone] = connectorStatus(current);
         chip.textContent = text;
         chip.dataset.tone = tone;
+        live.textContent = connectionStatus(current);
+        const observed = observedLive(current);
+        live.dataset.tone = observed.connectionVerified ? 'ready' : ['degraded','reconnecting','unverified'].includes(observed.state) ? 'attention' : 'muted';
       });
       cards.append(card);
     }
-    parent.append(cards);
+    parent.append(cards, connectorAttribution());
   }
   function addAgentDirectory(agent, parent) {
     const directory = agent.directory;
@@ -239,6 +345,7 @@
     section.className = 'panel configuration-card configuration-backend';
     section.append(node('h3', 'Agent backend'), node('p', 'The default for new sessions. Existing chats keep their selected backend.'));
     const input = node('select');
+    input.id = 'configuration-default-backend';
     for (const backend of agent.backends) {
       const option = node('option', backend.label + (backend.available ? '' : ' (host setup required)'));
       option.value = backend.id;
@@ -429,6 +536,22 @@
       titleRow.className = 'connector-title-row';
       titleRow.append(connectorMark(current.id), title);
       card.append(back, titleRow, node('p', 'Agent: ' + agent.id));
+      const live = node('p', liveDetail(current));
+      live.className = 'connector-instructions connector-live-status';
+      card.append(live);
+      updateCards.push(() => {
+        const latest = model.agents.find(a=>a.id===agent.id)?.connectors.find(c=>c.id===current.id) || current;
+        live.textContent = liveDetail(latest);
+      });
+      if (current.setupRequirements?.length) {
+        const required = node('ul');
+        required.setAttribute('aria-label','Required connection settings');
+        for (const field of current.setupRequirements) {
+          required.append(node('li', field.label + ': ' + (field.configured ? 'Configured' : 'Missing') + (field.hostManaged ? ' (host-managed)' : '')));
+        }
+        card.append(required);
+      }
+
       if (current.id === 'whatsapp') {
         const info = node('p', 'After enabling and restarting, open the pairing QR on the host. The QR is not displayed in this Workspace.');
         info.className = 'connector-instructions';
@@ -436,10 +559,162 @@
       }
       if (typeof current.credentialConfigured === 'boolean') {
         const info = node('p', current.credentialConfigured
-          ? 'Credentials are configured on the host. Connection not tested here.'
+          ? (current.id === 'telegram' ? 'Credentials are configured on the host. Use the test below to verify the saved connection.' : 'Credentials are configured on the host. See the live connection status above.')
           : 'Add credentials on the host before enabling this connector.');
         info.className = 'connector-instructions';
         card.append(info);
+      }
+      if (current.id === 'telegram') {
+        const test = node('button', 'Test saved Telegram connection');
+        test.type = 'button';
+        test.dataset.configurationNavigation = '';
+        const result = node('p');
+        result.setAttribute('role', 'status');
+        card.append(test, result);
+        updateCards.push(() => { test.disabled = busy || stale || state.locked; });
+        test.addEventListener('click', async () => {
+          if (busy || stale || state.locked) return;
+          busy = saving = true;
+          result.textContent = 'Checking saved credentials and polling mode…';
+          sync();
+          try {
+            const response = await api(endpoint + '/test-telegram', 'POST', {agent: agent.id, revision: model.revision});
+            if (state.locked || !result.isConnected) return;
+            const messages = {
+              missing_credential: 'Telegram bot token is missing.',
+              credential_or_connection_failed: 'Telegram credentials could not be verified or the API could not be reached.',
+              webhook_conflict: 'Token verified, but an existing webhook prevents polling. No webhook was changed.',
+              verified_for_polling: 'Credentials and polling mode verified. No consumer started; delivery not tested.',
+            };
+            result.textContent = messages[response.status] || 'The status could not be verified.';
+          } catch (error) {
+            if (state.locked || !result.isConnected) return;
+            if (error.httpStatus === 409) {
+              stale = true;
+              result.textContent = 'Configuration changed during the test. Reload and retry.';
+            } else {
+              result.textContent = 'Could not test the saved configuration.';
+            }
+          } finally {
+            busy = saving = false;
+            sync();
+          }
+        });
+      }
+      if (current.id === 'telegram' && agent.telegramLiveApply) {
+        const connection = agent.telegramLiveApply;
+        const summary = node('p');
+        const updateConnectionSummary = () => {
+          summary.textContent = connection.unavailable
+            ? 'The enrolled live connector is unavailable. Reload configuration.'
+            : connection.credentialWriteUncertain
+              ? 'The replacement credential could not be durably confirmed. Telegram is stopped for safe recovery; other connectors remain running. Do not retry or restart blindly.'
+            : connection.degraded
+              ? 'Telegram polling stopped after repeated failures. Other chat connections remain running. Check the saved token and ask the host operator to recover this connector; live apply is unavailable because its last cursor may be uncertain.'
+            : connection.pending
+              ? 'A live Telegram change is still settling.'
+              : connection.pollingVerified
+                ? 'The running Telegram consumer has verified a polling response.'
+                : 'The running Telegram consumer has not verified a polling response yet.';
+        };
+        updateConnectionSummary();
+        const help = node('p', 'Apply the token already saved on the host to this same bot. The running sender and room policy must be unchanged. Other configuration edits still require restart.');
+        help.className = 'connector-instructions';
+        const apply = node('button','Apply saved Telegram token');
+        apply.type = 'button';
+        apply.dataset.configurationNavigation = '';
+        const result = node('p');
+        result.setAttribute('role','status');
+        card.append(summary,help,apply,result);
+        updateCards.push(() => {
+          updateConnectionSummary();
+          apply.disabled = busy || stale || state.locked || connection.pending || connection.degraded || connection.unavailable;
+        });
+        apply.addEventListener('click',async () => {
+          if (busy || stale || state.locked || connection.pending || connection.degraded || connection.unavailable) return;
+          busy = saving = true;
+          result.textContent = 'Verifying the saved token and waiting for an idle connector…';
+          sync();
+          try {
+            const response = await api(endpoint+'/apply-telegram','POST',{agent:agent.id,revision:model.revision},undefined,AbortSignal.timeout(90000));
+            if (state.locked || !result.isConnected) return;
+            Object.assign(connection,response.connection);
+            const messages = {
+              busy:'The connector has active work. Nothing was switched; try when idle.',
+              stale:'Saved configuration changed. Reload before retrying.',
+              unsupported:'Live apply is not supported for this connector mode.',
+              candidate_unverified:'The saved token could not be verified for the same bot and polling mode. The old connector was retained.',
+              deferred:'The old poll could not settle safely. No replacement was started.',
+              starting:'The saved token was selected for the next generation. Reload configuration to check its first verified poll.',
+              unavailable:'The running connector is unavailable. Check its service status.',
+            };
+            result.textContent=messages[response.outcome]||'Live apply outcome unavailable.';
+            if (response.outcome==='stale') stale=true;
+          } catch (error) {
+            if (state.locked || !result.isConnected) return;
+            if (error.httpStatus===409) { stale=true; result.textContent='Configuration changed. Reload before retrying.'; }
+            else if (error.httpStatus===422) { result.textContent='The saved connector policy differs from the running policy. Review the saved settings; no replacement was started.'; }
+            else if (error.httpStatus===404 || error.httpStatus===503) { result.textContent='Live apply is not available for this enrolled connector. Reload configuration and check the host setup.'; }
+            else { connection.pending=true; result.textContent='Could not confirm the operation. Reload configuration to check pending status; do not retry blindly.'; }
+          } finally { busy=saving=false; sync(); }
+        });
+        if (agent.telegramCredentialWriteAllowed) {
+          const label = node('label', 'Replacement Telegram bot token');
+          const token = node('input');
+          token.type = 'password';
+          token.autocomplete = 'off';
+          token.spellcheck = false;
+          token.maxLength = 512;
+          token.id = 'telegram-replacement-token';
+          label.htmlFor = token.id;
+          const rotate = node('button','Save and apply replacement token');
+          rotate.id = 'telegram-rotate-token';
+          rotate.type = 'button';
+          rotate.dataset.configurationNavigation = '';
+          const rotationResult = node('p');
+          rotationResult.setAttribute('role','status');
+          card.append(node('p','Only the same enrolled bot can be replaced; the token is write-only and never shown again.'),label,token,rotate,rotationResult);
+          const syncRotation = () => {
+            const blocked = busy || stale || state.locked || connection.pending || connection.degraded || connection.unavailable;
+            token.disabled = blocked;
+            rotate.disabled = blocked || !token.value.trim();
+          };
+          updateCards.push(syncRotation);
+          token.addEventListener('input',syncRotation);
+          rotate.addEventListener('click',async () => {
+            if (rotate.disabled) return;
+            const candidate = token.value;
+            token.value = '';
+            busy=saving=true;
+            rotationResult.textContent='Verifying the replacement and waiting for an idle connector…';
+            sync();
+            try {
+              const response=await api(endpoint+'/rotate-telegram','POST',{agent:agent.id,revision:model.revision,token:candidate},undefined,AbortSignal.timeout(90000));
+              if (state.locked || !rotationResult.isConnected) return;
+              Object.assign(connection,response.connection);
+              const messages={
+                busy:'The connector has active work; nothing was changed.',
+                stale:'Configuration changed. Reload before trying again.',
+                unsupported:'This connector mode does not support live rotation.',
+                candidate_unverified:'The token could not be verified for the same bot. Nothing was saved or switched.',
+                deferred:'The old poll could not settle safely. Nothing was saved.',
+                persistence_failed:'The replacement was not saved. The old connector resumed its settled cursor.',
+                persistence_uncertain:'Credential publication could not be confirmed. Telegram is stopped for safe recovery. Do not retry blindly.',
+                starting:'Replacement saved and selected. Reload configuration to check its first verified poll.',
+                unavailable:'The running connector is unavailable.',
+              };
+              rotationResult.textContent=messages[response.outcome]||'Credential outcome unavailable. Reload before retrying.';
+              if (['starting','stale','persistence_uncertain'].includes(response.outcome)) stale=true;
+              if (response.outcome==='persistence_uncertain') { connection.credentialWriteUncertain=true; connection.degraded=true; }
+            } catch(error) {
+              if (state.locked || !rotationResult.isConnected) return;
+              stale=true;
+              rotationResult.textContent=error.httpStatus===409 ? 'Configuration changed. Reload before retrying.'
+                : error.httpStatus===422 || error.httpStatus===404 || error.httpStatus===503 ? 'Credential rotation was refused. Check the saved policy and host enrollment.'
+                : 'The operation could not be confirmed. Reload configuration; do not retry blindly.';
+            } finally { busy=saving=false; sync(); }
+          });
+        }
       }
       if (current.setupGuidance) {
         const guidance = node('p', current.setupGuidance);
@@ -462,7 +737,7 @@
       addForm(card, JSON.stringify([agent.id, 'connector', current.id]),
         current.fields.filter(field => !field.hostManaged).map(field => ({...control(field), label: field.label})),
         values => ({kind: 'connector', agent: agent.id, connector: current.id, values}));
-      container.append(card);
+      container.append(card, connectorAttribution());
     } else {
       selectedConnector = undefined;
       const toolbar = node('div');
@@ -510,6 +785,7 @@
   }
   async function load() {
     if (busy || state.locked) return;
+    clearCredentialInput();
     const owner = activeLoad = {};
     attempted = busy = true;
     const target = requiredTarget;
@@ -526,12 +802,13 @@
       const next = await request();
       if (state.locked || activeLoad !== owner) return false;
       model = next;
+      liveReceivedAt = performance.now();
       stale = false;
       if (!render(drafts)) {
         if (!target && !model.agents.length) statusText('No agents are available to configure.');
         return false;
       }
-      statusText(!model.agents.length ? 'No agents are available to configure.' : drafts.size ? 'Configuration reloaded. Review your retained edits before saving.' : model.pendingRestart ? 'Saved changes are waiting for a service restart.' : '');
+      statusText(!model.agents.length ? 'No agents are available to configure.' : drafts.size ? 'Configuration reloaded. Review your retained edits before saving.' : model.pendingRestart ? 'Saved configuration differs from service startup. Changes explicitly applied live do not require a restart; other saved changes still do.' : '');
       return true;
     } catch (error) {
       if (state.locked || activeLoad !== owner) return false;
@@ -560,6 +837,7 @@
       if (state.locked) return;
       openPanel();
       if (!attempted) void load();
+      else void refreshConnectorHealth();
     });
     document.addEventListener('workspace-configuration-request', async event => {
       const {agent, backend, option} = event.detail ?? {};
@@ -586,7 +864,8 @@
       if (!(await load()) || state.locked || !model) return;
       // Only focus the enrolled preset selector if the owner requested the
       // model/endpoint shortcut and the reviewed target actually exposes it.
-      const target = ['model', 'endpoint'].includes(option) && backend === 'soulsteads'
+      const target = option === 'backend' ? container.querySelector('#configuration-default-backend')
+        : ['model', 'endpoint'].includes(option) && backend === 'soulsteads'
         ? container.querySelector('select[aria-label="Endpoint and model preset"]')
           ?? (option === 'model' ? container.querySelector('[data-configuration-session-default="model"]') : undefined)
         : option === 'model' ? container.querySelector('[data-configuration-session-default="model"]') : undefined;
@@ -594,6 +873,7 @@
     });
     back.addEventListener('click', () => {
       if (saving || state.locked) return;
+      clearCredentialInput();
       if (requiredTarget) {
         captureDrafts();
         retireLoad();
@@ -605,14 +885,19 @@
         attempted = false;
       }
       panel.hidden = true;
+      liveRead=undefined;
       chats.inert = false;
       entry.setAttribute('aria-pressed', 'false');
       window.scrollTo(0, 0);
       entry.focus();
     });
     refresh.addEventListener('click', () => { if (!panel.hidden) void load(); });
+    setInterval(() => { if (!panel.hidden && !state.locked && !busy && model) for (const update of updateCards) update(); },1000);
+    setInterval(() => { void refreshConnectorHealth(); },10000);
     document.addEventListener('workspace-access-cleared', () => {
+      clearCredentialInput();
       retireLoad();
+      liveRead=undefined;
       model = undefined;
       requiredTarget = undefined;
       selectedConnector = selectedAgent = selectedProfile = undefined;

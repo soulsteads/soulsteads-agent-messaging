@@ -464,8 +464,6 @@ pre, .message { white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0
 .turn-tools:has(#turn-state.sr-only):not(:has(button:not([hidden]))) { margin-block: 0; }
 #turn-state { min-width: 0; color: var(--muted); font-size: .825rem; }
 #review-turn-activity { font-size: .825rem; }
-#cancel-turn { margin-inline-start: auto; flex-shrink: 0; }
-#cancel-turn span { margin-inline-end: .2rem; color: var(--brand-strong); }
 #turn-activity {
   display: inline-flex;
   align-items: center;
@@ -624,15 +622,17 @@ pre, .message { white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0
 .connector-card { padding: .95rem; display: grid; align-content: start; gap: .35rem; }
 .connector-card h4 { margin: .25rem 0 0; font-size: 1rem; }
 .connector-card p { font-size: .85rem; }
+.connector-card .connector-live-status { font-size: .75rem; font-weight: 650; color: var(--muted); }
+.connector-card .connector-live-status[data-tone=ready] { color: var(--brand-strong); }
+.connector-card .connector-live-status[data-tone=attention] { color: #775000; }
 .connector-card button { justify-self: start; margin-top: .35rem; }
 .connector-card-top, .connector-title-row { display: flex; align-items: center; gap: .55rem; }
 .connector-card-top { justify-content: space-between; }
 .connector-mark { display: grid; place-items: center; flex: none; width: 2.3rem; height: 2.3rem; border-radius: .7rem; background: var(--brand-soft); color: var(--brand-strong); font-size: .72rem; font-weight: 800; letter-spacing: .04em; }
-.connector-mark[data-connector=telegram] { background: #e2f0ff; color: #144c87; }
-.connector-mark[data-connector=matrix] { background: #e9ecf0; color: #263646; }
-.connector-mark[data-connector=mattermost] { background: #eee9fd; color: #503888; }
-.connector-mark[data-connector=slack] { background: #f4e7ee; color: #74375d; }
-.connector-mark[data-connector=discord] { background: #ebeaff; color: #48419a; }
+.connector-mark.connector-logo { background: #fff; border: 1px solid #d8dee5; }
+.connector-mark img { display: block; width: 1.65rem; height: 1.65rem; max-width: 100%; max-height: 100%; object-fit: contain; }
+.connector-attribution { color: var(--muted); font-size: .72rem; line-height: 1.4; margin: .35rem 0 .65rem; }
+.connector-attribution a { color: var(--muted); text-decoration: underline; }
 .connector-chip { border-radius: 1rem; background: #eef1f4; color: #485a6d; padding: .22rem .48rem; font-size: .72rem; font-weight: 700; white-space: nowrap; }
 .connector-chip[data-tone=ready] { background: var(--brand-soft); color: var(--brand-strong); }
 .connector-chip[data-tone=attention] { background: #fff2d9; color: #775000; }
@@ -681,4 +681,99 @@ pre, .message { white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0
   line-height: 1.35;
   letter-spacing: .12em;
   text-transform: uppercase;
+}
+
+/* Make the most-used chat controls discoverable even without a keyboard. */
+#command-launcher { display: inline-flex; align-items: center; gap: .35rem; min-height: 2rem; padding: .15rem .45rem; border-color: transparent; color: var(--brand-strong); background: transparent; font-size: .78rem; }
+#command-launcher kbd { display: grid; place-items: center; width: 1.2rem; height: 1.2rem; border: 1px solid var(--line); border-radius: .3rem; background: var(--tint); font: 650 .75rem ui-monospace, monospace; }
+#command-launcher[aria-expanded=true] { color: var(--brand-strong); border-color: #a8c9be; background: var(--brand-soft); }
+.composer-notes { align-items: center; }
+#image-previews { display: flex; flex: 1 1 12rem; flex-wrap: wrap; gap: .4rem; min-width: 0; max-height: min(10rem, 28dvh); overflow: auto; padding: 3px; }
+.image-preview { display: flex; align-items: center; gap: .45rem; padding: .25rem .35rem .25rem .3rem; min-width: 0; max-width: 100%; border: 1px solid var(--line); border-radius: .65rem; background: var(--tint); }
+.image-preview-thumb { flex: none; width: 2.5rem; height: 2.5rem; display: grid; place-items: center; overflow: hidden; border-radius: .4rem; color: var(--muted); background: var(--brand-soft); font-size: .65rem; font-weight: 700; }
+.image-preview-thumb img { width: 100%; height: 100%; object-fit: cover; }
+.image-preview-details { display: grid; min-width: 0; flex: 1; max-width: 12rem; overflow-wrap: anywhere; }
+.image-preview-details strong { color: inherit; font-size: .78rem; line-height: 1.3; }
+.image-preview-details > span { color: var(--muted); font-size: .7rem; }
+.image-preview-remove { flex: none; width: var(--control-size); padding: 0; color: var(--muted); font-size: 1.25rem; border-color: transparent; background: transparent; }
+#clear-images { background: transparent; border-color: transparent; font-size: .75rem; }
+#message { border-radius: .85rem; background: var(--surface); }
+#send { border-radius: .75rem; }
+#prompt:focus-within .compose-row { box-shadow: none; }
+.chat-you { border: 1px solid #d4e7de; }
+.chat-agent .message :is(h1, h2, h3) { color: var(--brand-strong); }
+.tool-title { font-weight: 600; }
+[data-state=completed] .tool-state { color: var(--brand-strong); background: var(--brand-soft); }
+[data-state=unfinished] .tool-state { color: #79551b; background: #fff3dd; }
+.tool-command-preview { background: var(--surface); font: .78rem/1.45 ui-monospace, monospace; }
+#send[data-mode=stop] { background: var(--brand-strong); border-color: var(--brand-strong); }
+#send[data-mode=stop]:not(:disabled):hover { background: #0a4239; }
+@media (max-width: 45rem), (pointer: coarse) {
+  #command-launcher { min-height: var(--control-size); }
+}
+@media (max-width: 30rem) {
+  .composer-notes:has(#image-limits[hidden]) { margin-top: 0; }
+  #image-limits { flex: 1; min-width: 0; }
+  .image-preview { width: 100%; }
+}
+
+/* Command pairs form a compact list, not separate tall cards. */
+#command-options { gap: 0; padding: .2rem; }
+.command-option {
+  display: grid;
+  grid-template-columns: min(7.1rem, 40%) minmax(0, 1fr);
+  align-items: center;
+  gap: 0 .55rem;
+  min-height: var(--control-size);
+  padding: .2rem .45rem;
+  border-radius: .35rem;
+  line-height: 1.25;
+}
+.command-option code, .command-option span { min-width: 0; overflow-wrap: anywhere; }
+.command-option span { font-size: .78rem; line-height: 1.25; }
+.command-heading { padding: .4rem .6rem; }
+@media (width > 55rem) and (pointer: fine) {
+  /* Desktop has room for density. The mobile/coarse pointer sizes are
+     deliberately untouched, including at the unfolded handset breakpoint. */
+  .topbar, .dashboard { --control-size: 2.25rem; --panel-inset: 1.05rem; --radius: .65rem; --gap: .4rem; }
+  .topbar .wrap { min-height: 3rem; padding-block: .25rem; gap: .5rem; }
+  .brand-mark { width: 1.9rem; height: 1.9rem; }
+  h1 { font-size: 1rem; }
+  .brand .suite-label { font-size: .63rem; }
+  .badge { padding: .22rem .5rem; }
+  .dashboard { padding-block: .6rem; }
+  .workspace-status { padding: .4rem .65rem; margin-block-end: .45rem; }
+  .layout { grid-template-columns: minmax(0, 13.5rem) minmax(0, 1fr); gap: .65rem; }
+  .layout:has(#toggle-conversations[aria-expanded=false]) { grid-template-columns: 2.4rem minmax(0, 1fr); }
+  .sidebar { padding: .35rem .65rem .65rem; }
+  #toggle-conversations[aria-expanded=true] { padding: .65rem .75rem .4rem; }
+  .chat-list li + li { margin-top: .12rem; }
+  .chat-list button { padding: .3rem .55rem; font-weight: 600; }
+  .sidebar details { margin-top: .65rem; padding-top: .45rem; }
+  .sidebar summary { padding-block: .45rem; }
+  .sidebar-docs { margin-top: .5rem; }
+  .thread-header { min-height: 3.25rem; padding-block: .35rem; }
+  .thread-header h2 { font-size: 1.12rem; }
+  .thread-identity { gap: .55rem; }
+  .agent-mark { width: 2rem; height: 2rem; }
+  .execution-controls { padding-block: .2rem; }
+  .execution-controls > button { padding: .35rem .65rem; }
+  button, .attachment-button { padding-block: .35rem; }
+  .welcome-icon { width: 2.65rem; height: 2.65rem; margin-bottom: .75rem; border-radius: .8rem; }
+  .welcome-icon svg { width: 1.55rem; }
+  .welcome h3 { font-size: 1.55rem; }
+  .welcome p { font-size: .85rem; }
+  .starter-actions { margin-top: .8rem; gap: .35rem; }
+  .starter-actions button { padding: .3rem .6rem; font-size: .78rem; }
+  .thread-footer { padding-block-end: .45rem; }
+  #prompt { gap: .25rem; padding-block-start: .4rem; }
+  #message { field-sizing: content; min-height: 2.5rem; resize: vertical; padding: .5rem .65rem; }
+  #send { padding-inline: .7rem; }
+  #command-launcher { min-height: 1.75rem; }
+  .command-option { min-height: 1.85rem; padding: .13rem .45rem; }
+  .command-palette { width: min(100%, 31rem); }
+  .image-preview { gap: .4rem; padding: .2rem .3rem; }
+  .image-preview-thumb { width: 2rem; height: 2rem; }
+  .image-preview-remove { width: 2rem; min-height: 2rem; }
+  .tool-row { padding: .4rem .65rem; gap: .45rem; }
 }

@@ -3,7 +3,7 @@
 use super::{
     Bridge, Conversation, ConversationSlot, Event, MatrixTurn, SessionOpen, Sink,
     controls::{
-        MATRIX_COMMAND_MENU, effort_config_option, matrix_session_control, model_settings_messages,
+        effort_config_option, matrix_command_menu, matrix_session_control, model_settings_messages,
         telegram_model_view,
     },
     finish_response, observe_response,
@@ -44,7 +44,7 @@ pub(super) enum HumanInput {
 }
 
 impl HumanInput {
-    fn command_text(self, text: &str) -> &str {
+    pub(super) fn command_text(self, text: &str) -> &str {
         match self {
             Self::Chat | Self::WebCommands => text,
             Self::Attachment => "",
@@ -101,9 +101,12 @@ impl Bridge {
                 .emit(json!({"type":"notice","text":"Mattermost reply recovery is not enabled."}))
                 .await;
         }
-        // This bridge-owned command is intercepted before backend discovery,
-        // session opening, and any mutable conversation state.
+        // This bridge-owned command doesn't open or switch the backend. It
+        // still supersedes Telegram's previous interactive view.
         if matches!(command.as_str(), "/bridge-config" | "/bridge_config") {
+            if event.platform == "telegram" {
+                conversation.lock().await.model_menu = None;
+            }
             let args: Vec<_> = command_text.split_whitespace().skip(1).collect();
             let text = self.bridge_config_menu(&event.platform, context, &args)?;
             let kind = if event.platform == "matrix" { "notice" } else { "response" };
@@ -119,6 +122,8 @@ impl Bridge {
             None
         };
         let mut state = conversation.lock().await;
+        // A new chat operation supersedes buttons tied to the previous view.
+        state.model_menu = None;
         if matches!(event.platform.as_str(), "matrix" | "cli") {
             state.last_activity = Instant::now();
         }
@@ -263,7 +268,7 @@ impl Bridge {
         }
         if event.platform == "matrix" && matches!(command.as_str(), "/help" | "/h") {
             return sink
-                .emit(json!({"type":"notice","text":MATRIX_COMMAND_MENU}))
+                .emit(json!({"type":"notice","text":matrix_command_menu()}))
                 .await;
         }
         if event.platform != "matrix"
@@ -514,6 +519,21 @@ impl Bridge {
         if ["/model", "/models", "/effort", "/mode", "/agent", "/config"]
             .contains(&command.as_str())
         {
+            const MODEL_UNAVAILABLE: &str =
+                "Model settings are unavailable for the active backend session.";
+            let telegram_models = event.platform == "telegram"
+                && matches!(command.as_str(), "/model" | "/models");
+            let verified_session = if telegram_models {
+                let session = client.session_id().await.unwrap_or_default();
+                if !client.model_session_available(&session).await {
+                    return sink
+                        .emit(json!({"type":"response","text":MODEL_UNAVAILABLE}))
+                        .await;
+                }
+                Some(session)
+            } else {
+                None
+            };
             let options = client.config_options().await;
             let kind = if command == "/effort" {
                 "thought_level"
@@ -551,7 +571,17 @@ impl Bridge {
                 }
                 return Ok(());
             }
-            let text = if event.platform == "telegram" && command == "/model" {
+            let telegram_picker = telegram_models && command == "/model";
+            if telegram_picker && event.direct && argument.is_empty()
+                && self.config["telegram"]["nativeCommands"] == true
+                && let Some(session) = verified_session
+                && super::model_menu::offer(&mut state, event, &client, session, &options, sink).await
+            {
+                return Ok(());
+            }
+            let text = if telegram_models && client.acp_transport_closed() {
+                MODEL_UNAVAILABLE.into()
+            } else if telegram_picker {
                 telegram_model_view(&options)
             } else {
                 serde_json::to_string(&options)?

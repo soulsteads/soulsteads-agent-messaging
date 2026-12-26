@@ -63,6 +63,9 @@ jobs:
       with:
         node-version: '22'
     - name: Private workspace loopback and Chromium journeys
+      env:
+        SOULSTEADS_CHAT_POLISH_CAPTURE_DIR: ${{ runner.temp }}/workspace-polish
+        SOULSTEADS_CONFIGURATION_SCREENSHOT_DIR: ${{ runner.temp }}/workspace-polish
       run: |
         set -euo pipefail
         "$PLAYWRIGHT_CHROMIUM_EXECUTABLE" --version
@@ -73,8 +76,18 @@ jobs:
         node tests/fixtures/matrix-compact-activity.cjs
         node tests/fixtures/browser-workspace-cooldown.mjs
         node tests/fixtures/browser-workspace.mjs
+        node tests/fixtures/browser-owner-enrollment.mjs
+        node tests/fixtures/browser-manager-login.mjs
         node tests/fixtures/browser-backend-chat.mjs
         node tests/fixtures/browser-configuration.mjs
+        SOULSTEADS_ROTATION_BROWSER=1 cargo test --locked --bin soulsteads-messaging enrolled_write_only_telegram_rotation_preserves_other_connectors -- --nocapture
+    - name: Upload synthetic Workspace UI screenshots
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: workspace-polish-screenshots
+        path: ${{ runner.temp }}/workspace-polish/*.png
+        retention-days: 7
+        if-no-files-found: error
     - name: Private workspace optional HTTPS proxy compatibility
       run: |
         set -euo pipefail

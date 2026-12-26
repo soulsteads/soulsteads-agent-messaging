@@ -1,13 +1,16 @@
 //! Slack Events API and Web API behavior behind the shared transport.
 use super::http::Platform;
-use crate::runtime::{Bridge, Event};
+use crate::runtime::{Bridge, Event, ModelSelection, append_text_command_menu};
+mod model;
 use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt};
+use model::{NativeModelSink, model_ephemeral, model_pick, native_model_scope};
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{
     sync::{Semaphore, watch},
     task::JoinSet,
+    time::Instant,
 };
 use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
 use url::Url;
@@ -264,15 +267,18 @@ pub(super) async fn run_with_token(
 ) -> Result<()> {
     let capacity = Arc::new(Semaphore::new(64));
     let mut tasks = JoinSet::new();
+    let mut native_help = NativeHelp::default();
     let mut delay = 1;
     while !*shutdown.borrow() {
         let mut greeted = false;
         let result = tokio::select! {
             _ = shutdown.wait_for(|stop| *stop) => break,
-            result = socket_once(&platform, &bridge, app, &capacity, &mut tasks, &mut greeted) => result,
+            result = socket_once(&platform, &bridge, app, &capacity, &mut tasks, &mut greeted, &mut native_help) => result,
         };
+        bridge.observe_connector("slack", crate::runtime::ConnectorHealth::Reconnecting);
         if let Err(error) = result {
             if error.is::<CredentialError>() {
+                bridge.observe_connector("slack", crate::runtime::ConnectorHealth::Degraded);
                 return Err(error);
             }
             eprintln!("Slack Socket Mode: {error}; reconnecting");
@@ -287,6 +293,7 @@ pub(super) async fn run_with_token(
         delay = (delay * 2).min(60);
     }
     tasks.shutdown().await;
+    bridge.observe_connector("slack", crate::runtime::ConnectorHealth::Stopped);
     Ok(())
 }
 
@@ -297,6 +304,7 @@ async fn socket_once(
     capacity: &Arc<Semaphore>,
     tasks: &mut JoinSet<()>,
     greeted: &mut bool,
+    native_help: &mut NativeHelp,
 ) -> Result<()> {
     let url = open(platform, app).await?;
     let config = WebSocketConfig::default()
@@ -322,6 +330,7 @@ async fn socket_once(
             return Ok(());
         }
         if *greeted {
+            bridge.observe_connector("slack", crate::runtime::ConnectorHealth::Connected);
             idle.as_mut()
                 .reset(tokio::time::Instant::now() + Duration::from_secs(90));
         }
@@ -341,6 +350,7 @@ async fn socket_once(
             Some("hello") => {
                 verify_gateway_app(platform.slack_app_id.as_deref(), &envelope)?;
                 *greeted = true;
+                bridge.observe_connector("slack", crate::runtime::ConnectorHealth::Connected);
                 idle.as_mut()
                     .reset(tokio::time::Instant::now() + Duration::from_secs(90));
             }
@@ -366,12 +376,69 @@ async fn socket_once(
             },
             None => None,
         };
-        let ack = Message::Text(json!({"envelope_id":id}).to_string().into());
+        let picked = match (*greeted)
+            .then(|| model_pick(platform, bridge, &envelope))
+            .flatten()
+        {
+            Some(pick) => match capacity.clone().try_acquire_owned() {
+                Ok(permit) => Some((pick, permit)),
+                Err(_) => continue,
+            },
+            None => None,
+        };
+        let mut ack = json!({"envelope_id":id});
+        if let Some(payload) = native_help.reply(platform, bridge, &envelope, *greeted) {
+            ack["payload"] = payload;
+        }
+        let ack = Message::Text(ack.to_string().into());
         tokio::time::timeout(Duration::from_secs(2), socket.send(ack))
             .await
             .context("Slack socket acknowledgement timed out")?
             .map_err(|_| anyhow::anyhow!("Slack socket acknowledgement failed"))?;
+        if let Some((pick, permit)) = picked {
+            let bridge = bridge.clone();
+            let platform = platform.clone();
+            tasks.spawn(async move {
+                let _permit = permit;
+                let text = match bridge
+                    .select_chat_model(&pick.actor, &pick.installation, &pick.message, &pick.handle)
+                    .await
+                {
+                    ModelSelection::Finished(text) => text,
+                    ModelSelection::Busy => {
+                        "A request is running in this thread. Try the model menu again when it finishes.".into()
+                    }
+                    ModelSelection::Ignored => return,
+                };
+                let _ = model_ephemeral(&platform, &pick.actor, &text, None).await;
+            });
+        }
         if let Some((event, permit)) = admitted {
+            if *greeted
+                && native_model_scope(platform, bridge, &event)
+                && event.mentioned
+                && event.reply_to.is_some()
+                && event.text == "!model"
+                && envelope["payload"]["event"]["files"]
+                    .as_array()
+                    .is_none_or(Vec::is_empty)
+                && envelope["payload"]["is_ext_shared_channel"] != true
+            {
+                let bridge = bridge.clone();
+                let platform = platform.clone();
+                tasks.spawn(async move {
+                    let _permit = permit;
+                    let Ok(Some(event)) = prepare(&bridge, event).await else { return };
+                    let sink = NativeModelSink { platform: &platform, actor: &event, attempted: Default::default() };
+                    if bridge.claim_slack_model_open(&event, &sink).await
+                        && !bridge.offer_chat_model(&event, &sink).await
+                        && !sink.attempted.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        let _ = model_ephemeral(&platform, &event, "No model settings are available for this thread's active session. If the thread is busy, try again when it is idle.", None).await;
+                    }
+                });
+                continue;
+            }
             dispatch(
                 platform.clone(),
                 bridge.clone(),
@@ -381,6 +448,90 @@ async fn socket_once(
                 tasks,
             );
         }
+    }
+}
+
+#[derive(Default)]
+struct NativeHelp {
+    seen: HashMap<String, Instant>,
+}
+
+impl NativeHelp {
+    fn reply(
+        &mut self,
+        platform: &Platform,
+        bridge: &Bridge,
+        envelope: &Value,
+        greeted: bool,
+    ) -> Option<Value> {
+        // Only the existing gateway path matches the socket's app to the bot token.
+        let app = platform.slack_app_id.as_deref()?;
+        let body = &envelope["payload"];
+        if !greeted
+            || envelope["type"] != "slash_commands"
+            || envelope["accepts_response_payload"] != true
+            || field(body, "team_id")? != platform.slack_team
+            || body.get("api_app_id").is_some_and(|value| value != app)
+            || body
+                .get("is_enterprise_install")
+                .is_some_and(|value| value != false && value != "false")
+            || body.get("thread_ts").is_some()
+            || body.get("thread_id").is_some()
+            || body["command"] != "/messaging_help"
+            || !body["text"]
+                .as_str()
+                .is_some_and(|text| text.trim().is_empty())
+        {
+            return None;
+        }
+        let channel = field(body, "channel_id")?;
+        let user = field(body, "user_id")?;
+        let slack_id = |id: &str| {
+            id.len() > 1
+                && id.len() <= 64
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        };
+        // Scope this first command to explicitly paired C-prefixed channels.
+        // In particular, G-prefixed IDs are ambiguous with group DMs.
+        if !slack_id(channel)
+            || !channel.starts_with('C')
+            || !slack_id(user)
+            || !matches!(user.as_bytes().first(), Some(b'U' | b'W'))
+            || user == platform.bot
+            || !bridge.config["slack"]["allowedChannels"]
+                .as_array()
+                .is_some_and(|channels| channels.iter().any(|id| id == channel))
+        {
+            return None;
+        }
+        let mut actor = Event::web(user, "");
+        actor.platform = "slack".into();
+        actor.room = channel.into();
+        actor.direct = false;
+        if !bridge.user_allowed(&actor) {
+            return None;
+        }
+        let trigger = field(body, "trigger_id")?;
+        if trigger.len() > 256 || !trigger.bytes().all(|b| b.is_ascii_graphic()) {
+            return None;
+        }
+        let now = Instant::now();
+        self.seen.retain(|_, expires| *expires > now);
+        if self.seen.len() >= 1024 || self.seen.contains_key(trigger) {
+            return None;
+        }
+        // Claim before sending, including ambiguous send failures. Keep the
+        // claim across reconnect, since a retry can have another envelope ID.
+        self.seen
+            .insert(trigger.into(), now + Duration::from_secs(60));
+        let mut help =
+            "Agent Messaging commands. Mention the bot to use them in this channel.".to_owned();
+        append_text_command_menu(&mut help);
+        // Send only through the authenticated socket acknowledgement. Never
+        // use the incoming response_url or create a channel message.
+        Some(json!({"response_type":"ephemeral","text":help}))
     }
 }
 

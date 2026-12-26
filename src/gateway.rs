@@ -345,6 +345,10 @@ fn prepare_agent(
         "mattermost.turnReceiptDir is not supported in a gateway manifest"
     );
     ensure!(
+        input.pointer("/mattermost/nativeControls").is_none(),
+        "mattermost.nativeControls is not supported in a gateway manifest"
+    );
+    ensure!(
         input.pointer("/telegram/skillReviews").is_none(),
         "telegram.skillReviews is not supported in a gateway manifest"
     );
