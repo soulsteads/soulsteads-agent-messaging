@@ -43,9 +43,19 @@ async function start(){
   }
   assert.fail('Setup service did not become ready');
 }
-async function visit(viewport){
+async function visit(viewport,{largerText=false}={}){
   const context=await browser.newContext({baseURL:origin,viewport});
-  await context.route('**/*',route=>new URL(route.request().url()).origin===origin?route.continue():route.abort());
+  await context.route('**/*',async route=>{
+    const url=new URL(route.request().url());
+    if(url.origin!==origin)return route.abort();
+    if(largerText&&url.pathname==='/workspace.css'){
+      const response=await route.fetch();
+      // Separate controlled system-font/large-text stress; preserve CSP and
+      // exercise the actual application stylesheet rather than a mock layout.
+      return route.fulfill({response,body:(await response.text())+'\n:root {font-family: Arial, sans-serif; font-size: 17px;}'});
+    }
+    return route.continue();
+  });
   const page=await context.newPage();
   page.setDefaultTimeout(10000);
   const errors=[];page.on('pageerror',error=>errors.push(error.message));
@@ -99,12 +109,42 @@ try{
   const save=panel.getByRole('button',{name:'Save backend and continue',exact:true});
   assert.equal(await save.isDisabled(),true);
   const refresh=panel.getByRole('button',{name:'Refresh detected backends',exact:true});
-  const controlsVisible=async locator=>{
-    const box=await locator.boundingBox();
-    assert.ok(box && box.y>=0 && box.y+box.height<=814,'First-run action must be visible without scrolling at 411×814');
-  };
-  await controlsVisible(save);
-  await controlsVisible(refresh);
+  async function controlsVisible(view,viewport){
+    await view.page.setViewportSize(viewport);
+    await view.page.evaluate(async()=>{await document.fonts.ready;window.scrollTo(0,0);});
+    await view.page.waitForFunction(()=>document.getElementById('configuration-fields')?.getAttribute('aria-busy')==='false');
+    const setupPanel=view.page.locator('#workspace-configuration');
+    for(const label of ['Backend for your first agent','Save backend and continue','Refresh detected backends']){
+      const locator=label==='Backend for your first agent'
+        ? setupPanel.getByRole('combobox',{name:label,exact:true})
+        : setupPanel.getByRole('button',{name:label,exact:true});
+      const box=await locator.boundingBox();
+      assert.ok(box && box.y>=0 && box.y+box.height<=viewport.height && box.x>=0 && box.x+box.width<=viewport.width,
+        label+' must be visible without scrolling at '+viewport.width+'×'+viewport.height+': '+JSON.stringify(box));
+      if(viewport.width<=749)assert.ok(box.height>=44,'First-run phone/fold controls need at least 44 CSS px touch height');
+      assert.equal(await locator.evaluate(e=>{
+        const r=e.getBoundingClientRect();
+        return e.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
+      }),true,label+' must not be obscured');
+    }
+    assert.equal(await view.page.evaluate(()=>scrollY===0&&document.documentElement.scrollWidth<=innerWidth),true);
+  }
+  assert.equal(await mobile.page.locator('#status').textContent(),'Your private workspace is ready for setup.');
+  assert.equal(await mobile.page.locator('#status').evaluate(e=>e.classList.contains('sr-only')),true);
+  assert.equal(await panel.getByRole('button',{name:'Reload configuration',exact:true}).isVisible(),false);
+  for(const viewport of [{width:411,height:814},{width:749,height:654},{width:1280,height:800},{width:411,height:780},{width:411,height:814}]){
+    await controlsVisible(mobile,viewport);
+  }
+  // Font metrics differ across Chromium hosts. Check larger text on an
+  // independent genuine owner session without weakening the original viewport.
+  const stress=await visit({width:411,height:814},{largerText:true});
+  await login(stress);
+  await stress.page.getByRole('button',{name:'Continue setup',exact:true}).click();
+  await stress.page.getByRole('heading',{name:'Connect your first backend',exact:true}).waitFor();
+  await controlsVisible(stress,{width:411,height:814});
+  await controlsVisible(stress,{width:749,height:654});
+  assert.deepEqual(stress.errors,[]);
+  await stress.context.close();
   assert.equal(await backend.locator('option[value="codex"]').evaluate(el=>el.disabled),true);
   assert.equal(await mobile.page.getByRole('textbox',{name:'Message',exact:true}).isVisible(),false);
   await shot(mobile.page,'empty-mobile');
@@ -116,11 +156,12 @@ try{
   await writeFile(codex,fixture,{mode:0o700});
   await chmod(codex,0o700);
   const refreshedFirst=mobile.page.waitForResponse(r=>r.request().method()==='GET'&&new URL(r.url()).pathname==='/api/configuration');
-  await panel.getByRole('button',{name:'Refresh detected backends',exact:true}).click();
+  await refresh.click();
   assert.equal((await refreshedFirst).status(),200);
   await backend.locator('option[value="codex"]').waitFor({state:'attached'});
   await mobile.page.waitForFunction(()=>document.querySelector('#setup-only-backend option[value="codex"]')?.disabled===false);
   await mobile.page.waitForFunction(()=>!document.querySelector('#setup-only-backend')?.closest('fieldset')?.disabled);
+  await mobile.page.waitForFunction(()=>document.activeElement?.id==='setup-only-backend');
   await backend.selectOption('codex');
   // Change the observed file after selection. The stale opaque identity must
   // refuse without launching it or changing the manifest.
@@ -141,6 +182,7 @@ try{
   await save.click();
   assert.equal((await saved).status(),200);
   await panel.getByRole('heading',{name:'Backend saved · restart required',exact:true}).waitFor();
+  assert.equal(await panel.getByRole('button',{name:'Reload configuration',exact:true}).isVisible(),true);
   await shot(mobile.page,'staged-mobile');
   const stagedReadback=await request(mobile.page,'GET','/api/configuration');
   assert.equal(stagedReadback.status,200);
@@ -168,7 +210,7 @@ try{
   await shot(desktop.page,'reply-desktop');
   assert.deepEqual(desktop.errors,[]);
   await desktop.context.close();
-  console.log('ACTUAL web completion Chromium: no backend → owner selects detected fixed launcher → stale identity refused → staged explicit restart → first native fixture reply passed.');
+  console.log('ACTUAL web completion Chromium: phone/fold/desktop first-run controls, larger-text stress, refresh focus, no backend → owner selects detected fixed launcher → stale identity refused → staged explicit restart → first native fixture reply passed.');
 }finally{
   if(browser)await browser.close();
   await halt();
