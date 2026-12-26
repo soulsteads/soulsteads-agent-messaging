@@ -19,6 +19,8 @@ use std::{
 };
 use tokio::sync::{Mutex, broadcast, mpsc, watch};
 
+const BOUND_SESSION_READ_TIMEOUT: Duration = Duration::from_secs(1);
+
 #[derive(Default)]
 struct State {
     session: Option<String>,
@@ -261,7 +263,26 @@ impl Client {
         options
     }
     pub async fn commands(&self) -> Vec<Value> {
-        self.inner.state.lock().await.commands.clone()
+        self.with_commands(<[Value]>::to_vec).await
+    }
+    pub(crate) async fn with_commands<T>(&self, read: impl FnOnce(&[Value]) -> T) -> T {
+        read(&self.inner.state.lock().await.commands)
+    }
+    #[cfg(unix)]
+    pub(crate) fn same_transport(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+    #[cfg(unix)]
+    pub(crate) async fn with_bound_commands<T: Default>(
+        &self,
+        session: &str,
+        read: impl FnOnce(&[Value]) -> T,
+    ) -> T {
+        let state = self.inner.state.lock().await;
+        if self.inner.closed.load(Ordering::SeqCst) || state.session.as_deref() != Some(session) {
+            return T::default();
+        }
+        read(&state.commands)
     }
     pub async fn queued_inputs(&self) -> Result<Vec<Value>> {
         let session = self.session().await?;
@@ -381,6 +402,18 @@ impl Client {
         Ok(result["data"].clone())
     }
 
+    /// Read the exact attached session without refreshing model or command caches.
+    #[cfg(unix)]
+    pub(crate) async fn probe_bound_session(&self, session: &str) -> bool {
+        if self.session_id().await.as_deref() != Some(session) {
+            return false;
+        }
+        matches!(
+            tokio::time::timeout(BOUND_SESSION_READ_TIMEOUT, self.info(session)).await,
+            Ok(Ok(_))
+        )
+    }
+
     pub(crate) async fn refresh_bound_model(&self, session: &str) -> bool {
         // A live child and cached choices are not a current model receipt.
         // Read the exact session once, within the interaction deadline.
@@ -404,7 +437,7 @@ impl Client {
             };
             model_reference(&model)
         };
-        let Ok(Ok(model)) = tokio::time::timeout(Duration::from_secs(1), read).await else {
+        let Ok(Ok(model)) = tokio::time::timeout(BOUND_SESSION_READ_TIMEOUT, read).await else {
             return false;
         };
         let mut state = self.inner.state.lock().await;

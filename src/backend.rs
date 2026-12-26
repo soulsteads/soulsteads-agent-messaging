@@ -202,6 +202,24 @@ impl Client {
     pub async fn commands(&self) -> Vec<Value> {
         dispatch_async!(self, commands)
     }
+    #[cfg(unix)]
+    pub(crate) async fn with_bound_commands<T: Default>(
+        &self,
+        expected: &str,
+        read: impl FnOnce(&[Value]) -> T,
+    ) -> T {
+        match self {
+            Self::Acp(client) => {
+                if client.transport_closed()
+                    || client.session_id().await.as_deref() != Some(expected)
+                {
+                    return T::default();
+                }
+                client.with_commands(read).await
+            }
+            Self::Native(client) => client.with_bound_commands(expected, read).await,
+        }
+    }
     pub async fn new_session(&self) -> Result<String> {
         dispatch_async!(self, new_session)
     }

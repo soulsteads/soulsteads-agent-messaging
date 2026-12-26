@@ -1660,7 +1660,7 @@ impl Bridge {
         }
     }
 
-    #[cfg(feature = "agent-network")]
+    #[cfg(any(unix, feature = "agent-network"))]
     async fn attached_conversation(
         &self,
         platform: &str,
@@ -1671,6 +1671,53 @@ impl Bridge {
             .await
             .get(&format!("{platform}\0{context}"))
             .cloned()
+    }
+
+    /// Read advertised commands from the exact already-attached Workspace
+    /// session. Discovery must not start or recover a harness.
+    #[cfg(unix)]
+    pub(crate) async fn workspace_command_catalog<T: Default>(
+        &self,
+        id: uuid::Uuid,
+        backend: &str,
+        project: impl FnOnce(&[Value]) -> T,
+    ) -> T {
+        let context = id.to_string();
+        let Some(slot) = self.attached_conversation("workspace", &context).await else {
+            return T::default();
+        };
+        // Never queue a menu read behind session open, switch, or retirement.
+        let Ok(state) = slot.try_lock() else {
+            return T::default();
+        };
+        let Some(client) = state.client.as_ref().filter(|_| state.backend == backend) else {
+            return T::default();
+        };
+        let Ok(Some(saved)) = self.store.get("workspace", &context, backend) else {
+            return T::default();
+        };
+        if let Client::Native(native) = client {
+            let native = native.clone();
+            // Probe without holding the conversation lock. A switch or
+            // retirement during the read invalidates the old snapshot.
+            drop(state);
+            if !native.probe_bound_session(&saved.session_id).await {
+                return T::default();
+            }
+            let Ok(state) = slot.try_lock() else {
+                return T::default();
+            };
+            let Some(client @ Client::Native(attached)) =
+                state.client.as_ref().filter(|_| state.backend == backend)
+            else {
+                return T::default();
+            };
+            if !attached.same_transport(&native) {
+                return T::default();
+            }
+            return client.with_bound_commands(&saved.session_id, project).await;
+        }
+        client.with_bound_commands(&saved.session_id, project).await
     }
 
     /// Execute a sealed, in-process request against an already attached owner.

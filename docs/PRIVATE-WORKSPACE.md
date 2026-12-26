@@ -124,9 +124,29 @@ Type `/` in the message box to browse workspace commands. Use the arrow keys and
 - `/status` shows the current turn status. `/stop` (also `/cancel`) requests cancellation in the current chat, just like the **Stop** button.
 - `/backend` opens host-approved choices for a new chat. If none are enrolled, it opens the authenticated default-backend editor when enabled. Existing chats keep their backend.
 - `/model` (also `/models`) opens the authenticated model-default editor for the confirmed direct-chat backend when enabled. Changes require a separate save and apply to new sessions, not the current live session. `/model status` explains the limits of live model verification. For a Home-profile chat, use **Review linked profile** in **Chat options**; the direct backend defaults do not control its model.
-- `/help` (also `/commands`) shows the menu.
+- `/help` (also `/commands`) or the **Commands** button shows the menu. `/commands all` shows the same menu and tells you when no additional backend commands are available.
 
-The workspace handles these exact command names locally. Other slash-prefixed messages are sent to your selected agent like ordinary messages; agent-native command support depends on the backend. Matrix and Mattermost connector commands are not available in this workspace unless documented above.
+The menu includes Workspace commands by default. It also shows commands advertised by the selected chat’s attached backend session when available, marked **Backend**. Selecting a backend entry fills the draft; add any arguments and send it explicitly. Opening the menu never starts or resumes a backend. A fresh chat or a just-restarted gateway may therefore show only Workspace commands until the first turn opens a session. Archived chats and chats without a retained backend session don’t show a backend catalog.
+
+Workspace controls take precedence over commands with the same name. Other slash-prefixed messages are sent to your selected agent like ordinary messages; whether the backend executes them depends on that backend. The browser menu doesn’t provision slash commands on external chat services.
+
+### Claude Code
+
+Set the agent's `acp.defaultBackend` to `claude`, or enroll `claude` as an
+approved choice for new chats. Install Claude Code and configure its credentials
+for the account that runs Messaging. To use a specific executable or project,
+set `acp.backends.claude.env.CLAUDE_CODE_EXECUTABLE` to its absolute path or
+`acp.backends.claude.agentHome` to the existing project directory, respectively.
+Keep the native Claude configuration and history available to the service on
+restart; the Messaging transcript alone cannot restore Claude's context.
+
+The menu can show project skills advertised by Claude's non-interactive session.
+It does not expose every command from the terminal UI. In particular, the
+Workspace `/model` control is not Claude's live model picker. With Workspace
+tool approvals enabled, a supported shell request can be approved once or
+denied. Native `Write` and `Edit` requests that require approval cannot be
+approved from Workspace. Claude's existing native permission rules still apply
+to operations that don't request approval.
 
 ## Choose an approved backend for a new chat
 
@@ -712,6 +732,19 @@ An older binary cannot read the SQLite database. Downgrading requires explicitly
 Run `cargo test --locked --test private_workspace` on Unix. This exercises the real socket, loopback-origin configuration and the local agent fixture. Run `python3 tests/private_workspace_ingress.py` with `nginx` and `htpasswd` installed to separately check the example proxy's authentication and header forwarding against a disposable upstream. That test does not qualify any actual deployment.
 
 CI runs `node tests/fixtures/browser-workspace.mjs` with Playwright and Chromium on direct loopback HTTP. With `SOULSTEADS_WORKSPACE_TEST_HTTPS=1` the same test exercises the optional Nginx/HTTPS path, which also needs Nginx and OpenSSL. Both use temporary state and a local test agent at desktop and narrow widths.
+
+For an opt-in check of the real Claude Code CLI, run the following with Playwright
+and Chromium available in an isolated, loopback-only environment:
+
+```sh
+node tests/fixtures/browser-claude-code.mjs /path/to/soulsteads-messaging /path/to/claude
+```
+
+The fixture uses a disposable Claude home, a synthetic credential, and a local
+Messages API peer. It checks project-skill discovery and invocation, shell
+approval and denial, refusal of a native Write request, and native session
+continuity after restarting Messaging. It does not exercise live Anthropic
+authentication or billing.
 
 ### Goal status acceptance
 

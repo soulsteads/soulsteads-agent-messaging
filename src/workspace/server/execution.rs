@@ -4,8 +4,80 @@ use crate::{
     runtime::{Bridge, WorkspaceBinding},
 };
 use serde_json::{Value, json};
-use std::path::Path;
+use std::{collections::HashSet, path::Path};
 use uuid::Uuid;
+
+/// Advertisements are display data, not authority to run a command. Publish
+/// only bounded, non-conflicting composer tokens and labels.
+pub(super) fn command_catalog(commands: &[Value]) -> Vec<Value> {
+    fn label(value: &Value, limit: usize) -> String {
+        value
+            .as_str()
+            .unwrap_or("")
+            .chars()
+            .take(limit)
+            .filter(|c| {
+                !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
+            .collect::<String>()
+            .trim()
+            .to_owned()
+    }
+    let mut names = HashSet::new();
+    commands
+        .iter()
+        .take(512)
+        .filter_map(|command| {
+            let name = command["name"].as_str()?;
+            if name.len() > 128
+                || !name
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_alphanumeric)
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+            {
+                return None;
+            }
+            let name = format!("/{name}");
+            if super::workspace_control_prompt(&name) || !names.insert(name.to_ascii_lowercase()) {
+                return None;
+            }
+            Some(
+                json!({"name":name, "description":label(&command["description"], 160),
+                "hint":label(&command["input"]["hint"], 80)}),
+            )
+        })
+        .take(96)
+        .collect()
+}
+
+#[test]
+fn native_command_catalog_projects_only_bounded_composer_fields() {
+    let commands = [
+        json!({"name":"SKILL:example", "description":"ö".repeat(170),
+            "input":{"hint":"  text\u{202e}  ","arguments":"not for display"},"path":"not for display"}),
+        json!({"name":"skill:example","description":"duplicate"}),
+        json!({"name":"MoDeL"}),
+        json!({"name":"path/file"}),
+        json!({"name":"a".repeat(129)}),
+        json!({"name":"not a token"}),
+        json!({"name":"/status"}),
+    ];
+    assert_eq!(
+        command_catalog(&commands),
+        [json!({"name":"/SKILL:example",
+        "description":"ö".repeat(160),"hint":"text"})]
+    );
+    let many = (0..513)
+        .map(|i| json!({"name":format!("cmd-{i}")}))
+        .collect::<Vec<_>>();
+    assert_eq!(command_catalog(&many).len(), 96);
+    let mut beyond_scan = vec![json!({"name":"status"}); 512];
+    beyond_scan.push(json!({"name":"late"}));
+    assert!(command_catalog(&beyond_scan).is_empty());
+}
 
 pub(super) fn view(
     bridge: &Bridge,

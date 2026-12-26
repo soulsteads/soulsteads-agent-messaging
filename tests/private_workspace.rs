@@ -1765,6 +1765,98 @@ fn native_fixture(flag: Option<&str>) -> Fixture {
 }
 
 #[tokio::test]
+async fn workspace_hides_cached_native_commands_after_owned_server_exits() {
+    let mut f = native_fixture(Some("NATIVE_FIXTURE_MODEL_LIFETIME"));
+    let root = f.root.path();
+    // Reuse the real native HTTP/SSE fixture, adding a read-only request audit
+    // and a switchable mismatched session receipt for this test alone.
+    let audit = r#"
+import http.server, os, pathlib, runpy, sys
+root = pathlib.Path(os.environ['NATIVE_FIXTURE_ROOT'])
+
+class AuditedServer(http.server.ThreadingHTTPServer):
+    def __init__(self, address, handler):
+        class AuditedHandler(handler):
+            def handle_api(self):
+                if self.path != '/api/event':
+                    with (root / 'catalog-requests').open('a') as requests:
+                        requests.write(f'{self.command} {self.path}\n')
+                super().handle_api()
+
+            def reply(self, body=None, status=200):
+                if (root / 'catalog-foreign').exists() and self.command == 'GET' and self.path.startswith('/api/session/ses_') and self.path.count('/') == 3 and status == 200:
+                    body = {'data': dict(body['data'], id='ses_foreign')}
+                super().reply(body, status)
+
+        super().__init__(address, AuditedHandler)
+
+http.server.ThreadingHTTPServer = AuditedServer
+runpy.run_path(sys.argv.pop(1), run_name='__main__')
+"#;
+    let args = f.manifest["agents"][0]["config"]["acp"]["args"]
+        .as_array_mut()
+        .unwrap();
+    args.splice(..0, [json!("-B"), json!("-c"), json!(audit)]);
+    fs::write(&f.config, f.manifest.to_string()).unwrap();
+
+    let (service, client) = f.start().await;
+    let starts_path = root.join("native-model-starts");
+    let requests_path = root.join("catalog-requests");
+    let initial = wait_for_detail(&client, RESEARCH_CHAT, |_| true).await;
+    assert!(initial.get("nativeCommands").is_none());
+    assert!(!starts_path.exists(), "opening chat launched a backend");
+
+    fs::write(root.join("release"), "").unwrap();
+    let (path, _) = start_fixture_turn(&client, "Establish native commands").await;
+    let settled =
+        wait_for_detail(&client, &path, |doc| doc["turns"][0]["state"] != "running").await;
+    assert_eq!(settled["turns"][0]["state"], "completed");
+    let healthy = wait_for_detail(&client, RESEARCH_CHAT, |doc| {
+        doc["nativeCommands"]
+            .as_array()
+            .is_some_and(|commands| commands.iter().any(|row| row["name"] == "/fixture"))
+    })
+    .await;
+    assert_eq!(healthy["id"], settled["id"]);
+    let before = fs::read_to_string(&requests_path).unwrap();
+    let starts = fs::read_to_string(&starts_path).unwrap();
+    assert_eq!(starts.lines().count(), 1);
+    let state_path = root.join("native-state.json");
+    let state_before = fs::read(&state_path).unwrap();
+    let state: Value = serde_json::from_slice(&state_before).unwrap();
+    let sessions = state["sessions"].as_object().unwrap();
+    assert_eq!(sessions.len(), 1);
+    let session = sessions.keys().next().unwrap();
+    let checked_healthy = wait_for_detail(&client, RESEARCH_CHAT, |_| true).await;
+    assert_eq!(checked_healthy["nativeCommands"], healthy["nativeCommands"]);
+
+    fs::write(root.join("catalog-foreign"), "").unwrap();
+    let foreign = wait_for_detail(&client, RESEARCH_CHAT, |_| true).await;
+    fs::remove_file(root.join("catalog-foreign")).unwrap();
+    fs::write(root.join("native-model-stop"), "").unwrap();
+    wait_for_file(&root.join("native-model-exited")).await;
+
+    let disconnected = wait_for_detail(&client, RESEARCH_CHAT, |_| true).await;
+    assert_eq!(disconnected["id"], healthy["id"]);
+    assert_eq!(disconnected["executionContext"]["binding"], "saved");
+    let after = fs::read_to_string(&requests_path).unwrap();
+    assert_eq!(fs::read(&state_path).unwrap(), state_before);
+    assert_eq!(fs::read_to_string(&starts_path).unwrap(), starts);
+    // The already-disconnected transport can report interrupt failure during
+    // shutdown, independently of listener cleanup and child reap.
+    let _ = service.stop_status().await;
+    assert!(!f.dir.join("workspace.sock").exists());
+    assert!(
+        disconnected.get("nativeCommands").is_none(),
+        "exited native backend still advertises cached commands: {}",
+        disconnected["nativeCommands"]
+    );
+    assert!(foreign.get("nativeCommands").is_none(), "foreign receipt");
+    let expected = format!("GET /api/session/{session}\n");
+    assert_eq!(after.strip_prefix(&before).unwrap(), expected.repeat(2));
+}
+
+#[tokio::test]
 async fn workspace_cancellation_during_native_preparation_prevents_dispatch() {
     let f = native_fixture(Some("NATIVE_FIXTURE_HOLD_PROMPT_PREPARATION"));
     let (service, client) = f.start().await;
