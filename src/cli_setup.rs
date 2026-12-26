@@ -144,6 +144,65 @@ fn yes(terminal: &mut File, label: &str) -> Result<bool> {
     }
 }
 
+pub(crate) const FIRST_REPLY_GUIDANCE: &str = "Before enabling optional chat apps, start Messaging and get a real reply in Private Workspace. Save app credentials while disabled; explicitly test token-based identity separately, then enable and restart. WhatsApp pairs after startup. Offline setup cannot verify model replies, app authentication or message delivery.";
+pub(crate) const HOST_MANAGED_MODEL_GUIDANCE: &str = "Generated model correction is host managed while an external connector is enabled. Stop Messaging and review the saved model, approved endpoint and connector plan on the host; this command will not change them automatically.";
+
+pub(crate) fn external_connectors_enabled(agent: &Value) -> bool {
+    agent["connectors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|row| row["id"] != "web" && row["enabledInConfig"] == true)
+}
+
+pub(crate) fn readiness(agent: &Value) -> Value {
+    let default = agent["defaultBackend"].as_str();
+    let selected = agent["backends"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|row| row["id"].as_str() == default && default.is_some());
+    let model = match selected {
+        Some(row) if row["sessionDefaults"]["model"].is_string() => "saved",
+        Some(_) => "runtime_managed",
+        None => "unconfigured",
+    };
+    json!({"defaultModel":model,"modelReply":"not_checked_offline","externalConnectorsEnabled":external_connectors_enabled(agent),"generatedModelConfigured":selected.is_some_and(|row| row["generatedModelConfigured"] == true)})
+}
+
+pub(crate) fn first_reply_summary(agent: &Value) -> Vec<&'static str> {
+    let summary = readiness(agent);
+    let model = match summary["defaultModel"].as_str() {
+        Some("saved") => "Default model: saved; actual model reply not checked offline.",
+        Some("runtime_managed") => {
+            "Default model: runtime managed; actual model reply not checked offline."
+        }
+        _ => "Default model: not configured; actual model reply not checked offline.",
+    };
+    let mut lines = vec![model, FIRST_REPLY_GUIDANCE];
+    if summary["externalConnectorsEnabled"] == true {
+        lines.push("External chat apps are enabled in saved settings; running activation and delivery are not checked.");
+        if summary["generatedModelConfigured"] == true {
+            lines.push(HOST_MANAGED_MODEL_GUIDANCE);
+        }
+    }
+    lines
+}
+
+pub(crate) fn credential_summary(connector: &Value) -> &'static str {
+    if connector.get("unavailable").is_some() {
+        "credentials unavailable in this build"
+    } else if connector["id"] == "web" {
+        "owner login is separate"
+    } else if connector["usesPairing"] == true {
+        "linked-device pairing; not checked offline"
+    } else if connector["credentialConfigured"] == true {
+        "credentials configured; authentication not checked offline"
+    } else {
+        "credentials missing or unresolved; authentication not checked offline"
+    }
+}
+
 pub(crate) fn interactive_connector(
     connector: &str,
 ) -> Result<(Map<String, Value>, Map<String, Value>)> {
@@ -221,6 +280,7 @@ pub(crate) fn interactive_connector(
             details.insert(key.to_owned(), json!(input));
         }
     }
+    writeln!(terminal, "{FIRST_REPLY_GUIDANCE}")?;
     let enabled = yes(
         &mut terminal,
         "Enable this connector when Messaging starts? [y/N]",
@@ -328,6 +388,7 @@ pub(crate) async fn wizard(path: &std::path::Path, agent: &str) -> Result<()> {
             writeln!(tty, "\nSaved default backend: {}. No live connection checked.",
                 selected["defaultBackend"].as_str().unwrap_or("unconfigured"))?;
             let replacement_supported=agent=="local" && status["generatedModelReplacementSupported"]==true;
+            for line in first_reply_summary(selected) { writeln!(tty, "{line}")?; }
             writeln!(tty, "1. Backend, model and reasoning effort\n2. Native Harness endpoint preset\n3. Agent working directory\n4. Chat connector\n5. Finish")?;
             if replacement_supported {
                 writeln!(tty, "6. Correct generated native Harness model (same reviewed endpoint, new chat)")?;
@@ -438,8 +499,8 @@ pub(crate) async fn wizard(path: &std::path::Path, agent: &str) -> Result<()> {
                     writeln!(tty, "Optional chat connectors (saved status; not authenticated):")?;
                     for row in selected["connectors"].as_array().into_iter().flatten()
                         .filter(|row| row["id"] != "web" && row.get("unavailable").is_none()) {
-                        writeln!(tty, "  {}: {}", row["id"].as_str().unwrap_or_default(),
-                            if row["enabledInConfig"] == true { "enabled" } else { "disabled" })?;
+                        writeln!(tty, "  {}: {}; {}", row["id"].as_str().unwrap_or_default(),
+                            if row["enabledInConfig"] == true { "enabled in saved config" } else { "disabled in saved config" }, credential_summary(row))?;
                     }
                     let connector = prompt(&mut tty, "Connector ID (blank to skip)")?;
                     let connector = connector.trim().to_owned();

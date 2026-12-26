@@ -24,6 +24,20 @@ async function get(page,path){const result=await page.evaluate(async path=>{cons
 async function request(page,method,path,data){const response=await page.evaluate(async({method,path,data})=>{const r=await fetch(path,{method,credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});return{status:r.status,text:await r.text()}},{method,path,data});assert.ok(!response.text.includes('synthetic-wrong-model-key')&&!response.text.includes('synthetic-correct-model-key'));return response;}
 async function treeDigest(root){const rows=[];async function visit(dir,prefix=''){for(const entry of (await readdir(dir,{withFileTypes:true})).sort((a,b)=>a.name.localeCompare(b.name))){const child=join(dir,entry.name),name=prefix+entry.name;if(entry.isDirectory()){await visit(child,name+'/');}else if(entry.isFile()){rows.push([name,createHash('sha256').update(await readFile(child)).digest('hex')]);}else assert.fail('Unexpected native state entry');}}await visit(root);return rows;}
 async function shot(page,name){if(capture){await mkdir(capture,{recursive:true});await page.screenshot({path:join(capture,(method==='cli'?'cli-':'')+failure+'-'+name+'.png'),animations:'disabled'})}}
+const syntheticAppToken='synthetic-private-chat-credential';
+function cli(args,input){
+ const result=spawnSync(binary,['--config',manifest,'workspace','configure',...args],{cwd:setup,env,encoding:'utf8',input,stdio:['pipe','pipe','pipe']});
+ assert.ifError(result.error);assert.ok(!(result.stdout+result.stderr).includes('synthetic-'));return result;
+}
+function savedReadiness(expectedEnabled){
+ const checked=cli(['status','--json']);assert.equal(checked.status,0,checked.stderr);
+ const status=JSON.parse(checked.stdout),discord=status.agent.connectors.find(row=>row.id==='discord');
+ assert.deepEqual(status.readiness,{defaultModel:'saved',modelReply:'not_checked_offline',externalConnectorsEnabled:expectedEnabled,generatedModelConfigured:true});
+ assert.equal(status.connectionVerified,false);assert.equal(discord.enabledInConfig,expectedEnabled);assert.equal(discord.credentialConfigured,true);assert.equal(discord.setupConfigured,true);assert.equal(discord.connectionVerified,false);assert.equal(discord.liveStatus.state,'not_checked');
+ assert.equal(status.generatedModelReplacementSupported,expectedEnabled?undefined:true);
+ const text=cli(['status']);assert.equal(text.status,0,text.stderr);assert.match(text.stdout,/actual model reply not checked offline/);assert.match(text.stdout,/get a real reply in Private Workspace/);assert.match(text.stdout,/credentials configured; authentication not checked offline/);
+ if(expectedEnabled)assert.match(text.stdout,/Generated model correction is host managed while an external connector is enabled/);
+}
 try{
  await mkdir(binDir,{mode:0o700});await copyFile(harness,native);await chmod(native,0o700);
  provider=spawn('python3',[join(here,'harness_model_recovery_provider.py'),audit],{stdio:['ignore','pipe','ignore']});const [line]=await once(provider.stdout,'data');const providerPort=Number(String(line).trim());assert.ok(Number.isInteger(providerPort)&&providerPort>0);env.HARNESS_BASE_URL='http://127.0.0.1:'+providerPort+'/v1';
@@ -33,7 +47,12 @@ try{
  const first=await visit();await first.page.getByLabel('One-time enrollment code',{exact:true}).fill(code);await first.page.getByLabel('Username',{exact:true}).fill('fixture-owner');await first.page.getByLabel('Password',{exact:true}).fill(password);
  const enrolled=first.page.waitForResponse(r=>r.request().method()==='POST'&&new URL(r.url()).pathname==='/owner/enroll');await first.page.getByRole('button',{name:'Create account',exact:true}).click();assert.equal((await enrolled).status(),303);await delay(550);await login(first);
  await first.page.getByRole('button',{name:'Continue setup',exact:true}).click();const panel=first.page.locator('#workspace-configuration');await panel.getByRole('combobox',{name:'Backend for your first agent',exact:true}).selectOption('soulsteads');await panel.getByLabel('Model ID',{exact:true}).fill(model);await panel.getByRole('combobox',{name:'Model API key',exact:true}).selectOption('provided');await panel.getByLabel('API key',{exact:true}).fill(key);
- const saved=first.page.waitForResponse(r=>r.request().method()==='POST'&&new URL(r.url()).pathname==='/api/configuration/complete-setup');await panel.getByRole('button',{name:'Save backend and continue',exact:true}).click();assert.equal((await saved).status(),200);await panel.getByRole('heading',{name:'Backend saved · restart required',exact:true}).waitFor();await first.context.close();await halt(child);await start();
+ const saved=first.page.waitForResponse(r=>r.request().method()==='POST'&&new URL(r.url()).pathname==='/api/configuration/complete-setup');await panel.getByRole('button',{name:'Save backend and continue',exact:true}).click();assert.equal((await saved).status(),200);await panel.getByRole('heading',{name:'Backend saved · restart required',exact:true}).waitFor();await first.context.close();await halt(child);
+ if(method==='cli'){
+   const staged=cli(['connector','discord','--disable','--allow-user','123456789','--details-stdin'],JSON.stringify({botToken:syntheticAppToken}));assert.equal(staged.status,0,staged.stderr);
+   savedReadiness(false);assert.equal(JSON.parse(await readFile(manifest)).agents[0].config.discord.enabled,false);
+ }
+ await start();
  let active=await visit();await login(active);const message=active.page.getByRole('textbox',{name:'Message',exact:true});await message.fill('Controlled wrong model setup');await active.page.getByRole('button',{name:'Send message'}).click();let chat;
  for(let i=0;i<100;i++){chat=await get(active.page,'/api/agents/local/chat');if(chat.turns?.length && !['running','queued','pending'].includes(chat.turns.at(-1).state))break;await delay(150)}
  assert.ok(chat.turns?.length);const turn=chat.turns.at(-1);assert.notEqual(turn.state,'completed');const observed=(await readFile(audit,'utf8')).trim();assert.equal(observed,failure==='key'?'credential_refused':'model_not_found');
@@ -90,7 +109,7 @@ try{
    assert.deepEqual(await readFile(oldProfile.args[1]),oldToml);assert.deepEqual(await treeDigest(oldHome),oldState);
    assert.deepEqual(await readFile(join(workspace,'workspace.json')),journal);assert.deepEqual(await readFile(join(workspace,'workspace-owner.json')),originalOwner);
    assert.equal((await readFile(audit,'utf8')).trim(),observed);
-   env.HARNESS_API_KEY=cliEnv.HARNESS_API_KEY;await start();
+   env.HARNESS_API_KEY=cliEnv.HARNESS_API_KEY;savedReadiness(false);await start();
  }else{
  let capturedBlank=false;
  async function fillReplacement(){await card.getByRole('button',{name:'Correct model or API key',exact:true}).click();await card.getByLabel('New model ID',{exact:true}).fill('qa-correct-model');const auth=card.getByRole('combobox',{name:'New model API key',exact:true});assert.equal(await auth.inputValue(),'');await auth.selectOption('provided');const token=card.getByLabel('New API key',{exact:true});assert.equal(await token.inputValue(),'');if(capture&&!capturedBlank){await mkdir(capture,{recursive:true});await card.locator('form.setup-harness-fields').screenshot({path:join(capture,failure+'-correction-form-blank.png'),animations:'disabled'});capturedBlank=true;}const save=card.getByRole('button',{name:'Save replacement profile',exact:true});assert.equal(await save.isDisabled(),true);await token.fill('synthetic-correct-model-key');assert.equal(await save.isDisabled(),true);await card.getByRole('checkbox',{name:'I understand that I must restart and start a new chat. Existing history is retained.'}).check();return save;}
@@ -122,5 +141,19 @@ try{
  await ready.page.getByRole('button',{name:'Configuration',exact:true}).click();await ready.page.getByRole('button',{name:'Review model and endpoint',exact:true}).click();await ready.page.getByText('Model replied successfully this run',{exact:true}).waitFor();await shot(ready.page,'verified-reply-status');
  assert.equal((await get(ready.page,'/api/configuration')).agents[0].backends.find(b=>b.id==='soulsteads').modelReplyVerifiedThisRun,true);
  assert.deepEqual(ready.errors,[]);await ready.context.close();await halt(child);await start();const reopened=await visit();await login(reopened);assert.equal((await get(reopened.page,'/api/agents/local/chat')).turns[0].reply,'Corrected model fixture reply');assert.equal((await get(reopened.page,'/api/configuration')).agents[0].backends.find(b=>b.id==='soulsteads').modelReplyVerifiedThisRun,false);await reopened.context.close();
+ if(method==='cli'){
+   // Actual Workspace reply and archived transcript were observed above.
+   // Explicitly enable the separate saved app only while stopped, with no
+   // external identity test, connector startup or message delivery here.
+   await halt(child);const journal=await readFile(join(workspace,'workspace.json')),owner=await readFile(join(workspace,'workspace-owner.json'));
+   const before=JSON.parse(await readFile(manifest));savedReadiness(false);
+   const enabled=cli(['connector','discord','--enable']);assert.equal(enabled.status,0,enabled.stderr);assert.match(enabled.stdout,/get a real reply in Private Workspace/);savedReadiness(true);
+   const after=JSON.parse(await readFile(manifest));assert.equal(after.agents[0].config.discord.enabled,true);assert.equal(after.agents[0].config.discord.botToken,syntheticAppToken);
+   after.agents[0].config.discord.enabled=false;assert.deepEqual(after,before);
+   assert.deepEqual(await readFile(join(workspace,'workspace.json')),journal);assert.deepEqual(await readFile(join(workspace,'workspace-owner.json')),owner);
+   const frozen=await readFile(manifest);const refused=cli(['model','--protocol','openai-compat','--model','not-allowed','--no-key','--confirm']);assert.notEqual(refused.status,0);assert.match(refused.stderr,/Generated model correction is host managed/);assert.deepEqual(await readFile(manifest),frozen);
+   assert.deepEqual((await readFile(audit,'utf8')).trim().split('\n'),[observed,'ok']);
+   console.log('ACTUAL saved disabled connector throughout correction, verified Workspace reply and archived history before separate stopped enable; no connector startup or external authentication claimed.');
+ }
  console.log('ACTUAL '+method+' wrong '+failure+' corrected: provider refused first turn; '+(method==='web'?'staged/cancel/reselect':'stopped CLI confirmation, live and endpoint refusal, byte-identical journal')+' and explicit restart/new chat, old provider dispatch refused, archived native history retained, actual new reply and verification status passed.');
 }finally{if(browser)await browser.close();await halt(child);await halt(provider);await rm(root,{recursive:true,force:true})}

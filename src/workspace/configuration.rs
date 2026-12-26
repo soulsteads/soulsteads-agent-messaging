@@ -201,6 +201,11 @@ impl ConfigurationEditor {
                         let mut info = json!({"id":id,"launcherAvailable":valid_backend(&agent.config,id,&environment).is_ok(),
                             "sessionDefaults":defaults});
                         if *id == "soulsteads" {
+                            // Saved-only classification; do not return the generated endpoint,
+                            // credential or profile identity through offline setup status.
+                            if crate::backend::harness_generated::Generated::read(&agent.config["acp"]["backends"]["soulsteads"]).ok().flatten().is_some() {
+                                info["generatedModelConfigured"] = true.into();
+                            }
                             if let Some(catalog) = profile.and_then(|profile| Catalog::read(profile).ok().flatten()) {
                                 info["endpointPresets"] = catalog.view();
                             }

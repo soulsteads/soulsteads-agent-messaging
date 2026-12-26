@@ -1575,8 +1575,14 @@ async fn configure_workspace_cli(
         anyhow::ensure!(agent == "local", "Model correction is only available for the dedicated local generated Harness profile.");
         let (status, reviewed) = ConfigurationEditor::inspect_setup_revision(&path, std::env::vars().collect())
             .map_err(|_| anyhow::anyhow!("Check the saved owner-only Workspace manifest and environment"))?;
-        anyhow::ensure!(status["generatedModelReplacementSupported"] == true,
-            "Only a dedicated local generated Harness profile can be corrected through this command. Reviewed host profiles and presets stay host managed.");
+        if status["generatedModelReplacementSupported"] != true {
+            let selected = status["agents"].as_array().into_iter().flatten().find(|row| row["id"].as_str() == Some(agent));
+            if selected.is_some_and(|row| {
+                let readiness=cli_setup::readiness(row);
+                readiness["generatedModelConfigured"] == true && readiness["externalConnectorsEnabled"] == true
+            }) { bail!("{}", cli_setup::HOST_MANAGED_MODEL_GUIDANCE); }
+            bail!("Only a dedicated local generated Harness profile can be corrected through this command. Reviewed host profiles and presets stay host managed.");
+        }
         cli_setup::replace_native_model(&path, agent, protocol, model, *host_key, reviewed)?;
         println!("{}", cli_setup::MODEL_REPLACEMENT_SAVED);
         return Ok(());
@@ -1684,7 +1690,7 @@ async fn configure_workspace_cli(
             .context("Choose a saved Workspace agent with --agent")?;
         let replacement_supported = agent == "local" && status["generatedModelReplacementSupported"] == true;
         if json {
-            let mut view = serde_json::json!({"source":"saved_manifest","setupOnly":false,"connectionVerified":false,"agent":selected});
+            let mut view = serde_json::json!({"source":"saved_manifest","setupOnly":false,"connectionVerified":false,"agent":selected,"readiness":cli_setup::readiness(selected)});
             if replacement_supported {
                 view["generatedModelReplacementSupported"] = true.into();
             }
@@ -1700,6 +1706,7 @@ async fn configure_workspace_cli(
                     .as_str()
                     .unwrap_or("unconfigured")
             );
+            for line in cli_setup::first_reply_summary(selected) { println!("{line}"); }
             if replacement_supported {
                 println!("Generated native model supports owner-confirmed correction while stopped: workspace configure model --help. New profile, same reviewed endpoint, old chat retained.");
             }
@@ -1769,13 +1776,14 @@ async fn configure_workspace_cli(
                     "disabled in saved config"
                 };
                 println!(
-                    "  {}: {state}; setup {}",
+                    "  {}: {state}; setup {}; {}",
                     connector["id"].as_str().unwrap_or_default(),
                     if connector["setupConfigured"] == true {
                         "configured"
                     } else {
                         "incomplete or unavailable"
-                    }
+                    },
+                    cli_setup::credential_summary(connector)
                 );
                 for limit in connector["attachmentLimits"]
                     .as_array()
@@ -1878,6 +1886,7 @@ async fn configure_workspace_cli(
                 !values.is_empty() || !details.is_empty(),
                 "Choose --enable, --disable, --allow-user, or --details-stdin"
             );
+            if values.get("enabled").and_then(serde_json::Value::as_bool) == Some(true) { println!("{}", cli_setup::FIRST_REPLY_GUIDANCE); }
             OfflineChange::Connector {
                 connector,
                 values,

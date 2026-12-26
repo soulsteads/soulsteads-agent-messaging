@@ -91,8 +91,23 @@ started, and old chat/profile data are retained; restart and start a new chat
 to test actual model access. Reviewed existing host Harness profiles and
 endpoint presets keep their existing host-managed workflow.
 
-**Connect a chat app.** For an interactive terminal, choose a connector and
-follow the prompts. Credentials are not echoed, and cancelling or declining
+**Connect a chat app after your first Workspace reply.** Save the optional
+connector credentials and explicit allowed users with the connector disabled.
+Start Messaging and get an actual reply in Private Workspace first; a saved
+model and an available launcher do not prove the provider works. If using a
+bot-token connector, stop Messaging and explicitly run its supported
+`workspace configure test` identity check before enabling it. Authentication
+success does not prove delivery, and the offline `workspace configure status`
+reports saved credentials, configuration and unchecked model replies, not
+live verification. Whether using the web guide or the terminal, enable and
+restart separately after that first reply, then test delivery in each enabled
+chat app. A generated native profile cannot be corrected with the dedicated correction
+command while an external connector is enabled; review the model, approved
+endpoint and connector configuration on the host. Existing settings are not
+silently changed.
+
+For an interactive terminal, choose a connector and follow the prompts.
+Credentials are not echoed, and cancelling or declining
 confirmation leaves the saved manifest unchanged. This is only staged setup,
 not a provider sign-in or connection test.
 
@@ -106,7 +121,7 @@ the service environment (never in command arguments or a checked-in file).
 Replace the sample user ID below with the user you intend to admit.
 
 ```sh
-soulsteads-messaging workspace configure connector telegram     --enable --allow-user 123456789 --details-stdin < private-telegram.json
+soulsteads-messaging workspace configure connector telegram --disable --allow-user 123456789 --details-stdin < private-telegram.json
 soulsteads-messaging workspace connectors
 ```
 
@@ -118,7 +133,8 @@ the bot and obtaining user IDs. The same JSON input may also contain typed
 advanced connector settings, for example `{"threadIsolation":true}` or
 `{"attachments.maxFilesPerMessage":2}` where supported. Use `--disable` to
 turn a connector off. To explicitly verify the saved credential's identity
-without starting a consumer, first leave the connector disabled:
+without starting a consumer, first leave the connector disabled. After a
+successful Workspace reply, stop Messaging and run:
 
 ```sh
 soulsteads-messaging workspace configure test telegram

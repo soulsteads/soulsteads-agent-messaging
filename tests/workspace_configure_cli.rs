@@ -1681,6 +1681,17 @@ fn generated_model_correction_requires_explicit_choice_and_preserves_old_profile
     let status: Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(status["generatedModelReplacementSupported"], true);
     assert_eq!(status["connectionVerified"], false);
+    assert_eq!(
+        status["readiness"],
+        json!({"defaultModel":"saved","modelReply":"not_checked_offline","externalConnectorsEnabled":false,"generatedModelConfigured":true})
+    );
+    let said = correction(&env, &["status"]);
+    assert!(said.status.success());
+    let text = String::from_utf8_lossy(&said.stdout);
+    assert!(
+        text.contains("Default model: saved; actual model reply not checked offline")
+            && text.contains("get a real reply in Private Workspace")
+    );
     const WIZARD: &[&str] = &["workspace", "configure", "wizard"];
     let mut decline = SetupTerminal::start_args(&root, WIZARD, &env);
     decline.step("Choose a stage", b"6\n");
@@ -1690,6 +1701,10 @@ fn generated_model_correction_requires_explicit_choice_and_preserves_old_profile
     decline.step("Save corrected model", b"n\n");
     decline.step("Choose a stage", b"5\n");
     assert!(decline.finish().success());
+    assert!(
+        String::from_utf8_lossy(&decline.transcript)
+            .contains("get a real reply in Private Workspace")
+    );
     assert_eq!(fs::read(&path).unwrap(), original);
     let mut wizard = SetupTerminal::start_args(&root, WIZARD, &env);
     wizard.step("Choose a stage", b"6\n");
@@ -1751,4 +1766,70 @@ fn generated_model_correction_requires_explicit_choice_and_preserves_old_profile
     assert_eq!(fs::read(old_marker).unwrap(), b"retained old native state");
     assert_eq!(fs::read(new_config).unwrap(), new_toml);
     assert_eq!(fs::read(owner).unwrap(), owner_bytes);
+
+    // A saved disabled connector is not proof of authentication (and does
+    // not make the generated profile ineligible). Never start that synthetic
+    // connector; test the explicit enable transaction and host-managed hint.
+    let mut stage = SetupTerminal::start_args(&root, WIZARD, &env);
+    stage.step("Choose a stage", b"4\n");
+    stage.step("Connector ID", b"discord\n");
+    stage.step("Allowed user IDs", b"123456789\n");
+    stage.step("Bot token (hidden", b"synthetic_private_chat_credential\n");
+    stage.step("Enable this connector", b"n\n");
+    stage.step("Save these settings", b"y\n");
+    stage.step("Choose a stage", b"5\n");
+    assert!(stage.finish().success());
+    let output = String::from_utf8_lossy(&stage.transcript);
+    assert!(output.contains("get a real reply in Private Workspace"));
+    assert!(!output.contains("synthetic_private_chat_credential"));
+    let disabled = correction(&env, &["status", "--json"]);
+    assert!(disabled.status.success());
+    assert!(
+        !String::from_utf8_lossy(&disabled.stdout).contains("synthetic_private_chat_credential")
+    );
+    let disabled: Value = serde_json::from_slice(&disabled.stdout).unwrap();
+    assert_eq!(disabled["generatedModelReplacementSupported"], true);
+    assert_eq!(disabled["readiness"]["externalConnectorsEnabled"], false);
+    let enabled = correction(&env, &["connector", "discord", "--enable"]);
+    assert!(enabled.status.success());
+    assert!(
+        String::from_utf8_lossy(&enabled.stdout).contains("get a real reply in Private Workspace")
+    );
+    let enabled_bytes = fs::read(&path).unwrap();
+    let after = correction(&env, &["status", "--json"]);
+    assert!(after.status.success());
+    let after: Value = serde_json::from_slice(&after.stdout).unwrap();
+    assert_eq!(after["readiness"]["externalConnectorsEnabled"], true);
+    assert_eq!(after["readiness"]["modelReply"], "not_checked_offline");
+    assert_eq!(after["readiness"]["generatedModelConfigured"], true);
+    assert!(after.get("generatedModelReplacementSupported").is_none());
+    let discord = after["agent"]["connectors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "discord")
+        .unwrap();
+    assert_eq!(discord["credentialConfigured"], true);
+    assert_eq!(discord["connectionVerified"], false);
+    let text = correction(&env, &["status"]);
+    assert!(text.status.success());
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains(
+        "Generated model correction is host managed while an external connector is enabled"
+    ));
+    assert!(text.contains("credentials configured; authentication not checked offline"));
+    assert!(!text.contains("synthetic_private_chat_credential"));
+    let refusal = correction(&env, &no_key);
+    assert!(!refusal.status.success());
+    assert!(
+        String::from_utf8_lossy(&refusal.stderr)
+            .contains("Generated model correction is host managed")
+    );
+    assert_eq!(fs::read(&path).unwrap(), enabled_bytes);
+    let mut review = SetupTerminal::start_args(&root, WIZARD, &env);
+    review.step("Choose a stage", b"5\n");
+    assert!(review.finish().success());
+    let output = String::from_utf8_lossy(&review.transcript);
+    assert!(output.contains("Generated model correction is host managed"));
+    assert!(!output.contains("6. Correct generated"));
 }
