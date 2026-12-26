@@ -774,8 +774,6 @@
       }
       installed.append(item);
     }
-    fieldset.append(installed,node('p','Native Harness requires its own reviewed provider configuration and private state. Use the host setup command for Harness.'),
-      node('p','Working directory: the dedicated private files folder. To use another directory, enroll it on the host and select the approved choice after setup.'));
     const actions=node('div');
     actions.className='configuration-actions';
     const save=node('button','Save backend and continue');
@@ -784,7 +782,8 @@
     recheck.type='button';recheck.dataset.configurationNavigation='';
     const result=node('p');result.setAttribute('role','status');
     actions.append(save,recheck,result);
-    fieldset.append(actions);
+    fieldset.append(actions,installed,node('p','Native Harness requires its own reviewed provider configuration and private state. Use the host setup command for Harness.'),
+      node('p','Working directory: the dedicated private files folder. To use another directory, enroll it on the host and select the approved choice after setup.'));
     form.append(fieldset);
     section.append(form,node('p','If a backend was just installed in a directory not present in the service PATH, restart this setup-only process from the trusted host before refreshing. Sign in to the native backend on that host.'));
     parent.append(section);

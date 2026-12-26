@@ -98,6 +98,13 @@ try{
   const backend=panel.getByRole('combobox',{name:'Backend for your first agent',exact:true});
   const save=panel.getByRole('button',{name:'Save backend and continue',exact:true});
   assert.equal(await save.isDisabled(),true);
+  const refresh=panel.getByRole('button',{name:'Refresh detected backends',exact:true});
+  const controlsVisible=async locator=>{
+    const box=await locator.boundingBox();
+    assert.ok(box && box.y>=0 && box.y+box.height<=814,'First-run action must be visible without scrolling at 411×814');
+  };
+  await controlsVisible(save);
+  await controlsVisible(refresh);
   assert.equal(await backend.locator('option[value="codex"]').evaluate(el=>el.disabled),true);
   assert.equal(await mobile.page.getByRole('textbox',{name:'Message',exact:true}).isVisible(),false);
   await shot(mobile.page,'empty-mobile');
