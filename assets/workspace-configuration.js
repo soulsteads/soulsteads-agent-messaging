@@ -15,6 +15,7 @@
   const request = (method = 'GET', body) => api(endpoint, method, body);
   let model, busy = false, saving = false, stale = false, attempted = false;
   let forms = [], updateCards = [], selectedAgent, selectedConnector, selectedProfile;
+  const connectorDisclosure = new Map();
   let requiredTarget, activeLoad, liveRead, liveFailures = 0;
   let liveReceivedAt = performance.now();
   function retireLoad() {
@@ -48,6 +49,7 @@
     for (const form of forms) {
       form.fieldset.disabled = busy || state.locked;
       const edits = form.changes();
+      form.updateDisclosure?.(edits);
       form.save.disabled = busy || stale || !form.canSave(edits) || !Object.keys(edits).length;
     }
   }
@@ -91,7 +93,17 @@
     };
     return {key: field.key, input, read, write, help: field.help, markSaved};
   }
-  function addForm(parent, key, fields, makeBody, canSave = () => true) {
+  // Access and service identity remain visible. Only known optional reply,
+  // routing and formatting controls go under Advanced; new fields default
+  // to Basic rather than silently hiding an unfamiliar configuration.
+  const advancedConnectorFields = new Set([
+    'nativeCommands','respondToMentions','respondToReplies','respondToImplicitTopicReplies',
+    'respondToThreadReplies','respondToAllMessages','threadIsolation','triggerPatterns',
+    'formatHtml',
+  ]);
+  const connectorFieldGroup = key => key.startsWith('attachments.') ? 'attachments'
+    : advancedConnectorFields.has(key) ? 'advanced' : 'basic';
+  function addForm(parent, key, fields, makeBody, canSave = () => true, connectorGroups = false) {
     const element = node('form'), fieldset = node('fieldset');
     const save = node('button', 'Save changes');
     save.type = 'submit';
@@ -100,26 +112,78 @@
     const changes = () => Object.fromEntries(fields.filter(f => !equal(f.read(), baseline.get(f.key))).map(f => [f.key, f.read()]));
     const result = node('p'); result.setAttribute('role', 'status');
     const form = {key, fields, baseline, changes, fieldset, save, result, canSave};
-    for (const f of fields) {
+    const groups = new Map();
+    if (connectorGroups) {
+      const definitions = [
+        ['basic','Basic settings','Connection, access and security.'],
+        ['advanced','Advanced settings','Fine-tune replies, commands, threads and formatting.'],
+        ['attachments','Attachments','Control permitted uploads and limits. The backend or transport may impose lower limits.'],
+      ];
+      const present = definitions.filter(([id]) => fields.some(f => connectorFieldGroup(f.key) === id));
+      for (const [id,title,help] of present) {
+        const section = node(id === 'basic' || present.length === 1 ? 'section' : 'details');
+        section.className = 'configuration-settings-group';
+        section.dataset.settingsGroup = id;
+        const disclosure = section.tagName === 'DETAILS';
+        const titleRow = node(disclosure ? 'summary' : 'h4',title);
+        const pending = node('span');
+        pending.className = 'configuration-group-pending';
+        pending.hidden = true;
+        pending.setAttribute('role','status');
+        titleRow.append(pending);
+        const body = node('div');
+        body.className = 'configuration-group-fields';
+        body.append(node('p',help));
+        section.append(titleRow,body);
+        if (disclosure) {
+          section.open = connectorDisclosure.get(key)?.has(id) || false;
+          section.addEventListener('toggle', () => {
+            if (!section.isConnected) return;
+            const open = connectorDisclosure.get(key) || new Set();
+            if (section.open) open.add(id); else open.delete(id);
+            connectorDisclosure.set(key,open);
+          });
+          // Native constraint validation must be able to focus an invalid
+          // control even if an edited section was collapsed before Save.
+          section.addEventListener('invalid', () => { section.open = true; }, true);
+        }
+        groups.set(id,{body,pending});
+        fieldset.append(section);
+      }
+      form.updateDisclosure = edits => {
+        for (const [id,{pending}] of groups) {
+          const count = Object.keys(edits).filter(k => connectorFieldGroup(k) === id).length;
+          const text = count ? `${count} unsaved ${count === 1 ? 'edit' : 'edits'}` : '';
+          if (pending.textContent !== text) pending.textContent = text;
+          pending.hidden = !count;
+        }
+      };
+    }
+    for (const [index,f] of fields.entries()) {
+      const target = connectorGroups ? groups.get(connectorFieldGroup(f.key)).body : fieldset;
       const label = node('label');
       if (f.input.type === 'checkbox') label.className = 'configuration-check';
       label.append(node('span', f.label), f.input);
       if (f.input.tagName === 'TEXTAREA' || f.help) {
         const helpText = [f.input.tagName === 'TEXTAREA' ? 'One entry per line.' : '', f.help || ''].filter(Boolean).join(' ');
         const help = node('small', helpText);
-        help.id = `configuration-help-${forms.length}-${fieldset.childElementCount}`;
+        help.id = `configuration-help-${forms.length}-${index}`;
         f.input.setAttribute('aria-describedby', help.id);
         const field = node('div');
         field.className = 'configuration-field';
         field.append(label, help);
-        fieldset.append(field);
+        target.append(field);
       } else {
-        fieldset.append(label);
+        target.append(label);
       }
     }
     const actions = node('div');
     actions.className = 'configuration-actions';
     actions.append(save, result);
+    if (connectorGroups) {
+      const help = node('p','Save changes in all sections together. Saved settings take effect after a service restart.');
+      actions.prepend(help);
+    }
     fieldset.append(actions);
     element.append(fieldset);
     parent.append(element);
@@ -1028,7 +1092,7 @@
           if (edits.enabled !== true || !current.credentialSetupAllowed) return true;
           const latest=model.agents.find(a=>a.id===agent.id)?.connectors.find(c=>c.id===current.id);
           return model.credentialOwnerSession && credentialCanEnable(latest?.credentialAuthentication);
-        });
+        }, true);
       container.append(card, connectorAttribution());
     } else {
       selectedConnector = undefined;
@@ -1215,6 +1279,7 @@
       forms = [];
       updateCards = [];
       retained.clear();
+      connectorDisclosure.clear();
       chats.inert = false;
       entry.hidden = panel.hidden = true;
       setupButton.hidden = true;

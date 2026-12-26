@@ -12,8 +12,9 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use std::{
     env, fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, IsTerminal, Read, Write},
     net::{Ipv4Addr, TcpListener},
+    os::fd::AsRawFd,
     os::unix::{
         fs::{DirBuilderExt, MetadataExt},
         process::CommandExt,
@@ -98,12 +99,15 @@ fn find_on_path(name: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
         })
 }
 
-fn select_backend(requested: Option<Backend>) -> Result<(Backend, PathBuf)> {
+fn available_backends() -> Vec<(Backend, PathBuf)> {
     let path = env::var_os("PATH").unwrap_or_default();
-    let available = BACKENDS
+    BACKENDS
         .into_iter()
         .filter_map(|backend| Some((backend, find_on_path(backend.executable(), &path)?)))
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+fn select_backend(requested: Option<Backend>, available: Vec<(Backend, PathBuf)>) -> Result<(Backend, PathBuf)> {
     if let Some(backend) = requested {
         return available
             .into_iter()
@@ -143,6 +147,23 @@ fn terminal() -> std::io::Result<fs::File> {
         .read(true)
         .write(true)
         .open("/dev/tty")
+}
+
+// A streamed installer has non-terminal stdin. Require a private
+// foreground controlling terminal and at least one interactive stdio
+// stream, never print a setup code to piped stdout/stderr or logs.
+fn enrollment_terminal() -> Option<fs::File> {
+    if !(std::io::stdin().is_terminal()
+        || std::io::stdout().is_terminal()
+        || std::io::stderr().is_terminal())
+    {
+        return None;
+    }
+    let tty = terminal().ok()?;
+    // SAFETY: tcgetpgrp receives a live terminal descriptor; getpgrp has
+    // no preconditions. Detached/background setup cannot mint a code.
+    (tty.is_terminal() && unsafe { libc::tcgetpgrp(tty.as_raw_fd()) == libc::getpgrp() })
+        .then_some(tty)
 }
 
 fn mkdir_private(path: &Path) -> Result<bool> {
@@ -414,15 +435,20 @@ fn prepare(root: &Path, acp: Option<Value>, port: u16, mode: Mode, agent_directo
             )?;
         }
     }
+    let setup_only = acp.is_none();
     let expected = manifest(root, acp, port, agent_directory)?;
     if let Some(disk) = disk {
         disk.write(&serde_json::to_vec_pretty(&expected)?, true)?;
         let key = issue_access_key(&workspace, false)?;
         disk.write_private(KEY_FILE, format!("{key}\n").as_bytes(), true)?;
-        println!(
-            "Save the Workspace key from {} and then remove that file.",
-            root.join(KEY_FILE).display()
-        );
+        if setup_only {
+            println!("A separate private Workspace key is saved at {}; it cannot sign in to setup-only mode. Use the one-time owner enrollment code.", root.join(KEY_FILE).display());
+        } else {
+            println!(
+                "Save the Workspace key from {} and then remove that file.",
+                root.join(KEY_FILE).display()
+            );
+        }
     } else {
         let previous = Disk::read_snapshot(root, MANIFEST, 32 * 1024)?.context(
             "Existing Workspace setup is incomplete; choose a new nonexistent --directory (Workspace state root, not a project directory). Existing state was not changed.",
@@ -622,6 +648,74 @@ async fn serve_unit(exe: &Path, root: &Path, manifest: &Path, port: u16) -> Resu
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     bail!("Workspace did not become ready. Check systemctl --user status {UNIT}.");
+}
+
+fn print_setup_only_instructions(root: &Path, port: u16) {
+    println!("Prepared setup-only Workspace at http://127.0.0.1:{port}/; no backend, connector or listener started.");
+    println!("Issue a one-time owner code with workspace issue-enrollment --directory {} in a private terminal before starting.", root.join("workspace").display());
+    println!("Start with --serve --config {}.", root.join(MANIFEST).display());
+    println!("Install and review a backend, stop Messaging, then use workspace setup --prepare --complete --backend BACKEND to connect it.");
+}
+
+/// Fresh, backend-less setup has the exact same zero-agent manifest as the
+/// explicit offline setup-only command. Only an interactive private terminal
+/// may issue a first owner code and start the requested existing local mode.
+async fn first_empty_setup(root: &Path, port: u16, request: &Request) -> Result<()> {
+    let mut tty = (request.mode != Mode::Prepare).then(enrollment_terminal).flatten();
+    let mode = if tty.is_some() { request.mode } else { Mode::Prepare };
+    if mode == Mode::Service {
+        #[cfg(target_os = "linux")]
+        {
+            // Same user-manager availability check as ordinary first setup,
+            // with no backend PATH or provider credential to admit.
+            manager(&["show-environment"])?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        bail!("Use --foreground or --prepare on this platform.");
+    }
+    let fresh = prepare(root, None, port, mode, None)?;
+    let exe = env::current_exe()?;
+    let manifest = root.join(MANIFEST);
+    validate(&exe, root, &manifest)?;
+    if !fresh || mode == Mode::Prepare {
+        print_setup_only_instructions(root, port);
+        return Ok(());
+    }
+    let tty = tty.as_mut().context("A private terminal is required to issue an owner code")?;
+    // Acquire the owner record lock and require that it is still absent.
+    // Neither an existing account nor someone else's pending code is replaced.
+    let code = super::owner::issue_first_enrollment(&root.join("workspace"))?;
+    writeln!(tty, "One-time enrollment code (valid for 30 minutes): {code}")
+        .and_then(|_| tty.flush())
+        .context("Could not deliver the owner code privately. Nothing started; explicitly issue a replacement while stopped.")?;
+    drop(code);
+    println!("No backend is installed yet. Complete first-owner enrollment, then the private setup screen explains how to connect a reviewed backend.");
+    let open_browser = browser_launch::requested(request.no_browser);
+    let url = format!("http://127.0.0.1:{port}/");
+    match mode {
+        Mode::Prepare => unreachable!("handled without issuing a code"),
+        Mode::Foreground => {
+            println!("Workspace: {url} (stop with Ctrl-C)");
+            let mut serve = command(&exe, root);
+            serve.arg("--serve").arg("--config").arg(&manifest);
+            serve.env_remove(browser_launch::FOREGROUND_PORT);
+            if open_browser {
+                serve.env(browser_launch::FOREGROUND_PORT, port.to_string());
+            }
+            return Err(serve.exec().into());
+        }
+        Mode::Service => {
+            #[cfg(target_os = "linux")]
+            {
+                serve_unit(&exe, root, &manifest, port).await?;
+                println!("Workspace: {url}\nStop: systemctl --user stop {UNIT}");
+                if open_browser {
+                    browser_launch::launch(port);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 struct ExistingSetup {
@@ -861,9 +955,7 @@ pub async fn run(request: Request) -> Result<()> {
         );
         prepare(&root, None, port, mode, None)?;
         validate(&env::current_exe()?, &root, &root.join(MANIFEST))?;
-        println!("Prepared setup-only Workspace at http://127.0.0.1:{}/; no backend, connector or listener started.", port);
-        println!("Issue a one-time owner code with workspace issue-enrollment --directory {} before starting the service.", root.join("workspace").display());
-        println!("Start with --serve --config {}.", root.join(MANIFEST).display());
+        print_setup_only_instructions(&root, port);
         return Ok(());
     }
     ensure!(!request.complete || (mode == Mode::Prepare && request.backend.is_some()),
@@ -871,15 +963,35 @@ pub async fn run(request: Request) -> Result<()> {
     if let Some(directory) = request.agent_directory.as_deref() {
         reviewed_choices(&root, directory)?;
     }
+    let mut available = available_backends();
+    if existing.is_none()
+        && !request.complete
+        && request.backend.is_none()
+        && request.harness_config.is_none()
+        && request.harness_home.is_none()
+    {
+        // A bare Harness executable is not an implicit ready-to-launch
+        // backend: native Harness requires expressly reviewed config and
+        // state paths. Never guess or read a user's provider config here.
+        available.retain(|(backend, _)| *backend != Backend::Soulsteads);
+    }
+    if existing.is_none() && !request.complete && request.backend.is_none() && available.is_empty() {
+        ensure!(
+            request.harness_config.is_none() && request.harness_home.is_none() && request.agent_directory.is_none(),
+            "No backend is installed. Prepare setup-only without backend options, then install and explicitly complete with your reviewed backend and working directory."
+        );
+        return first_empty_setup(&root, port, &request).await;
+    }
     let resumed = existing.as_ref().filter(|_| !request.complete);
-    let saved_backend = resumed.map(|saved| saved.backend.context(
-        "Existing Workspace is setup-only. Use --prepare --complete with an explicit backend.",
-    )).transpose()?;
+    let saved_backend = resumed.map(|saved| saved.backend.with_context(|| format!(
+        "Existing Workspace is setup-only; its owner state was not changed. Start the saved manifest with --serve --config {} after obtaining the owner code. Stop Messaging before using workspace setup --prepare --complete --backend BACKEND.",
+        root.join(MANIFEST).display()
+    ))).transpose()?;
     if let (Some(saved), Some(requested)) = (saved_backend, request.backend) {
         ensure!(saved == requested,
             "Existing Workspace settings differ. Use the saved backend or workspace configure backend before starting.");
     }
-    let (backend, executable) = select_backend(saved_backend.or(request.backend))?;
+    let (backend, executable) = select_backend(saved_backend.or(request.backend), available)?;
     let (acp, variables) = if let Some(saved) = resumed {
         resume_acp(saved, &request, backend, &executable, &root)?
     } else if backend == Backend::Soulsteads {

@@ -71,6 +71,8 @@ async function openTelegram(view) {
   await view.panel.getByRole('button',{name:'Configure Telegram',exact:true}).click();
   await view.panel.getByRole('heading',{name:'Telegram',exact:true}).waitFor();
   assert.equal(await view.page.locator('#connector-title').evaluate(el=>document.activeElement===el),true);
+  const advanced=view.panel.locator('details[data-settings-group=advanced]');
+  if (!await advanced.evaluate(el=>el.open)) await advanced.locator('summary').click();
   return view.panel.locator('fieldset').filter({has:view.page.getByLabel('Native slash commands',{exact:true})});
 }
 async function openAgentChat(view, agent) {
