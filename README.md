@@ -4,7 +4,7 @@
 
 ![Agent Messaging — Take your agent into chat.](assets/masthead.svg)
 
-**Talk to your coding agent from a chat app or a private browser workspace.**
+**Take your coding agent anywhere.**
 
 [Get started](#get-started) · [Private Workspace](docs/PRIVATE-WORKSPACE.md) · [Details](docs/OVERVIEW.md) · [All guides](docs/guide.md)
 
@@ -18,10 +18,15 @@
 
 </div>
 
-Use the agent you already run on your own machine. Messaging gives it a front
-door in Telegram, Slack, Discord, and other chat apps, or in a private browser
-workspace that needs no chat bot. Your agent still does the work; Messaging
-carries the conversation and shows the progress your agent reports.
+Self-hosted Messaging connects the agent already running on your machine to
+Telegram, Slack, Discord, other supported chat apps, or a private browser
+workspace that needs no chat bot. Ask it about a project, follow its reported
+tool activity, and download generated text files without sitting at its terminal.
+Your agent keeps its existing host permissions.
+
+![Private Workspace showing a demo release-notes chat, a Markdown download, and two collapsed tool actions](assets/private-workspace-demo.png)
+
+*Private Workspace with sample data.*
 
 Watch the [Telegram-to-done demo](https://github.com/user-attachments/assets/e30302ce-2081-4378-b44b-42ccc40e52e7) to see the chat flow before installing.
 
@@ -104,10 +109,6 @@ tool activity, and approve supported tool actions from chat.
 [Setup](docs/PRIVATE-WORKSPACE.md) ·
 [One-time owner enrollment](docs/PRIVATE-WORKSPACE.md#optional-one-time-owner-enrollment)
 (builds with `workspace issue-enrollment`)
-
-![Private Workspace showing a demo release-notes chat, a Markdown download, and two collapsed tool actions](assets/private-workspace-demo.png)
-
-*Private Workspace with sample data.*
 
 > [!CAUTION]
 > **Your agent keeps its machine permissions.** This bridge is not a sandbox.
