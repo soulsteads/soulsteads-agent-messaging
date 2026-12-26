@@ -20,13 +20,13 @@ but the lightweight default image does not include these clients.
 
 ```sh
 docker compose build
-docker compose run --rm --no-deps messaging workspace setup --prepare --backend pi
+docker compose run --rm --no-deps messaging workspace setup --setup-only --prepare
 docker compose run --rm --no-deps messaging workspace issue-enrollment --directory /data/home/.soulsteads/messaging/workspace/workspace
 docker compose up -d --no-build
 ```
 
-1. Choose `pi`, `codex` or `opencode` in the preparation command. This
-   creates the private Workspace in a named volume and prints its URL.
+1. Preparation creates the empty, private Workspace in a named volume and
+   prints its URL. No backend starts during setup.
 2. Run the enrollment command in a private terminal. Visit
    **http://127.0.0.1:8787/** and enter the one-time enrollment code, choose
    your username/password, then sign in. Save your separately generated
@@ -36,10 +36,13 @@ docker compose up -d --no-build
    retrieve it with `docker compose run --rm --no-deps --entrypoint cat messaging /data/home/.soulsteads/messaging/workspace/login-key`.
    Do not send it to chat or logs; remove the key file only after safely storing it,
    as the setup CLI instructs.
-3. Open **Configuration** to inspect connectors and available backends.
-   Configure the chosen native client's account/provider inside the container
-   under its persistent runtime HOME, not on the host. A ready Workspace or
-   installed backend does not establish that a model is connected.
+3. Choose **Continue setup**, select an installed backend, and save it in the
+   owner guide. The service asks you to restart before that backend can run.
+   Run `docker compose stop` followed by `docker compose start`, reopen the
+   same URL, and configure the chosen native client's account/provider inside
+   the container under its persistent runtime HOME, not on the host. Open
+   **Configuration** to review available backends and connectors. A saved
+   backend or installed launcher does not establish that a model is connected.
 4. Check status with `docker compose ps` and
    `docker compose logs messaging`. Send a short message only after your
    chosen backend is configured; a real reply is the readiness check.
@@ -92,7 +95,7 @@ volume=soulsteads-messaging-workspace
 "$engine" build --target harnesses --tag "$image" .
 "$engine" volume create "$volume"
 "$engine" run --rm --network none --read-only --tmpfs /tmp -v "$volume:/data" "$image" \
-  workspace setup --prepare --backend pi
+  workspace setup --setup-only --prepare
 "$engine" run --rm -it --network none --read-only --tmpfs /tmp -v "$volume:/data" "$image" \
   workspace issue-enrollment --directory /data/home/.soulsteads/messaging/workspace/workspace
 "$engine" run -d --name soulsteads-messaging-workspace --init --network host \
@@ -100,10 +103,11 @@ volume=soulsteads-messaging-workspace
   --serve --config /data/home/.soulsteads/messaging/workspace/workspace.json
 ```
 
-Visit the printed URL, enroll the owner, and configure the selected client as
-above. Stop and remove the container (not the named volume) before recreating
-it with the same final `run` command. For other host ports, pass `--port` at
-first preparation; the saved manifest controls the listener.
+Visit the printed URL, enroll the owner, select and save an installed backend
+in the owner guide, then stop and remove the container (not the named volume)
+and recreate it with the same final `run` command. Configure the selected
+client in the persistent runtime HOME as above. For other host ports, pass
+`--port` at first preparation; the saved manifest controls the listener.
 
 ## Build the minimal image for connector-only use
 
@@ -192,6 +196,84 @@ The two references are intentionally different: Messaging resolves
 Pi resolves `$PROVIDER_API_KEY` from that environment at request time.
 A stored Pi credential or an explicit runtime flag can take precedence;
 see [Pi v1.10.0 model configuration](https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/docs/models.md#configure-a-compatible-endpoint).
+
+## Optional image with released Soulsteads Agent Harness
+
+The separate `harnesses-with-soulsteads` target adds the official Harness
+v0.3.0 release to the existing Pi, OpenCode and Codex image. The build verifies
+the exact selected native archive SHA-256 and preserves the license and third-party
+notices. The small runtime and the original harnesses target are unchanged.
+The release includes both amd64 and arm64 archives. Container CI exercises
+both native Linux architectures using Docker and Podman, checking the published
+architecture-matched archive, real packaged backend reply and retained
+Workspace on container recreation. Docker Desktop/macOS qualification is
+separate and is not claimed.
+
+To use this variant with the same Compose service, build it explicitly, then
+keep its image environment override for subsequent Compose commands:
+
+```sh
+export MESSAGING_IMAGE=localhost/soulsteads-agent-messaging:harnesses-with-soulsteads
+docker build --target harnesses-with-soulsteads --tag "$MESSAGING_IMAGE" .
+docker compose run --rm --no-deps --entrypoint sh messaging -i
+```
+
+Inside the private container shell, create Harness's config and data home
+under its own product directory. Keep existing configuration if present.
+The example grants only reading files under the dedicated `/data/workspace`
+directory. Replace the endpoint and model before saving the file:
+
+```sh
+umask 077
+mkdir -p "$HOME/.soulsteads/harness/state"
+set -C
+cat > "$HOME/.soulsteads/harness/agent.toml" <<'TOML'
+[agent]
+id = "local"
+instructions = "Use the tools granted for this workspace."
+
+[provider]
+base_url = "http://127.0.0.1:8000/v1"
+model = "your-model-id"
+# api_key_env = "HARNESS_API_KEY"
+
+[grants]
+workspace = "/data/workspace"
+tools = ["read_file"]
+TOML
+exit
+```
+
+The example HTTP endpoint is trusted host loopback (this is the native Linux
+host-network variant). For a credentialed compatible endpoint, use the
+provider's actual HTTPS URL and an explicit named environment reference,
+supplied privately to the Compose service and preparation command through a
+private runtime environment file. Do not enter a key in the TOML or bake one
+into the image. See the
+[Harness model setup guide](https://github.com/soulsteads/soulsteads-agent-harness/blob/v0.3.0/docs/START-HERE.md#set-up-your-workspace).
+
+Prepare a **fresh** Workspace using the reviewed native Harness config:
+
+```sh
+docker compose run --rm --no-deps messaging workspace setup --prepare --backend soulsteads \
+  --harness-config /data/home/.soulsteads/harness/agent.toml \
+  --harness-home /data/home/.soulsteads/harness/state
+docker compose run --rm --no-deps messaging workspace issue-enrollment --directory /data/home/.soulsteads/messaging/workspace/workspace
+docker compose up -d --no-build
+```
+
+Open the printed loopback URL, enroll, sign in and send a benign message.
+Keep the dedicated volume on recreation: both Messaging settings/history
+and Harness state are retained. When rebuilding this variant, repeat the
+explicit `docker build --target harnesses-with-soulsteads` command, rather
+than the ordinary Compose build command, then start with `--no-build`.
+Do not rerun preparation over edited settings or an existing owner.
+
+This image does not enable extra tool grants, privileged containers or
+weakened sandbox settings. The container acceptance test checks the real native
+Harness read-only file tool and a local synthetic model reply; it does not
+qualify kernel-confined shell command execution, external model credentials,
+or real connector accounts.
 
 ## Configure and check the bridge
 
